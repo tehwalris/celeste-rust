@@ -1,6 +1,7 @@
-//! THE BENCHMARKS of a finished tree (`rewrite bench ...`): one forward
+//! THE BENCHMARKS (`rewrite bench ...`): of a finished tree, one forward
 //! frame (`frame`: its fingerprints, its files' bytes and its costs) and
-//! one backward frame (`backward`), each repeatable.
+//! one backward frame (`backward`), each repeatable; of a start room, the
+//! kernel build (`kernels`: each kernel's size and `llc`'s cost).
 
 use anyhow::{Context, Result};
 use celeste_rust::frame::FrameStep;
@@ -36,6 +37,18 @@ pub enum Command {
     /// (shape, key, cell) and its set), the same every rep; per rep the
     /// read, pull and merge walls.
     Backward(BackwardArgs),
+    /// THE KERNEL BUILD of the start room at one `--level`, no tree: the
+    /// walk and the lowering as the search's build runs them (no kernel
+    /// cache), then each kernel emitted and, with `--llc`, built ONE AT A
+    /// TIME (`llc`'s wall time its own). Prints (stdout) a TSV line per
+    /// kernel: its symbol, region, fused and live nodes, bodies, roots, IR
+    /// bytes, the parts it is cut into and `llc`'s seconds; then the total
+    /// and the largest. A kernel over the budget (refused by the build) is
+    /// reported, not built. `--ir DIR` keeps each kernel's IR
+    /// (`DIR/<symbol>.ll`; a kernel cut into parts also whole,
+    /// `<symbol>.whole.ll`, for the cut's comparison; one over the budget
+    /// only whole).
+    Kernels(KernelsArgs),
 }
 
 #[derive(clap::Args)]
@@ -85,6 +98,19 @@ pub struct BackwardArgs {
     reps: usize,
 }
 
+#[derive(clap::Args)]
+pub struct KernelsArgs {
+    /// The level (`Level::parse`, e.g. `r0sxn`).
+    #[arg(long, value_parser = celeste_rust::abstraction::Level::parse, default_value = "r0sx")]
+    level: celeste_rust::abstraction::Level,
+    /// Write each kernel's IR to this directory.
+    #[arg(long)]
+    ir: Option<PathBuf>,
+    /// Build each kernel (`llc`, `as`, `ld`), timed.
+    #[arg(long)]
+    llc: bool,
+}
+
 /// `bench ...` under the run's settings `run`.
 pub fn run(run: &Settings, c: Command) -> Result<()> {
     match c {
@@ -97,7 +123,46 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
             let horizon = t.frame(a.steps)?;
             celeste_rust::with_arith!(t.run.settings.arith, N => bench_backward::<N>(&t, horizon, a.step, a.reps))
         }
+        Command::Kernels(a) => {
+            let run = celeste_rust::settings::Run::new(run, a.level);
+            celeste_rust::with_arith!(run.settings.arith, N => bench_kernels::<N>(&run, &a))
+        }
     }
+}
+
+/// `bench kernels` in the arithmetic of `N`.
+fn bench_kernels<N: celeste_rust::compiled::KernelLanes>(run: &celeste_rust::settings::Run, a: &KernelsArgs) -> Result<()> {
+    println!("sym\tregion\tfused\tlive\tbodies\troots\tir_bytes\tparts\tllc_s");
+    let (mut n, mut ir, mut secs, mut refused) = (0usize, 0usize, 0f64, 0usize);
+    let mut largest: Option<(usize, String)> = None;
+    let mut slowest: Option<(f64, String)> = None;
+    celeste_rust::compiled::bench_build::<N>(run, a.ir.as_deref(), a.llc, |k| {
+        let region = k.region.map_or("-".to_string(), |r| format!("{},{}", r.ix, r.iy));
+        let s = k.llc.map_or("-".to_string(), |s| format!("{s:.3}"));
+        let parts = k.refused.map_or(k.parts.to_string(), |live| format!("REFUSED ({live} live)"));
+        println!("{}\t{region}\t{}\t{}\t{}\t{}\t{}\t{parts}\t{s}", k.sym, k.fused_nodes, k.live_nodes, k.bodies, k.roots, k.ir_bytes);
+        n += 1;
+        refused += k.refused.is_some() as usize;
+        ir += k.ir_bytes;
+        if largest.as_ref().is_none_or(|(b, _)| k.ir_bytes > *b) {
+            largest = Some((k.ir_bytes, k.sym.clone()));
+        }
+        if let Some(s) = k.llc {
+            secs += s;
+            if slowest.as_ref().is_none_or(|(t, _)| s > *t) {
+                slowest = Some((s, k.sym.clone()));
+            }
+        }
+        Ok(())
+    })?;
+    let (lb, ls) = largest.unwrap_or_default();
+    print!("# {n} kernels ({refused} over the budget), IR {:.1} MB, largest {:.1} MB ({ls})", ir as f64 / 1e6, lb as f64 / 1e6);
+    match slowest {
+        Some((t, s)) => println!("; llc {secs:.1} s, slowest {t:.1} s ({s})"),
+        None => println!(),
+
+    }
+    Ok(())
 }
 
 /// `bench frame` in the arithmetic of `N`.

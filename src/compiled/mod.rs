@@ -11,7 +11,7 @@ use celeste_names as gen;
 pub(crate) mod asm_kernel;
 pub(crate) mod cache;
 
-pub use asm_kernel::{KernelLanes, Registry, Resident, Scratch};
+pub use asm_kernel::{bench_build, KernelCost, KernelLanes, Registry, Resident, Scratch};
 
 /// `mi_option_purge_delay` (unbound in libmimalloc-sys 0.1.44).
 const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;

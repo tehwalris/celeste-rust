@@ -21,7 +21,7 @@ use celeste_core::lua_f64::LuaF64;
 use celeste_core::pico8_num::Pico8Num as P8;
 
 use crate::compiled::asm_kernel::KernelLanes;
-use crate::transpile::asm::{compile, compile_and_load, AsmCtx, CollisionEnv, Compiled, Loaded};
+use crate::transpile::asm::{compile, compile_and_load, AsmCtx, CollisionEnv, Compiled, Loaded, PartSize};
 use crate::transpile::graph::{one_operand, Cut, Graph, NodeId, Op, Ty, Unknown};
 
 /// A tiny deterministic PRNG (splitmix64), so the tests need no `rand`.
@@ -438,7 +438,19 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
 }
 
 fn build<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, Loaded) {
-    compile_and_load(g, roots, &format!("kernel_{tag}")).expect("compile and load")
+    let (compiled, loaded, _) = compile_and_load(g, roots, &format!("kernel_{tag}")).expect("compile and load");
+    (compiled, loaded)
+}
+
+/// `build` with the body CUT into parts of one instruction (`llvm::parts`):
+/// every value a later instruction reads crosses a part, through the output
+/// buffer, in its own type.
+fn build_cut<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, Loaded) {
+    let sym = format!("kernel_{tag}_cut");
+    let (compiled, ll) = super::llvm::compile_cut(g, roots, &sym, PartSize { part: 1, above: 0 }).expect("compile");
+    assert!(ll.contains(&format!("@{sym}.p1(")), "{tag}: the body is cut into parts");
+    let (compiled, loaded, _) = super::load(compiled, &ll, &sym).expect("build and load");
+    (compiled, loaded)
 }
 
 /// Run up to sixteen lanes (`rows[j]`: lane `j`'s cells; unused lanes repeat
@@ -517,28 +529,31 @@ where
     }
 }
 
-/// THE CHECK: `roots` of `g` assembled, run on every lane of `rows`, and
-/// every root's slot against the oracle wherever it is defined. Returns the
+/// THE CHECK: `roots` of `g` assembled, whole and cut into parts of one
+/// instruction (`build_cut`), each run on every lane of `rows`, and every
+/// root's slot against the oracle wherever it is defined. Returns the
 /// oracle's root values per row (for a test's own coverage counts).
 fn check<A: TestArith>(g: &Graph<A>, roots: &[NodeId], rows: &[Vec<In<A>>], env: Option<&CollisionEnv>, tag: &str) -> Vec<Vec<Option<V<A>>>> {
-    let (c, l) = build(g, roots, tag);
-    let mut compared = 0usize;
     let mut wants = Vec::with_capacity(rows.len());
-    for chunk in rows.chunks(16) {
-        let got = run::<A>(&c, &l, chunk, env);
-        for (row, got) in chunk.iter().zip(&got) {
-            let want = oracle(g, row, env);
-            let want: Vec<Option<V<A>>> = roots.iter().map(|r| want[*r as usize]).collect();
-            for (ri, (g_, w)) in got.iter().zip(&want).enumerate() {
-                if let Some(w) = w {
-                    assert!(agrees(*g_, *w), "{tag}: root {ri} ({:?}) at {row:?}: the kernel's {g_:?}, the arithmetic's {w:?}", g.get(roots[ri]).op);
-                    compared += 1;
+    for (how, (c, l)) in [("whole", build(g, roots, tag)), ("cut", build_cut(g, roots, tag))] {
+        let mut compared = 0usize;
+        wants.clear();
+        for chunk in rows.chunks(16) {
+            let got = run::<A>(&c, &l, chunk, env);
+            for (row, got) in chunk.iter().zip(&got) {
+                let want = oracle(g, row, env);
+                let want: Vec<Option<V<A>>> = roots.iter().map(|r| want[*r as usize]).collect();
+                for (ri, (g_, w)) in got.iter().zip(&want).enumerate() {
+                    if let Some(w) = w {
+                        assert!(agrees(*g_, *w), "{tag} ({how}): root {ri} ({:?}) at {row:?}: the kernel's {g_:?}, the arithmetic's {w:?}", g.get(roots[ri]).op);
+                        compared += 1;
+                    }
                 }
+                wants.push(want);
             }
-            wants.push(want);
         }
+        assert!(compared > 0, "{tag} ({how}): nothing compared");
     }
-    assert!(compared > 0, "{tag}: nothing compared");
     wants
 }
 
@@ -1265,4 +1280,15 @@ fn a_fused_multiply_add_is_refused() {
         assert!(format!("{e}").contains("forbidden"), "{e}");
     }
     super::jit::refuse_forbidden("\tvmulpd\t%zmm1, %zmm2, %zmm3\n\tvaddpd\t%zmm3, %zmm4, %zmm5\n").expect("a multiply and an add are no fused multiply-add");
+}
+
+/// `llc`'s stack frame, read off its text for the call's stack check: the
+/// prologue's `subq` (a large immediate annotated, `# imm = 0x...`), the
+/// kernel's own and, cut into parts, its largest part's on top.
+#[test]
+fn the_stack_frame_is_read_off_llcs_text() {
+    let whole = "\t.type\tk,@function\nk:\n\tpushq\t%rbp\n\tsubq\t$44104, %rsp                    # imm = 0xAC48\n";
+    assert_eq!(super::jit::frame_of(whole), 44104 + 128);
+    let cut = format!("{whole}\t.type\tk.p0,@function\nk.p0:\n\tsubq\t$72, %rsp\n\t.type\tk.p1,@function\nk.p1:\n\tsubq\t$4096, %rsp                    # imm = 0x1000\n");
+    assert_eq!(super::jit::frame_of(&cut), 44104 + 128 + 8 + 4096 + 128);
 }

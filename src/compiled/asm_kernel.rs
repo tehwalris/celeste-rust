@@ -795,15 +795,20 @@ impl<N: KernelLanes> Registry<N> {
         let n_workers = pool.workers(refs.len());
         let built = pool.map(refs.len(), |si| {
             let (region, r) = &refs[si];
-            let (recipe, loaded) = build_one_shape::<N>(r, (r.frame.in_rt2.shape_hash(), *region), si)?;
+            let (recipe, loaded, llc) = build_one_shape::<N>(r, (r.frame.in_rt2.shape_hash(), *region), si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
             let stored = store.is_some().then(|| Ok::<_, anyhow::Error>((recipe.clone(), loaded.bytes()?))).transpose()?;
             let key = (recipe.shape, recipe.region);
-            Ok((key, AsmKernel::of(recipe, loaded, room, &lag)?, stored))
+            Ok((key, AsmKernel::of(recipe, loaded, room, &lag)?, stored, llc))
         })?;
         let mut kernels = HashMap::new();
         let mut first: HashMap<(u64, Option<Region>), usize> = HashMap::new();
         let mut entry: Vec<(Recipe<N>, Vec<u8>)> = Vec::new();
-        for (si, ((shape, key), kernel, stored)) in built.into_iter().enumerate() {
+        // The slowest `llc` (its seconds and kernel).
+        let mut slowest = (0f64, 0usize);
+        for (si, ((shape, key), kernel, stored, llc)) in built.into_iter().enumerate() {
+            if llc > slowest.0 {
+                slowest = (llc, si);
+            }
             entry.extend(stored);
             if kernels.insert((shape, key), kernel).is_some() {
                 let slots = |i: usize| refs[i].1.frame.iface.slots.iter().map(crate::trace::iface::show).filter(|p| p.starts_with("__")).collect::<Vec<_>>();
@@ -825,15 +830,91 @@ impl<N: KernelLanes> Registry<N> {
             _ => "kernel cache off".to_string(),
         };
         eprintln!(
-            "[asm build] {} kernels: trace {:.2}s, assemble {:.2}s ({} workers); {cached}; kernel text {:016x}",
+            "[asm build] {} kernels: trace {:.2}s, assemble {:.2}s ({} workers; slowest llc {:.2}s, shape {} of {} fused nodes); {cached}; kernel text {:016x}",
             kernels.len(),
             trace_s,
             t_asm.elapsed().as_secs_f64(),
             n_workers,
+            slowest.0,
+            slowest.1,
+            refs.get(slowest.1).map_or(0, |(_, r)| r.lowered.fused.len()),
             text_digest(&kernels),
         );
         Ok(Registry { kernels, grid: run.settings.region_grid() })
     }
+}
+
+/// A kernel refused for its size (`transpile::asm::OverBudget`), told how a
+/// run avoids it: a finer region grid (a multiple of 8 px) quarters a
+/// kernel's area. Any other error as it is.
+fn over_budget_advice(e: anyhow::Error, grid: Option<crate::trace::walk::RegionGrid>) -> anyhow::Error {
+    if e.downcast_ref::<crate::transpile::asm::OverBudget>().is_none() {
+        return e;
+    }
+    match grid {
+        Some(g) if g.px > 8 => e.context(format!("the kernels are keyed on a {} px region grid: `--region {},{}` makes smaller ones", g.px, (g.px / 2 / 8).max(1) * 8, g.speed)),
+        Some(g) => e.context(format!("the kernels are keyed on the finest region grid ({} px): no finer one makes smaller kernels", g.px)),
+        None => e.context("the kernels have no region key (`--region off`): a region grid makes smaller ones"),
+    }
+}
+
+/// One kernel of a start room's set and what building it costs (`bench`).
+pub struct KernelCost {
+    pub sym: String,
+    pub region: Option<Region>,
+    /// The fused graph's nodes, and those the kernel's roots reach.
+    pub fused_nodes: usize,
+    pub live_nodes: usize,
+    pub bodies: usize,
+    /// The distinct roots (the output slots).
+    pub roots: usize,
+    pub ir_bytes: usize,
+    /// The functions it is cut into (`transpile::asm::PartSize`; 0: whole).
+    pub parts: usize,
+    /// Over the budget (`transpile::asm::OverBudget`): its live instructions;
+    /// its IR the whole one, not built.
+    pub refused: Option<usize>,
+    /// `llc`'s seconds (`None`: not built).
+    pub llc: Option<f64>,
+}
+
+/// THE KERNEL BUILD, measured (`rewrite bench kernels`): `run`'s start-room
+/// set traced and lowered as `Registry::build_with` does (no cache), each
+/// kernel's IR emitted as `build_one_shape` emits it, written to `ir`
+/// (`<sym>.ll`; a kernel cut into parts also whole, `<sym>.whole.ll`, the
+/// cut's comparison; one over the budget only whole, unbuilt) and, with
+/// `build`, built ONE AT A TIME (`llc`'s wall time its own), in the set's
+/// order; `each` sees every kernel.
+pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::path::Path>, build: bool, mut each: impl FnMut(&KernelCost) -> Result<()>) -> Result<()> {
+    let refs = crate::trace::lower::lattice_kernel_refs::<N>(run).context("retracing the start room for ASM kernels")?;
+    if let Some(dir) = ir {
+        std::fs::create_dir_all(dir)?;
+    }
+    for (si, (region, r)) in refs.iter().enumerate() {
+        let (fused, bodies) = (&r.lowered.fused, &r.lowered.bodies);
+        let (flat_roots, _) = root_slots(bodies);
+        let sym = kernel_sym(r.frame.in_rt2.shape_hash(), si);
+        let whole = || crate::transpile::asm::compile_cut(fused, &flat_roots, &sym, crate::transpile::asm::PartSize::WHOLE).map(|(_, ll)| ll);
+        // As built; a kernel over the budget whole (it is refused).
+        let (ll, refused) = match crate::transpile::asm::compile(fused, &flat_roots, &sym) {
+            Ok((_, ll)) => (ll, None),
+            Err(e) => match e.downcast_ref::<crate::transpile::asm::OverBudget>() {
+                Some(o) => (whole()?, Some(o.live)),
+                None => return Err(e.context(format!("emitting shape {si} (region {region:?})"))),
+            },
+        };
+        let parts = ll.matches(&format!("define internal void @{sym}.p")).count();
+        if let Some(dir) = ir {
+            std::fs::write(dir.join(format!("{sym}{}.ll", if refused.is_some() { ".whole" } else { "" })), &ll)?;
+            if parts > 0 {
+                std::fs::write(dir.join(format!("{sym}.whole.ll")), whole()?)?;
+            }
+        }
+        let llc = (build && refused.is_none()).then(|| crate::transpile::asm::llc_secs(&ll, &sym).with_context(|| format!("building shape {si}"))).transpose()?;
+        let live_nodes = fused.reachable(&flat_roots).iter().filter(|x| **x).count();
+        each(&KernelCost { sym, region: *region, fused_nodes: fused.len(), live_nodes, bodies: bodies.len(), roots: flat_roots.len(), ir_bytes: ll.len(), parts, refused, llc })?;
+    }
+    Ok(())
 }
 
 /// A kernel's key layout (`Registry::key_layouts`).
@@ -1048,18 +1129,18 @@ pub(crate) fn kernel_sym(shape: u64, si: usize) -> String {
 }
 
 /// Build ONE lowered frame (the set's `si`-th; `llc` + dlopen) as kernel
-/// `key`'s recipe and its loaded code.
+/// `key`'s recipe, its loaded code and `llc`'s seconds.
 fn build_one_shape<N: KernelLanes>(
     r: &crate::trace::lower::LoweredFrame<N>,
     key: (u64, Option<Region>),
     si: usize,
-) -> Result<(Recipe<N>, Loaded)> {
+) -> Result<(Recipe<N>, Loaded, f64)> {
     use crate::transpile::graph::NodeId;
     let shape = key.0;
     let (fused, bodies) = (&r.lowered.fused, &r.lowered.bodies);
     let (flat_roots, slot_of) = root_slots(bodies);
     let slot = |n: NodeId| slot_of[&n];
-    let (compiled, loaded) = crate::transpile::asm::compile_and_load(fused, &flat_roots, &kernel_sym(shape, si)).with_context(|| format!("assembling shape {si} (hash {shape:#x})"))?;
+    let (compiled, loaded, llc) = crate::transpile::asm::compile_and_load(fused, &flat_roots, &kernel_sym(shape, si)).with_context(|| format!("assembling shape {si} (hash {shape:#x}, region {:?}: {} fused nodes, {} bodies)", key.1, fused.len(), bodies.len()))?;
     // Which fused nodes read the canonical output unknown (`may_unknown`).
     let reads_unknown_output: Vec<bool> = {
         let mut out = vec![false; fused.len()];
@@ -1100,7 +1181,7 @@ fn build_one_shape<N: KernelLanes>(
         bodies: slots,
         outcomes: (0..r.bound.outcomes.len()).map(|oi| Outcome::<N>::of(r, oi)).collect(),
     };
-    Ok((recipe, loaded))
+    Ok((recipe, loaded, llc))
 }
 
 impl<N: KernelLanes> AsmKernel<N> {
@@ -1330,5 +1411,23 @@ fn build_registry_for_level<N: KernelLanes>(run: &crate::settings::Run) -> Regis
             reg
         }
         Err(e) => panic!("building ASM kernels for {level}: {e:#}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::trace::walk::RegionGrid;
+    use crate::transpile::asm::OverBudget;
+
+    /// A kernel refused for its size names the grid that makes it smaller,
+    /// or says there is none; any other error passes unchanged.
+    #[test]
+    fn a_refused_kernel_names_the_finer_grid() {
+        let refused = |grid| format!("{:#}", super::over_budget_advice(anyhow::Error::from(OverBudget { live: 600_000 }).context("assembling shape 79"), grid));
+        let at16 = refused(Some(RegionGrid { px: 16, speed: 6 }));
+        assert!(at16.contains("`--region 8,6`") && at16.contains("600000 live LLVM instructions"), "{at16}");
+        assert!(refused(Some(RegionGrid { px: 8, speed: 6 })).contains("no finer one"));
+        let other = super::over_budget_advice(anyhow::anyhow!("llc failed"), Some(RegionGrid { px: 16, speed: 6 }));
+        assert_eq!(format!("{other:#}"), "llc failed");
     }
 }

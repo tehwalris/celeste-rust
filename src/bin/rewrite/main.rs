@@ -127,7 +127,8 @@ enum Command {
     /// THE CHECKS of a finished tree, each against something independent.
     #[command(subcommand)]
     Check(check::Command),
-    /// THE BENCHMARKS of a finished tree: one forward or backward frame.
+    /// THE BENCHMARKS: one forward or backward frame of a finished tree; a
+    /// start room's kernel build.
     #[command(subcommand)]
     Bench(bench::Command),
     /// THE ARC GATE'S FINGERPRINTS of a finished search (`check::gate`;
@@ -238,7 +239,7 @@ enum Command {
 impl Command {
     /// A command that reads finished trees: their records give the settings.
     fn reads_trees(&self) -> bool {
-        matches!(self, Command::Ckhash(_) | Command::Check(_) | Command::Bench(_) | Command::Gate(_) | Command::Explain(_) | Command::Census(_) | Command::ExportUi(_) | Command::L1(l1::Command::Probe(_)))
+        matches!(self, Command::Ckhash(_) | Command::Check(_) | Command::Bench(bench::Command::Frame(_) | bench::Command::Backward(_)) | Command::Gate(_) | Command::Explain(_) | Command::Census(_) | Command::ExportUi(_) | Command::L1(l1::Command::Probe(_)))
     }
 }
 
@@ -494,7 +495,7 @@ fn main() -> Result<()> {
         anyhow::ensure!(given.is_empty(), "{}: this command reads a finished tree and takes its settings from the tree's record (tree.txt); give only the run's own (--threads, --phases)", given.join(" "));
     }
     // The commands that run in float (a tree's arithmetic is its record's).
-    let float = cli.command.reads_trees() || matches!(cli.command, Command::Search(_) | Command::Forward(_) | Command::Robust(_) | Command::L1(_));
+    let float = cli.command.reads_trees() || matches!(cli.command, Command::Search(_) | Command::Forward(_) | Command::Robust(_) | Command::L1(_) | Command::Bench(bench::Command::Kernels(_)));
     let cfg = celeste_rust::settings::startup(&cli.settings, float, |s| {
         // `bench frame` times the workers' phases.
         if let Command::Bench(bench::Command::Frame(_)) = &cli.command {

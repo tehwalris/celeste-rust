@@ -77,6 +77,18 @@ fn unique_stem(tag: &str) -> String {
 /// `-O0`, `-regalloc=fast` and `-regalloc=basic` cost 15-26% more
 /// instructions; `-combiner-disabled` (a debugging flag) saved 35-42% of
 /// `llc`'s time at the same speed (plans/lessons.md).
+///
+/// THE COST IS BOUNDED BY SIZE, not by flags (`llvm::parts`, measured
+/// 2026-11-28 on room (3,0)'s kernels): whole, `llc` is linear only to
+/// ~40k fused nodes (26-55 us a node), then the register allocator, the
+/// machine scheduler and stack-slot colouring grow superlinearly in the one
+/// block (126k nodes 54 s, 189k 559 s, 931k past 50 minutes at 4.7 GB).
+/// No flag bounds that: at `-O0` a 55k-node kernel still costs 120 us a
+/// node (the combiner's known-bits walks over the mask logic), and
+/// `-regalloc=basic` 23x more. So a kernel past 32k live instructions is
+/// cut into functions of 8k (`parts::PartSize::KERNELS`), at ~0.43 G
+/// instructions of `llc` per thousand; one past 500k (`parts::BUDGET`) is
+/// refused before `llc` runs.
 pub(crate) const LLC_FLAGS: &[&str] = &["-O2", "-mattr=+avx512f,+avx512bw,+avx512dq,+avx512vl", "-relocation-model=pic", "-x86-use-vzeroupper=false", "-no-integrated-as"];
 
 /// The toolchain the kernels are built by, for the kernel cache's key:
@@ -113,12 +125,15 @@ pub(crate) fn refuse_forbidden(asm: &str) -> Result<()> {
     Ok(())
 }
 
-/// A built kernel: its shared object, the digest of `llc`'s text, and its
-/// stack frame's bytes.
+/// A built kernel: its shared object, the digest of `llc`'s text, its
+/// stack frame's bytes, and `llc`'s wall time. (Not its peak memory: a
+/// child spawned from a large process inherits that process's high-water
+/// mark at exec, so `wait4`'s `ru_maxrss` reported the spawner's.)
 pub(super) struct Built {
     pub so: PathBuf,
     pub text_digest: u64,
     pub frame_bytes: u32,
+    pub llc_secs: f64,
 }
 
 /// Run `cmd`; its stderr in the error.
@@ -140,7 +155,9 @@ pub(super) fn build(ll: &str, sym: &str) -> Result<Built> {
     let stem = unique_stem(sym);
     let [src, asm, obj, so] = ["ll", "s", "o", "so"].map(|e| dir.join(format!("{stem}.{e}")));
     std::fs::write(&src, ll)?;
+    let t = std::time::Instant::now();
     run("llc", Command::new("llc").args(LLC_FLAGS).arg("-o").arg(&asm).arg(&src))?;
+    let llc_secs = t.elapsed().as_secs_f64();
     let text = std::fs::read_to_string(&asm)?;
     refuse_forbidden(&text)?;
     run("as", Command::new("as").arg("-o").arg(&obj).arg(&asm))?;
@@ -148,7 +165,7 @@ pub(super) fn build(ll: &str, sym: &str) -> Result<Built> {
     for f in [&src, &asm, &obj] {
         let _ = std::fs::remove_file(f);
     }
-    Ok(Built { so, text_digest: text_digest(&text), frame_bytes: frame_of(&text) })
+    Ok(Built { so, text_digest: text_digest(&text), frame_bytes: frame_of(&text), llc_secs })
 }
 
 /// A text's digest (`Compiled::text_digest`; the module names its source
@@ -160,11 +177,26 @@ fn text_digest(text: &str) -> u64 {
     h.finish()
 }
 
-/// `llc`'s stack frame, for the caller's stack check: its prologue's `subq
-/// $N, %rsp`, a realignment's 64 bytes and the pushes'.
-fn frame_of(text: &str) -> u32 {
-    let sub = text.lines().find_map(|l| l.trim().strip_prefix("subq\t$").and_then(|r| r.strip_suffix(", %rsp")).and_then(|v| v.parse::<u32>().ok()));
-    sub.unwrap_or(0) + 64 + 8 * 8
+/// `llc`'s stack frame, for the caller's stack check: per function its
+/// prologue's `subq $N, %rsp`, a realignment's 64 bytes and the pushes'; the
+/// kernel's own (the text's first function) and, when it is cut into parts
+/// (`llvm::parts`), the largest part's on top with the call's return address.
+pub(super) fn frame_of(text: &str) -> u32 {
+    let mut frames: Vec<Option<u32>> = Vec::new();
+    for l in text.lines().map(str::trim) {
+        if l.starts_with(".type\t") && l.ends_with(",@function") {
+            frames.push(None);
+        } else if let Some(f @ None) = frames.last_mut() {
+            // `llc` annotates a large immediate (`# imm = 0x...`).
+            *f = l.split('#').next().and_then(|c| c.trim_end().strip_prefix("subq\t$")).and_then(|r| r.strip_suffix(", %rsp")).and_then(|v| v.parse::<u32>().ok());
+        }
+    }
+    let one = |sub: Option<u32>| sub.unwrap_or(0) + 64 + 8 * 8;
+    let kernel = one(frames.first().copied().flatten());
+    match frames.get(1..).and_then(|p| p.iter().max().copied()) {
+        Some(part) => kernel + 8 + one(part),
+        None => kernel,
+    }
 }
 
 /// THE DOUBLES' FLOATING-POINT ENVIRONMENT: round to nearest, FTZ and DAZ
