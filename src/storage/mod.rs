@@ -64,6 +64,24 @@ pub fn fingerprint<N: crate::search::rem::Rem>(dir: &std::path::Path, to: u32, e
     Ok(out)
 }
 
+/// ONE FRAME's fingerprint lines of the tree (`fingerprint`'s `f`, `h`
+/// and `e` for `frame`, in that order: `ForwardState::lines`'): what a
+/// sample of the frame must reproduce.
+pub fn fingerprint_frame<N: crate::search::rem::Rem>(dir: &std::path::Path, frame: u32, threads: usize) -> anyhow::Result<String> {
+    let tree = layer::Tree::<N>::open(dir, frame)?;
+    let content = tree.space.content_hash();
+    let (layer, _) = tree.layer(frame, None, threads)?;
+    let (n, acc) = layer.content_fingerprint(&tree.space, &tree.shapes)?;
+    let mut out = format!("f{frame:03} {n} {acc:016x}\n");
+    let file = tree.file(frame).ok_or_else(|| anyhow::anyhow!("{}: no frame file {frame}", dir.display()))?;
+    let (nh, ah) = hulls::fingerprint(file.frontier_states(&layer, threads)?.into_iter(), &tree.space, &tree.shapes)?;
+    out += &format!("h{frame:03} {nh} {ah:016x}\n");
+    let eg = edges::EdgeStore::<N>::open(dir, frame)?;
+    let (ne, ae) = bench::EdgeHashes::new::<N>(eg.pairs()).frame(&eg, frame, &content, &tree.shapes, threads)?;
+    out += &format!("e{frame:03} {ne} {ae:016x}\n");
+    Ok(out)
+}
+
 /// A region's index from its shape's index and its slot.
 #[inline]
 pub(crate) fn region_of(shape_idx: u32, slot: u32) -> u32 {

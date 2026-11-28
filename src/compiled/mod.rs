@@ -111,6 +111,12 @@ impl<N: KernelLanes> Kernels<N> {
         self.registry.get_or_init(|| asm_kernel::registry::<N>(&self.run))
     }
 
+    /// The set's cold build (tracing and assembly, seconds), where this
+    /// process built it; none where the kernel cache held it.
+    pub(crate) fn cold_build_s(&self) -> Option<f64> {
+        self.registry().built().map(|b| b.trace_s + b.assemble_s)
+    }
+
     /// Kernel `k`'s text digest: a rebuilding tool's identity check.
     pub(crate) fn digest_of(&self, k: (u64, Option<crate::trace::walk::Region>)) -> Option<u64> {
         self.registry().digest_of(k)

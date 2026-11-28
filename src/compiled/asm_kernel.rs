@@ -667,6 +667,12 @@ impl<N: KernelLanes> Registry<N> {
         self.kernels.len()
     }
 
+    /// Its cold build's walls, where this process built it (none: the
+    /// kernel cache held it).
+    pub(crate) fn built(&self) -> Option<&ColdBuild> {
+        self.built.as_ref()
+    }
+
     /// Kernel `k`'s text digest (`Compiled::text_digest`): what a tool that
     /// rebuilds it checks its own against.
     pub(crate) fn digest_of(&self, k: (u64, Option<Region>)) -> Option<u64> {

@@ -147,6 +147,10 @@ pub struct Profile {
     pub process_wall_s: Option<f64>,
     pub cpu_s: Option<f64>,
     pub cgroup_peak_gb: Option<f64>,
+    /// The 1-minute load averaged over the search (`timeline.tsv`): above
+    /// its own workers, other work ran beside it and its walls are
+    /// inflated.
+    pub load: Option<f64>,
     pub peak_gb: Option<f64>,
     /// The log's `[settings]` line (the flags not at their defaults:
     /// `settings::from_logged`), and whether it splits frames.
@@ -335,6 +339,15 @@ impl Profile {
             p.process_wall_s = t["wall_s"].as_f64();
             p.cpu_s = t["cpu_s"].as_f64();
             p.cgroup_peak_gb = t["cgroup_peak_gb"].as_f64();
+        }
+        let tl = dir.join("timeline.tsv");
+        if let Ok(text) = std::fs::read_to_string(&tl) {
+            let mut lines = text.lines();
+            let col = lines.next().and_then(|h| h.split('\t').position(|c| c == "load1"));
+            if let Some(col) = col {
+                let v: Vec<f64> = lines.filter_map(|l| l.split('\t').nth(col)?.parse().ok()).collect();
+                p.load = (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);
+            }
         }
         Ok(p)
     }

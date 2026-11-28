@@ -663,7 +663,25 @@ fn capped(own: &str, root: &Path) -> Result<()> {
 /// The settings a `[settings]` line names (`startup`'s log: the flags not
 /// at their defaults), resolved as `startup` resolves them.
 pub fn from_logged(flags: &str) -> Result<Settings> {
-    Flags::try_parse_from(std::iter::once("settings").chain(flags.split_whitespace()))?.s.resolved()
+    // A valued flag's value may be empty (`--concrete-balloon-seeds `): the
+    // table says which flags take one.
+    let switches: Vec<String> = Settings::default().rows().into_iter().filter(|r| r.switch).map(|r| format!("--{}", r.key.replace('_', "-"))).collect();
+    let words: Vec<&str> = flags.split(' ').filter(|w| !w.is_empty()).collect();
+    let mut args = vec!["settings".to_string()];
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        anyhow::ensure!(w.starts_with("--"), "a logged setting `{w}` is not a flag");
+        if switches.iter().any(|s| s == w) {
+            args.push(w.to_string());
+            i += 1;
+        } else {
+            let value = words.get(i + 1).filter(|v| !v.starts_with("--")).copied();
+            args.push(format!("{w}={}", value.unwrap_or("")));
+            i += if value.is_some() { 2 } else { 1 };
+        }
+    }
+    Flags::try_parse_from(args)?.s.resolved()
 }
 
 /// A binary's settings from its flags (the environment refused), logged:
@@ -725,6 +743,18 @@ impl Clock {
 mod tests {
     use super::*;
 
+
+    /// A `[settings]` line reads back as the settings it logged: a valued
+    /// flag with an empty value, a switch, values.
+    #[test]
+    fn a_logged_settings_line_reads_back() {
+        let s = Settings { room: (6, 1), split_frame: true, loading_jank: Some(2), concrete_balloon_seeds: Some(String::new()), level_minus_one: Some((93, 5)), ..Settings::default() };
+        let line: Vec<String> = s.rows().into_iter().zip(Settings::default().rows()).filter(|(a, d)| a.text != d.text).flat_map(|(a, _)| a.flag()).collect();
+        let back = from_logged(&line.join(" ")).unwrap();
+        assert_eq!(back.rows().iter().map(|r| r.text.clone()).collect::<Vec<_>>(), s.rows().iter().map(|r| r.text.clone()).collect::<Vec<_>>());
+        assert_eq!(from_logged("--loading-jank 2 --concrete-balloon-seeds ").unwrap().concrete_balloon_seeds.as_deref(), Some(""));
+        assert!(from_logged("2").is_err());
+    }
     fn parse(args: &[&str]) -> Result<Settings> {
         let mut v = vec!["x"];
         v.extend(args);

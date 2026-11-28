@@ -2,7 +2,7 @@
 //! measured; the forward by stage; the kernel's share.
 
 use super::model::Stage;
-use super::plan::RoomEstimate;
+use super::plan::{RoomEstimate, CONTAMINATED};
 
 /// `x` against `truth` as a signed percentage.
 fn off(x: f64, truth: f64) -> String {
@@ -21,18 +21,23 @@ fn cols(e: f64, t: f64) -> String {
 /// The report of `rooms`' estimate, to stdout.
 pub fn print(rooms: &[RoomEstimate]) {
     let head = |n: &str| format!("{:>8} {:>8} {:>7}", n, "measured", "off");
-    println!("{:<14} {} | {} | {} | {} | {} | {:>8}  samples", "room", head("total"), head("kernels"), head("forward"), head("backward"), head("concrete"), "measured");
+    println!("{:<14} {} | {} | {} | {} | {} | {:>8}  samples; the truth's load (its own workers: 16)", "room", head("total"), head("kernels"), head("forward"), head("backward"), head("concrete"), "measured");
     let mut order: Vec<&RoomEstimate> = rooms.iter().collect();
     order.sort_by(|a, b| b.truth.wall.total_cmp(&a.truth.wall));
     let mut sum = [0.0f64; 11];
+    let mut clean = [0.0f64; 11];
     for r in &order {
         let (fwd_t, con_t) = (r.truth.forward, r.truth.dfs + r.truth.bfs);
         let v = [r.est.total(), r.truth.wall, r.est.kernels, r.truth.kernels, r.est.forward, fwd_t, r.est.backward, r.truth.backward, r.est.concrete, con_t, r.est.measured];
-        for (s, x) in sum.iter_mut().zip(v) {
-            *s += x;
+        let contaminated = r.contaminated();
+        for k in 0..v.len() {
+            sum[k] += v[k];
+            if !contaminated {
+                clean[k] += v[k];
+            }
         }
         println!(
-            "{:<14} {} | {} | {} | {} | {} | {:>8.1}  {}{}",
+            "{:<14} {} | {} | {} | {} | {} | {:>8.1}  {}{}{}",
             r.name,
             cols(v[0], v[1]),
             cols(v[2], v[3]),
@@ -42,9 +47,13 @@ pub fn print(rooms: &[RoomEstimate]) {
             v[10],
             r.forward_from.join(","),
             r.concrete_from.as_deref().map_or(String::new(), |c| format!(" concrete {c}")),
+            r.load.map_or(String::new(), |l| format!("; truth at load {l:.0}{}", if contaminated { " CONTAMINATED" } else { "" })),
         );
     }
-    println!("{:<14} {} | {} | {} | {} | {} | {:>8.1}", "TOTAL s", cols(sum[0], sum[1]), cols(sum[2], sum[3]), cols(sum[4], sum[5]), cols(sum[6], sum[7]), cols(sum[8], sum[9]), sum[10]);
+    let total = |name: &str, s: &[f64; 11]| println!("{name:<14} {} | {} | {} | {} | {} | {:>8.1}", cols(s[0], s[1]), cols(s[2], s[3]), cols(s[4], s[5]), cols(s[6], s[7]), cols(s[8], s[9]), s[10]);
+    total("TOTAL s", &sum);
+    total("CLEAN s", &clean);
+    println!("(CLEAN: the rooms whose truth ran alone, load under {CONTAMINATED}: the validation; a contaminated truth's walls are inflated by other work)");
     let (total, forward) = (sum[0].max(1e-9), sum[4].max(1e-9));
     // The forward by stage, every room's.
     let mut stages = vec![0.0; Stage::ALL.len()];
@@ -71,7 +80,48 @@ pub fn print_peaks(rooms: &[RoomEstimate]) {
     for r in &order {
         println!("{:<14} {:>8.2} {:>8.2} {:>7} | {:>8.2} {:>8.2} {:>7}", r.name, r.peak.0, r.peak.1, off(r.peak.0, r.peak.1), r.forward_peak.0, r.forward_peak.1, off(r.forward_peak.0, r.forward_peak.1));
     }
-    let est = rooms.iter().map(|r| (r.peak.0, r.name.as_str())).fold((0.0, ""), |a, b| if b.0 > a.0 { b } else { a });
-    let got = rooms.iter().map(|r| (r.peak.1, r.name.as_str())).fold((0.0, ""), |a, b| if b.0 > a.0 { b } else { a });
-    println!("PEAK over the rooms: estimated {:.2} GB ({}), measured {:.2} GB ({}), {}", est.0, est.1, got.0, got.1, off(est.0, got.0));
+    let most = |f: &dyn Fn(&RoomEstimate) -> f64| rooms.iter().map(|r| (f(r), r.name.as_str())).fold((0.0, ""), |a, b| if b.0 > a.0 { b } else { a });
+    let (fe, fm) = (most(&|r| r.forward_peak.0), most(&|r| r.forward_peak.1));
+    println!("THE SEARCH'S PEAK over the rooms (its forwards'): estimated {:.2} GB ({}), measured {:.2} GB ({}), {}", fe.0, fe.1, fm.0, fm.1, off(fe.0, fm.0));
+    let (e, m) = (most(&|r| r.peak.0), most(&|r| r.peak.1));
+    println!("THE PEAK over the rooms (the start-up's as measured: a cold kernel build traces in the process): estimated {:.2} GB ({}), measured {:.2} GB ({}), {}", e.0, e.1, m.0, m.1, off(e.0, m.0));
+}
+
+/// The forward's estimate in user instructions: what a load-free
+/// comparison of two runs quotes.
+pub fn print_instructions(rooms: &[RoomEstimate]) {
+    let total: f64 = rooms.iter().map(|r| r.forward_instr).sum();
+    println!("FORWARD INSTRUCTIONS (user, every thread; the samples' rates): {:.2} T", total / 1e12);
+}
+
+/// ONE ROOM IN DETAIL (`estimate run --detail NAME`): per level and frame the
+/// forward estimated against measured (wave, frame end, checkpoint, total,
+/// ms) and the peak (GB), every `every`th frame and the totals.
+pub fn print_room(p: &super::profile::Profile, forward: &[super::plan::ForwardMeasured]) {
+    use crate::storage::stats::S;
+    use super::model::{in_wave, Stage};
+    for (li, l) in p.levels.iter().enumerate() {
+        let Some(s) = super::plan::forward_for(forward, p, li) else { continue };
+        println!("ROOM {} level {li} ({}), sample {}:", p.name, l.spec, s.name);
+        let base = l.frames.first().map_or(0.0, |f| f.get(S::RssStart));
+        let (mut e_sum, mut m_sum, mut edges) = ([0.0f64; 4], [0.0f64; 4], 0.0);
+        for f in &l.frames {
+            let v = s.costs.frame(|x| f.get(x));
+            let part = |keep: &dyn Fn(Stage) -> bool| Stage::ALL.iter().zip(&v).filter(|(st, _)| keep(**st)).map(|x| x.1).sum::<f64>() * 1e3;
+            let ckpt = |st: Stage| matches!(st, Stage::CkptFile | Stage::CkptCheck);
+            let e = [part(&in_wave), part(&|st| !in_wave(st) && !ckpt(st) && st != Stage::Other), part(&ckpt), part(&|_| true)];
+            let warm = if f.frame == 1 { l.warm_s * 1e3 } else { 0.0 };
+            let m = [f.get(S::Wave), f.get(S::Layer), f.get(S::Ckpt), f.get(S::Total) - warm];
+            edges += f.get(S::Edges);
+            let (peak, start) = (s.memory.frame(base, |x| f.get(x), edges).1, s.memory.start(base, |x| f.get(x)));
+            for k in 0..4 {
+                e_sum[k] += e[k];
+                m_sum[k] += m[k];
+            }
+            if m[3] >= 0.02 * m_sum[3].max(1.0) || f.frame % 10 == 0 {
+                println!("  f{:03}: wave {:>8.0} {:>8.0} | end {:>6.0} {:>6.0} | ckpt {:>5.0} {:>5.0} | total {:>8.0} {:>8.0} ms {:>7} | start {:>6.2} {:>6.2} peak {:>6.2} {:>6.2} GB", f.frame, e[0], m[0], e[1], m[1], e[2], m[2], e[3], m[3], off(e[3], m[3]), start, f.get(S::RssStart), peak, f.get(S::Peak));
+            }
+        }
+        println!("  TOTAL: wave {:.1} {:.1} | end {:.1} {:.1} | ckpt {:.1} {:.1} | total {:.1} {:.1} s {}", e_sum[0] / 1e3, m_sum[0] / 1e3, e_sum[1] / 1e3, m_sum[1] / 1e3, e_sum[2] / 1e3, m_sum[2] / 1e3, e_sum[3] / 1e3, m_sum[3] / 1e3, off(e_sum[3], m_sum[3]));
+    }
 }

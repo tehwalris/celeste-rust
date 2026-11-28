@@ -15,7 +15,7 @@ pub enum Command {
     /// every profiled room, the report - totals, per room and per phase
     /// against what the profiles measured, the forward by stage, the
     /// kernel's share.
-    Run(Stores),
+    Run(RunArgs),
     /// THE FIXTURES: every forward sample's tree built where missing (its
     /// profile's settings, started for its horizon), read-only.
     Fixtures(Stores),
@@ -72,6 +72,28 @@ pub struct Stores {
     fixtures: PathBuf,
 }
 
+
+#[derive(clap::Args)]
+pub struct RunArgs {
+    #[command(flatten)]
+    stores: Stores,
+    /// Write the samples' measurements (JSON) here, to evaluate again later.
+    #[arg(long)]
+    save: Option<PathBuf>,
+    /// Evaluate these saved measurements instead of measuring (against the
+    /// profile store as it is now).
+    #[arg(long)]
+    measured: Option<PathBuf>,
+    /// START-UP MODELLED too: an object room's kernel set built cold (its
+    /// tracing and its kernels' builds refit; ~3 min, outside the 30 s),
+    /// instead of start-up as the profiles measured it.
+    #[arg(long)]
+    startup: bool,
+    /// One room's forward in detail instead of the report: per frame
+    /// estimated against measured (a profile's name: `any/3_0`).
+    #[arg(long)]
+    detail: Option<String>,
+}
 #[derive(clap::Args)]
 pub struct CheckArgs {
     #[command(flatten)]
@@ -94,7 +116,7 @@ pub struct ProfilesArgs {
 
 pub fn run(run: &Settings, c: Command) -> Result<()> {
     match c {
-        Command::Run(a) => celeste_rust::estimate::run(&a.profiles, &a.fixtures, run.threads),
+        Command::Run(a) => celeste_rust::estimate::run(&a.stores.profiles, &a.stores.fixtures, run.threads, a.save.as_deref(), a.measured.as_deref(), a.startup, a.detail.as_deref()),
         Command::Fixtures(a) => celeste_rust::estimate::fixtures(&a.profiles, &a.fixtures, run.threads),
         Command::Check(a) => celeste_rust::estimate::check(&a.stores.profiles, &a.stores.fixtures, &a.pins, run.threads, a.pin),
         Command::Profiles(a) => profiles(&a),
@@ -121,7 +143,7 @@ fn sample<N: celeste_rust::search::rem::Rem + celeste_rust::compiled::KernelLane
     let threads = t.run.settings.threads();
     println!("kernels {:.2} s, loads {:.2} s, page cache {:.2} s; {threads} threads", r.kernels_s, r.load_s, r.cache_s);
     for p in &r.places {
-        println!("  step {}: visited {} states ({:.2} B each), frontier {} new ({:.2} B each) and {} old", p.step, p.visited.0, p.visited.1 as f64 / p.visited.0.max(1) as f64, p.frontier.0, p.frontier.1 as f64 / p.frontier.0.max(1) as f64, p.old);
+        println!("  step {}: visited {} states ({:.2} B each), frontier {} new ({:.2} B each) and {} old ({:.2} B each)", p.step, p.visited.0, p.visited.1 as f64 / p.visited.0.max(1) as f64, p.frontier.0, p.frontier.1 as f64 / p.frontier.0.max(1) as f64, p.old.0, p.old.1 as f64 / p.old.0.max(1) as f64);
     }
     for f in &r.frames {
         let get = |s| f.stats.get(s) as f64;
@@ -177,5 +199,6 @@ fn profiles(a: &ProfilesArgs) -> Result<()> {
     println!("{:<24} {}", "TOTAL s", total.iter().map(|x| format!("{x:>9.1}")).collect::<String>());
     let wall = total[9].max(1e-9);
     println!("{:<24} {}", "share %", total.iter().map(|x| format!("{:>9.1}", 100.0 * x / wall)).collect::<String>());
+    celeste_rust::estimate::plan::print_coverage(&ps);
     Ok(())
 }

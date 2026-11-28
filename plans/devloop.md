@@ -52,6 +52,7 @@ byte-identical, or re-pins them on evidence.
 | `local` | the local goldens, the PICO-8 probe goldens | ~2 min (the probe build) |
 | `fixtures` | every fixture rebuilt from scratch against its pin | 3-4 min |
 | `all` | the pre-merge run: every tier above and the pre-merge tests (53 s) | ~11 min (the release build in it) |
+| `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; not in `all` (they read the machine-local profile store) | ~20 s warm (+ the release build; a commit's first run builds its samples' kernels), ~4 min |
 
 Develop's ladder before this one (2026-10-16, measured against this one
 back to back, twice): t0 123 s, t1 61 s, t2 81 s, big 7 s.
@@ -244,6 +245,90 @@ inside `rewrite`, whose own high-water mark a spawned child inherits).
 ./safe-run.sh -- target/quick/rewrite bench kernels --room 3,0 --level r0sxfn --category any --loading-jank 4 --region 8,6 \
     --threads 1 --ir DIR [--llc]
 ```
+
+
+### The estimate (`rewrite estimate run`)
+
+The benchmark the performance work hill-climbs: PEAK MEMORY and TOTAL
+RUNTIME across every profiled room (any% and 100%), extrapolated from a few
+sample frames in under 30 s (a warm kernel cache: a commit's first run
+builds the samples' kernels and says so), with the forward by stage and the
+kernels' share of the total (the north-star number). `./check.sh estimate`
+builds the release binary and runs it; `./check.sh estimate-check` is its
+correctness pass.
+
+- **The profiles** (`/var/tmp/celeste-profiles/<category>/<room>/`: one
+  `rewrite search` per room: its log, `result.json`, `profile.json`,
+  `timeline.tsv`): per forward frame the `[fwd]` line's counts and walls,
+  per backward step the `[arc] f` line's, the concrete search's depth-first
+  try and layers, each kernel set's build (`[asm build]`), level -1's
+  table. The COUNTS are a function of the search, byte-identical across
+  performance work: a profile stays valid until a deliberate semantic
+  change. Its walls and peaks are the baseline the estimate is validated
+  against; a room whose truth ran at a load over 20 (other work beside its
+  16 workers) is CONTAMINATED and left out of the CLEAN total.
+- **The samples** (`estimate::plan`, chosen by `rewrite estimate profiles`:
+  per phase the rooms by their share of its measured total, and what the
+  samples cover):
+  - FORWARD: a room's level at PLACES (`places_for`): a small frame (the
+    first of 30 ms: the per-frame fixed costs) and the frames at quantiles
+    of the level's measured time, each capped at the sample's budget (a big
+    room is sampled at its largest affordable frame), one frame each, from
+    a FIXTURE (`/var/tmp/celeste-fixtures/estimate/<formats>/`, `rewrite
+    estimate fixtures`: the level's forward under the profile's own
+    `[settings]`, started for its horizon, read-only, a snapshot of the
+    visited set before each place so a place loads in a read; its manifest
+    freezes the places). A sample's frames must have the profile's counts
+    (else the fixture is not the profiled tree: fatal).
+  - BACKWARD: a fixture's whole backward, every step timed.
+  - CONCRETE: a room's states along its witness, each stepped under every
+    input class as the concrete search steps a parent (the reference
+    engine, the win test, the exact identity), on one worker and on all.
+  - START-UP (`--startup`, ~3 min, outside the 30 s): an object room's
+    kernel set built cold. Without it start-up is as the profiles measured
+    it.
+- **The model** (`estimate::model`):
+  - a forward frame is 18 STAGES (decode, kernel input, kernel, emit, unit
+    end, re-push, regions, the wave's idle, the frame end's steps, the
+    checkpoint's, the rest), each `a + c x` for its driver count `x` (lanes
+    in, emissions, re-pushed edges, pushes, touched, stored, new states,
+    edges, the frame), fitted over the sample's frames by relative error;
+    the wave's phases are its workers' `--phases` time over the workers. A
+    level without a sample of its own takes the nearest by class
+    (arithmetic, split frame) and size; the objects ladder's
+    filter stays as measured (no ladder level is sampled: it needs the
+    coarser level's marks);
+  - the backward: per step reads by in-edges, pulls by emissions, the merge
+    by nodes (the sample nearest in size);
+  - the concrete search: the depth-first try on one worker, each
+    breadth-first layer's steps over the workers its parents keep busy (16
+    a task);
+  - kernel sets (`--startup`): tracing per fused node; a kernel's build `c
+    n^power` fitted over the cold build's kernels; the set's assembly its
+    critical path (its largest kernel against every kernel over the
+    workers);
+  - memory: per frame the room's own base (its first frame's anonymous
+    set), the visited set's, the frontier's and the grown states' bytes per
+    state as the sample's largest place holds them, the wave's transient by
+    touched states (the samples' sampled span peaks), the edge files' pages
+    by edges; a room's peak the most over its frames and its other phases as
+    measured.
+- **As measured**: level -1's tables, the arc phase's other steps, the
+  process's start and end (the report's `measured` column).
+
+`--save FILE` writes the samples' raw measurements; `--measured FILE`
+evaluates saved ones again (another model, newer profiles) without
+measuring; `--detail NAME` shows one room's forward per frame, estimated
+against measured.
+
+The correctness pass (`rewrite estimate check [--pin]`, outside every
+timer): each sample's frames again, fingerprinted by CONTENT (`ckhash`'s
+`f`/`h`/`e`: new states, hulls, edges) and compared with the fixture's own
+recorded frames (the snapshot, the load and the step against the forward
+that made them) and with its pin; the backward samples' W per step
+(`[gate]`'s fingerprint) and the concrete samples' successors (their exact
+identities) against their pins (`gates/estimate/NAME.lines`). A difference
+fails. The pins are by content: file formats are free to change.
 
 ## The fixtures
 

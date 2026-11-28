@@ -37,6 +37,9 @@ pub struct ForwardRun {
     /// The kernels' build (a cache hit: their load); per place the tree's
     /// load to its step, the edge files read into the page cache.
     pub kernels_s: f64,
+    /// Where the kernels were built cold (a cache miss: the first run after
+    /// a source change), their build's wall.
+    pub cold_kernels_s: Option<f64>,
     pub load_s: f64,
     pub cache_s: f64,
     /// Per place: its step, the visited set (states, bytes), the frontier's
@@ -49,12 +52,12 @@ pub struct ForwardRun {
 }
 
 /// Where a sample's frames start: the tree at a step, its sizes there.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Place {
     pub step: u32,
     pub visited: (u64, u64),
     pub frontier: (u64, u64),
-    pub old: u64,
+    pub old: (u64, u64),
 }
 
 /// Every file under `dir` read once (into the page cache, as a forward's
@@ -103,7 +106,7 @@ pub fn forward<N: crate::search::rem::Rem + KernelLanes>(t: &TreeDir, places: &[
     let scratch = Scratch::new("estimate")?;
     // Open before the frames' threads start (they inherit them).
     let counters = Counters::open().map(crate::storage::bench::count_steps);
-    let mut out = ForwardRun { kernels_s, load_s: 0.0, cache_s, places: Vec::new(), frames: Vec::new(), lines: String::new() };
+    let mut out = ForwardRun { kernels_s, cold_kernels_s: engine.cold_build_s(), load_s: 0.0, cache_s, places: Vec::new(), frames: Vec::new(), lines: String::new() };
     for &(from, frames) in places {
         let tl = Instant::now();
         // A fixture holds a SNAPSHOT of its visited set before each place.
@@ -111,7 +114,9 @@ pub fn forward<N: crate::search::rem::Rem + KernelLanes>(t: &TreeDir, places: &[
         let base = (from > 0 && snap.exists()).then_some((from - 1, snap.as_path()));
         let mut st = ForwardState::<N>::at_from(&t.dir, from, run, base)?;
         out.load_s += tl.elapsed().as_secs_f64();
-        out.places.push(Place { step: from, visited: (st.visited_len() as u64, st.visited().alloc_bytes() as u64), frontier: (st.frontier().new.states(), st.frontier().new.alloc_bytes() as u64), old: st.frontier().old_states() as u64 });
+        let fr = st.frontier();
+        let frontier = (fr.new.states(), (fr.new.alloc_bytes() + fr.hulls.capacity() * std::mem::size_of::<crate::search::hull::HullOf<N>>()) as u64);
+        out.places.push(Place { step: from, visited: (st.visited_len() as u64, st.visited().alloc_bytes() as u64), frontier, old: (fr.old_states() as u64, fr.old_bytes() as u64) });
         for k in 1..=frames {
             let frame = from + k;
             // Each frame's files apart (`lines` reads one frame's edge file).
@@ -153,6 +158,9 @@ pub struct ConcreteRun {
     /// The steps' worker time (summed) and wall.
     pub work_s: f64,
     pub wall_s: f64,
+    /// A step's time on ONE worker (every fourth state, the others idle:
+    /// the depth-first try's case).
+    pub one_step_s: f64,
     /// With `check`: its fingerprint line (`c STATES STEPS HASH`: per state,
     /// input and successor its exact identity, by content).
     pub lines: String,
@@ -178,8 +186,9 @@ pub fn concrete<N: crate::search::rem::Rem>(s: &crate::settings::Settings, route
         }
         path.push(n);
     }
-    let t0 = Instant::now();
-    let parts: Vec<(u64, f64, u64)> = crate::par::Pool::new(engines.len()).map_on(&mut engines, path.len(), |eng, k| {
+    // One state stepped under every input, as the concrete search steps a
+    // parent: (successors, seconds, their identities' hash).
+    let expand = |eng: &mut crate::engines::reference::ReferenceEngine<N>, k: usize| -> Result<(u64, f64, u64)> {
         let t = Instant::now();
         let (mut steps, mut ran, mut acc) = (0u64, Covered::default(), 0u64);
         for byte in 0u8..64 {
@@ -201,16 +210,25 @@ pub fn concrete<N: crate::search::rem::Rem>(s: &crate::settings::Settings, route
             }
         }
         Ok((steps, t.elapsed().as_secs_f64(), acc))
-    })?;
+    };
+    // Every fourth state on ONE worker (the depth-first try's case: no
+    // other worker beside it), then every state on all of them.
+    let (mut one_steps, mut one_s) = (0u64, 0.0);
+    for k in (0..path.len()).step_by(4) {
+        let (n, s, _) = expand(&mut engines[0], k)?;
+        (one_steps, one_s) = (one_steps + n, one_s + s);
+    }
+    let t0 = Instant::now();
+    let parts: Vec<(u64, f64, u64)> = crate::par::Pool::new(engines.len()).map_on(&mut engines, path.len(), |eng, k| expand(eng, k))?;
     let steps = parts.iter().map(|p| p.0).sum();
     let acc = parts.iter().fold(0u64, |a, p| a.wrapping_add(p.2));
     let lines = if check { format!("c {} {} {acc:016x}\n", path.len(), steps) } else { String::new() };
-    Ok(ConcreteRun { engines_s, states: path.len() as u64, steps, work_s: parts.iter().map(|p| p.1).sum(), wall_s: t0.elapsed().as_secs_f64(), lines })
+    Ok(ConcreteRun { engines_s, states: path.len() as u64, steps, work_s: parts.iter().map(|p| p.1).sum(), wall_s: t0.elapsed().as_secs_f64(), one_step_s: one_s / one_steps.max(1) as f64, lines })
 }
 
 /// One backward step of a sample (`W_t` from `W_{t+1}`): its counts and
 /// walls.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ArcRun {
     pub t: u32,
     pub changed: f64,

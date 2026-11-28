@@ -43,7 +43,8 @@ pub enum Stage {
     /// The checkpoint: the frame file written, read back and checked.
     CkptFile,
     CkptCheck,
-    /// The frame's wall less the wave, its end and its checkpoint.
+    /// The frame's wall less the wave, its end and its checkpoint (its
+    /// frees, the wave's plan: by the states it stored).
     Other,
 }
 
@@ -99,7 +100,8 @@ impl Stage {
             Stage::Emit | Stage::UnitEnd => Driver::Emissions,
             Stage::Repush => Driver::RepushEdges,
             Stage::Regions => Driver::Pushes,
-            Stage::Idle | Stage::Other => Driver::Frame,
+            Stage::Idle => Driver::Frame,
+            Stage::Other => Driver::Stored,
             Stage::EndKeys => Driver::Frame,
             Stage::EndSeal => Driver::Touched,
             Stage::EndFilter | Stage::EndAbsorb | Stage::CkptFile | Stage::CkptCheck => Driver::Stored,
@@ -289,57 +291,116 @@ impl ForwardCosts {
 }
 
 /// A FORWARD SAMPLE'S MEMORY: per frame the anonymous resident set at its
-/// start (the visited set, the frontier, the process: a fit by the visited
-/// states), the wave's transient over it (the routes' touched states, the
-/// workers' buffers: a fit by the touched states), and the file pages: the
-/// edge files mapped, every frame's so far (bytes an edge as the sample's
-/// frames wrote them). GB.
+/// start - the room's own base (its process after the start-up: kernels,
+/// key space; as its profile measured it) and its structures: the visited
+/// set, the frontier's new and grown states, each its BYTES PER STATE as
+/// the sample's largest place holds them, times the resident set's
+/// overhead over them there (`overhead`) - the wave's transient over it (a
+/// power of the touched states, `c t^p`, fitted over the samples' sampled
+/// span peaks: the wave holds a few slices' chunks at once, so it grows
+/// slower than the frame), and the file pages: the edge files mapped,
+/// every frame's so far (bytes an edge as the sample's frames wrote them).
+/// GB.
 #[derive(Clone, Debug)]
 pub struct MemoryCosts {
-    pub start: Fit,
-    pub transient: Fit,
+    pub visited_b: f64,
+    pub new_b: f64,
+    pub old_b: f64,
+    pub overhead: f64,
+    pub transient: (f64, f64),
     pub edge_gb: f64,
 }
 
 impl MemoryCosts {
-    pub fn of(frames: &[super::sample::FrameRun]) -> MemoryCosts {
+    pub fn of(frames: &[super::sample::FrameRun], places: &[super::sample::Place]) -> MemoryCosts {
         let gb = |s: S, f: &super::sample::FrameRun| f.stats.get(s) as f64 / 1e9;
-        let start: Vec<(f64, f64)> = frames.iter().map(|f| ((f.stats.get(S::Visited) as f64), gb(S::RssStart, f))).collect();
-        let transient: Vec<(f64, f64)> = frames.iter().map(|f| (f.stats.get(S::Touched) as f64, (f.peak_gb.0 - gb(S::RssStart, f)).max(0.0))).collect();
-        let (bytes, edges) = frames.iter().fold((0.0, 0.0), |a, f| (a.0 + gb(S::EdgeBytes, f), a.1 + f.stats.get(S::Edges) as f64));
-        MemoryCosts { start: Fit::of(&start), transient: Fit::of(&transient), edge_gb: if edges > 0.0 { bytes / edges } else { 0.0 } }
+        let per = |x: (u64, u64)| if x.0 > 0 { x.1 as f64 / x.0 as f64 } else { 0.0 };
+        let big = places.iter().max_by_key(|p| p.visited.0);
+        let (visited_b, new_b, old_b) = big.map_or((0.0, 0.0, 0.0), |p| (per(p.visited), per(p.frontier), per(p.old)));
+        // The overhead: the largest place's start over the smallest's, per
+        // byte its structures grew.
+        let at = |p: &super::sample::Place| frames.iter().find(|f| f.frame == p.step + 1).map(|f| gb(S::RssStart, f));
+        let small = places.iter().min_by_key(|p| p.visited.0);
+        let bytes = |p: &super::sample::Place| (p.visited.1 + p.frontier.1 + p.old.1) as f64 / 1e9;
+        let overhead = match (big, small) {
+            (Some(b), Some(s)) if bytes(b) > bytes(s) => match (at(b), at(s)) {
+                (Some(rb), Some(rs)) => ((rb - rs) / (bytes(b) - bytes(s))).clamp(1.0, 4.0),
+                _ => 1.0,
+            },
+            _ => 1.0,
+        };
+        // c t^p in log space over the frames with a transient.
+        let pts: Vec<(f64, f64)> = frames.iter().map(|f| (f.stats.get(S::Touched) as f64, f.peak_gb.0 - gb(S::RssStart, f))).filter(|p| p.0 > 0.0 && p.1 > 0.0).map(|(t, m)| (t.ln(), m.ln())).collect();
+        let n = pts.len().max(1) as f64;
+        let (mx, my) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+        let (sxy, sxx) = pts.iter().fold((0.0, 0.0), |a, p| (a.0 + (p.0 - mx) * (p.1 - my), a.1 + (p.0 - mx) * (p.0 - mx)));
+        let power = if sxx > 0.0 { (sxy / sxx).clamp(0.3, 1.0) } else { 1.0 };
+        let transient = if pts.is_empty() { (0.0, 1.0) } else { ((my - power * mx).exp(), power) };
+        let (eb, edges) = frames.iter().fold((0.0, 0.0), |a, f| (a.0 + gb(S::EdgeBytes, f), a.1 + f.stats.get(S::Edges) as f64));
+        MemoryCosts { visited_b, new_b, old_b, overhead, transient, edge_gb: if edges > 0.0 { eb / edges } else { 0.0 } }
+    }
+
+    /// A profiled frame's anonymous set at its start (GB): `base` (the
+    /// room's, as measured) and its structures (`get`: the frame's stats,
+    /// shown units: the visited set after it, the frontier it expanded).
+    pub fn start(&self, base: f64, get: impl Fn(S) -> f64) -> f64 {
+        base + self.overhead * (self.visited_b * get(S::Visited) + self.new_b * get(S::LanesIn) + self.old_b * get(S::OldIn)) / 1e9
     }
 
     /// A profiled frame's peak (GB): anonymous (its start and its wave's
     /// transient) and with the file pages (`edges`: the edges recorded
     /// through it).
-    pub fn frame(&self, get: impl Fn(S) -> f64, edges: f64) -> (f64, f64) {
-        let anon = self.start.at(get(S::Visited)) + self.transient.at(get(S::Touched));
+    pub fn frame(&self, base: f64, get: impl Fn(S) -> f64, edges: f64) -> (f64, f64) {
+        let t = get(S::Touched);
+        let transient = if t > 0.0 { self.transient.0 * t.powf(self.transient.1) } else { 0.0 };
+        let anon = self.start(base, &get) + transient;
         (anon, anon + self.edge_gb * edges)
     }
 }
 
-/// A KERNEL SET'S BUILD COSTS, from a cold build: the tracing per fused
-/// node; per kernel its build (`llc`, `as`, `ld`) as a fit by its fused
-/// nodes. A set's assembly is its CRITICAL PATH: the larger of its largest
-/// kernel's build and every kernel's over the workers.
+/// A KERNEL SET'S BUILD COSTS, from a cold build (`estimate run
+/// --startup`): the tracing per fused node, and a kernel's build (`llc`,
+/// `as`, `ld`) as `c n^power` for its fused nodes `n`, fitted over the
+/// build's kernels in log space (superlinear: the profiles' assembly is
+/// linear while every kernel is small, 2-4x that once one reaches 24k-86k
+/// nodes). A set's assembly is its CRITICAL PATH: the larger of its
+/// largest kernel's build and every kernel's over the workers.
 #[derive(Clone, Debug)]
 pub struct KernelCosts {
     pub trace: f64,
-    pub build: Fit,
+    pub c: f64,
+    pub power: f64,
 }
 
 impl KernelCosts {
-    pub(crate) fn of(b: &crate::compiled::asm_kernel::ColdBuild) -> KernelCosts {
-        let fused: usize = b.kernels.iter().map(|k| k.0).sum();
-        KernelCosts { trace: b.trace_s / fused.max(1) as f64, build: Fit::of(&b.kernels.iter().map(|&(n, s)| (n as f64, s)).collect::<Vec<_>>()) }
+    /// From a cold build: its tracing and per kernel (fused nodes, build
+    /// wall). Kernels of one size alone fix no power: 1 then.
+    pub fn of(trace_s: f64, kernels: &[(usize, f64)]) -> KernelCosts {
+        let fused: usize = kernels.iter().map(|k| k.0).sum();
+        let pts: Vec<(f64, f64)> = kernels.iter().filter(|k| k.0 > 0 && k.1 > 0.0).map(|&(n, s)| ((n as f64).ln(), s.ln())).collect();
+        let m = pts.len().max(1) as f64;
+        let (mx, my) = (pts.iter().map(|p| p.0).sum::<f64>() / m, pts.iter().map(|p| p.1).sum::<f64>() / m);
+        let (sxy, sxx) = pts.iter().fold((0.0, 0.0), |a, p| (a.0 + (p.0 - mx) * (p.1 - my), a.1 + (p.0 - mx) * (p.0 - mx)));
+        // A spread of under 2x in size fixes no power.
+        let power = if sxx / m > (2f64.ln() / 2.0).powi(2) { (sxy / sxx).clamp(1.0, 2.5) } else { 1.0 };
+        KernelCosts { trace: trace_s / fused.max(1) as f64, c: (my - power * mx).exp(), power }
+    }
+
+    /// One kernel's build of `n` fused nodes (seconds).
+    pub fn kernel(&self, n: f64) -> f64 {
+        if n <= 0.0 { 0.0 } else { self.c * n.powf(self.power) }
     }
 
     /// A profiled set's cold build (seconds): its tracing and its assembly.
     pub fn set(&self, k: &super::profile::KernelSet) -> f64 {
         let largest = k.largest.iter().copied().max().unwrap_or(0) as f64;
-        let all = k.kernels as f64 * self.build.a + self.build.c * k.fused as f64;
-        self.trace * k.fused as f64 + self.build.at(largest).max(all / k.workers.max(1) as f64)
+        // Every kernel over the workers: the listed (largest) at their own
+        // sizes, the rest at the mean of what is left.
+        let listed: f64 = k.largest.iter().map(|&n| self.kernel(n as f64)).sum();
+        let rest = k.kernels.saturating_sub(k.largest.len() as u64) as f64;
+        let left = (k.fused as f64 - k.largest.iter().sum::<u64>() as f64).max(0.0);
+        let all = listed + if rest > 0.0 { rest * self.kernel(left / rest) } else { 0.0 };
+        self.trace * k.fused as f64 + self.kernel(largest).max(all / k.workers.max(1) as f64)
     }
 }
 
@@ -355,13 +416,13 @@ pub struct BackwardCosts {
 }
 
 impl BackwardCosts {
-    pub fn of(run: &super::sample::BackwardRun) -> BackwardCosts {
-        let pts = |f: &dyn Fn(&super::sample::ArcRun) -> (f64, f64)| run.steps.iter().map(f).collect::<Vec<_>>();
+    pub fn of(steps: &[super::sample::ArcRun], finish_s: f64, w: (u64, u64)) -> BackwardCosts {
+        let pts = |f: &dyn Fn(&super::sample::ArcRun) -> (f64, f64)| steps.iter().map(f).collect::<Vec<_>>();
         BackwardCosts {
             read: Fit::of(&pts(&|s| (s.in_edges, s.read_s))),
             pull: Fit::of(&pts(&|s| (s.emissions, s.pull_s))),
             merge: Fit::of(&pts(&|s| (s.nodes, s.merge_s))),
-            finish: run.finish_s / (run.w.0 + run.w.1).max(1) as f64,
+            finish: finish_s / (w.0 + w.1).max(1) as f64,
         }
     }
 
@@ -392,5 +453,24 @@ mod tests {
         assert!(down.c == 0.0 && down.a > 4.0 && down.a < 5.0, "{down:?}");
         assert_eq!(Fit::of(&[]), Fit::default());
         assert_eq!(Fit::of(&[(5.0, 0.0)]), Fit::default(), "a zero time: no point");
+    }
+
+    /// A cold build's kernels give `llc`'s power over their sizes; a set's
+    /// assembly is its largest kernel's build or every kernel's over the
+    /// workers, whichever is longer; one size alone fixes no power.
+    #[test]
+    fn a_kernel_set_builds_on_its_critical_path() {
+        let kernels: Vec<(usize, f64)> = [1000usize, 4000, 16000, 64000].iter().map(|&n| (n, 2e-5 * (n as f64).powf(1.5))).collect();
+        let k = KernelCosts::of(10.0, &kernels);
+        assert!((k.power - 1.5).abs() < 1e-9 && (k.c - 2e-5).abs() < 1e-12, "{k:?}");
+        assert!((k.trace - 10.0 / 85000.0).abs() < 1e-12);
+        let set = |largest: Vec<u64>, kernels: u64, fused: u64| super::super::profile::KernelSet { kernels, fused, largest, workers: 16, ..Default::default() };
+        // One big kernel: its own build is the path.
+        let one = set(vec![64000], 100, 64000 + 99 * 1000);
+        assert!((k.set(&one) - (k.trace * one.fused as f64 + k.kernel(64000.0))).abs() < 1e-9);
+        // Many small ones: their sum over the workers.
+        let many = set(vec![1000], 1600, 1_600_000);
+        assert!((k.set(&many) - (k.trace * many.fused as f64 + 1600.0 * k.kernel(1000.0) / 16.0)).abs() < 1e-6);
+        assert_eq!(KernelCosts::of(1.0, &[(2000, 0.1), (2100, 0.11)]).power, 1.0, "under 2x in size: no power");
     }
 }
