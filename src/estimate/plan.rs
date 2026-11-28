@@ -49,7 +49,7 @@ impl ForwardSample {
         p.horizon * if p.split { 2 } else { 1 }
     }
 }
-/// A CONCRETE SAMPLE: a profiled room whose witness the concrete steps
+/// A CONCRETE SAMPLE: a profiled room whose route (its `prefer.txt`) the concrete steps
 /// follow (`sample::concrete`).
 pub struct ConcreteSample {
     pub profile: &'static str,
@@ -63,6 +63,7 @@ pub const FORWARD: &[ForwardSample] = &[
     ForwardSample { profile: "any/1_0", level: 0, quantiles: QUANTILES, budget_ms: 1000.0, backward: true },
     ForwardSample { profile: "any/3_0", level: 0, quantiles: QUANTILES, budget_ms: 7000.0, backward: true },
     ForwardSample { profile: "any/2_1", level: 0, quantiles: QUANTILES, budget_ms: 7000.0, backward: false },
+    ForwardSample { profile: "any/6_0", level: 0, quantiles: QUANTILES, budget_ms: 7000.0, backward: false },
 ];
 
 /// THE START-UP SAMPLES (`estimate run --startup`; else start-up as the
@@ -72,7 +73,7 @@ pub const FORWARD: &[ForwardSample] = &[
 pub const KERNELS: &[&str] = &["any/3_0"];
 
 /// THE CONCRETE SAMPLES.
-pub const CONCRETE: &[ConcreteSample] = &[];
+pub const CONCRETE: &[ConcreteSample] = &[ConcreteSample { profile: "any/1_2" }];
 
 /// A SMALL frame: the first whose measured wall reaches this (ms): it
 /// anchors a sample's per-frame fixed costs.

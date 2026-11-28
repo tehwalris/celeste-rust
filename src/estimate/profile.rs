@@ -156,10 +156,13 @@ pub struct Profile {
     /// `settings::from_logged`), and whether it splits frames.
     pub settings: Option<String>,
     pub split: bool,
-    /// `result.json`'s levels (`--level`), horizon (frames) and witness.
+    /// `result.json`'s levels (`--level`) and horizon (frames).
     pub level: String,
     pub horizon: u32,
-    pub witness: Option<Vec<u8>>,
+    /// A ROUTE through the room (the concrete sample's): the PUBLIC
+    /// community TAS the search preferred (`prefer.txt` beside the log),
+    /// never our own witness (an unsubmitted route stays private).
+    pub route: Option<Vec<u8>>,
     /// The kernel set whose `N kernels:` line is still to come.
     pending: Option<KernelSet>,
 }
@@ -207,7 +210,6 @@ impl Profile {
             p.split = v["steps_per_frame"].as_u64() == Some(2);
             p.level = v["level"].as_str().unwrap_or("").to_string();
             p.horizon = v["horizon"].as_u64().unwrap_or(0) as u32;
-            p.witness = v["witness"].as_array().map(|w| w.iter().filter_map(|x| x.as_u64().map(|b| b as u8)).collect());
         }
         Ok(p)
     }
@@ -332,6 +334,9 @@ impl Profile {
         anyhow::ensure!(!logs.is_empty(), "{}: no log (`*.log`, `*.err`, `*.out`)", dir.display());
         let result = [dir.join("result.json"), dir.join("search/result.json")].into_iter().find(|p| p.exists());
         let mut p = Profile::parse(name, &logs, result.as_deref())?;
+        if dir.join("prefer.txt").exists() {
+            p.route = Some(crate::concrete::read_inputs(&dir.join("prefer.txt").display().to_string())?);
+        }
         let pj = dir.join("profile.json");
         if pj.exists() {
             let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pj)?).with_context(|| pj.display().to_string())?;

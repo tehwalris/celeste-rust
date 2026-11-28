@@ -246,7 +246,6 @@ inside `rewrite`, whose own high-water mark a spawned child inherits).
     --threads 1 --ir DIR [--llc]
 ```
 
-
 ### The estimate (`rewrite estimate run`)
 
 The benchmark the performance work hill-climbs: PEAK MEMORY and TOTAL
@@ -281,7 +280,8 @@ correctness pass.
     freezes the places). A sample's frames must have the profile's counts
     (else the fixture is not the profiled tree: fatal).
   - BACKWARD: a fixture's whole backward, every step timed.
-  - CONCRETE: a room's states along its witness, each stepped under every
+  - CONCRETE: a room's states along its route (`prefer.txt`: the public
+    community TAS its search preferred, never our own witness), each stepped under every
     input class as the concrete search steps a parent (the reference
     engine, the win test, the exact identity), on one worker and on all.
   - START-UP (`--startup`, ~3 min, outside the 30 s): an object room's

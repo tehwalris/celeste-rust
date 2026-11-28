@@ -32,7 +32,7 @@ pub enum Command {
     /// per stage: per frame each stage's wall, its driver count and its cost
     /// per element; the hardware counts.
     Sample(SampleArgs),
-    /// ONE CONCRETE SAMPLE: a profiled room's states along its witness,
+    /// ONE CONCRETE SAMPLE: a profiled room's states along its route (prefer.txt),
     /// each stepped under every input as the concrete search steps a parent.
     Concrete(ConcreteArgs),
 }
@@ -124,7 +124,7 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
             let p = celeste_rust::estimate::profile::Profile::read_dir("", &a.profile)?;
             let s = celeste_rust::settings::from_logged(p.settings.as_deref().unwrap_or(""))?;
             let s = celeste_rust::settings::Settings { threads: run.threads, ..s };
-            let route = p.witness.as_deref().ok_or_else(|| anyhow::anyhow!("{}: no witness", a.profile.display()))?;
+            let route = p.route.as_deref().ok_or_else(|| anyhow::anyhow!("{}: no route (prefer.txt)", a.profile.display()))?;
             let r = celeste_rust::with_arith!(s.arith, N => celeste_rust::estimate::sample::concrete::<N>(&s, route, s.threads(), false))?;
             println!("engines {:.2} s; {} states, {} steps: {:.3} s of work ({:.1} us a step), {:.3} s wall on {} threads", r.engines_s, r.states, r.steps, r.work_s, r.work_s * 1e6 / r.steps.max(1) as f64, r.wall_s, s.threads());
             Ok(())

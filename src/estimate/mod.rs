@@ -191,7 +191,7 @@ fn measure(ps: &[Profile], fixtures: &Path, threads: Option<usize>, startup: boo
     for s in plan::CONCRETE {
         let p = by_name(ps, s.profile)?;
         let settings = plan::settings_of(p, threads)?;
-        let route = p.witness.as_deref().with_context(|| format!("{}: no witness", p.name))?;
+        let route = p.route.as_deref().with_context(|| format!("{}: no route (prefer.txt, its community TAS)", p.name))?;
         let run = crate::with_arith!(settings.arith, N => sample::concrete::<N>(&settings, route, settings.threads(), false))?;
         println!("[estimate] concrete {}: {} steps in {:.2} s", s.profile, run.steps, run.wall_s);
         m.concrete.push(measured::Concrete { profile: s.profile.to_string(), steps: run.steps, work_s: run.work_s, one_step_s: run.one_step_s, wall_s: run.wall_s });
@@ -283,7 +283,7 @@ pub fn check(profiles: &Path, fixtures: &Path, pins: &Path, threads: Option<usiz
     for s in plan::CONCRETE {
         let p = by_name(s.profile)?;
         let settings = plan::settings_of(p, threads)?;
-        let route = p.witness.as_deref().with_context(|| format!("{}: no witness", p.name))?;
+        let route = p.route.as_deref().with_context(|| format!("{}: no route (prefer.txt, its community TAS)", p.name))?;
         let run = crate::with_arith!(settings.arith, N => sample::concrete::<N>(&settings, route, settings.threads(), true))?;
         runs.push((format!("concrete-{}", s.profile.replace('/', "-")), run.lines));
     }
