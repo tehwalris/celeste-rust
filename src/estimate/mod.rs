@@ -229,7 +229,7 @@ fn evaluate(ps: &[Profile], m: &measured::Measurements, threads: usize) -> Resul
     }
     let bwd = m.backward.iter().map(|b| plan::BackwardMeasured { name: b.name.clone(), costs: model::BackwardCosts::of(&b.steps, b.finish_s, b.w), in_edges: b.steps.iter().map(|x| x.in_edges).sum() }).collect::<Vec<_>>();
     let con = m.concrete.iter().map(|c| plan::ConcreteMeasured { profile: c.profile.clone(), step_s: c.work_s / c.steps.max(1) as f64, one_step_s: c.one_step_s }).collect::<Vec<_>>();
-    let ker = m.kernels.iter().map(|k| plan::KernelMeasured { profile: k.profile.clone(), costs: model::KernelCosts::of(k.trace_s, &k.kernels) }).collect::<Vec<_>>();
+    let ker = m.kernels.iter().map(|k| Ok(plan::KernelMeasured { profile: k.profile.clone(), costs: model::KernelCosts::of(k.trace_s, &k.kernels), split: by_name(ps, &k.profile)?.split })).collect::<Result<Vec<_>>>()?;
     Ok((plan::estimate(ps, &ker, &fwd, &bwd, &con, threads), fwd))
 }
 

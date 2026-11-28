@@ -61,16 +61,17 @@ pub const QUANTILES: &[f64] = &[0.02, 0.5];
 /// THE FORWARD SAMPLES.
 pub const FORWARD: &[ForwardSample] = &[
     ForwardSample { profile: "any/1_0", level: 0, quantiles: QUANTILES, budget_ms: 1000.0, backward: true },
-    ForwardSample { profile: "any/3_0", level: 0, quantiles: QUANTILES, budget_ms: 7000.0, backward: true },
-    ForwardSample { profile: "any/2_1", level: 0, quantiles: QUANTILES, budget_ms: 7000.0, backward: false },
-    ForwardSample { profile: "any/6_0", level: 0, quantiles: QUANTILES, budget_ms: 7000.0, backward: false },
+    ForwardSample { profile: "any/3_0", level: 0, quantiles: QUANTILES, budget_ms: 5000.0, backward: true },
+    ForwardSample { profile: "any/2_1", level: 0, quantiles: QUANTILES, budget_ms: 5000.0, backward: false },
+    ForwardSample { profile: "any/6_0", level: 0, quantiles: QUANTILES, budget_ms: 6000.0, backward: false },
 ];
 
 /// THE START-UP SAMPLES (`estimate run --startup`; else start-up as the
 /// profiles measured it): profiles whose level-0 kernel set is built cold
 /// (the kernel cache neither read nor written): an object room's, whose
-/// tracing and largest kernels are the costly ones.
-pub const KERNELS: &[&str] = &["any/3_0"];
+/// tracing and largest kernels are the costly ones, and a split-frame
+/// room's (a room takes the one of its own frame).
+pub const KERNELS: &[&str] = &["any/3_0", "any/6_0"];
 
 /// THE CONCRETE SAMPLES.
 pub const CONCRETE: &[ConcreteSample] = &[ConcreteSample { profile: "any/1_2" }];
@@ -107,33 +108,39 @@ pub fn places_for(l: &LevelProfile, quantiles: &[f64], budget_ms: f64) -> Vec<(u
 }
 
 /// A level's CLASS, for the samples the rooms without one of their own
-/// take (`nearest`): the arithmetic, the split frame, and its size
-/// (emissions and re-pushed edges, summed). Not whether it widens objects:
-/// a small object room's per-frame costs are a small room's, not a big
-/// object room's (measured: (5,0) +30% against +13%, (0,1) +38% against
-/// +27% by size).
+/// take (`nearest`): the arithmetic, the split frame, its size (emissions
+/// and re-pushed edges, summed) and its FAN-OUT (emissions per lane: a
+/// room of few emissions a lane spends its frame on the lanes, one of many
+/// on the emissions; measured busy per element 63-443 ns across rooms,
+/// with it). Not whether it widens objects: a small object room's
+/// per-frame costs are a small room's, not a big object room's (measured:
+/// (5,0) +30% against +13%, (0,1) +38% against +27% by size).
 #[derive(Clone, Copy, Debug)]
 pub struct Class {
     pub float: bool,
     pub split: bool,
     pub size: f64,
+    pub fanout: f64,
 }
 
 impl Class {
     pub fn of(p: &Profile, l: &LevelProfile) -> Class {
         let flags = p.settings.as_deref().unwrap_or("");
+        let sum = |s: S| l.frames.iter().map(|f| f.get(s)).sum::<f64>();
         Class {
             float: flags.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| w[0] == "--arith" && w[1] != "fixed"),
             split: p.split,
-            size: l.frames.iter().map(|f| f.get(S::Emissions) + f.get(S::RepushEdges)).sum(),
+            size: sum(S::Emissions) + sum(S::RepushEdges),
+            fanout: sum(S::Emissions) / sum(S::LanesIn).max(1.0),
         }
     }
 
     /// How far `o` is from `self`: a class mismatch first, then the sizes'
-    /// log ratio.
+    /// and the fan-outs' log ratios.
     fn distance(&self, o: &Class) -> f64 {
         let mismatch = (self.float != o.float) as u32 * 4 + (self.split != o.split) as u32 * 2;
-        mismatch as f64 * 100.0 + (self.size.max(1.0) / o.size.max(1.0)).ln().abs()
+        let ln = |a: f64, b: f64| (a.max(1.0) / b.max(1.0)).ln().abs();
+        mismatch as f64 * 100.0 + ln(self.size, o.size) + ln(self.fanout, o.fanout)
     }
 }
 
@@ -163,6 +170,8 @@ pub struct ConcreteMeasured {
 pub struct KernelMeasured {
     pub profile: String,
     pub costs: super::model::KernelCosts,
+    /// Whether its room splits frames (a room takes the sample of its own).
+    pub split: bool,
 }
 
 /// A backward sample as run: its costs.
@@ -361,7 +370,7 @@ pub fn estimate(profiles: &[Profile], kernels: &[KernelMeasured], forward: &[For
             }
             _ => est.concrete = truth.dfs + truth.bfs,
         }
-        est.kernels = match kernels.first() {
+        est.kernels = match kernels.iter().find(|k| k.split == p.split).or_else(|| kernels.first()) {
             Some(k) => p.startup.kernels.iter().map(|s| if s.hit { s.load_s } else { k.costs.set(s) }).sum(),
             None => truth.kernels,
         };
