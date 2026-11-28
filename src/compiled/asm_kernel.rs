@@ -656,6 +656,8 @@ pub struct Registry<N: KernelLanes> {
     kernels: HashMap<(u64, Option<Region>), AsmKernel<N>>,
     /// The region grid the set was built on.
     grid: Option<crate::trace::walk::RegionGrid>,
+    /// A built set's walls (none for a cache hit).
+    built: Option<ColdBuild>,
 }
 
 use crate::trace::walk::Region;
@@ -803,7 +805,7 @@ impl<N: KernelLanes> Registry<N> {
                     t0.elapsed().as_secs_f64() - t_made,
                     text_digest(&kernels)
                 );
-                return Ok(Registry { kernels, grid: run.settings.region_grid() });
+                return Ok(Registry { kernels, grid: run.settings.region_grid(), built: None });
             }
         }
         let refs = crate::trace::lower::lattice_kernel_refs::<N>(run)
@@ -816,21 +818,25 @@ impl<N: KernelLanes> Registry<N> {
         let n_workers = pool.workers(refs.len());
         let built = pool.map(refs.len(), |si| {
             let (region, r) = &refs[si];
+            let t = std::time::Instant::now();
             let (recipe, loaded, llc) = build_one_shape::<N>(r, (r.frame.in_rt2.shape_hash(), *region), si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
+            let wall = (recipe.fused_nodes, t.elapsed().as_secs_f64());
             let stored = store.is_some().then(|| Ok::<_, anyhow::Error>((recipe.clone(), loaded.bytes()?))).transpose()?;
             let key = (recipe.shape, recipe.region);
-            Ok((key, AsmKernel::of(recipe, loaded, room, &lag)?, stored, llc))
+            Ok((key, AsmKernel::of(recipe, loaded, room, &lag)?, stored, llc, wall))
         })?;
         let mut kernels = HashMap::new();
         let mut first: HashMap<(u64, Option<Region>), usize> = HashMap::new();
         let mut entry: Vec<(Recipe<N>, Vec<u8>)> = Vec::new();
         // The slowest `llc` (its seconds and kernel).
         let mut slowest = (0f64, 0usize);
-        for (si, ((shape, key), kernel, stored, llc)) in built.into_iter().enumerate() {
+        let mut walls = Vec::with_capacity(built.len());
+        for (si, ((shape, key), kernel, stored, llc, wall)) in built.into_iter().enumerate() {
             if llc > slowest.0 {
                 slowest = (llc, si);
             }
             entry.extend(stored);
+            walls.push(wall);
             if kernels.insert((shape, key), kernel).is_some() {
                 let slots = |i: usize| refs[i].1.frame.iface.slots.iter().map(crate::trace::iface::show).filter(|p| p.starts_with("__")).collect::<Vec<_>>();
                 anyhow::bail!(
@@ -861,7 +867,8 @@ impl<N: KernelLanes> Registry<N> {
             refs.get(slowest.1).map_or(0, |(_, r)| r.lowered.fused.len()),
             text_digest(&kernels),
         );
-        Ok(Registry { kernels, grid: run.settings.region_grid() })
+        let built = ColdBuild { trace_s, assemble_s: t_asm.elapsed().as_secs_f64(), workers: n_workers, kernels: walls };
+        Ok(Registry { kernels, grid: run.settings.region_grid(), built: Some(built) })
     }
 }
 
@@ -1414,6 +1421,31 @@ impl Drop for BuildPurgeDelay {
             crate::par::collect_freed();
         }
     }
+}
+
+/// A kernel set's BUILD: the tracing (the lattice walk, tracing and
+/// lowering every start-room shape), the assembly (every kernel's LLVM IR
+/// through `llc`, `as` and `ld`, on `workers`), and per kernel its fused
+/// nodes and its build's wall.
+#[derive(Clone, Debug)]
+pub(crate) struct ColdBuild {
+    pub(crate) trace_s: f64,
+    pub(crate) assemble_s: f64,
+    pub(crate) workers: usize,
+    pub(crate) kernels: Vec<(usize, f64)>,
+}
+
+/// THE KERNEL SET OF `run` BUILT COLD (the kernel cache neither read nor
+/// written): its build's walls (`estimate`'s start-up sample).
+pub(crate) fn cold_build<N: KernelLanes>(run: &crate::settings::Run) -> Result<ColdBuild> {
+    let run = run.clone();
+    let reg = std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || Registry::<N>::build_with(&run, None))
+        .expect("spawn asm-kernel builder")
+        .join()
+        .map_err(|_| anyhow::anyhow!("the kernel builder panicked"))??;
+    reg.built.ok_or_else(|| anyhow::anyhow!("a cold build without its walls"))
 }
 
 fn build_registry_for_level<N: KernelLanes>(run: &crate::settings::Run) -> Registry<N> {

@@ -136,10 +136,11 @@ pub fn run(profiles: &Path, fixtures: &Path, threads: Option<usize>) -> Result<(
         let p = by_name(s.profile)?;
         let settings = plan::settings_of(p, threads)?;
         let t = plan::fixture(fixtures, s, p, &settings)?;
-        let run = crate::with_arith!(t.run.settings.arith, N => sample::forward::<N>(&t, s.places, false))?;
+        let run = crate::with_arith!(t.run.settings.arith, N => sample::forward::<N>(&t, &s.places(p), false))?;
         let costs = model::ForwardCosts::of(&run.frames, t.run.settings.threads());
         eprintln!("[estimate] {}: kernels {:.2} s, loads {:.2} s, frames {:.2} s", s.name(), run.kernels_s, run.load_s, run.frames.iter().map(|f| f.wall_s).sum::<f64>());
-        fwd.push(plan::ForwardMeasured { name: s.name(), profile: s.profile.to_string(), level: s.level, class: plan::Class::of(p, &p.levels[s.level]), costs, run });
+        let memory = model::MemoryCosts::of(&run.frames);
+        fwd.push(plan::ForwardMeasured { name: s.name(), profile: s.profile.to_string(), level: s.level, class: plan::Class::of(p, &p.levels[s.level]), costs, memory, run });
         if s.backward {
             let run = crate::with_arith!(t.run.settings.arith, N => sample::backward::<N>(&t, s.horizon(p), false))?;
             eprintln!("[estimate] {} backward: opened in {:.2} s, {} steps in {:.2} s", s.name(), run.load_s, run.steps.len(), run.steps.iter().map(|x| x.read_s + x.pull_s + x.merge_s).sum::<f64>() + run.finish_s);
@@ -155,9 +156,20 @@ pub fn run(profiles: &Path, fixtures: &Path, threads: Option<usize>) -> Result<(
         eprintln!("[estimate] concrete {}: {} steps in {:.2} s", s.profile, run.steps, run.wall_s);
         con.push(plan::ConcreteMeasured { profile: s.profile.to_string(), step_s: run.work_s / run.steps.max(1) as f64, run });
     }
+    let mut ker = Vec::new();
+    for name in plan::KERNELS {
+        let p = by_name(name)?;
+        let settings = plan::settings_of(p, threads)?;
+        let level = crate::abstraction::Level::parse(&p.levels[0].spec).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+        let run = crate::settings::Run::new(&settings, level);
+        let b = crate::with_arith!(settings.arith, N => crate::compiled::asm_kernel::cold_build::<N>(&run))?;
+        eprintln!("[estimate] kernels {name}: {} kernels built cold, trace {:.2} s, assemble {:.2} s on {} workers", b.kernels.len(), b.trace_s, b.assemble_s, b.workers);
+        ker.push(plan::KernelMeasured { profile: name.to_string(), costs: model::KernelCosts::of(&b) });
+    }
     let threads = crate::settings::Settings { threads, ..Default::default() }.threads();
-    let rooms = plan::estimate(&ps, &fwd, &bwd, &con, threads);
+    let rooms = plan::estimate(&ps, &ker, &fwd, &bwd, &con, threads);
     report::print(&rooms);
+    report::print_peaks(&rooms);
     println!("[estimate] {} rooms, {} forward, {} backward and {} concrete samples, {:.1} s", ps.len(), fwd.len(), bwd.len(), con.len(), t0.elapsed().as_secs_f64());
     Ok(())
 }
@@ -188,7 +200,7 @@ pub fn check(profiles: &Path, fixtures: &Path, pins: &Path, threads: Option<usiz
     for s in plan::FORWARD {
         let p = by_name(s.profile)?;
         let t = plan::fixture(fixtures, s, p, &plan::settings_of(p, threads)?)?;
-        let run = crate::with_arith!(t.run.settings.arith, N => sample::forward::<N>(&t, s.places, true))?;
+        let run = crate::with_arith!(t.run.settings.arith, N => sample::forward::<N>(&t, &s.places(p), true))?;
         runs.push((s.name(), run.lines));
         if s.backward {
             let run = crate::with_arith!(t.run.settings.arith, N => sample::backward::<N>(&t, s.horizon(p), true))?;

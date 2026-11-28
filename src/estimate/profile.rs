@@ -101,15 +101,28 @@ pub struct MemRow {
     pub peak_gb: f64,
 }
 
+/// One kernel set's build (`[asm build]`): a cache hit's load, or the
+/// tracing and the assembly on `workers`; its kernels, their fused nodes
+/// summed, and the largest kernels' (the log lists the largest by bodies).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KernelSet {
+    pub hit: bool,
+    pub load_s: f64,
+    pub trace_s: f64,
+    pub assemble_s: f64,
+    pub workers: u64,
+    pub kernels: u64,
+    pub fused: u64,
+    pub largest: Vec<u64>,
+}
+
 /// The start-up's walls: the lattice walks (one for level -1's table, one
-/// for the kernels), the kernel set (built or loaded), the level -1 table
+/// for the kernels), the kernel sets (built or loaded), the level -1 table
 /// (built or read).
 #[derive(Clone, Debug, Default)]
 pub struct Startup {
     pub walk_s: Vec<f64>,
-    /// Per kernel set: (trace + assemble, or the cache hit's load), seconds;
-    /// and whether it was a hit.
-    pub kernels: Vec<(f64, bool)>,
+    pub kernels: Vec<KernelSet>,
     /// The level -1 table's build (`None`: read from its cache, or none).
     pub l1_build_s: Option<f64>,
     pub l1_read: bool,
@@ -143,6 +156,8 @@ pub struct Profile {
     pub level: String,
     pub horizon: u32,
     pub witness: Option<Vec<u8>>,
+    /// The kernel set whose `N kernels:` line is still to come.
+    pending: Option<KernelSet>,
 }
 
 /// `name value` pairs (`Stats::line`) into a registry's row (absent: 0).
@@ -250,14 +265,24 @@ impl Profile {
             if let Some(s) = line.rsplit_once(" rounds, ").and_then(|x| x.1.split(' ').next()?.parse().ok()) {
                 self.startup.walk_s.push(s);
             }
+        } else if line.starts_with("[asm build] ") && line.contains(" fused nodes over ") {
+            // Before its set's `N kernels:` line: the fused nodes, the
+            // largest kernels `(bodies, forks, enumerated, fused nodes, ...)`.
+            let fused = line.split(" fused nodes over ").next().and_then(|x| x.rsplit(' ').next()?.parse().ok()).unwrap_or(0);
+            let largest = line.split("): [").nth(1).map_or(Vec::new(), |l| l.split("), (").filter_map(|k| k.trim_start_matches('(').split(", ").nth(3)?.parse().ok()).collect());
+            self.pending = Some(KernelSet { fused, largest, ..Default::default() });
         } else if line.starts_with("[asm build] ") && line.contains(" kernels: ") {
+            let mut k = self.pending.take().unwrap_or_default();
+            k.kernels = num_after(line, "[asm build] ").unwrap_or(0.0) as u64;
             if line.contains("kernel cache HIT") {
-                let s = line.split("HIT ").nth(1).and_then(|x| x.split(", ").nth(1)?.split('s').next()?.parse().ok()).unwrap_or(0.0);
-                self.startup.kernels.push((s, true));
+                k.hit = true;
+                k.load_s = line.split("HIT ").nth(1).and_then(|x| x.split(", ").nth(1)?.split('s').next()?.parse().ok()).unwrap_or(0.0);
             } else {
-                let s = num_after(line, "trace ").unwrap_or(0.0) + num_after(line, "assemble ").unwrap_or(0.0);
-                self.startup.kernels.push((s, false));
+                k.trace_s = num_after(line, "trace ").unwrap_or(0.0);
+                k.assemble_s = num_after(line, "assemble ").unwrap_or(0.0);
+                k.workers = num_after(line, "s (").unwrap_or(0.0) as u64;
             }
+            self.startup.kernels.push(k);
         } else if line.starts_with("[level -1] table ready in ") {
             self.startup.l1_build_s = num_after(line, "ready in ");
         } else if line.starts_with("[level -1] table read from ") {
@@ -335,6 +360,7 @@ mod tests {
 [settings] --room 5,3 --level-minus-one 79,5
 [search] room 5,3, levels r0sxn, horizon 79
 [level -1] table ready in 123.4 s (S = 5): the start state's d = 47
+[asm build] 12 output shapes over 2081 outcome templates; 67202 template cells widened uniform -> typed by the union (32.29 per template); 105832 bodies, 1547633 fused nodes over 407 input shapes; largest kernels (bodies, forks, forks enumerated, fused nodes, frame, region): [(480, 12, 9, 3800, \"0.1 MB\", \"(2,0)\", \"kernel_a_31\"), (160, 10, 8, 2549, \"0.0 MB\", \"(3,0)\", \"kernel_b_41\")]
 [asm build] 407 kernels: trace 8.14s, assemble 5.09s (16 workers); kernel cache MISS 2f13, stored; kernel text 1cf8
 [warm] f1: engine built in 13.6 s, before the wave
 [fwd] f001 lanes_in 1 lanes_raw 1 wave_ms 2 total_ms 13600
@@ -364,7 +390,8 @@ OPTIMAL win frame: 79 (155.2 s); witness w.txt
         let c = p.concrete.as_ref().unwrap();
         assert_eq!((c.nodes, c.dfs_steps, c.dfs_s, c.total_s), (2651, 4085, 3.3, Some(15.2)));
         assert_eq!(c.layers.iter().map(|l| (l.k, l.before, l.after, l.steps)).collect::<Vec<_>>(), [(32, 1, 7, 55), (33, 7, 9, 76)]);
-        assert_eq!((p.startup.l1_build_s, p.startup.kernels.clone()), (Some(123.4), vec![(13.23, false)]));
+        let k = KernelSet { trace_s: 8.14, assemble_s: 5.09, workers: 16, kernels: 407, fused: 1547633, largest: vec![3800, 2549], ..Default::default() };
+        assert_eq!((p.startup.l1_build_s, p.startup.kernels.clone()), (Some(123.4), vec![k]));
         assert_eq!((p.wall_s, p.mem.len(), p.mem[0].peak_gb), (Some(155.2), 1, 5.21));
     }
 }

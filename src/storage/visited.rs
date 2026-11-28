@@ -313,6 +313,31 @@ impl<N: Rem> VisitedSet<N> {
         self.set.alloc_bytes()
     }
 
+    /// THE SNAPSHOT of the packed tables to `path` (a fixture's fast load:
+    /// `frame::restore_visited`'s base), its states and infos first.
+    pub(crate) fn write_snapshot(&self, path: &std::path::Path) -> Result<()> {
+        use std::io::Write;
+        let tmp = path.with_extension("tmp");
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        w.write_all(&(self.len() as u64).to_le_bytes())?;
+        w.write_all(&self.infos().to_le_bytes())?;
+        self.set.write_snapshot(&mut w)?;
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// The packed tables replaced by the snapshot at `path`, its counts
+    /// checked.
+    pub(crate) fn read_snapshot(&mut self, path: &std::path::Path) -> Result<()> {
+        let bytes = std::fs::read(path)?;
+        anyhow::ensure!(bytes.len() >= 16, "{}: a snapshot cut short", path.display());
+        let (len, infos) = (u64::from_le_bytes(bytes[..8].try_into()?), u64::from_le_bytes(bytes[8..16].try_into()?));
+        self.set = RegionSet::read_snapshot(&bytes[16..]).map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
+        anyhow::ensure!((self.len() as u64, self.infos()) == (len, infos), "{}: {} states and {} infos read, {len} and {infos} written", path.display(), self.len(), self.infos());
+        Ok(())
+    }
+
 }
 
 #[cfg(test)]

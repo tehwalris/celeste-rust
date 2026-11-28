@@ -106,7 +106,10 @@ pub fn forward<N: crate::search::rem::Rem + KernelLanes>(t: &TreeDir, places: &[
     let mut out = ForwardRun { kernels_s, load_s: 0.0, cache_s, places: Vec::new(), frames: Vec::new(), lines: String::new() };
     for &(from, frames) in places {
         let tl = Instant::now();
-        let mut st = ForwardState::<N>::at(&t.dir, from, run)?;
+        // A fixture holds a SNAPSHOT of its visited set before each place.
+        let snap = snapshot_path(&t.dir, from.saturating_sub(1));
+        let base = (from > 0 && snap.exists()).then_some((from - 1, snap.as_path()));
+        let mut st = ForwardState::<N>::at_from(&t.dir, from, run, base)?;
         out.load_s += tl.elapsed().as_secs_f64();
         out.places.push(Place { step: from, visited: (st.visited_len() as u64, st.visited().alloc_bytes() as u64), frontier: (st.frontier().new.states(), st.frontier().new.alloc_bytes() as u64), old: st.frontier().old_states() as u64 });
         for k in 1..=frames {
@@ -268,4 +271,9 @@ where
     let w = b.finish()?;
     let finish_s = tf.elapsed().as_secs_f64();
     Ok(BackwardRun { load_s, steps, finish_s, w: (w.len() as u64, w.spans as u64), lines })
+}
+
+/// Where a fixture holds the snapshot of its visited set at step `k`.
+pub fn snapshot_path(dir: &Path, k: u32) -> std::path::PathBuf {
+    dir.join("snap").join(format!("v{k:03}.bin"))
 }

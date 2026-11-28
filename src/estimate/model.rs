@@ -288,6 +288,61 @@ impl ForwardCosts {
     }
 }
 
+/// A FORWARD SAMPLE'S MEMORY: per frame the anonymous resident set at its
+/// start (the visited set, the frontier, the process: a fit by the visited
+/// states), the wave's transient over it (the routes' touched states, the
+/// workers' buffers: a fit by the touched states), and the file pages: the
+/// edge files mapped, every frame's so far (bytes an edge as the sample's
+/// frames wrote them). GB.
+#[derive(Clone, Debug)]
+pub struct MemoryCosts {
+    pub start: Fit,
+    pub transient: Fit,
+    pub edge_gb: f64,
+}
+
+impl MemoryCosts {
+    pub fn of(frames: &[super::sample::FrameRun]) -> MemoryCosts {
+        let gb = |s: S, f: &super::sample::FrameRun| f.stats.get(s) as f64 / 1e9;
+        let start: Vec<(f64, f64)> = frames.iter().map(|f| ((f.stats.get(S::Visited) as f64), gb(S::RssStart, f))).collect();
+        let transient: Vec<(f64, f64)> = frames.iter().map(|f| (f.stats.get(S::Touched) as f64, (f.peak_gb.0 - gb(S::RssStart, f)).max(0.0))).collect();
+        let (bytes, edges) = frames.iter().fold((0.0, 0.0), |a, f| (a.0 + gb(S::EdgeBytes, f), a.1 + f.stats.get(S::Edges) as f64));
+        MemoryCosts { start: Fit::of(&start), transient: Fit::of(&transient), edge_gb: if edges > 0.0 { bytes / edges } else { 0.0 } }
+    }
+
+    /// A profiled frame's peak (GB): anonymous (its start and its wave's
+    /// transient) and with the file pages (`edges`: the edges recorded
+    /// through it).
+    pub fn frame(&self, get: impl Fn(S) -> f64, edges: f64) -> (f64, f64) {
+        let anon = self.start.at(get(S::Visited)) + self.transient.at(get(S::Touched));
+        (anon, anon + self.edge_gb * edges)
+    }
+}
+
+/// A KERNEL SET'S BUILD COSTS, from a cold build: the tracing per fused
+/// node; per kernel its build (`llc`, `as`, `ld`) as a fit by its fused
+/// nodes. A set's assembly is its CRITICAL PATH: the larger of its largest
+/// kernel's build and every kernel's over the workers.
+#[derive(Clone, Debug)]
+pub struct KernelCosts {
+    pub trace: f64,
+    pub build: Fit,
+}
+
+impl KernelCosts {
+    pub(crate) fn of(b: &crate::compiled::asm_kernel::ColdBuild) -> KernelCosts {
+        let fused: usize = b.kernels.iter().map(|k| k.0).sum();
+        KernelCosts { trace: b.trace_s / fused.max(1) as f64, build: Fit::of(&b.kernels.iter().map(|&(n, s)| (n as f64, s)).collect::<Vec<_>>()) }
+    }
+
+    /// A profiled set's cold build (seconds): its tracing and its assembly.
+    pub fn set(&self, k: &super::profile::KernelSet) -> f64 {
+        let largest = k.largest.iter().copied().max().unwrap_or(0) as f64;
+        let all = k.kernels as f64 * self.build.a + self.build.c * k.fused as f64;
+        self.trace * k.fused as f64 + self.build.at(largest).max(all / k.workers.max(1) as f64)
+    }
+}
+
 /// A BACKWARD SAMPLE'S COSTS: per step its reads (per in-edge read), its
 /// pulls (per in-edge pulled) and its merge (per node with a set), each a
 /// fit over the sample's steps; W put together per node and span.

@@ -343,15 +343,28 @@ impl<N: Rem> ForwardState<N> {
     /// them first), so `step` from here is the real forward's frame
     /// `last + 1`. Refused under another run than the tree's.
     pub fn at(dir: &std::path::Path, last: u32, run: &crate::settings::Run) -> Result<Self> {
+        Self::at_from(dir, last, run, None)
+    }
+
+    /// `at`, the visited set of frames `0..=K` read from a SNAPSHOT `(K,
+    /// path)` (`snapshot`) instead of merged from their frame files.
+    pub(crate) fn at_from(dir: &std::path::Path, last: u32, run: &crate::settings::Run, base: Option<(u32, &std::path::Path)>) -> Result<Self> {
         run.check(dir)?;
         let s = &*run.settings;
         let edges_dir = dir.join("edges");
         let recorded = crate::prune::Recorded::read(dir)?;
-        let (visited, win_frame, frontier, skeletons) = restore_visited::<N>(dir, last, s.room, s.threads())?;
+        let (visited, win_frame, frontier, skeletons) = restore_visited::<N>(dir, last, s.room, s.threads(), base)?;
         let persisted = skeletons.shapes().into_iter().collect();
         let xfers = crate::storage::edges::XferTable::<N>::load(dir)?;
         let edges = std::sync::Arc::new(crate::storage::edges::EdgeFiles::open(&edges_dir, last)?);
         Ok(ForwardState { frontier, visited, xfers, edges, skeletons: std::sync::Arc::new(skeletons), persisted, frames: last, win_frame, recorded })
+    }
+
+    /// THE SNAPSHOT of the tree in `dir` at step `k` (its visited set after
+    /// frames `0..=k`) into `path`: `at_from`'s base for any later step.
+    pub(crate) fn snapshot(dir: &std::path::Path, k: u32, path: &std::path::Path, threads: usize, room: (i16, i16)) -> Result<()> {
+        let (visited, ..) = restore_visited::<N>(dir, k, room, threads, None)?;
+        visited.write_snapshot(path)
     }
 
     pub fn visited_len(&self) -> usize {
@@ -669,15 +682,22 @@ fn absorb_frames<N: Rem>(visited: &mut crate::storage::visited::VisitedSet<N>, f
 /// batch of frames at a time: `RESUME_STATES`); its first win; frame
 /// `last`'s FRONTIER (its new states, and the states whose hull grew there
 /// with the hull they held before: their `was`); and the skeletons registry
-/// as the emissions left it.
+/// as the emissions left it. With `base` `(K, path)`, the merge of frames
+/// `0..=K` (`K < last`) is read from that SNAPSHOT instead
+/// (`VisitedSet::write_snapshot` of the tree's visited set at `K`).
 #[allow(clippy::type_complexity)]
-pub(crate) fn restore_visited<N: Rem>(dir: &std::path::Path, last: u32, room: (i16, i16), threads: usize) -> Result<(crate::storage::visited::VisitedSet<N>, Option<u32>, Frontier<N>, crate::storage::decode::Skeletons<N>)> {
+pub(crate) fn restore_visited<N: Rem>(dir: &std::path::Path, last: u32, room: (i16, i16), threads: usize, base: Option<(u32, &std::path::Path)>) -> Result<(crate::storage::visited::VisitedSet<N>, Option<u32>, Frontier<N>, crate::storage::decode::Skeletons<N>)> {
     let tree = crate::storage::layer::Tree::<N>::open(dir, last)?;
     let mut visited = crate::storage::visited::VisitedSet::<N>::new();
     for (i, &h) in tree.shapes.iter().enumerate() {
         visited.restore_shape(i as u32, h)?;
     }
     visited.keys = tree.space.clone();
+    if let Some((k, path)) = base {
+        anyhow::ensure!(k < last, "{}: a snapshot at step {k}, not before step {last}", path.display());
+        visited.read_snapshot(path)?;
+    }
+    let merged = base.map(|b| b.0);
     let mut frontier = Frontier::<N>::default();
     // The emissions' skeletons: every frame file's from frame 1 on (a
     // layer's are the registry's; frame 0's are the start's reference rows').
@@ -687,8 +707,8 @@ pub(crate) fn restore_visited<N: Rem>(dir: &std::path::Path, last: u32, room: (i
         for r in tree.file(f).filter(|_| f > 0).iter().flat_map(|x| x.header.skeletons.iter().chain(&x.header.emitted)) {
             skeletons.register(&r.template(celeste_core::room::Room::of(room))?)?;
         }
-        // Past a frontier that died: no frame.
-        let Some(file) = tree.file(f) else { continue };
+        // Past a frontier that died: no frame; in the snapshot: merged.
+        let Some(file) = tree.file(f).filter(|_| merged.is_none_or(|k| f > k)) else { continue };
         let (new, _) = tree.layer(f, (f == last).then_some(room), threads)?;
         let (hulls, mut grown) = file.frontier(threads).with_context(|| format!("{}: frame {f}'s frontier", dir.display()))?;
         let layer = u16::try_from(f).map_err(|_| anyhow::anyhow!("frame {f}: past a u16 layer"))?;

@@ -9,16 +9,16 @@ use super::model::{BackwardCosts, ForwardCosts, Stage};
 use super::profile::{LevelProfile, Profile};
 use super::sample::{ConcreteRun, ForwardRun};
 use crate::storage::stats::S;
-
-/// A FORWARD SAMPLE: the fixture of a profiled room's level (its forward
-/// under the profile's settings, grown to the last place's frames) and its
-/// places `(step, frames)`; with `backward`, the fixture grown to the
-/// search's horizon and its whole backward sampled too.
+/// A FORWARD SAMPLE: a profiled room's level, at the frames where its
+/// measured time is (`places_for` at `quantiles`), from its FIXTURE (the
+/// level's forward under the profile's settings, grown to the last
+/// place); with `backward`, the fixture grown to the search's horizon and
+/// its whole backward sampled too.
 pub struct ForwardSample {
     /// The profile it is a level of (`<category>/<room>`).
     pub profile: &'static str,
     pub level: usize,
-    pub places: &'static [(u32, u32)],
+    pub quantiles: &'static [f64],
     pub backward: bool,
 }
 
@@ -28,9 +28,14 @@ impl ForwardSample {
         format!("{}-l{}", self.profile.replace('/', "-"), self.level)
     }
 
-    /// The step its fixture is grown to (`p` its profile).
+    /// Its places `(step, frames)` (`p` its profile).
+    pub fn places(&self, p: &Profile) -> Vec<(u32, u32)> {
+        p.levels.get(self.level).map_or(Vec::new(), |l| places_for(l, self.quantiles))
+    }
+
+    /// The step its fixture is grown to.
     pub fn steps(&self, p: &Profile) -> u32 {
-        let places = self.places.iter().map(|p| p.0 + p.1).max().unwrap_or(0);
+        let places = self.places(p).iter().map(|p| p.0 + p.1).max().unwrap_or(0);
         if self.backward {
             places.max(self.horizon(p))
         } else {
@@ -43,18 +48,48 @@ impl ForwardSample {
         p.horizon * if p.split { 2 } else { 1 }
     }
 }
-
 /// A CONCRETE SAMPLE: a profiled room whose witness the concrete steps
 /// follow (`sample::concrete`).
 pub struct ConcreteSample {
     pub profile: &'static str,
 }
 
+/// The quantiles of a level's measured forward time its places are at.
+pub const QUANTILES: &[f64] = &[0.02, 0.2, 0.5, 0.8, 0.97];
+
 /// THE FORWARD SAMPLES.
-pub const FORWARD: &[ForwardSample] = &[ForwardSample { profile: "any/1_0", level: 0, places: &[(40, 1), (60, 1), (80, 1), (96, 1)], backward: true }];
+pub const FORWARD: &[ForwardSample] = &[ForwardSample { profile: "any/1_0", level: 0, quantiles: QUANTILES, backward: true }];
+
+/// THE START-UP SAMPLES: profiles whose level-0 kernel set is built cold
+/// (the kernel cache neither read nor written).
+pub const KERNELS: &[&str] = &["any/1_0"];
 
 /// THE CONCRETE SAMPLES.
 pub const CONCRETE: &[ConcreteSample] = &[];
+
+/// THE PLACES a level's forward is sampled at, from its profile: the frames
+/// where its measured time is (`quantiles` of its frames' cumulative wall,
+/// the engine's build aside), each one frame from the step before. A frame
+/// at a small quantile anchors the per-frame fixed costs; the large ones
+/// are where the room spends its time.
+pub fn places_for(l: &LevelProfile, quantiles: &[f64]) -> Vec<(u32, u32)> {
+    let walls: Vec<(u32, f64)> = l.frames.iter().filter(|f| f.frame > 1).map(|f| (f.frame, f.get(S::Total))).collect();
+    let total: f64 = walls.iter().map(|x| x.1).sum();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &q in quantiles {
+        let mut acc = 0.0;
+        let Some(&(f, _)) = walls.iter().find(|x| {
+            acc += x.1;
+            acc >= q * total
+        }) else {
+            continue;
+        };
+        if out.last().is_none_or(|p| p.0 + 1 < f) {
+            out.push((f - 1, 1));
+        }
+    }
+    out
+}
 
 /// A level's CLASS, for the samples the rooms without one of their own
 /// take (`nearest`): the arithmetic, the split frame, objects (a level that
@@ -93,6 +128,7 @@ pub struct ForwardMeasured {
     pub level: usize,
     pub class: Class,
     pub costs: ForwardCosts,
+    pub memory: super::model::MemoryCosts,
     pub run: ForwardRun,
 }
 
@@ -101,6 +137,12 @@ pub struct ConcreteMeasured {
     pub profile: String,
     pub step_s: f64,
     pub run: ConcreteRun,
+}
+
+/// A start-up sample as run: its costs.
+pub struct KernelMeasured {
+    pub profile: String,
+    pub costs: super::model::KernelCosts,
 }
 
 /// A backward sample as run: its costs.
@@ -120,23 +162,29 @@ pub struct RoomEstimate {
     /// Per level the forward sample it took.
     pub forward_from: Vec<String>,
     pub concrete_from: Option<String>,
+    /// The peak (`VmHWM`, GB): estimated (the forward's frames modelled, the
+    /// other phases as measured), measured; the forward's alone, both.
+    pub peak: (f64, f64),
+    pub forward_peak: (f64, f64),
 }
 
 /// A room's estimated phases (seconds): what the samples model, and what
 /// stays as the profile measured it (`measured`).
 #[derive(Clone, Debug, Default)]
 pub struct Phases {
+    /// The kernel sets' builds (a cache hit: as measured).
+    pub kernels: f64,
     pub forward: f64,
     pub backward: f64,
     pub concrete: f64,
-    /// Start-up (level -1's table, the kernels), the rest of the arc
+    /// Start-up but the kernels (level -1's table), the rest of the arc
     /// phases, the rest: as measured.
     pub measured: f64,
 }
 
 impl Phases {
     pub fn total(&self) -> f64 {
-        self.forward + self.backward + self.concrete + self.measured
+        self.kernels + self.forward + self.backward + self.concrete + self.measured
     }
 }
 
@@ -172,15 +220,45 @@ fn concrete_estimate(step_s: f64, c: &super::profile::ConcreteProfile, threads: 
     t
 }
 
+/// A forward level's estimated peak (`VmHWM`, GB): the most over its
+/// frames, the edges recorded so far mapped.
+fn level_peak(m: &super::model::MemoryCosts, l: &LevelProfile) -> f64 {
+    let mut edges = 0.0;
+    l.frames
+        .iter()
+        .map(|f| {
+            edges += f.get(S::Edges);
+            m.frame(|s| f.get(s), edges).1
+        })
+        .fold(0.0, f64::max)
+}
+
+/// The peak the forward MEASURED: `VmHWM` at its levels' last frames.
+fn measured_forward_peak(p: &Profile) -> f64 {
+    p.levels.iter().filter_map(|l| l.frames.last()).map(|f| f.get(S::Peak)).fold(0.0, f64::max)
+}
+
+/// The peaks of the phases the estimate takes as measured (GB): the
+/// start-up's (`VmHWM` at the first frame: level -1's table, the
+/// kernels), the arc phases' and the concrete search's (their anonymous
+/// peaks and file pages).
+fn other_peaks(p: &Profile) -> f64 {
+    let start = p.levels.first().and_then(|l| l.frames.first()).map_or(0.0, |f| f.get(S::Peak));
+    let arc = p.mem.iter().filter(|m| m.tag.starts_with("arc") || m.tag.starts_with("concrete")).map(|m| m.phase_peak_gb.max(m.anon_gb) + m.file_gb).fold(0.0, f64::max);
+    let file = p.mem.last().map_or(0.0, |m| m.file_gb);
+    let layers = p.concrete.as_ref().map_or(0.0, |c| c.layers.iter().map(|l| l.rss_gb).fold(0.0, f64::max) + file);
+    start.max(arc).max(layers)
+}
+
 /// THE ESTIMATE of every profile from the measured samples (`threads`:
 /// the profiles' workers). A phase no sample models stays as measured.
-pub fn estimate(profiles: &[Profile], forward: &[ForwardMeasured], backward: &[BackwardMeasured], concrete: &[ConcreteMeasured], threads: usize) -> Vec<RoomEstimate> {
+pub fn estimate(profiles: &[Profile], kernels: &[KernelMeasured], forward: &[ForwardMeasured], backward: &[BackwardMeasured], concrete: &[ConcreteMeasured], threads: usize) -> Vec<RoomEstimate> {
     let mut out = Vec::new();
     for p in profiles {
         let truth = super::Phases::of(p);
         let mut est = Phases::default();
         let mut stages = vec![0.0; Stage::ALL.len()];
-        let mut forward_from = Vec::new();
+        let (mut forward_from, mut forward_peak) = (Vec::new(), 0.0f64);
         for (li, l) in p.levels.iter().enumerate() {
             match forward_for(forward, p, li) {
                 Some(s) => {
@@ -188,6 +266,7 @@ pub fn estimate(profiles: &[Profile], forward: &[ForwardMeasured], backward: &[B
                         *a += b;
                     }
                     forward_from.push(s.name.clone());
+                    forward_peak = forward_peak.max(level_peak(&s.memory, l));
                 }
                 None => forward_from.push("-".into()),
             }
@@ -205,8 +284,13 @@ pub fn estimate(profiles: &[Profile], forward: &[ForwardMeasured], backward: &[B
             }
             _ => est.concrete = truth.dfs + truth.bfs,
         }
-        est.measured = truth.wall - truth.forward - truth.backward - truth.dfs - truth.bfs;
-        out.push(RoomEstimate { name: p.name.clone(), est, truth, stages, forward_from, concrete_from });
+        est.kernels = match kernels.first() {
+            Some(k) => p.startup.kernels.iter().map(|s| if s.hit { s.load_s } else { k.costs.set(s) }).sum(),
+            None => truth.kernels,
+        };
+        est.measured = truth.wall - truth.kernels - truth.forward - truth.backward - truth.dfs - truth.bfs;
+        let (fp, other) = (forward_peak, other_peaks(p));
+        out.push(RoomEstimate { name: p.name.clone(), est, truth, stages, forward_from, concrete_from, peak: (fp.max(other), p.peak_gb.unwrap_or(0.0)), forward_peak: (fp, measured_forward_peak(p)) });
     }
     out
 }
@@ -260,6 +344,13 @@ pub fn build_fixture<N: crate::search::rem::Rem + crate::compiled::KernelLanes>(
     let initial = crate::engines::reference::ReferenceEngine::<N>::new(&settings)?.initial()?.canonicalized();
     let mut st = ForwardState::<N>::start(vec![initial], &tmp, settings.clock().steps(p.horizon), settings.minus_one(), &run)?;
     st.extend(&engine as &dyn FrameStep<N>, &tmp, s.steps(p), None)?;
+    drop(st);
+    // A snapshot of the visited set before each place: a place loads in a
+    // read, not a merge of every frame before it.
+    std::fs::create_dir_all(tmp.join("snap"))?;
+    for (step, _) in s.places(p).into_iter().filter(|x| x.0 > 0) {
+        ForwardState::<N>::snapshot(&tmp, step - 1, &super::sample::snapshot_path(&tmp, step - 1), settings.threads(), settings.room)?;
+    }
     let manifest = format!(
         "profile {}\nlevel {} {}\nsettings {}\nhorizon {}\nsteps {}\nformats {}\nbuilt in {:.1} s\n",
         p.name,
@@ -290,4 +381,24 @@ fn read_only(dir: &Path) -> Result<()> {
         std::fs::set_permissions(&p, perm)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The places follow the measured time: one frame each, at the
+    /// quantiles, the step before it the start, none twice.
+    #[test]
+    fn places_are_where_the_time_is() {
+        let mut l = LevelProfile::default();
+        for (frame, ms) in [(1, 5000.0), (2, 1.0), (3, 1.0), (4, 8.0), (5, 40.0), (6, 50.0)] {
+            let mut v = vec![0.0; crate::storage::stats::N];
+            v[crate::storage::stats::Registry::index(S::Total)] = ms;
+            l.frames.push(super::super::profile::FrameRow { frame, v });
+        }
+        // Frame 1 (the engine's build) aside: 100 ms over frames 2-6.
+        assert_eq!(places_for(&l, &[0.02, 0.2, 0.5, 0.95]), vec![(2, 1), (4, 1), (5, 1)]);
+        assert_eq!(places_for(&l, &[]), vec![]);
+    }
 }
