@@ -273,6 +273,11 @@ room alone and misses it; Celia models it.
   13, 18; 100% after most berries). A submittable witness must exit in
   both. Decision (Philippe, 2026-10-08): Celia should be fixed upstream;
   parked, both must pass until then.
+- Room (6,0) any% from real play (J 2, 2026-11-28): **69** (arc bound 69,
+  split `r0sxf`, 9 min, 18.0 GB), the witness TAS7 behind a 22-frame
+  prologue, VALID in the boot chain: the IL's 70 less the loading frame's
+  head start on the spawn. Its platforms are two update classes there
+  (plans/correctness.md C15).
 - Re-verification (IL / UCT / Celia / boot chain): every tie VALID; 100%
   2300m 63f and nodiag 1800m 86f INVALID (both replaced, above); every
   other nodiag and gemskip upload VALID. The database's own gemskip any%

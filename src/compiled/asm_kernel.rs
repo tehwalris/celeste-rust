@@ -771,14 +771,14 @@ impl<N: KernelLanes> Registry<N> {
     pub(crate) fn build_with(run: &crate::settings::Run, store: Option<&super::cache::Store>) -> Result<Registry<N>> {
         let t0 = std::time::Instant::now();
         let key = store.map(|_| super::cache::key::<N>(run)).transpose()?;
-        let room = run.room();
+        let (room, lag) = (run.room(), crate::trace::cart::clock_lag(&run.settings));
         if let (Some(store), Some(key)) = (store, &key) {
             if let Some(entry) = store.load::<N>(key)? {
                 let mut kernels = HashMap::new();
                 for (i, (recipe, so)) in entry.into_iter().enumerate() {
                     let loaded = Loaded::from_bytes(&so, &format!("cached_{i}"), &recipe.compiled.sym)?;
                     let k = (recipe.shape, recipe.region);
-                    anyhow::ensure!(kernels.insert(k, AsmKernel::of(recipe, loaded, room)?).is_none(), "the kernel cache's entry {} holds kernel {k:?} twice", key.name);
+                    anyhow::ensure!(kernels.insert(k, AsmKernel::of(recipe, loaded, room, &lag)?).is_none(), "the kernel cache's entry {} holds kernel {k:?} twice", key.name);
                 }
                 unify(&mut kernels)?;
                 eprintln!("[asm build] {} kernels: kernel cache HIT {}, {:.2}s; kernel text {:016x}", kernels.len(), key.name, t0.elapsed().as_secs_f64(), text_digest(&kernels));
@@ -798,7 +798,7 @@ impl<N: KernelLanes> Registry<N> {
             let (recipe, loaded) = build_one_shape::<N>(r, (r.frame.in_rt2.shape_hash(), *region), si)?;
             let stored = store.is_some().then(|| Ok::<_, anyhow::Error>((recipe.clone(), loaded.bytes()?))).transpose()?;
             let key = (recipe.shape, recipe.region);
-            Ok((key, AsmKernel::of(recipe, loaded, room)?, stored))
+            Ok((key, AsmKernel::of(recipe, loaded, room, &lag)?, stored))
         })?;
         let mut kernels = HashMap::new();
         let mut first: HashMap<(u64, Option<Region>), usize> = HashMap::new();
@@ -1005,12 +1005,13 @@ impl<N: Arithmetic> Outcome<N> {
 
 impl<N: Arithmetic> AccTemplate<N> {
     /// The accumulator of template `own`: its shape's layout, its key laid
-    /// out as the shape declares (`widening::key_deps`), and the key's
-    /// uniform fields (every value cell uniform here, at its widened value,
-    /// by its role: a follower's among `uniform_follow`).
-    fn of(own: Template<N>) -> Result<AccTemplate<N>> {
+    /// out as the shape declares under the update classes `lag`
+    /// (`widening::key_deps`), and the key's uniform fields (every value
+    /// cell uniform here, at its widened value, by its role: a follower's
+    /// among `uniform_follow`).
+    fn of(own: Template<N>, lag: &celeste_engine::widening::ClockLag) -> Result<AccTemplate<N>> {
         let shape_hash = own.shape_hash();
-        let layout = std::sync::Arc::new(Layout::of(&own.empty()));
+        let layout = std::sync::Arc::new(Layout::of(&own.empty(), lag));
         anyhow::ensure!(layout.deps().len() <= emit::MAX_DEPS, "shape {shape_hash:#x}: {} key dependencies, past the emission's {}", layout.deps().len(), emit::MAX_DEPS);
         let (mut uniform, mut uniform_follow) = (Vec::new(), Vec::new());
         for c in layout.value_cells() {
@@ -1103,13 +1104,13 @@ fn build_one_shape<N: KernelLanes>(
 }
 
 impl<N: KernelLanes> AsmKernel<N> {
-    /// The kernel of `recipe`, its code `loaded`, in `room`: its
-    /// accumulator templates, its
+    /// The kernel of `recipe`, its code `loaded`, in `room` under the
+    /// clocks' update classes `lag`: its accumulator templates, its
     /// bodies on their slots with what each reads at emission
     /// (`emit::Plan`), the earlier bodies each repeats.
-    fn of(recipe: Recipe<N>, loaded: Loaded, room: &'static Room) -> Result<AsmKernel<N>> {
+    fn of(recipe: Recipe<N>, loaded: Loaded, room: &'static Room, lag: &celeste_engine::widening::ClockLag) -> Result<AsmKernel<N>> {
         let Recipe { shape: recipe_shape, compiled, forks, fused_nodes, may_unknown, bodies, outcomes, .. } = recipe;
-        let acc_templates: Vec<AccTemplate<N>> = outcomes.iter().map(|o| AccTemplate::of(o.template(room))).collect::<Result<_>>()?;
+        let acc_templates: Vec<AccTemplate<N>> = outcomes.iter().map(|o| AccTemplate::of(o.template(room), lag)).collect::<Result<_>>()?;
         let off = |s: u32| compiled.root_offsets[s as usize] as usize;
         let kind = |s: u32| compiled.root_kinds[s as usize];
         let mut asm_bodies = Vec::with_capacity(bodies.len());
