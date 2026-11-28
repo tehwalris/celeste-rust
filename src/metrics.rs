@@ -113,6 +113,47 @@ pub fn live_heap_gb() -> f64 {
     LIVE.iter().map(|s| s.0.load(std::sync::atomic::Ordering::Relaxed)).sum::<i64>() as f64 / 1e9
 }
 
+/// The highest `RssAnon` and live heap (in KB) sampled since the last
+/// `span_start` (`span_peak_gb`).
+static SPAN_PEAK_KB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SPAN_PEAK_LIVE_KB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The sampler thread: every 50 ms the anonymous resident set and the live
+/// heap into the phase's and the span's peaks (started once).
+fn start_sampler() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SAMPLER: std::sync::Once = std::sync::Once::new();
+    SAMPLER.call_once(|| {
+        std::thread::spawn(|| loop {
+            let (anon, live) = ((current_rss_gb() * 1e6) as u64, (live_heap_gb().max(0.0) * 1e6) as u64);
+            PHASE_PEAK_KB.fetch_max(anon, Relaxed);
+            PHASE_PEAK_LIVE_KB.fetch_max(live, Relaxed);
+            SPAN_PEAK_KB.fetch_max(anon, Relaxed);
+            SPAN_PEAK_LIVE_KB.fetch_max(live, Relaxed);
+            std::thread::sleep(Duration::from_millis(50));
+        });
+    });
+}
+
+/// A SPAN's memory from here (`span_peak_gb`): the sampler started, its
+/// peaks reset to now.
+pub fn span_start() {
+    use std::sync::atomic::Ordering::Relaxed;
+    start_sampler();
+    SPAN_PEAK_KB.store((current_rss_gb() * 1e6) as u64, Relaxed);
+    SPAN_PEAK_LIVE_KB.store((live_heap_gb().max(0.0) * 1e6) as u64, Relaxed);
+}
+
+/// The span's highest anonymous resident set and live heap so far (GB;
+/// sampled every 50 ms, and now).
+pub fn span_peak_gb() -> (f64, f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        (SPAN_PEAK_KB.load(Relaxed) as f64 / 1e6).max(current_rss_gb()),
+        (SPAN_PEAK_LIVE_KB.load(Relaxed) as f64 / 1e6).max(live_heap_gb()),
+    )
+}
+
 /// One line of memory at a phase boundary: the anonymous resident set now,
 /// its highest value since the previous call (a sampler thread reads it every
 /// 50 ms, started by the first call), the file-backed pages now, and
@@ -121,14 +162,7 @@ pub fn live_heap_gb() -> f64 {
 /// peak Q) file F GB, peak H GB`.
 pub fn mem_phase(tag: &str) {
     use std::sync::atomic::Ordering::Relaxed;
-    static SAMPLER: std::sync::Once = std::sync::Once::new();
-    SAMPLER.call_once(|| {
-        std::thread::spawn(|| loop {
-            PHASE_PEAK_KB.fetch_max((current_rss_gb() * 1e6) as u64, Relaxed);
-            PHASE_PEAK_LIVE_KB.fetch_max((live_heap_gb().max(0.0) * 1e6) as u64, Relaxed);
-            std::thread::sleep(Duration::from_millis(50));
-        });
-    });
+    start_sampler();
     let (now, live) = (current_rss_gb(), live_heap_gb());
     let peak = PHASE_PEAK_KB.swap((now * 1e6) as u64, Relaxed) as f64 / 1e6;
     let peak_live = PHASE_PEAK_LIVE_KB.swap((live.max(0.0) * 1e6) as u64, Relaxed) as f64 / 1e6;

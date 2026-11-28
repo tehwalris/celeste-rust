@@ -660,6 +660,12 @@ fn capped(own: &str, root: &Path) -> Result<()> {
     anyhow::bail!("no memory cap: cgroup {path} and every ancestor have memory.max `max`. Run it under ./safe-run.sh (CLAUDE.md \"Running safely\")")
 }
 
+/// The settings a `[settings]` line names (`startup`'s log: the flags not
+/// at their defaults), resolved as `startup` resolves them.
+pub fn from_logged(flags: &str) -> Result<Settings> {
+    Flags::try_parse_from(std::iter::once("settings").chain(flags.split_whitespace()))?.s.resolved()
+}
+
 /// A binary's settings from its flags (the environment refused), logged:
 /// one `[settings]` line with every setting not at its default. `float`:
 /// whether the command runs in float; one that does not REFUSES `--arith

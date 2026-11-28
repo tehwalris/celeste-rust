@@ -196,7 +196,7 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
         cfg.threads(),
         celeste_rust::metrics::current_rss_gb()
     );
-    let scratch_dir = Scratch::new("bench-frame")?;
+    let scratch_dir = celeste_rust::storage::bench::Scratch::new("bench-frame")?;
     let scratch = scratch_dir.path();
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
     let mut lines: Option<String> = None;
@@ -263,30 +263,6 @@ pub(crate) fn line_moves(want: &str, got: &str) -> Vec<String> {
         return Vec::new();
     }
     want.iter().map(|l| format!("  pinned {l}")).chain(got.iter().map(|l| format!("  now    {l}"))).collect()
-}
-
-/// A run's own scratch dir, `/var/tmp/celeste-NAME-PID` (on disk: a frame's
-/// files can be GBs), removed when dropped. Never inside the tree: a check
-/// only reads its tree (the shared fixtures are read-only).
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Result<Self> {
-        let p = PathBuf::from(format!("/var/tmp/celeste-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).with_context(|| p.display().to_string())?;
-        Ok(Scratch(p))
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 /// `bench backward` of `frame` in the arithmetic of `N`, the winning sets

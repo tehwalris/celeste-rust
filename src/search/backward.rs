@@ -78,7 +78,7 @@ pub(crate) struct Winning<C: Circle> {
     blocks: Vec<(Sk, u64)>,
     data: Words<u8>,
     sets: Sets<C>,
-    spans: usize,
+    pub(crate) spans: usize,
 }
 
 /// Bytes appended, then read back: in memory, or a scratch file
@@ -490,6 +490,16 @@ impl<'a, N: Rem> Backward<'a, N> {
     /// The frame done last's nodes with a set, and each one's set.
     pub fn current(&self) -> impl Iterator<Item = (Sk, RegionRef<'_, N::C>)> + '_ {
         self.cur.iter().map(|c| (c.id, self.sets.get(c.set)))
+    }
+
+    /// The steps' statistics so far, summed (`A::Nodes`: the most).
+    pub(crate) fn stats(&self) -> &ArcStats {
+        &self.stats
+    }
+
+    /// The nodes with a set at the frame done last.
+    pub(crate) fn nodes(&self) -> usize {
+        self.cur.len()
     }
 
     /// The read, pull and merge walls so far.

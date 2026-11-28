@@ -436,6 +436,12 @@ impl<N: Rem> ForwardState<N> {
         Ok(stats)
     }
 
+    /// Frame `frame`'s edge file (the next, in `edges_dir`) trusted: the
+    /// later frames' re-pushes read it.
+    pub(crate) fn add_edges(&mut self, edges_dir: &std::path::Path, frame: u32) -> Result<()> {
+        std::sync::Arc::get_mut(&mut self.edges).ok_or_else(|| anyhow::anyhow!("the forward's edge files are shared"))?.add_frame(edges_dir, frame)
+    }
+
     /// Compute and checkpoint frames `frames+1 ..= to` under the tree's
     /// level -1 filter and the coarser level's `marks`; only an empty
     /// frontier stops it (the backward seeds from wins at every frame).
@@ -451,7 +457,7 @@ impl<N: Rem> ForwardState<N> {
             let frame = self.frames;
             // The frame's LAST write: every file above is trusted from here.
             crate::storage::record::set_done(dir, frame, self.xfers.pairs.len())?;
-            std::sync::Arc::get_mut(&mut self.edges).ok_or_else(|| anyhow::anyhow!("the forward's edge files are shared"))?.add_frame(&edges_dir, frame)?;
+            self.add_edges(&edges_dir, frame)?;
             log_frame(dir, frame, &stats)?;
             ensure_disk_space(dir, &mut last_free)?;
             if !won_before && self.win_frame.is_some() {

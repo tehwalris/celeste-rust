@@ -6,6 +6,7 @@ pub mod frame;
 pub mod game_runner;
 pub mod concrete;
 pub mod engines;
+pub mod estimate;
 pub mod metrics;
 pub mod par;
 pub mod prune;

@@ -19,6 +19,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 mod bench;
 mod check;
 mod diag;
+mod estimate;
 mod l1;
 mod pico8;
 mod run;
@@ -131,6 +132,10 @@ enum Command {
     /// start room's kernel build.
     #[command(subcommand)]
     Bench(bench::Command),
+    /// THE ESTIMATE: peak memory and total runtime across the profiled
+    /// rooms from a few sample frames (`estimate`, plans/estimate.md).
+    #[command(subcommand)]
+    Estimate(estimate::Command),
     /// THE ARC GATE'S FINGERPRINTS of a finished search (`check::gate`;
     /// CLAUDE.md "Gates"): its `[gate]` lines, on stdout.
     ///
@@ -239,7 +244,7 @@ enum Command {
 impl Command {
     /// A command that reads finished trees: their records give the settings.
     fn reads_trees(&self) -> bool {
-        matches!(self, Command::Ckhash(_) | Command::Check(_) | Command::Bench(bench::Command::Frame(_) | bench::Command::Backward(_)) | Command::Gate(_) | Command::Explain(_) | Command::Census(_) | Command::ExportUi(_) | Command::L1(l1::Command::Probe(_)))
+        matches!(self, Command::Ckhash(_) | Command::Check(_) | Command::Bench(bench::Command::Frame(_) | bench::Command::Backward(_)) | Command::Estimate(_) | Command::Gate(_) | Command::Explain(_) | Command::Census(_) | Command::ExportUi(_) | Command::L1(l1::Command::Probe(_)))
     }
 }
 
@@ -498,7 +503,7 @@ fn main() -> Result<()> {
     let float = cli.command.reads_trees() || matches!(cli.command, Command::Search(_) | Command::Forward(_) | Command::Robust(_) | Command::L1(_) | Command::Bench(bench::Command::Kernels(_)));
     let cfg = celeste_rust::settings::startup(&cli.settings, float, |s| {
         // `bench frame` times the workers' phases.
-        if let Command::Bench(bench::Command::Frame(_)) = &cli.command {
+        if let Command::Bench(bench::Command::Frame(_)) | Command::Estimate(_) = &cli.command {
             s.phases = true;
         }
     })?;
@@ -529,6 +534,7 @@ fn main() -> Result<()> {
         Command::Ckhash(a) => diag::ckhash(&cfg, a),
         Command::Check(c) => check::run(&cfg, c),
         Command::Bench(c) => bench::run(&cfg, c),
+        Command::Estimate(c) => estimate::run(&cfg, c),
         Command::Gate(a) => {
             for l in celeste_rust::check::gate::search_lines(&a.search_dir, &cfg)? {
                 println!("{l}");
