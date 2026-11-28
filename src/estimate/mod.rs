@@ -151,10 +151,12 @@ pub fn run(profiles: &Path, fixtures: &Path, threads: Option<usize>, save: Optio
         return Ok(());
     }
     report::print(&rooms);
+    report::print_samples(&fwd);
     report::print_peaks(&rooms);
     report::print_instructions(&rooms);
     let cold: Vec<(String, f64)> = m.forward.iter().filter_map(|f| f.cold_kernels_s.map(|s| (f.name.clone(), s))).collect();
-    let cold_s: f64 = cold.iter().map(|c| c.1).sum::<f64>() + m.kernels.iter().map(|k| k.trace_s + k.assemble_s).sum::<f64>();
+    // (`max`: an empty sum of floats is -0.)
+    let cold_s: f64 = (cold.iter().map(|c| c.1).sum::<f64>() + m.kernels.iter().map(|k| k.trace_s + k.assemble_s).sum::<f64>()).max(0.0);
     if !cold.is_empty() {
         println!("[estimate] NOTE: kernels built cold this run (a cache miss after a source change; the next run loads them): {}", cold.iter().map(|(n, s)| format!("{n} {s:.1} s")).collect::<Vec<_>>().join(", "));
     }
@@ -223,8 +225,9 @@ fn evaluate(ps: &[Profile], m: &measured::Measurements, threads: usize) -> Resul
             level: s.level,
             class: plan::Class::of(p, &p.levels[s.level]),
             costs: model::ForwardCosts::of(&frames, f.threads),
-            memory: model::MemoryCosts::of(&frames, &f.places),
+            memory: model::MemoryCosts::of(&frames, &f.places, &p.levels[s.level]),
             instr_rate,
+            walls: frames.iter().filter_map(|f| Some((f.wall_s, p.levels[s.level].frames.iter().find(|r| r.frame == f.frame)?.get(crate::storage::stats::S::Total) / 1e3))).fold((0.0, 0.0), |a, w| (a.0 + w.0, a.1 + w.1)),
         });
     }
     let bwd = m.backward.iter().map(|b| plan::BackwardMeasured { name: b.name.clone(), costs: model::BackwardCosts::of(&b.steps, b.finish_s, b.w), in_edges: b.steps.iter().map(|x| x.in_edges).sum() }).collect::<Vec<_>>();

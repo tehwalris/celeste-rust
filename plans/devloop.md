@@ -52,7 +52,7 @@ byte-identical, or re-pins them on evidence.
 | `local` | the local goldens, the PICO-8 probe goldens | ~2 min (the probe build) |
 | `fixtures` | every fixture rebuilt from scratch against its pin | 3-4 min |
 | `all` | the pre-merge run: every tier above and the pre-merge tests (53 s) | ~11 min (the release build in it) |
-| `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; not in `all` (they read the machine-local profile store) | ~20 s warm (+ the release build; a commit's first run builds its samples' kernels), ~4 min |
+| `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; not in `all` (they read the machine-local profile store) | ~33 s warm (+ the release build; a commit's first run builds its samples' kernels), ~4 min |
 
 Develop's ladder before this one (2026-10-16, measured against this one
 back to back, twice): t0 123 s, t1 61 s, t2 81 s, big 7 s.
@@ -250,9 +250,10 @@ inside `rewrite`, whose own high-water mark a spawned child inherits).
 
 The benchmark the performance work hill-climbs: PEAK MEMORY and TOTAL
 RUNTIME across every profiled room (any% and 100%), extrapolated from a few
-sample frames in under 30 s (a warm kernel cache: a commit's first run
-builds the samples' kernels and says so), with the forward by stage and the
-kernels' share of the total (the north-star number). `./check.sh estimate`
+sample frames in about 33 s (a warm kernel cache, (3,0)'s 979 kernels
+loaded in 9.5 s of it; a commit's first run builds the samples' kernels and
+says so), with the forward by stage and the kernels' share of the total
+(the north-star number). `./check.sh estimate`
 builds the release binary and runs it; `./check.sh estimate-check` is its
 correctness pass.
 
@@ -264,15 +265,19 @@ correctness pass.
   table. The COUNTS are a function of the search, byte-identical across
   performance work: a profile stays valid until a deliberate semantic
   change. Its walls and peaks are the baseline the estimate is validated
-  against; a room whose truth ran at a load over 20 (other work beside its
-  16 workers) is CONTAMINATED and left out of the CLEAN total.
+  against; a room whose truth ran beside other work (its own verdict,
+  `profile.json`'s `load.contaminated`: other processes busy on more than 4
+  CPUs in a quarter of its samples; else a load over 20) is CONTAMINATED
+  and left out of the CLEAN total.
 - **The samples** (`estimate::plan`, chosen by `rewrite estimate profiles`:
   per phase the rooms by their share of its measured total, and what the
   samples cover):
-  - FORWARD: a room's level at PLACES (`places_for`): a small frame (the
-    first of 30 ms: the per-frame fixed costs) and the frames at quantiles
-    of the level's measured time, each capped at the sample's budget (a big
-    room is sampled at its largest affordable frame), one frame each, from
+  - FORWARD: a room's level at PLACES (`places_for`): its first frame
+    after the build (a tiny one: the frame's fixed costs), a small frame
+    (the first of 30 ms: the overheads of few elements) and the frames at
+    quantiles of the level's measured time, each capped at the sample's
+    budget (a big room is sampled at its largest affordable frame), one
+    frame each, from
     a FIXTURE (`/var/tmp/celeste-fixtures/estimate/<formats>/`, `rewrite
     estimate fixtures`: the level's forward under the profile's own
     `[settings]`, started for its horizon, read-only, a snapshot of the
@@ -290,14 +295,17 @@ correctness pass.
 - **The model** (`estimate::model`):
   - a forward frame is 18 STAGES (decode, kernel input, kernel, emit, unit
     end, re-push, regions, the wave's idle, the frame end's steps, the
-    checkpoint's, the rest), each `a + c x` for its driver count `x` (lanes
-    in, emissions, re-pushed edges, pushes, touched, stored, new states,
-    edges, the frame), fitted over the sample's frames by relative error;
-    the wave's phases are its workers' `--phases` time over the workers. A
-    level without a sample of its own takes the nearest by class
-    (arithmetic, split frame) and size; the objects ladder's
-    filter stays as measured (no ladder level is sampled: it needs the
-    coarser level's marks);
+    checkpoint's, the rest), each a CURVE of its driver's count (lanes in,
+    emissions, re-pushed edges, pushes, touched, stored, new states, edges,
+    routes; the idle's, the wave's timed phases) read off the sample's
+    places: a power of the count between two, the smallest's time below,
+    the last two's marginal cost above (a frame's cost is concave in its
+    counts: one line over a 5 ms, a 30 ms and a 5 s frame put a ladder
+    level's 4 ms frames at 26 ms); the wave's phases are its workers'
+    `--phases` time over the workers. A level without a sample of its own
+    takes the nearest by class (arithmetic, a growing key space, split
+    frame), size and fan-out; a ladder level's filter stays as measured (no
+    ladder level is sampled: it needs the coarser level's marks);
   - the backward: per step reads by in-edges, pulls by emissions, the merge
     by nodes (the sample nearest in size);
   - the concrete search: the depth-first try on one worker, each
@@ -308,18 +316,29 @@ correctness pass.
     critical path (its largest kernel against every kernel over the
     workers);
   - memory: per frame the room's own base (its first frame's anonymous
-    set), the visited set's, the frontier's and the grown states' bytes per
-    state as the sample's largest place holds them, the wave's transient by
-    touched states (the samples' sampled span peaks), the edge files' pages
-    by edges; a room's peak the most over its frames and its other phases as
-    measured.
+    set and file pages), the visited set's, the frontier's and the grown
+    states' bytes per state as the sample's largest place holds them, on
+    the resident set's curve over those bytes as the search BUILT them (the
+    profile's starts at the sample's places: a snapshot-loaded place holds
+    them compactly, (6,0)'s f115 1.35 GB against 2.38 built), the wave's
+    transient by touched states (the sample's sampled span peaks, its
+    frames of a sampler's period or more), the edge files' pages as the
+    profile wrote them times the sample's bytes over the profile's; a
+    room's peak the most over its frames and its other phases as measured.
+    The built curve and the edge pages are the truth's: a change to how
+    the search builds its sets, or to the edge format beyond the sample's
+    frames, shows only in a new profile.
 - **As measured**: level -1's tables, the arc phase's other steps, the
   process's start and end (the report's `measured` column).
 
 `--save FILE` writes the samples' raw measurements; `--measured FILE`
 evaluates saved ones again (another model, newer profiles) without
 measuring; `--detail NAME` shows one room's forward per frame, estimated
-against measured.
+against measured, and its levels under every sample. `THE SAMPLES' FRAMES`
+puts the samples' frames against their profiles' on the same frames: the
+drift every estimate carries before its model (2026-11-28, on develop
+da753b8a against the truth's 62bc83e3: (1,0) -1%, (6,0) -4%, (3,0) -11%,
+(2,1) -20% against its contaminated truth).
 
 The correctness pass (`rewrite estimate check [--pin]`, outside every
 timer): each sample's frames again, fingerprinted by CONTENT (`ckhash`'s

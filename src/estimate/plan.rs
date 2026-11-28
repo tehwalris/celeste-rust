@@ -76,20 +76,24 @@ pub const KERNELS: &[&str] = &["any/3_0", "any/6_0"];
 /// THE CONCRETE SAMPLES.
 pub const CONCRETE: &[ConcreteSample] = &[ConcreteSample { profile: "any/1_2" }];
 
-/// A SMALL frame: the first whose measured wall reaches this (ms): it
-/// anchors a sample's per-frame fixed costs.
+/// A SMALL frame: the first whose measured wall reaches this (ms): where
+/// a frame's overheads (its routes', units', workers') still outweigh its
+/// elements.
 pub const SMALL_MS: f64 = 30.0;
 
-/// THE PLACES a level's forward is sampled at, from its profile: a SMALL
-/// frame (`SMALL_MS`), and the frames where its measured time is
-/// (`quantiles` of its frames' cumulative wall, the engine's build aside),
-/// each no costlier than `budget_ms` (else the last frame before it that
-/// is: a big room is sampled at mid-size frames, the fits carry the cost
-/// per element over); each one frame from the step before, none twice.
+/// THE PLACES a level's forward is sampled at, from its profile: its first
+/// frame after the engine's build (a TINY one, a few states: the frame's
+/// fixed costs), a SMALL frame (`SMALL_MS`), and the frames where its
+/// measured time is (`quantiles` of its frames' cumulative wall, the
+/// engine's build aside), each no costlier than `budget_ms` (else the last
+/// frame before it that is: a big room is sampled at mid-size frames, the
+/// curves carry the cost per element over); each one frame from the step
+/// before, none twice.
 pub fn places_for(l: &LevelProfile, quantiles: &[f64], budget_ms: f64) -> Vec<(u32, u32)> {
     let walls: Vec<(u32, f64)> = l.frames.iter().filter(|f| f.frame > 1).map(|f| (f.frame, f.get(S::Total))).collect();
     let total: f64 = walls.iter().map(|x| x.1).sum();
-    let mut frames: Vec<u32> = walls.iter().find(|x| x.1 >= SMALL_MS).map(|x| x.0).into_iter().collect();
+    let mut frames: Vec<u32> = walls.first().map(|x| x.0).into_iter().collect();
+    frames.extend(walls.iter().find(|x| x.1 >= SMALL_MS).map(|x| x.0));
     for &q in quantiles {
         let mut acc = 0.0;
         let Some(at) = walls.iter().position(|x| {
@@ -108,20 +112,31 @@ pub fn places_for(l: &LevelProfile, quantiles: &[f64], budget_ms: f64) -> Vec<(u
 }
 
 /// A level's CLASS, for the samples the rooms without one of their own
-/// take (`nearest`): the arithmetic, the split frame, its size (emissions
-/// and re-pushed edges, summed) and its FAN-OUT (emissions per lane: a
-/// room of few emissions a lane spends its frame on the lanes, one of many
-/// on the emissions; measured busy per element 63-443 ns across rooms,
-/// with it). Not whether it widens objects: a small object room's
-/// per-frame costs are a small room's, not a big object room's (measured:
-/// (5,0) +30% against +13%, (0,1) +38% against +27% by size).
+/// take (`nearest`): the arithmetic, the key space's GROWTH, the split
+/// frame, its size (emissions and re-pushed edges, summed) and its FAN-OUT
+/// (emissions per lane: a room of few emissions a lane spends its frame on
+/// the lanes, one of many on the emissions). Measured over the profiles'
+/// frames of 300 ms or more, a worker's busy time per emission or
+/// re-pushed edge is 60-95 ns in every room but the split ones: (6,1) 129
+/// ns, (6,0) 435 ns - (6,0) the one room whose key space keeps growing
+/// (1632 new codes a frame against 106 at most elsewhere: its rows keyed
+/// provisionally), and every level it stands for came out 2-5x too costly
+/// ((6,1) +84%, against -7% to -12% under the others). Not whether it
+/// widens objects: a small object room's per-frame costs are a small
+/// room's, not a big object room's (measured: (5,0) +30% against +13%,
+/// (0,1) +38% against +27% by size).
 #[derive(Clone, Copy, Debug)]
 pub struct Class {
     pub float: bool,
+    pub growth: bool,
     pub split: bool,
     pub size: f64,
     pub fanout: f64,
 }
+
+/// A level whose key space GROWS: at least this many new key codes a frame
+/// (its mean; measured 4-106 in every room but (6,0)'s 1632).
+pub const GROWTH: f64 = 400.0;
 
 impl Class {
     pub fn of(p: &Profile, l: &LevelProfile) -> Class {
@@ -129,16 +144,17 @@ impl Class {
         let sum = |s: S| l.frames.iter().map(|f| f.get(s)).sum::<f64>();
         Class {
             float: flags.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| w[0] == "--arith" && w[1] != "fixed"),
+            growth: sum(S::NewCodes) >= GROWTH * l.frames.len().max(1) as f64,
             split: p.split,
             size: sum(S::Emissions) + sum(S::RepushEdges),
             fanout: sum(S::Emissions) / sum(S::LanesIn).max(1.0),
         }
     }
 
-    /// How far `o` is from `self`: a class mismatch first, then the sizes'
-    /// and the fan-outs' log ratios.
+    /// How far `o` is from `self`: a class mismatch first (the growth's
+    /// over the split's), then the sizes' and the fan-outs' log ratios.
     fn distance(&self, o: &Class) -> f64 {
-        let mismatch = (self.float != o.float) as u32 * 4 + (self.split != o.split) as u32 * 2;
+        let mismatch = (self.float != o.float) as u32 * 8 + (self.growth != o.growth) as u32 * 4 + (self.split != o.split) as u32 * 2;
         let ln = |a: f64, b: f64| (a.max(1.0) / b.max(1.0)).ln().abs();
         mismatch as f64 * 100.0 + ln(self.size, o.size) + ln(self.fanout, o.fanout)
     }
@@ -156,6 +172,10 @@ pub struct ForwardMeasured {
     /// `None` uncounted): the forward's estimate in instructions, which do
     /// not move with the machine's load.
     pub instr_rate: Option<f64>,
+    /// Its frames' wall and its profile's on the same frames (s): what the
+    /// code and the machine do now against the truth's run, before any
+    /// model (the estimate's drift where the code did not change).
+    pub walls: (f64, f64),
 }
 
 /// A concrete sample as run: a step's worker time.
@@ -199,20 +219,17 @@ pub struct RoomEstimate {
     pub forward_peak: (f64, f64),
     /// The truth's own load (`Profile::load`).
     pub load: Option<f64>,
+    /// Whether other work ran beside the truth: its walls are inflated, it
+    /// validates nothing until its clean rerun (the truth's own verdict,
+    /// else its load above `CONTAMINATED`).
+    pub contaminated: bool,
     /// The forward's estimate in user instructions (its samples' rates).
     pub forward_instr: f64,
 }
 
 /// A truth run at a load above this (its own 16 workers and more) had other
-/// work beside it: its walls are inflated, it validates nothing until its
-/// clean rerun.
+/// work beside it, where the truth gives no verdict of its own.
 pub const CONTAMINATED: f64 = 20.0;
-
-impl RoomEstimate {
-    pub fn contaminated(&self) -> bool {
-        self.load.is_some_and(|l| l > CONTAMINATED)
-    }
-}
 
 /// A room's estimated phases (seconds): what the samples model, and what
 /// stays as the profile measured it (`measured`).
@@ -243,19 +260,25 @@ pub fn forward_for<'a>(samples: &'a [ForwardMeasured], p: &Profile, li: usize) -
     samples.iter().min_by(|a, b| c.distance(&a.class).total_cmp(&c.distance(&b.class)))
 }
 
-/// A forward level's estimate by stage (seconds), its frames summed. The
-/// objects ladder's filter where the sample has none (no ladder level is
-/// sampled: it needs the coarser level's marks) stays as measured.
-pub fn forward_stages(costs: &ForwardCosts, l: &LevelProfile) -> Vec<f64> {
-    let filter = Stage::ALL.iter().position(|s| *s == Stage::EndFilter).expect("the filter stage");
-    let unsampled = costs.fits[filter] == super::model::Fit::default();
+/// A profiled frame's estimate by stage (seconds; `li` its level, `s` its
+/// sample). A ladder level's filter (a level past the first, filtered by
+/// the coarser one's marks) stays as measured where its sample is a first
+/// level, which filters nothing (no ladder level is sampled: it needs the
+/// coarser level's marks).
+pub fn frame_stages(s: &ForwardMeasured, f: &super::profile::FrameRow, li: usize) -> Vec<f64> {
+    let mut v = s.costs.frame(|x| f.get(x));
+    if li > 0 && s.level == 0 {
+        v[Stage::ALL.iter().position(|s| *s == Stage::EndFilter).expect("the filter stage")] = f.get(S::EndFilter) / 1e3;
+    }
+    v
+}
+
+/// A forward level's estimate by stage (seconds), its frames summed.
+pub fn forward_stages(s: &ForwardMeasured, l: &LevelProfile, li: usize) -> Vec<f64> {
     let mut out = vec![0.0; Stage::ALL.len()];
     for f in &l.frames {
-        for (o, v) in out.iter_mut().zip(costs.frame(|s| f.get(s))) {
+        for (o, v) in out.iter_mut().zip(frame_stages(s, f, li)) {
             *o += v;
-        }
-        if unsampled {
-            out[filter] += f.get(S::EndFilter) / 1e3;
         }
     }
     out
@@ -277,16 +300,21 @@ fn concrete_estimate(m: &ConcreteMeasured, c: &super::profile::ConcreteProfile, 
 /// A forward level's estimated peak (`VmHWM`, GB): the most over its
 /// frames, the edges recorded so far mapped.
 fn level_peak(m: &super::model::MemoryCosts, l: &LevelProfile) -> f64 {
-    // The room's base: its anonymous set at its first frame (as measured).
-    let base = l.frames.first().map_or(0.0, |f| f.get(S::RssStart));
-    let mut edges = 0.0;
+    let base = memory_base(l);
+    let mut edge_gb = 0.0;
     l.frames
         .iter()
         .map(|f| {
-            edges += f.get(S::Edges);
-            m.frame(base, |s| f.get(s), edges).1
+            edge_gb += f.get(S::EdgeBytes);
+            m.frame(base, |s| f.get(s), edge_gb).1
         })
         .fold(0.0, f64::max)
+}
+
+/// A level's memory base (GB, as measured): its anonymous set and file
+/// pages at its first frame.
+pub fn memory_base(l: &LevelProfile) -> (f64, f64) {
+    l.frames.first().map_or((0.0, 0.0), |f| (f.get(S::RssStart), f.get(S::RssFile)))
 }
 
 /// The peak the forward MEASURED: `VmHWM` at a level's last frame where its
@@ -336,7 +364,7 @@ pub fn estimate(profiles: &[Profile], kernels: &[KernelMeasured], forward: &[For
         for (li, l) in p.levels.iter().enumerate() {
             match forward_for(forward, p, li) {
                 Some(s) => {
-                    let level = forward_stages(&s.costs, l);
+                    let level = forward_stages(s, l, li);
                     forward_instr += level.iter().sum::<f64>() * s.instr_rate.unwrap_or(0.0);
                     for (a, b) in stages.iter_mut().zip(level) {
                         *a += b;
@@ -376,7 +404,7 @@ pub fn estimate(profiles: &[Profile], kernels: &[KernelMeasured], forward: &[For
         };
         est.measured = truth.wall - truth.kernels - truth.forward - truth.backward - truth.dfs - truth.bfs;
         let (fp, other) = (forward_peak, other_peaks(p));
-        out.push(RoomEstimate { name: p.name.clone(), est, truth, stages, forward_from, concrete_from, peak: (fp.max(other), p.peak_gb.unwrap_or(0.0)), forward_peak: (fp, measured_forward_peak(p)), forward_instr, load: p.load });
+        out.push(RoomEstimate { name: p.name.clone(), est, truth, stages, forward_from, concrete_from, peak: (fp.max(other), p.peak_gb.unwrap_or(0.0)), forward_peak: (fp, measured_forward_peak(p)), forward_instr, load: p.load, contaminated: p.contaminated.unwrap_or(p.load.is_some_and(|l| l > CONTAMINATED)) });
     }
     out
 }
@@ -578,10 +606,10 @@ pub fn print_coverage(profiles: &[Profile]) {
 mod tests {
     use super::*;
 
-    /// The places follow the measured time: a small frame (the first of
-    /// `SMALL_MS`), the quantiles' frames within the budget (else the last
-    /// before them that is), one frame each from the step before, none
-    /// twice.
+    /// The places follow the measured time: the first frame after the
+    /// build, a small frame (the first of `SMALL_MS`), the quantiles'
+    /// frames within the budget (else the last before them that is), one
+    /// frame each from the step before, none twice.
     #[test]
     fn places_are_where_the_time_is() {
         let mut l = LevelProfile::default();
@@ -591,8 +619,8 @@ mod tests {
             l.frames.push(super::super::profile::FrameRow { frame, v });
         }
         // Frame 1 (the engine's build) aside: 100 ms over frames 2-6.
-        assert_eq!(places_for(&l, &[0.02, 0.2, 0.5, 0.95], 1000.0), vec![(2, 1), (4, 1), (5, 1)]);
-        assert_eq!(places_for(&l, &[0.02, 0.95], 45.0), vec![(2, 1), (4, 1)], "frame 6 over the budget: frame 5");
-        assert_eq!(places_for(&l, &[], 1000.0), vec![(4, 1)], "the small frame alone");
+        assert_eq!(places_for(&l, &[0.02, 0.2, 0.5, 0.95], 1000.0), vec![(1, 1), (2, 1), (4, 1), (5, 1)]);
+        assert_eq!(places_for(&l, &[0.02, 0.95], 45.0), vec![(1, 1), (2, 1), (4, 1)], "frame 6 over the budget: frame 5");
+        assert_eq!(places_for(&l, &[], 1000.0), vec![(1, 1), (4, 1)], "the tiny and the small frame alone");
     }
 }

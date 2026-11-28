@@ -29,7 +29,7 @@ pub fn print(rooms: &[RoomEstimate]) {
     for r in &order {
         let (fwd_t, con_t) = (r.truth.forward, r.truth.dfs + r.truth.bfs);
         let v = [r.est.total(), r.truth.wall, r.est.kernels, r.truth.kernels, r.est.forward, fwd_t, r.est.backward, r.truth.backward, r.est.concrete, con_t, r.est.measured];
-        let contaminated = r.contaminated();
+        let contaminated = r.contaminated;
         for k in 0..v.len() {
             sum[k] += v[k];
             if !contaminated {
@@ -53,7 +53,7 @@ pub fn print(rooms: &[RoomEstimate]) {
     let total = |name: &str, s: &[f64; 11]| println!("{name:<14} {} | {} | {} | {} | {} | {:>8.1}", cols(s[0], s[1]), cols(s[2], s[3]), cols(s[4], s[5]), cols(s[6], s[7]), cols(s[8], s[9]), s[10]);
     total("TOTAL s", &sum);
     total("CLEAN s", &clean);
-    println!("(CLEAN: the rooms whose truth ran alone, load under {CONTAMINATED}: the validation; a contaminated truth's walls are inflated by other work)");
+    println!("(CLEAN: the rooms whose truth ran alone - its own verdict, else a load under {CONTAMINATED} - the validation; a contaminated truth's walls are inflated by other work)");
     let (total, forward) = (sum[0].max(1e-9), sum[4].max(1e-9));
     // The forward by stage, every room's.
     let mut stages = vec![0.0; Stage::ALL.len()];
@@ -94,26 +94,35 @@ pub fn print_instructions(rooms: &[RoomEstimate]) {
     println!("FORWARD INSTRUCTIONS (user, every thread; the samples' rates): {:.2} T", total / 1e12);
 }
 
+/// The forward samples' frames against their profiles' on the same frames:
+/// the drift every estimate carries before its model (another machine's
+/// load, other code).
+pub fn print_samples(forward: &[super::plan::ForwardMeasured]) {
+    let parts: Vec<String> = forward.iter().map(|s| format!("{} {:.2} s against {:.2} s {}", s.name, s.walls.0, s.walls.1, off(s.walls.0, s.walls.1).trim())).collect();
+    println!("THE SAMPLES' FRAMES against their profiles' (the same frames, before any model): {}", parts.join(", "));
+}
+
 /// ONE ROOM IN DETAIL (`estimate run --detail NAME`): per level and frame the
 /// forward estimated against measured (wave, frame end, checkpoint, total,
-/// ms) and the peak (GB), every `every`th frame and the totals.
+/// ms) and the peak (GB), every `every`th frame and the totals; the level
+/// under every sample.
 pub fn print_room(p: &super::profile::Profile, forward: &[super::plan::ForwardMeasured]) {
     use crate::storage::stats::S;
     use super::model::{in_wave, Stage};
     for (li, l) in p.levels.iter().enumerate() {
         let Some(s) = super::plan::forward_for(forward, p, li) else { continue };
         println!("ROOM {} level {li} ({}), sample {}:", p.name, l.spec, s.name);
-        let base = l.frames.first().map_or(0.0, |f| f.get(S::RssStart));
-        let (mut e_sum, mut m_sum, mut edges) = ([0.0f64; 4], [0.0f64; 4], 0.0);
+        let base = super::plan::memory_base(l);
+        let (mut e_sum, mut m_sum, mut edge_gb) = ([0.0f64; 4], [0.0f64; 4], 0.0);
         for f in &l.frames {
-            let v = s.costs.frame(|x| f.get(x));
+            let v = super::plan::frame_stages(s, f, li);
             let part = |keep: &dyn Fn(Stage) -> bool| Stage::ALL.iter().zip(&v).filter(|(st, _)| keep(**st)).map(|x| x.1).sum::<f64>() * 1e3;
             let ckpt = |st: Stage| matches!(st, Stage::CkptFile | Stage::CkptCheck);
             let e = [part(&in_wave), part(&|st| !in_wave(st) && !ckpt(st) && st != Stage::Other), part(&ckpt), part(&|_| true)];
             let warm = if f.frame == 1 { l.warm_s * 1e3 } else { 0.0 };
             let m = [f.get(S::Wave), f.get(S::Layer), f.get(S::Ckpt), f.get(S::Total) - warm];
-            edges += f.get(S::Edges);
-            let (peak, start) = (s.memory.frame(base, |x| f.get(x), edges).1, s.memory.start(base, |x| f.get(x)));
+            edge_gb += f.get(S::EdgeBytes);
+            let (peak, start) = (s.memory.frame(base, |x| f.get(x), edge_gb).1, s.memory.start(base.0, |x| f.get(x)));
             for k in 0..4 {
                 e_sum[k] += e[k];
                 m_sum[k] += m[k];
@@ -123,5 +132,14 @@ pub fn print_room(p: &super::profile::Profile, forward: &[super::plan::ForwardMe
             }
         }
         println!("  TOTAL: wave {:.1} {:.1} | end {:.1} {:.1} | ckpt {:.1} {:.1} | total {:.1} {:.1} s {}", e_sum[0] / 1e3, m_sum[0] / 1e3, e_sum[1] / 1e3, m_sum[1] / 1e3, e_sum[2] / 1e3, m_sum[2] / 1e3, e_sum[3] / 1e3, m_sum[3] / 1e3, off(e_sum[3], m_sum[3]));
+        // The class's choice against the others: the level under each sample.
+        let under: Vec<String> = forward
+            .iter()
+            .map(|o| {
+                let e: f64 = super::plan::forward_stages(o, l, li).iter().sum();
+                format!("{} {:.1} s {}", o.name, e, off(e * 1e3, m_sum[3]).trim())
+            })
+            .collect();
+        println!("  UNDER EACH SAMPLE: {}", under.join(", "));
     }
 }

@@ -151,6 +151,10 @@ pub struct Profile {
     /// its own workers, other work ran beside it and its walls are
     /// inflated.
     pub load: Option<f64>,
+    /// The truth's own verdict on it (`profile.json`'s `load.contaminated`:
+    /// other processes busy on more than 4 CPUs in a quarter of its
+    /// samples), where it has one.
+    pub contaminated: Option<bool>,
     pub peak_gb: Option<f64>,
     /// The log's `[settings]` line (the flags not at their defaults:
     /// `settings::from_logged`), and whether it splits frames.
@@ -344,6 +348,7 @@ impl Profile {
             p.process_wall_s = t["wall_s"].as_f64();
             p.cpu_s = t["cpu_s"].as_f64();
             p.cgroup_peak_gb = t["cgroup_peak_gb"].as_f64();
+            p.contaminated = v["load"]["contaminated"].as_bool();
         }
         let tl = dir.join("timeline.tsv");
         if let Ok(text) = std::fs::read_to_string(&tl) {

@@ -118,8 +118,11 @@ pub fn live_heap_gb() -> f64 {
 static SPAN_PEAK_KB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SPAN_PEAK_LIVE_KB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The sampler thread: every 50 ms the anonymous resident set and the live
-/// heap into the phase's and the span's peaks (started once).
+/// The sampler's period: a span shorter than it is sampled at its ends only.
+pub const SAMPLE_PERIOD: Duration = Duration::from_millis(50);
+
+/// The sampler thread: every `SAMPLE_PERIOD` the anonymous resident set and
+/// the live heap into the phase's and the span's peaks (started once).
 fn start_sampler() {
     use std::sync::atomic::Ordering::Relaxed;
     static SAMPLER: std::sync::Once = std::sync::Once::new();
@@ -130,7 +133,7 @@ fn start_sampler() {
             PHASE_PEAK_LIVE_KB.fetch_max(live, Relaxed);
             SPAN_PEAK_KB.fetch_max(anon, Relaxed);
             SPAN_PEAK_LIVE_KB.fetch_max(live, Relaxed);
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(SAMPLE_PERIOD);
         });
     });
 }

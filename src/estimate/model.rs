@@ -102,7 +102,10 @@ impl Stage {
             Stage::Regions => Driver::Pushes,
             Stage::Idle => Driver::Frame,
             Stage::Other => Driver::Stored,
-            Stage::EndKeys => Driver::Frame,
+            // The provisional keys are a route's: measured, (6,0)'s 8-528 ms
+            // a frame at 20-744 routes (0.4-0.7 ms a route) while its pushes
+            // grew 3k-242M; nothing where few codes are new.
+            Stage::EndKeys => Driver::Routes,
             Stage::EndSeal => Driver::Touched,
             Stage::EndFilter | Stage::EndAbsorb | Stage::CkptFile | Stage::CkptCheck => Driver::Stored,
             Stage::EndLayer => Driver::Stored,
@@ -133,6 +136,8 @@ pub enum Driver {
     Kept,
     /// The edges recorded.
     Edges,
+    /// The routes the wave's pushes went to.
+    Routes,
 }
 
 impl Driver {
@@ -147,6 +152,7 @@ impl Driver {
             Driver::Stored => "stored",
             Driver::Kept => "new state",
             Driver::Edges => "edge",
+            Driver::Routes => "route",
         }
     }
 
@@ -163,6 +169,7 @@ impl Driver {
             Driver::Stored => get(S::Kept) + get(S::Grown),
             Driver::Kept => get(S::Kept),
             Driver::Edges => get(S::Edges),
+            Driver::Routes => get(S::Routes),
         }
     }
 }
@@ -212,7 +219,8 @@ pub fn in_wave(s: Stage) -> bool {
     matches!(s, Stage::Decode | Stage::KernelInput | Stage::Kernel | Stage::Emit | Stage::UnitEnd | Stage::Repush | Stage::Regions | Stage::Idle)
 }
 
-/// A stage's cost: `a` seconds a frame and `c` a driver element.
+/// A cost fitted over MANY points (a backward's steps): `a` seconds a step
+/// and `c` a driver element.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Fit {
     pub a: f64,
@@ -221,7 +229,7 @@ pub struct Fit {
 
 impl Fit {
     /// `t = a + c x` over the points `(x, t)`, each weighted by its relative
-    /// error (every point counts alike, a small frame's as a big one's),
+    /// error (every point counts alike, a small step's as a big one's),
     /// `a` and `c` at least 0. One point (or one size): a pure per-element
     /// cost (a fixed one where the count is 0).
     pub fn of(points: &[(f64, f64)]) -> Fit {
@@ -250,12 +258,70 @@ impl Fit {
     }
 }
 
-/// A FORWARD SAMPLE'S COSTS: per stage its fit over the sample's frames
-/// (`Fit`: seconds a frame and a driver element; the wave's idle per second
-/// of its timed phases).
+/// A stage's measured COST CURVE: its seconds at its driver's count, read
+/// off a sample's points `(x, t)` (one a place): between two points a
+/// power of the count (a straight line in log-log; a line where an end is
+/// 0: a count none, a stage that did not run), below the smallest the
+/// smallest's time (the frame's fixed part), above the largest the
+/// largest's plus the marginal cost of the last two (seconds an element,
+/// at least 0). Not one line over every size: a frame's cost is CONCAVE
+/// in its counts - a small frame pays its routes', units' and workers'
+/// overheads on few elements, a big one only the elements - and a line
+/// fitted over a 5 ms, a 30 ms and a 5 s frame misses both ends (measured
+/// over the profiles: a ladder level's 4 ms frames estimated at 26 ms,
+/// +250-550% a level).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Curve {
+    /// `(x, t)` by `x`, each `x` once (the mean of its times).
+    pts: Vec<(f64, f64)>,
+}
+
+impl Curve {
+    pub fn of(points: &[(f64, f64)]) -> Curve {
+        let mut p: Vec<(f64, f64)> = points.iter().map(|&(x, t)| (x.max(0.0), t.max(0.0))).collect();
+        p.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut pts: Vec<(f64, f64, f64)> = Vec::new();
+        for (x, t) in p {
+            match pts.last_mut() {
+                Some(l) if l.0 == x => {
+                    l.1 += t;
+                    l.2 += 1.0;
+                }
+                _ => pts.push((x, t, 1.0)),
+            }
+        }
+        Curve { pts: pts.into_iter().map(|(x, t, n)| (x, t / n)).collect() }
+    }
+
+    pub fn at(&self, x: f64) -> f64 {
+        let p = &self.pts;
+        match p.len() {
+            0 => 0.0,
+            1 => p[0].1,
+            n if x >= p[n - 1].0 => {
+                let ((x1, t1), (x2, t2)) = (p[n - 2], p[n - 1]);
+                t2 + ((t2 - t1) / (x2 - x1)).max(0.0) * (x - x2)
+            }
+            _ if x <= p[0].0 => p[0].1,
+            _ => {
+                let i = p.iter().position(|q| q.0 >= x).expect("x within the points");
+                let ((x1, t1), (x2, t2)) = (p[i - 1], p[i]);
+                if x1 > 0.0 && t1 > 0.0 && t2 > 0.0 {
+                    t1 * (x / x1).powf((t2 / t1).ln() / (x2 / x1).ln())
+                } else {
+                    t1 + (t2 - t1) * (x - x1) / (x2 - x1)
+                }
+            }
+        }
+    }
+}
+
+/// A FORWARD SAMPLE'S COSTS: per stage its curve over the sample's places
+/// (`Curve`: seconds at its driver's count; the wave's idle at the wave's
+/// timed phases).
 #[derive(Clone, Debug)]
 pub struct ForwardCosts {
-    pub fits: Vec<Fit>,
+    pub curves: Vec<Curve>,
 }
 
 /// The stage's index in `Stage::ALL`.
@@ -276,16 +342,16 @@ impl ForwardCosts {
                 points[k].push((x, t));
             }
         }
-        ForwardCosts { fits: points.iter().map(|p| Fit::of(p)).collect() }
+        ForwardCosts { curves: points.iter().map(|p| Curve::of(p)).collect() }
     }
 
-    /// A profiled frame's walls by stage (seconds): each stage's fit at its
-    /// driver's count there (`get`: the frame's stat, as shown), the
+    /// A profiled frame's walls by stage (seconds): each stage's curve at
+    /// its driver's count there (`get`: the frame's stat, as shown), the
     /// wave's idle at the wave's timed phases.
     pub fn frame(&self, get: impl Fn(S) -> f64) -> Vec<f64> {
-        let mut out: Vec<f64> = Stage::ALL.iter().zip(&self.fits).map(|(s, f)| if *s == Stage::Idle { 0.0 } else { f.at(s.driver().count(&get)) }).collect();
+        let mut out: Vec<f64> = Stage::ALL.iter().zip(&self.curves).map(|(s, c)| if *s == Stage::Idle { 0.0 } else { c.at(s.driver().count(&get)) }).collect();
         let timed: f64 = Stage::ALL.iter().zip(&out).filter(|(s, _)| in_wave(**s)).map(|x| x.1).sum();
-        out[index(Stage::Idle)] = self.fits[index(Stage::Idle)].at(timed);
+        out[index(Stage::Idle)] = self.curves[index(Stage::Idle)].at(timed);
         out
     }
 }
@@ -294,67 +360,84 @@ impl ForwardCosts {
 /// start - the room's own base (its process after the start-up: kernels,
 /// key space; as its profile measured it) and its structures: the visited
 /// set, the frontier's new and grown states, each its BYTES PER STATE as
-/// the sample's largest place holds them, times the resident set's
-/// overhead over them there (`overhead`) - the wave's transient over it (a
-/// power of the touched states, `c t^p`, fitted over the samples' sampled
-/// span peaks: the wave holds a few slices' chunks at once, so it grows
-/// slower than the frame), and the file pages: the edge files mapped,
-/// every frame's so far (bytes an edge as the sample's frames wrote them).
-/// GB.
+/// the sample's largest place holds them, on the resident set's curve
+/// over them as the search BUILDS them (the profile's own starts at the
+/// sample's places over its base: a place loaded from a snapshot
+/// holds them compactly, (6,0)'s f115 1.35 GB loaded against 2.38 GB
+/// built, so an overhead measured on the sample put its f138 at 5.6 GB
+/// against 9.1)
+/// - the wave's transient over it (a power of the touched states, `c t^p`,
+/// fitted over the sample's sampled span peaks, its frames of a sampler's
+/// period or more: the wave holds a few slices' chunks at once, so it
+/// grows slower than the frame), and the file pages: the room's own (its
+/// first frame's) and the edge files mapped, every frame's so far, as the
+/// profile wrote them times the sample's bytes over the profile's on the
+/// same frames (`edge_scale`: an edge's bytes fall as its frame grows,
+/// (6,0) 0.84 at f115, 0.33 over its frames, so bytes an edge put its f138
+/// at 9.4 GB of pages against 2.6). GB.
 #[derive(Clone, Debug)]
 pub struct MemoryCosts {
     pub visited_b: f64,
     pub new_b: f64,
     pub old_b: f64,
-    pub overhead: f64,
+    /// The resident set over the base (GB) at the structures' bytes (GB).
+    pub structures: Curve,
     pub transient: (f64, f64),
-    pub edge_gb: f64,
+    pub edge_scale: f64,
 }
 
 impl MemoryCosts {
-    pub fn of(frames: &[super::sample::FrameRun], places: &[super::sample::Place]) -> MemoryCosts {
+    /// From a sample's frames and places, `l` its profiled level.
+    pub fn of(frames: &[super::sample::FrameRun], places: &[super::sample::Place], l: &super::profile::LevelProfile) -> MemoryCosts {
         let gb = |s: S, f: &super::sample::FrameRun| f.stats.get(s) as f64 / 1e9;
+        let row = |frame: u32| l.frames.iter().find(|r| r.frame == frame);
         let per = |x: (u64, u64)| if x.0 > 0 { x.1 as f64 / x.0 as f64 } else { 0.0 };
         let big = places.iter().max_by_key(|p| p.visited.0);
         let (visited_b, new_b, old_b) = big.map_or((0.0, 0.0, 0.0), |p| (per(p.visited), per(p.frontier), per(p.old)));
-        // The overhead: the largest place's start over the smallest's, per
-        // byte its structures grew.
-        let at = |p: &super::sample::Place| frames.iter().find(|f| f.frame == p.step + 1).map(|f| gb(S::RssStart, f));
-        let small = places.iter().min_by_key(|p| p.visited.0);
+        // The profile's start over its base at the places, against the
+        // structures' bytes there: a curve, its marginal past the largest
+        // (the built set's slack falls as it grows: (6,0) 2.37 a byte at
+        // f115 on average, 1.88 from f93 on; the average put its f138 at
+        // 10.5 GB against 9.1).
         let bytes = |p: &super::sample::Place| (p.visited.1 + p.frontier.1 + p.old.1) as f64 / 1e9;
-        let overhead = match (big, small) {
-            (Some(b), Some(s)) if bytes(b) > bytes(s) => match (at(b), at(s)) {
-                (Some(rb), Some(rs)) => ((rb - rs) / (bytes(b) - bytes(s))).clamp(1.0, 4.0),
-                _ => 1.0,
-            },
-            _ => 1.0,
-        };
-        // c t^p in log space over the frames with a transient.
-        let pts: Vec<(f64, f64)> = frames.iter().map(|f| (f.stats.get(S::Touched) as f64, f.peak_gb.0 - gb(S::RssStart, f))).filter(|p| p.0 > 0.0 && p.1 > 0.0).map(|(t, m)| (t.ln(), m.ln())).collect();
+        let base = l.frames.first().map_or(0.0, |r| r.get(S::RssStart));
+        let mut built = vec![(0.0, 0.0)];
+        built.extend(places.iter().filter_map(|p| Some((bytes(p), (row(p.step + 1)?.get(S::RssStart) - base).max(0.0)))));
+        let structures = Curve::of(&built);
+        // c t^p in log space over the frames with a transient the sampler
+        // resolves (a frame shorter than its period is sampled at its ends
+        // only: its tiny transient bent (6,0)'s power from 0.66 to 0.41,
+        // its peak frame's transient from 6.2 GB to 4.0 against 6.17).
+        let period = crate::metrics::SAMPLE_PERIOD.as_secs_f64();
+        let pts: Vec<(f64, f64)> = frames.iter().filter(|f| f.wall_s >= period).map(|f| (f.stats.get(S::Touched) as f64, f.peak_gb.0 - gb(S::RssStart, f))).filter(|p| p.0 > 0.0 && p.1 > 0.0).map(|(t, m)| (t.ln(), m.ln())).collect();
         let n = pts.len().max(1) as f64;
         let (mx, my) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
         let (sxy, sxx) = pts.iter().fold((0.0, 0.0), |a, p| (a.0 + (p.0 - mx) * (p.1 - my), a.1 + (p.0 - mx) * (p.0 - mx)));
-        let power = if sxx > 0.0 { (sxy / sxx).clamp(0.3, 1.0) } else { 1.0 };
+        // One size fixes no power: the profiles' across their rooms (each
+        // room's largest transient over its touched states: 0.48).
+        let power = if sxx > 0.0 { (sxy / sxx).clamp(0.3, 1.0) } else { 0.5 };
         let transient = if pts.is_empty() { (0.0, 1.0) } else { ((my - power * mx).exp(), power) };
-        let (eb, edges) = frames.iter().fold((0.0, 0.0), |a, f| (a.0 + gb(S::EdgeBytes, f), a.1 + f.stats.get(S::Edges) as f64));
-        MemoryCosts { visited_b, new_b, old_b, overhead, transient, edge_gb: if edges > 0.0 { eb / edges } else { 0.0 } }
+        let (sampled, profiled) = frames.iter().fold((0.0, 0.0), |a, f| (a.0 + gb(S::EdgeBytes, f), a.1 + row(f.frame).map_or(0.0, |r| r.get(S::EdgeBytes))));
+        MemoryCosts { visited_b, new_b, old_b, structures, transient, edge_scale: if profiled > 0.0 { sampled / profiled } else { 1.0 } }
     }
 
     /// A profiled frame's anonymous set at its start (GB): `base` (the
     /// room's, as measured) and its structures (`get`: the frame's stats,
-    /// shown units: the visited set after it, the frontier it expanded).
+    /// shown units: the visited set after it, the frontier it expanded),
+    /// their bytes on the built curve.
     pub fn start(&self, base: f64, get: impl Fn(S) -> f64) -> f64 {
-        base + self.overhead * (self.visited_b * get(S::Visited) + self.new_b * get(S::LanesIn) + self.old_b * get(S::OldIn)) / 1e9
+        base + self.structures.at((self.visited_b * get(S::Visited) + self.new_b * get(S::LanesIn) + self.old_b * get(S::OldIn)) / 1e9)
     }
 
     /// A profiled frame's peak (GB): anonymous (its start and its wave's
-    /// transient) and with the file pages (`edges`: the edges recorded
-    /// through it).
-    pub fn frame(&self, base: f64, get: impl Fn(S) -> f64, edges: f64) -> (f64, f64) {
+    /// transient) and with the file pages (`base`: the room's anonymous set
+    /// and file pages at its first frame; `edge_gb`: the profile's edge
+    /// bytes through this frame).
+    pub fn frame(&self, base: (f64, f64), get: impl Fn(S) -> f64, edge_gb: f64) -> (f64, f64) {
         let t = get(S::Touched);
         let transient = if t > 0.0 { self.transient.0 * t.powf(self.transient.1) } else { 0.0 };
-        let anon = self.start(base, &get) + transient;
-        (anon, anon + self.edge_gb * edges)
+        let anon = self.start(base.0, &get) + transient;
+        (anon, anon + base.1 + self.edge_scale * edge_gb)
     }
 }
 
@@ -453,6 +536,34 @@ mod tests {
         assert!(down.c == 0.0 && down.a > 4.0 && down.a < 5.0, "{down:?}");
         assert_eq!(Fit::of(&[]), Fit::default());
         assert_eq!(Fit::of(&[(5.0, 0.0)]), Fit::default(), "a zero time: no point");
+    }
+
+    /// A curve passes through its points, a power of the count between two
+    /// (concave where the cost per element falls), the smallest's time
+    /// below them, the last two's marginal cost above; one size once.
+    #[test]
+    fn a_curve_reads_a_cost_off_its_points() {
+        let c = Curve::of(&[(1.0, 0.004), (1e3, 0.030), (1e6, 1.0), (1e7, 5.5)]);
+        for (x, t) in [(1.0, 0.004), (1e3, 0.030), (1e6, 1.0), (1e7, 5.5)] {
+            assert!((c.at(x) - t).abs() < 1e-9 * t.max(1.0), "{x}: {}", c.at(x));
+        }
+        // Between 1e3 and 1e6 a power: at the geometric middle the
+        // geometric mean of the times.
+        assert!((c.at(10f64.powf(4.5)) - (0.030f64 * 1.0).sqrt()).abs() < 1e-9);
+        assert_eq!(c.at(0.0), 0.004, "below the smallest: its fixed part");
+        // Above: 5.5 s plus (5.5 - 1.0) / 9e6 s an element.
+        assert!((c.at(2e7) - (5.5 + 4.5 / 9e6 * 1e7)).abs() < 1e-9);
+        let one = Curve::of(&[(50.0, 0.004), (50.0, 0.006)]);
+        assert!((one.at(1.0) - 0.005).abs() < 1e-12 && one.at(1e9) == one.at(1.0), "one size: its mean");
+        // A falling cost: flat past the largest.
+        assert_eq!(Curve::of(&[(10.0, 5.0), (100.0, 4.0)]).at(1e4), 4.0);
+        // An end at 0 (no elements, or no time): a line to the next point;
+        // a count in seconds (the idle's) as any other.
+        let zero = Curve::of(&[(0.0, 0.002), (100.0, 0.012), (1e4, 0.1)]);
+        assert!((zero.at(50.0) - 0.007).abs() < 1e-12 && (zero.at(1e3) - 0.012 * 10f64.powf(0.5 * (0.1f64 / 0.012).ln() / 10f64.ln())).abs() < 1e-12);
+        let idle = Curve::of(&[(1.5e-4, 0.0045), (0.005, 0.008), (0.3, 0.03)]);
+        assert!((idle.at(1.5e-4) - 0.0045).abs() < 1e-15 && (idle.at(0.3) - 0.03).abs() < 1e-15, "seconds are no count of 1");
+        assert_eq!(Curve::default().at(3.0), 0.0);
     }
 
     /// A cold build's kernels give `llc`'s power over their sizes; a set's
