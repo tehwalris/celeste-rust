@@ -276,7 +276,8 @@ The concrete search compares whole states, never keys.
 **Key dependencies** (`exact::Deps`): a shape may declare FOLLOWER cells
 whose codes are a function of one LEADER cell's, several such disjoint
 groups a shape (`widening::CLOCKS`, `widening::key_deps`, from the shape
-alone; the shape's record carries them, so two producers under different
+and the start's update classes, `widening::ClockLag`, which the settings
+decide; the shape's record carries them, so two producers under different
 layouts are fatal).
 Followers carry NO key bits: their codes are recorded per leader index when
 the leader's code is added (`KeySpace::add_misses`, replayed from
@@ -288,10 +289,16 @@ leader codes against each other in `add_misses`), the kernels' emission
 difference is FATAL: two states differing only in a follower would share a
 key. A row whose leader misses carries its followers' codes in its
 provisional content. The one declaration: two or more moving platforms
-(room (6,0)'s ten) - the first one's `spd.x` leads the other `spd.x`s, its
-`rem.x` every other platform cell (`rem.x` alone cannot tell the room's
-first update from the load: `move` reads `spd.x` before that update sets
-it). The content hash is the layout's free (a leader's code hashes with its
+(room (6,0)'s ten) - per UPDATE CLASS, its first platform's `spd.x` leads
+the class's other `spd.x`s, its `rem.x` every other platform cell of the
+class (`rem.x` alone cannot tell the room's first update from the load:
+`move` reads `spd.x` before that update sets it). Under the IL load the
+platforms are one class; real play's loading frame (below) updates the
+objects from J on, so the platforms before J trail the others by one
+update until a restart, and are a class of their own
+(`trace::cart::clock_lag`, from the room's objects and J; room (6,0) at J
+2: the first platform alone, then the other nine; plans/correctness.md
+C15). The content hash is the layout's free (a leader's code hashes with its
 followers'). The kernels lay their templates out in `AsmKernel::of`, which
 a fresh build and a kernel cache hit share, and split each body's per-row
 fields into keyed ones and followers; a dependency cell neither per-row nor

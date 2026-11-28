@@ -528,31 +528,35 @@ pub static TABLE: &[Entry] = &[
     },
 ];
 
-/// A CLOCK: objects whose every field is a function of the time since the
-/// room loaded (each moves on its own, nothing else writes it). They are
-/// EXACT at every level; where a shape holds two or more, a few fields of
-/// the FIRST instance key them all (`leads`, in order): every other value
-/// cell of every instance is a FOLLOWER of one of them (`exact::Deps`,
-/// `key_deps`) and carries no key bits. Nothing is widened: a follower's
-/// code is recorded per leader code and every row is checked against it
-/// wherever a key is formed, a difference FATAL (`exact`'s module doc), so
-/// `why` is checked, never trusted.
+/// A CLOCK: objects whose every field is a function of the updates each
+/// has had since the room loaded (each moves on its own, nothing else
+/// writes it). They are EXACT at every level; where a shape holds two or
+/// more, they fall into UPDATE CLASSES (`ClockLag`: real play's loading
+/// frame updates some of them once more), and a few fields of each class's
+/// FIRST instance key the class (`leads`, in order): every other value cell
+/// of the class is a FOLLOWER of one of them (`exact::Deps`, `key_deps`)
+/// and carries no key bits. Nothing is widened: a follower's code is
+/// recorded per leader code and every row is checked against it wherever a
+/// key is formed, a difference FATAL (`exact`'s module doc), so `why` is
+/// checked, never trusted.
 pub struct Clock {
     pub objects: &'static str,
     pub leads: &'static [Lead],
     pub why: &'static str,
 }
 
-/// A leader: a field of a clock's first instance, and what follows it.
+/// A leader: a field of an update class's first instance, and what
+/// follows it.
 pub struct Lead {
     pub field: &'static [&'static str],
     pub follows: Follows,
 }
 
 pub enum Follows {
-    /// The same field of every other instance.
+    /// The same field of the class's every other instance.
     SameField,
-    /// Every value cell of every instance that no earlier lead holds.
+    /// Every value cell of every instance of the class that no earlier lead
+    /// holds.
     Rest,
 }
 
@@ -567,33 +571,81 @@ pub const CLOCKS: &[Clock] = &[Clock {
           updates - except the first: `move` reads `spd.x` before the first update sets it, so \
           that update leaves `rem.x` (and everything but `spd.x`) as loaded. `spd.x` is 0 only \
           before it: `spd.x` tells those two apart and leads the other `spd.x`s, `rem.x` leads \
-          the rest.",
+          the rest. Real play's LOADING FRAME (`--loading-jank`) gives the room's objects from \
+          one index on that first update (no move: `spd.x` is still 0), so the platforms before \
+          that index trail the others by one update, until a restart reloads them all: each \
+          update class is keyed by its own first platform (`ClockLag`).",
 }];
 
-/// The key dependencies `rt2`'s shape declares (`CLOCKS`), from its names:
-/// none where no clock has two or more instances.
-pub fn key_deps<N: Arithmetic>(rt2: &Rt2<N>) -> Vec<crate::exact::Deps> {
+/// THE CLOCKS' UPDATE CLASSES. Real play enters a room through its LOADING
+/// FRAME (`--loading-jank J`; plans/architecture.md "The room's start"),
+/// which updates the room's objects from one index on: a clock's instances
+/// before that index have had one update fewer than the others at every
+/// frame after, until a restart reloads them all alike. Per clock
+/// (`CLOCKS`' order), how many of its FIRST instances trail: they are one
+/// class, the rest another. "First" is the objects' order, which a clock's
+/// instances keep: the room's load makes them all, and the list only
+/// appends and deletes. Under the IL load (no loading frame), and where
+/// none or all of them trail, a clock is one class. The room's objects and
+/// J decide it, so it is the settings' (`trace::cart::clock_lag`) and a
+/// tree's recorded settings make the same key layouts. A wrong lag cannot
+/// mis-key: every row's followers are checked (`Clock`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockLag {
+    trailing: [u16; CLOCKS.len()],
+}
+
+impl ClockLag {
+    /// The IL load's: every clock one class.
+    pub const IL: ClockLag = ClockLag { trailing: [0; CLOCKS.len()] };
+
+    /// Per clock (`CLOCKS`' order), how many of its first instances trail.
+    pub fn new(trailing: [u16; CLOCKS.len()]) -> ClockLag {
+        ClockLag { trailing }
+    }
+
+    /// Clock `clock`'s update classes over its `n` instances, as index
+    /// ranges in the objects' order: one, or the trailing ones and the rest.
+    fn classes(&self, clock: usize, n: usize) -> Vec<std::ops::Range<usize>> {
+        match self.trailing[clock] as usize {
+            t if t == 0 || t >= n => vec![0..n],
+            t => vec![0..t, t..n],
+        }
+    }
+}
+
+/// The key dependencies `rt2`'s shape declares (`CLOCKS`), from its names
+/// and the update classes `lag`: none where no clock has two or more
+/// instances; else per update class, its first instance's leads (a lead
+/// nothing follows - a class of one's `SameField` - is none). A clock of
+/// one class (the IL load's) declares what it did before the classes.
+pub fn key_deps<N: Arithmetic>(rt2: &Rt2<N>, lag: &ClockLag) -> Vec<crate::exact::Deps> {
     let mut out = Vec::new();
-    for clock in CLOCKS {
+    for (ci, clock) in CLOCKS.iter().enumerate() {
         let ty = celeste_names::global(clock.objects);
-        let objs = rt2.objects_of_type(ty);
-        if objs.len() < 2 {
+        let all = rt2.objects_of_type(ty);
+        if all.len() < 2 {
             continue;
         }
         let path = |field: &[&str]| -> Vec<u32> { field.iter().map(|n| celeste_names::field(n)).collect() };
         let cell = |obj: u32, field: &[&str]| rt2.slot_cell(Some(obj), &path(field)).unwrap_or_else(|| panic!("clock {}: an instance has no `{}`", clock.objects, field.join(".")));
-        let leaders: Vec<u32> = clock.leads.iter().map(|l| cell(objs[0], l.field)).collect();
-        let mut taken: std::collections::BTreeSet<u32> = leaders.iter().copied().collect();
-        for (lead, &leader) in clock.leads.iter().zip(&leaders) {
-            let mut followers: Vec<u32> = match lead.follows {
-                Follows::SameField => objs[1..].iter().map(|&o| cell(o, lead.field)).collect(),
-                Follows::Rest => objs.iter().flat_map(|&o| rt2.own_value_cells(o)).collect(),
-            };
-            followers.sort_unstable();
-            followers.dedup();
-            followers.retain(|c| !taken.contains(c));
-            taken.extend(followers.iter().copied());
-            out.push(crate::exact::Deps { leader, followers });
+        for class in lag.classes(ci, all.len()) {
+            let objs = &all[class];
+            let leaders: Vec<u32> = clock.leads.iter().map(|l| cell(objs[0], l.field)).collect();
+            let mut taken: std::collections::BTreeSet<u32> = leaders.iter().copied().collect();
+            for (lead, &leader) in clock.leads.iter().zip(&leaders) {
+                let mut followers: Vec<u32> = match lead.follows {
+                    Follows::SameField => objs[1..].iter().map(|&o| cell(o, lead.field)).collect(),
+                    Follows::Rest => objs.iter().flat_map(|&o| rt2.own_value_cells(o)).collect(),
+                };
+                followers.sort_unstable();
+                followers.dedup();
+                followers.retain(|c| !taken.contains(c));
+                taken.extend(followers.iter().copied());
+                if !followers.is_empty() {
+                    out.push(crate::exact::Deps { leader, followers });
+                }
+            }
         }
     }
     out

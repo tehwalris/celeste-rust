@@ -124,8 +124,11 @@ The steps run in four lanes:
   edges reproduce its states and frontiers at every frame);
 - **platforms**: `forward60-platforms` (room (6,0) `r0sxf` split frame to
   step 71, its ten platforms exact and keyed by the first one's; its
-  `ckhash --edges --hulls` the r60s pin), `widen-r60s`, and `reference60f`
-  (`check reference` of the r60s fixture to step 48: the fruit level);
+  `ckhash --edges --hulls` the r60s pin), `widen-r60s`, `reference60f`
+  (`check reference` of the r60s fixture to step 48: the fruit level), and
+  `keys60-real-play` (the room in real play, `--loading-jank 2`: the
+  platforms in two update classes, a fresh forward to step 52 and `check
+  keys` of its last step; plans/correctness.md C15);
 - **slow**: the `slow, ` tests. These are the hull forward between the exact
   reach and the widened forward (f34), the bounds the region and platform
   kernels check, the split frame at a near level, a run killed before its

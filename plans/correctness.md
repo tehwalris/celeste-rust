@@ -453,3 +453,72 @@ settled here. Evidence is file:line at develop 19869c5d.
   `runtime2::P8` stand for one: fixed-only code says `<Fixed>`, and
   `conventions::no_type_parameter_defaults_to_an_arithmetic` refuses a
   default.
+
+## C15. Real play splits the platforms: the key dependency declared for the IL load only (FIXED, branch `clock-jank`)
+- Found by the ground-truth runs (2026-11-28, develop 62bc83e3): room (6,0)
+  any% in real play (`--split-frame --loading-jank 2`, `r0sxf`, the boot
+  chain's J) panicked at step 2 with the exact-keys guard (`follower cell
+  318 holds 21 where the leader cell 641 holds 0 (index 0), recorded with
+  20 ... VIOLATED`; log /var/tmp/celeste-profiles/aborted/any_6_0_exact_keys_panic/).
+  The guard refused rightly: nothing was mis-keyed.
+- CAUSE (confirmed on the cart and the engine's start): `CLOCKS` declared
+  every platform a function of the updates since the room loaded, the
+  FIRST platform's `spd.x` and `rem.x` leading all ten. Real play's loading
+  frame (`trace::cart::apply_loading_frame`) updates the objects from the
+  minimal cart's index J on - an update without a move, which sets
+  `spd.x` - and room (6,0)'s first object is a platform, J 2's first
+  updated object the spawn: `rewrite run --dump-start --loading-jank 2`
+  shows obj 1 (the first platform) at `spd.x` 0, the other nine at
+  +-0.65. The first platform trails the others by one update at every
+  frame after, until a restart reloads them all alike. Its `rem.x` is 0 at
+  the load and after its first update (the move reads `spd.x` 0), while
+  the others have moved: two states, one leader code, different followers.
+  The IL load (no loading frame) is one class, which is why every IL proof
+  (plans/results.md) passed. No other room holds two platforms (`rewrite
+  room` over all 32).
+- FIXED: one leader per UPDATE CLASS. `widening::ClockLag` (per clock, how
+  many of its first instances trail; `trace::cart::clock_lag` derives it
+  from the settings that decide it - the room's objects and J, through the
+  same `minimal_index` the patch uses - so a tree's recorded settings make
+  the same layouts) splits a clock's instances, in the objects' order, into
+  the trailing ones and the rest; `key_deps` declares each class's first
+  instance's leads as before, a lead nothing follows (a class of one's
+  `SameField`) none. The forward's three layout sites take it: frame 0's
+  seeding (`KeySpace::absorb`), the reference rows (`UnitSink`), the
+  kernels' templates (`AccTemplate::of`, fresh build and cache hit alike).
+  Room (6,0) at J 2: three dependencies (the first platform's `rem.x`
+  leading its own cells, its `spd.x` keyed; the second's `spd.x` and
+  `rem.x` leading the other eight), within the emission's `MAX_DEPS` 4 (a
+  split clock is at most 2 classes x 2 leads). A wrong lag still cannot
+  mis-key: every row's followers are checked wherever a key is formed.
+- Tests: `storage::wave::tests::real_play_keys_the_platforms_per_update_class`
+  (the J 2 start and four steps under the one-class declaration are FATAL,
+  "two new states, one new leader code"; per class they key; the lags of
+  J 1, 12 and 13); `exact_platforms_are_keyed_by_the_first` now states the
+  IL declaration written out cell by cell and that every one-class lag
+  gives it. The IL layout is byte-identical: t1 rebuilt every fixture
+  with this code against its pin (r60s's `ckhash` equal), `keycheck-r60s`
+  and big's `frame-r60s` ran the fixture's recorded layouts against fresh
+  kernels, t2's `forward60-platforms` a fresh IL tree to step 71 against
+  its pin. New t2 step `keys60-real-play`: a J 2 forward to step 52 and
+  `check keys` of its last step. A J 2 forward to step 48 passed `check
+  keys` at steps 1, 2, 3, 10, 20, 30, 40, 47 (27 key bits; kernel lanes
+  missed 0).
+- RE-PROVEN from real play (2026-11-28, release, this branch): `search
+  --room 6,0 --frames 69 --ceiling --level r0sxf --split-frame
+  --loading-jank 2 --concrete-balloon-seeds=0.71395 --prefer` the
+  community TAS7 behind its 22-frame real-play prologue (the category
+  runner's job). Forward to step 138 in 538 s, 1.61G visited, 48 key bits
+  (42 under the IL load: the second class's `rem.x`), peak 18.0 GB, kernel
+  lanes missed 0; ARC BOUND 69 (no win before f69); the concrete search's
+  depth-first win at 69 in 0.1 s: OPTIMAL 69. `--prefer` passed (the known
+  route survives every pruning step at h138). The witness IS TAS7 behind
+  the prologue (22 + 47 inputs): VALID in the IL load, UCT, Celia, the
+  chain and the BOOT CHAIN on a real PICO-8 (`rewrite validate uploads`;
+  the boot chain enters (6,0) with J 2 and exits at 46f). `check keys` of
+  the tree at steps 60, 80 and 95 (to 3.8M states) passed.
+- Against the IL count (plans/results.md: 70 = 23 + 47): the same 47 player
+  inputs; real play's loading frame updates the spawn (object 2, from J
+  on) a frame early, so the prologue is 22 and the exit frame 69 - a start
+  shift of 1, as the runner expected (optimum 70 - (reference 70 - 69)).
+  The database's count, 46f, is the same in both.

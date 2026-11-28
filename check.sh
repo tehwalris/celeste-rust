@@ -295,6 +295,7 @@ t2_platforms() {
     # (stored rows only: the emissions would build the kernels again).
     step widen-r60s widen60
     step reference60f reference60f
+    step keys60-real-play keys60j
 }
 
 # The pinned room (1,0) oracles (CLAUDE.md "Gates"): the forward's states,
@@ -386,6 +387,17 @@ forward60() {
 # reference's fork paths take 20 GB by step 50).
 reference60f() {
     ./safe-run.sh --memory "$MEM" -- "$B" check reference --tree "$F/r60s" --steps 48 --threads 8
+}
+
+# The platform room in REAL PLAY: its loading frame from object 2 (the boot
+# chain's J) leaves the first platform an update behind the other nine, two
+# update classes, three key dependencies (`widening::ClockLag`,
+# plans/correctness.md C15). A fresh forward to step 52 (the player's first
+# steps), its every row's followers checked by the kernels' emission; then
+# the last step's rows keyed at the boundary (`check keys`).
+keys60j() {
+    ./safe-run.sh --memory "$MEM" -- "$B" forward --room 6,0 --level r0sxf --steps 52 --split-frame --loading-jank 2 --tree "$C/t2/p60j" > /dev/null || return 1
+    ./safe-run.sh --memory "$MEM" -- "$B" check keys --tree "$C/t2/p60j" --step 51 --threads "$TH"
 }
 
 widen60() {

@@ -1272,7 +1272,7 @@ pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start
         r.canonical();
         canon.push(r);
     }
-    let keys_added = visited.keys.absorb(&canon.iter().collect::<Vec<_>>());
+    let keys_added = visited.keys.absorb(&canon.iter().collect::<Vec<_>>(), &crate::trace::cart::clock_lag(s));
     let mut shapes: Vec<u64> = canon.iter().map(|r| r.shape_hash()).filter(|s| visited.shape_index(*s).is_none()).collect();
     shapes.sort_unstable();
     shapes.dedup();
@@ -1427,29 +1427,118 @@ mod tests {
         }
     }
 
-    /// EXACT PLATFORMS ARE KEYED BY THE FIRST ONE (`widening::CLOCKS`):
-    /// room (6,0)'s ten platforms declare the first one's `spd.x` the
-    /// leader of the other `spd.x`s and its `rem.x` of every other platform
-    /// cell, and frame 0 seeds and decodes with them followers; in room
-    /// (2,1) (one platform) nothing is declared.
+    /// A room's start as the reference engine makes it.
+    fn start_of(s: &Settings) -> celeste_engine::runtime2::Rt2<Fixed> {
+        crate::engines::reference::ReferenceEngine::<Fixed>::new(s).expect("engine").initial().expect("start").canonicalized()
+    }
+
+    /// Platform `o`'s cell `table.field` (`spd.x`, `rem.x`) in `b`.
+    fn sub_cell(b: &celeste_engine::runtime2::Rt2<Fixed>, o: u32, table: &str, field: &str) -> u32 {
+        use celeste_engine::runtime2::{Col, AV};
+        let c = b.obj_field_cell(o, celeste_names::field(table)).expect("the table's field");
+        let Col::U(AV::Ptr(t)) = b.cols[c as usize] else { panic!("`{table}` is no table") };
+        b.obj_field_cell(t, celeste_names::field(field)).expect("the field")
+    }
+
+    /// EXACT PLATFORMS ARE KEYED BY THE FIRST ONE (`widening::CLOCKS`), and
+    /// THE IL LOAD'S LAYOUT IS THE ONE IT ALWAYS WAS: room (6,0)'s ten
+    /// platforms are one update class (`trace::cart::clock_lag`), which
+    /// declares exactly the first one's `spd.x` the leader of the other nine
+    /// `spd.x`s and its `rem.x` of every other value cell of every platform
+    /// and of the tables each points to (`rem`, `spd`, `hitbox`, ...; not its
+    /// `type`), written out here. Frame 0 seeds and decodes with them
+    /// followers; in room (2,1) (one platform) nothing is declared. The
+    /// pins hold it byte for byte: t1's `keycheck-r60s` runs the r60s
+    /// fixture's recorded layouts against freshly built kernels (another
+    /// layout is FATAL), t2's `forward60` a fresh tree against its pin.
     #[test]
     fn exact_platforms_are_keyed_by_the_first() {
-        use celeste_engine::widening::key_deps;
-        let start_of = |s: &Settings| crate::engines::reference::ReferenceEngine::<Fixed>::new(s).expect("engine").initial().expect("start").canonicalized();
+        use celeste_engine::exact::Deps;
+        use celeste_engine::runtime2::{names, Col, AV};
+        use celeste_engine::shape::Cell;
+        use celeste_engine::widening::{key_deps, ClockLag};
         let s = Settings { room: (6, 0), split_frame: true, ..Default::default() };
+        let lag = crate::trace::cart::clock_lag(&s);
+        assert_eq!(lag, ClockLag::IL, "the IL load: one class");
         let start = start_of(&s);
         let platforms = start.objects_of_type(celeste_names::global("platform"));
         assert_eq!(platforms.len(), 10, "room (6,0)'s platforms");
-        let deps = key_deps(&start);
-        let [speed, rest] = &deps[..] else { panic!("ten exact platforms: two dependencies, {deps:?}") };
-        assert_eq!(speed.followers.len(), 9, "the first platform's `spd.x` leads the other nine");
-        assert!(rest.followers.len() >= 10 * 3, "every platform's `x`, `rem.x` and `last` at least: {rest:?}");
+        let deps = key_deps(&start, &lag);
+        let val = |c: u32| matches!(start.cells()[c as usize], Cell::Val);
+        let mut cells = std::collections::BTreeSet::new();
+        for &o in &platforms {
+            let Cell::Obj(fields) = &start.cells()[o as usize] else { panic!("a platform is a table") };
+            for &(name, c) in fields.iter().filter(|f| val(f.1)) {
+                cells.insert(c);
+                if let (false, &Col::U(AV::Ptr(t))) = (name == names().type_, &start.cols[c as usize]) {
+                    let Cell::Obj(sub) = &start.cells()[t as usize] else { continue };
+                    cells.extend(sub.iter().map(|f| f.1).filter(|&c| val(c)));
+                }
+            }
+        }
+        let (speed, rem) = (sub_cell(&start, platforms[0], "spd", "x"), sub_cell(&start, platforms[0], "rem", "x"));
+        let speeds: Vec<u32> = platforms[1..].iter().map(|&o| sub_cell(&start, o, "spd", "x")).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let rest: Vec<u32> = cells.into_iter().filter(|c| *c != speed && *c != rem && !speeds.contains(c)).collect();
+        assert_eq!(deps, [Deps { leader: speed, followers: speeds }, Deps { leader: rem, followers: rest }], "the IL declaration");
+        for lag in [ClockLag::new([0]), ClockLag::new([10]), ClockLag::new([11])] {
+            assert_eq!(key_deps(&start, &lag), deps, "{lag:?}: none or all trail, one class");
+        }
         let mut visited = VisitedSet::new();
         seed(&mut visited, std::slice::from_ref(&start), Hull::full(), &s).expect("frame 0 decodes with its followers");
         let sk = visited.keys.shape(start.shape_hash()).expect("the start's shape");
         assert_eq!(sk.follows().iter().map(|f| f.cells().to_vec()).collect::<Vec<_>>(), deps.iter().map(|d| d.followers.clone()).collect::<Vec<_>>());
         assert!(deps.iter().flat_map(|d| &d.followers).all(|&c| sk.field(c as usize).is_none()), "no follower is keyed");
         let s21 = Settings { room: (2, 1), ..Default::default() };
-        assert!(key_deps(&start_of(&s21)).is_empty(), "one platform: nothing to declare");
+        assert!(key_deps(&start_of(&s21), &ClockLag::IL).is_empty(), "one platform: nothing to declare");
+    }
+
+    /// REAL PLAY KEYS THE PLATFORMS PER UPDATE CLASS (plans/correctness.md
+    /// C15). Room (6,0) entered as the boot chain enters it, its loading
+    /// frame from object 2 (`--loading-jank 2`), updates every object but
+    /// the first, a platform: it trails the other nine by one update. Keyed
+    /// by the first platform alone (the IL declaration), the room's first
+    /// frame is FATAL - its `rem.x` is still 0 a frame in, when the other
+    /// nine have moved: two states, one leader code. Keyed per class it
+    /// seeds: the first platform's `rem.x` leads its own cells (its `spd.x`
+    /// keyed), the second's `spd.x` and `rem.x` lead the other eight.
+    /// Where the loading frame starts past the first platforms, the last
+    /// is a class of one (J 12), and past them all every platform trails
+    /// alike (J 13: one class).
+    #[test]
+    fn real_play_keys_the_platforms_per_update_class() {
+        use celeste_engine::exact::KeySpace;
+        use celeste_engine::widening::{key_deps, ClockLag};
+        let s = Settings { room: (6, 0), split_frame: true, loading_jank: Some(2), ..Default::default() };
+        let lag = crate::trace::cart::clock_lag(&s);
+        assert_eq!(lag, ClockLag::new([1]), "the first platform trails");
+        let lag_of = |j| crate::trace::cart::clock_lag(&Settings { loading_jank: Some(j), ..s.clone() });
+        assert_eq!((lag_of(1), lag_of(12), lag_of(13)), (ClockLag::new([0]), ClockLag::new([9]), ClockLag::new([10])));
+        let mut engine = crate::engines::reference::ReferenceEngine::<Fixed>::new(&s).expect("engine");
+        let mut rows = vec![engine.initial().expect("start")];
+        for _ in 0..4 {
+            let next = engine.step_one(rows.last().expect("a step"), 0).expect("a step");
+            rows.push(next);
+        }
+        let rows: Vec<_> = rows.into_iter().map(|r| r.canonicalized()).collect();
+        let refs: Vec<&_> = rows.iter().collect();
+        assert_eq!(rows[2].shape_hash(), rows[0].shape_hash(), "a frame in, the start's shape");
+        let fatal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| KeySpace::<Fixed>::new().absorb(&refs, &ClockLag::IL))).expect_err("one class under real play is FATAL");
+        let msg = fatal.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("declared key dependency is VIOLATED") && msg.contains("one new leader code"), "{msg}");
+        let platforms = rows[0].objects_of_type(celeste_names::global("platform"));
+        let deps = key_deps(&rows[0], &lag);
+        let leaders: Vec<u32> = deps.iter().map(|d| d.leader).collect();
+        let (p0, p1) = (platforms[0], platforms[1]);
+        assert_eq!(leaders, [sub_cell(&rows[0], p0, "rem", "x"), sub_cell(&rows[0], p1, "spd", "x"), sub_cell(&rows[0], p1, "rem", "x")], "{deps:?}");
+        assert_eq!(deps[1].followers.len(), 8, "the second platform's `spd.x` leads the other eight");
+        let x = |o| rows[0].obj_field_cell(o, celeste_names::field("x")).expect("x");
+        assert!(deps[0].followers.contains(&x(p0)) && !deps[0].followers.contains(&sub_cell(&rows[0], p0, "spd", "x")), "the first platform's `x` follows its `rem.x`, its `spd.x` keyed");
+        assert!(platforms[1..].iter().all(|&o| deps[2].followers.contains(&x(o)) || o == p1), "the others' `x` follow the second's `rem.x`");
+        let mut keys = KeySpace::<Fixed>::new();
+        keys.absorb(&refs, &lag);
+        assert!(refs.iter().all(|r| keys.lookup_keys(r).iter().all(Option::is_some)), "every step keyed");
+        let ninth = ClockLag::new([9]);
+        let class_of_one = key_deps(&rows[0], &ninth);
+        assert_eq!(class_of_one.len(), 3, "the first nine two leads, the last one: {class_of_one:?}");
     }
 }

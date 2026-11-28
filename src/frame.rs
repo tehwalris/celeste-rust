@@ -1315,7 +1315,7 @@ mod tests {
         for r in &rows {
             let platforms = r.objects_of_type(ty);
             let x = r.obj_field_cell(platforms[1], celeste_names::field("x")).expect("the second platform's x");
-            let deps = celeste_engine::widening::key_deps(r);
+            let deps = celeste_engine::widening::key_deps(r, &crate::trace::cart::clock_lag(&s));
             assert!(deps.len() == 2 && deps[1].followers.contains(&x), "the second platform's x follows the first one's rem.x: {deps:?}");
             for code in adds.codes.iter_mut().filter(|c| c.0 == r.shape_hash() && c.1 == x) {
                 code.3 = celeste_engine::exact::Code::of(AV::Num(P8::from_i16(1000)));

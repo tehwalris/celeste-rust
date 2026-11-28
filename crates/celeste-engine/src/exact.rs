@@ -1088,13 +1088,14 @@ impl<N: Arithmetic> KeySpace<N> {
     }
 
     /// Add every code of the rows of `blocks` (CANONICAL) the dictionaries
-    /// lack - per field SORTED - and their shapes: frame 0's seeding.
-    pub fn absorb(&mut self, blocks: &[&Rt2<N>]) -> KeyAdditions<N> {
+    /// lack - per field SORTED - and their shapes, laid out under the
+    /// update classes `lag` (`widening::key_deps`): frame 0's seeding.
+    pub fn absorb(&mut self, blocks: &[&Rt2<N>], lag: &crate::widening::ClockLag) -> KeyAdditions<N> {
         let mut adds = KeyAdditions::default();
         let mut shapes: Vec<&Rt2<N>> = blocks.to_vec();
         shapes.sort_by_key(|b| b.shape_hash());
         for b in &shapes {
-            self.add_shape(&std::sync::Arc::new(Layout::of(b)), &mut adds);
+            self.add_shape(&std::sync::Arc::new(Layout::of(b, lag)), &mut adds);
         }
         let misses: Vec<MissKey<N>> = blocks
             .iter()

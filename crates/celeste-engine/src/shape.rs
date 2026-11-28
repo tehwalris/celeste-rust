@@ -444,9 +444,10 @@ pub struct Layout {
 
 impl Layout {
     /// Block `b`'s shape (its `shape_hash` set), its key laid out as it
-    /// declares (`widening::key_deps`). A layout that is none is FATAL.
-    pub fn of<N: Arithmetic>(b: &Rt2<N>) -> Layout {
-        Layout::of_deps(b, crate::widening::key_deps(b))
+    /// declares under the update classes `lag` (`widening::key_deps`). A
+    /// layout that is none is FATAL.
+    pub fn of<N: Arithmetic>(b: &Rt2<N>, lag: &crate::widening::ClockLag) -> Layout {
+        Layout::of_deps(b, crate::widening::key_deps(b, lag))
     }
 
     /// `of`, with the dependencies `deps` (none: every value keyed).

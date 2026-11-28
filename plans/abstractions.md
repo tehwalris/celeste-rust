@@ -238,7 +238,12 @@ input, never a stored value); the concrete search's seeded-balloon view
 - **Keyed by the first platform** (`widening::CLOCKS`, `widening::key_deps`,
   `exact::Deps`): where a shape holds two or more platforms, the first
   one's `spd.x` LEADS the other `spd.x`s and its `rem.x` every other
-  platform value cell (`x`, `last`, `rem`, `hitbox`, ...). Followers carry no
+  platform value cell (`x`, `last`, `rem`, `hitbox`, ...) - per UPDATE
+  CLASS (`widening::ClockLag`): real play's loading frame updates the
+  objects from J on, so the platforms before J trail the rest by one
+  update and are keyed by their own first (room (6,0) at J 2: the first
+  platform's `rem.x` leads its own cells, the second's `spd.x` and `rem.x`
+  the other eight; plans/correctness.md C15). The IL load is one class. Followers carry no
   key bits: their codes are recorded with each leader code and every row is
   CHECKED against that record wherever a key is formed (the boundary, a
   provisional key made final, the kernels' emission), a difference FATAL.
