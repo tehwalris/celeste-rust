@@ -52,7 +52,7 @@ sounds like one of these. The full write-ups are in git history.
   byte-identical): kernel instructions -24 / -16 / -9% and kernel time -17
   / -18 / -32% on r62h f50 / r62h57 f56 / f42n f60, the frames -0.05 /
   -0.05 / -1.51% (BENCHMARK_DATA.md); static instructions -46% (r10's set
-  873k -> 470k, r60s's 3.21M -> 1.71M). The price is the build: `llc` is linear at ~45-50 us a fused node
+  873k -> 470k, r60s's 3.21M -> 1.71M). The price is the build: `llc` is linear at ~45-50 us a fused node (to ~40k nodes: below)
   against codegen's 1-2 us and gcc's ~13 ms a kernel, so a cold set took
   3.6-5x the CPU (r10 2.1 -> 10.3, r62h 5.7 -> 28.5, r60s 14.8 -> 53.5
   CPU-s), +0.6-1.5 s of wall at 16 workers, where the trace dominates.
@@ -73,6 +73,25 @@ sounds like one of these. The full write-ups are in git history.
 - **Kernel regions of 8 px** (2026-10-10): -20% instructions a slice, no
   measurable wave difference, 3.2x the kernels and +1.4-5.6 s at startup.
   Kernels stay at 16 px.
+- **Bounding `llc` by flags or IR shape** (2026-11-28, room (3,0) any%
+  `r0sxfn`, whose 16 px set holds kernels of 126k-931k fused nodes; one
+  `llc` ran past 50 minutes). What did NOT bound it, measured on its
+  kernels: `-O0` (a 55k-node kernel 10.3 -> 6.5 s, still 120 us a node:
+  instruction selection's combiner walks the mask logic's known bits);
+  `-regalloc=basic` (23x slower); `-enable-misched=false`,
+  `-pre-RA-sched=source|list-burr|list-ilp`, `-combiner-store-merging=false`
+  (the same or up to 40% slower); basic blocks of 2k-20k instructions
+  (21 -> 18 s on a 200k prefix: the cost is the function's live set, not one DAG's size);
+  emitting depth-first instead of depth-major (the live set is the shared
+  conditions thousands of bodies read: mean 772 against 806 live values);
+  boolean planes as `i16` integers (2.9x `llc`'s instructions, the k-ops
+  mostly kept); dropping the 15-59% dead lines alone (2%; the text
+  identical). What did: cutting the body into FUNCTIONS (`llvm::parts`),
+  the values crossing a cut through memory, each import loaded at its
+  first use (loaded at a part's top, they were spilled again: +15-25%
+  `llc`, +12% code): the 126k-node kernel 283 -> 111 G instructions of
+  `llc` (45 -> ~10 s), the 189k one 559 -> 31 s; and a budget, since no
+  cut makes a 931k-node kernel cheap (~3 min of `llc`).
 - **The local BDD** (`bdd::simplify_local`, 888 lines, deleted
   2026-10-27): a ROBDD per boolean node over its bounded cone, between the
   lowering's two interval folds. Off, with the folds kept (audit N4,

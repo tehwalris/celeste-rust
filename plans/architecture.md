@@ -236,6 +236,20 @@ allocation and the peephole are `llc`'s. The kernels are 1-3% of a hot
 frame's instructions; the rest is emission and storage. The hand-written
 backend it replaced: plans/lessons.md.
 
+**`llc`'s cost is bounded by the kernel's size** (`asm::llvm::parts`):
+whole, it grows superlinearly past ~40k fused nodes (the register
+allocator, machine scheduler and stack-slot colouring over one block with
+thousands of shared values live), so a body past 32k live instructions is
+CUT into functions of ~8k called in order, a value one part defines and a
+later one reads stored past the roots in the output buffer (each part to
+`llc` a small kernel: linear, ~0.43 G instructions of `llc` per thousand),
+and a body past 500k is REFUSED before `llc` runs (`OverBudget`: a finer
+`--region` grid makes smaller kernels). The cut is bit-exact by
+construction (the parts' instructions are the body's, read back from the
+emitter's text) and checked: every `asm::tests` kernel also runs cut into
+parts of one instruction. `[asm build]` names the slowest `llc`; `rewrite
+bench kernels` measures a set's, kernel by kernel.
+
 ## Keys
 
 A state's key is EXACT (`celeste_engine::exact`): per (shape, value cell)

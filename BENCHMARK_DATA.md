@@ -34,6 +34,75 @@ ends, re-pushes and the region phase (`bench frame`'s `[cost]` lines).
 The float twins (`f10`, `f42n`) are pinned by their f/h/e lines;
 plans/float.md has their costs.
 
+## The kernel build's `llc` (2026-11-28, the cut against `62bc83e3`, llc 23.1.5)
+
+Every kernel of the category runner's jobs' START SETS (plans/results.md's
+any% and 100% rooms, the first level of each job's ladder: what a search
+builds before its first frame; (3,0) also at the default 16 px grid, the
+jobs giving it `--region 8,6`), from `rewrite bench kernels
+--threads 1 --ir`, then ONE `llc -O2` at a time on each file (`perf stat -e
+instructions:u`; wall seconds at a load of 10-25). BEFORE is every kernel
+whole (the base emitter's text: a cut kernel's `<sym>.whole.ll`), AFTER as
+built now: a kernel past 32k live instructions cut into parts of 8k, one
+past 500k refused (`asm::llvm::parts`); a kernel left whole is the same
+text before and after. A job whose start class and
+level give the same IR files as another's (most any%/100% pairs) is timed
+once. (3,0)'s later levels at 8 px built in 39.5 s (`r0sxn`) and 9.4 s
+(`r0sx`) of assembly at 16 workers on the base (the truth run).
+
+| room, category level J (twins: the same IR) | kernels | IR MB (largest kernel) | largest kernel, fused nodes | cut / refused | `llc` G instructions, before -> after | `llc` s, one at a time | slowest kernel s |
+|---|---|---|---|---|---|---|---|
+| (0,0) 100 r0sxn IL; any r0sx | 305 | 71 (0.4) | 4198 | 0 / 0 | 333 -> 333 | 27 -> 27 | 0.1 -> 0.1 |
+| (0,1) 100 r0sxn J9; any r0sxn | 306 | 79 (1.5) | 12801 | 0 / 0 | 345 -> 345 | 29 -> 29 | 0.6 -> 0.6 |
+| (0,2) 100 r0sxn J8; any r0sxn | 306 | 79 (0.7) | 6726 | 0 / 0 | 332 -> 332 | 27 -> 27 | 0.2 -> 0.2 |
+| (0,3) 100 r0sxn J1; any r0sxn | 407 | 274 (9.8) | 73944 | 16 / 0 | 1343 -> 1144 | 192 -> 127 | 14.9 -> 4.7 |
+| (1,0) any r0sx J2 | 102 | 22 (0.3) | 2779 | 0 / 0 | 105 -> 105 | 9 -> 9 | 0.1 -> 0.1 |
+| (1,1) any r0sxn J6 | 103 | 45 (2.8) | 23756 | 0 / 0 | 188 -> 188 | 17 -> 17 | 1.2 -> 1.2 |
+| (1,2) any r0sxn J3 | 102 | 36 (0.6) | 5514 | 0 / 0 | 151 -> 151 | 12 -> 12 | 0.2 -> 0.2 |
+| (1,3) 100 r0sx J6; any r0sx | 406 | 109 (0.5) | 4065 | 0 / 0 | 491 -> 491 | 42 -> 42 | 0.3 -> 0.3 |
+| (2,0) 100 r0sx J1; any r0sx | 205 | 49 (0.5) | 3834 | 0 / 0 | 225 -> 225 | 27 -> 27 | 0.3 -> 0.3 |
+| (2,1) any r0sxn J5 | 103 | 52 (3.5) | 28837 | 1 / 0 | 222 -> 222 | 19 -> 19 | 1.7 -> 1.4 |
+| (2,2) 100 r0sx J7; any r0sx | 406 | 123 (0.5) | 4257 | 0 / 0 | 531 -> 531 | 61 -> 61 | 0.7 -> 0.7 |
+| (2,3) any r0sxn J3 | 102 | 25 (0.5) | 4704 | 0 / 0 | 111 -> 111 | 9 -> 9 | 0.2 -> 0.2 |
+| (3,0) 100 r0sxfn J3 8px; any r0sxfn | 979 | 760 (12.2) | 85771 | 57 / 0 | 5165 -> 4128 | 529 -> 366 | 32.7 -> 11.0 |
+| (3,0) any r0sxfn J4 | 307 | 779 (166.7) | 930930 | 40 / 4 | 6252 -> 2346 | 1718 -> 232 | >300 (4 at the 300 s cap) -> 10.0 |
+| (3,1) 100 r0sxf J7; any r0sxf | 306 | 63 (0.5) | 4023 | 0 / 0 | 310 -> 310 | 30 -> 30 | 0.4 -> 0.4 |
+| (3,2) any r0sxn J3 | 103 | 27 (0.7) | 7399 | 0 / 0 | 121 -> 121 | 16 -> 16 | 0.5 -> 0.5 |
+| (3,3) 100 r0sxn J3; any r0sxn | 407 | 192 (2.6) | 23709 | 2 / 0 | 833 -> 830 | 162 -> 159 | 4.2 -> 4.2 |
+| (4,0) 100 r0sxn J13 | 406 | 95 (0.4) | 3414 | 0 / 0 | 445 -> 445 | 50 -> 50 | 0.3 -> 0.3 |
+| (4,0) any r0sx J13 | 406 | 95 (0.4) | 3414 | 0 / 0 | 445 -> 445 | 57 -> 57 | 0.2 -> 0.2 |
+| (4,1) 100 r0sxn J2; any r0sxn | 406 | 137 (0.7) | 5372 | 0 / 0 | 617 -> 617 | 49 -> 49 | 0.3 -> 0.3 |
+| (4,2) any r0sxn J6 | 103 | 31 (1.0) | 8508 | 0 / 0 | 134 -> 134 | 18 -> 18 | 0.6 -> 0.6 |
+| (4,3) 100 r0sxn J5 | 205 | 70 (0.9) | 6217 | 0 / 0 | 313 -> 313 | 25 -> 25 | 0.5 -> 0.5 |
+| (4,3) any r0sxn J7 | 205 | 70 (0.9) | 6217 | 0 / 0 | 313 -> 313 | 41 -> 41 | 0.8 -> 0.8 |
+| (5,0) any r0sxn J3 | 102 | 22 (0.3) | 3063 | 0 / 0 | 102 -> 102 | 14 -> 14 | 0.2 -> 0.2 |
+| (5,1) 100 r0sxn J4; any r0sxn | 205 | 65 (1.6) | 16434 | 0 / 0 | 294 -> 294 | 24 -> 24 | 0.6 -> 0.6 |
+| (5,2) any r0sxn J8 | 426 | 86 (0.4) | 3779 | 0 / 0 | 393 -> 393 | 54 -> 54 | 0.2 -> 0.2 |
+| (5,3) 100 r0sxn J5 | 407 | 169 (1.8) | 14686 | 0 / 0 | 713 -> 713 | 58 -> 58 | 0.7 -> 0.7 |
+| (5,3) any r0sxn J6 | 407 | 169 (1.8) | 14686 | 0 / 0 | 713 -> 713 | 97 -> 97 | 1.2 -> 1.2 |
+| (6,0) 100 r0sxf J2 split; any r0sxf | 918 | 121 (0.5) | 3802 | 0 / 0 | 463 -> 463 | 41 -> 41 | 0.2 -> 0.2 |
+| (6,1) 100 r0sxn J4 split; any r0sxn | 1219 | 266 (12.2) | 83237 | 16 / 0 | 1363 -> 1025 | 138 -> 94 | 10.8 -> 4.3 |
+| (6,2) 100 r0sxf J2; any r0sxf | 306 | 58 (0.5) | 4247 | 0 / 0 | 288 -> 288 | 23 -> 23 | 0.2 -> 0.2 |
+| (6,3) any r0sx J7 | 102 | 14 (0.2) | 2606 | 0 / 0 | 69 -> 69 | 8 -> 8 | 0.2 -> 0.2 |
+| (7,0) any r0sxn J11 | 103 | 57 (4.7) | 53160 | 4 / 0 | 279 -> 259 | 29 -> 25 | 3.4 -> 1.8 |
+| (7,1) any r0sxn J11 | 103 | 67 (7.6) | 61416 | 4 / 0 | 298 -> 268 | 35 -> 28 | 6.8 -> 3.2 |
+| (7,2) any r0sx J2 | 102 | 25 (0.4) | 3106 | 0 / 0 | 115 -> 115 | 12 -> 12 | 0.3 -> 0.3 |
+
+Room (3,0) at 16 px: its four largest kernels (931k, 649k, 600k and 189k
+fused nodes; 3.16M, 678k, 630k and 642k live instructions) are refused;
+whole, they took past 50 min (4.7 GB), 20-35 min, the like, and 559 s; cut
+they would take ~3 min, ~30 s, ~30 s and 31 s. At 8 px no kernel nears the
+budget (the largest 230k live, 11 s cut).
+
+The kernels' speed: unchanged where they are whole (the perf tier: r62h
++0.07%, r62h57 +0.02%, f42n -0.02%). Cut, a kernel emits 2-10% more
+instructions statically (the crossing values' loads and stores) with fewer
+spills; dynamically, room (3,0) 8 px `r0sxfn` f0 -> f70 (57 kernels cut,
+those of regions (11-14, 7-12) run): the cut kernels' instructions 4.1 G
+both ways, all kernels' 78.8 -> 79.2 G (sampled by DSO), the frames'
+fingerprints identical. Its kernel set's build at 16 workers: `llc` 5.02
+-> 3.98 T instructions, assemble 68 -> 40 s.
+
 ## The kernels' backend (2026-10-27, LLVM IR + `llc`)
 
 The hand-written backend (2a639ea7) against the LLVM one (the branch
@@ -65,7 +134,8 @@ tool (the children's `wait4` usage, the emitting thread's clock):
 | r60s | 918, 1.17M | ~14 s | 1.76 + 13.08 = 14.8 CPU-s | 0.65 + 49.0 + 2.20 + 1.63 = 53.5 CPU-s | 1.27 -> 3.78 s |
 
 The largest kernels (2.7-3.8k fused nodes): 23-31 ms -> 126-238 ms.
-`llc` is linear, ~45-50 us a fused node. plans/lessons.md has the flags
+`llc` is linear, ~45-50 us a fused node, on these kernels (to ~40k fused
+nodes; past that, the section above). plans/lessons.md has the flags
 measured on the way.
 
 ## Whole searches (2026-10-13, the hull forward)

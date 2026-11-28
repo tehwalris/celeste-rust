@@ -67,6 +67,8 @@ pub struct Compiled {
     /// Root byte offsets: bools first (4 B: `val` u16, `known` at +2), then
     /// numbers (64 B) and intervals (128 B: `lo`, `hi` at +64), 64-aligned.
     pub root_offsets: Vec<u32>,
+    /// The output buffer's bytes: the roots', and a kernel cut into parts
+    /// (`parts`) has the values crossing its cuts past them.
     pub out_bytes: u32,
     /// Each root's type (never `UBool`: a boolean root is two planes).
     pub root_kinds: Vec<Ty>,
@@ -291,6 +293,8 @@ macro_rules! ins {
 }
 
 mod float;
+mod parts;
+pub use parts::{OverBudget, PartSize};
 
 impl<A: LlArith> Emit<'_, A> {
     fn as_num(&self, id: NodeId) -> Result<Num> {
@@ -933,24 +937,31 @@ impl Emit<'_, Fixed> {
 }
 
 /// 16.16's kernel: its layouts and its IR (`GraphArith::compile_kernel`).
-pub(crate) fn compile_fixed(g: &Graph<Fixed>, roots: &[NodeId], sym: &str) -> Result<(Compiled, String)> {
-    compile_with(g, roots, sym, false, |e, id| e.lower_node(id))
+pub(crate) fn compile_fixed(g: &Graph<Fixed>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
+    compile_with(g, roots, sym, false, cut, |e, id| e.lower_node(id))
 }
 
 /// The doubles' kernel, its body over two halves of eight lanes.
-pub(crate) fn compile_float(g: &Graph<Float>, roots: &[NodeId], sym: &str) -> Result<(Compiled, String)> {
-    compile_with(g, roots, sym, true, |e, id| e.lower_node_f64(id))
+pub(crate) fn compile_float(g: &Graph<Float>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
+    compile_with(g, roots, sym, true, cut, |e, id| e.lower_node_f64(id))
 }
 
 /// The kernel computing `roots` of `g` as the function `sym`, its layouts
 /// and its IR (the text digest and frame are `jit::build`'s, unset here).
 pub fn compile<A: GraphArith>(g: &Graph<A>, roots: &[NodeId], sym: &str) -> Result<(Compiled, String)> {
-    A::compile_kernel(g, roots, sym)
+    A::compile_kernel(g, roots, sym, PartSize::KERNELS)
 }
 
-/// `compile` with the arithmetic's lowering (`lower`, one node) and lane
-/// layout (`halves`).
-fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, halves: bool, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<()>) -> Result<(Compiled, String)> {
+/// `compile`, the body cut into parts by `cut` (`PartSize::KERNELS`: the
+/// kernels'; `WHOLE`: never, `bench kernels`' comparison; the tests cut
+/// every kernel into parts of one instruction).
+pub fn compile_cut<A: GraphArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
+    A::compile_kernel(g, roots, sym, cut)
+}
+
+/// `compile` with the arithmetic's lowering (`lower`, one node), lane
+/// layout (`halves`) and cut into parts (`cut`).
+fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, halves: bool, cut: PartSize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<()>) -> Result<(Compiled, String)> {
     let live = g.reachable(roots);
     let (cells, input_types, input_offsets, input_bytes) = input_layout(g, &live);
     let cell_off: HashMap<u32, u32> = cells.iter().zip(&input_offsets).map(|(c, o)| (*c, *o)).collect();
@@ -1009,7 +1020,11 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, halves: b
         }
     }
     body.push_str(&e.body[from..]);
-    let ll = module(sym, &body, e.has_calls, A::NUM, halves.then_some((input_bytes, out_bytes)));
+    // A large body in parts (`parts`), its crossing values past the roots.
+    let (ll, out_bytes) = match parts::cut(sym, &body, out_bytes, A::NUM, cut)? {
+        None => (module(sym, &body, e.has_calls, A::NUM, halves.then_some((input_bytes, out_bytes)), ""), out_bytes),
+        Some(c) => (module(sym, &c.calls, false, A::NUM, halves.then_some((input_bytes, c.out_bytes)), &c.parts), c.out_bytes),
+    };
     let compiled = Compiled {
         text_digest: 0,
         input_cells: cells,
@@ -1029,8 +1044,9 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, halves: b
 
 /// The module: the kernel `sym(in, out, ctx)` around `body` (with call-outs,
 /// its argument and result buffers; with `halves`, the loop over the two
-/// halves, each buffer's size its step).
-fn module(sym: &str, body: &str, calls: bool, num: &str, halves: Option<(u32, u32)>) -> String {
+/// halves, each buffer's size its step), then the functions `fns` it calls
+/// (a cut kernel's parts, `parts::cut`).
+fn module(sym: &str, body: &str, calls: bool, num: &str, halves: Option<(u32, u32)>, fns: &str) -> String {
     let mut ll = String::with_capacity(body.len() + 1024);
     let _ = writeln!(ll, "source_filename = \"{sym}\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n");
     let (inp, outp) = if halves.is_some() { ("%in0", "%out0") } else { ("%inp", "%outp") };
@@ -1057,6 +1073,10 @@ fn module(sym: &str, body: &str, calls: bool, num: &str, halves: Option<(u32, u3
             let _ = writeln!(ll, "  %h1 = add i32 %h, 1\n  %again = icmp ult i32 %h1, 2\n  br i1 %again, label %half, label %done\ndone:\n  ret void\n}}");
         }
     }
+    ll.push_str(fns);
     let _ = writeln!(ll, "\nattributes #0 = {{ nounwind \"min-legal-vector-width\"=\"512\" \"frame-pointer\"=\"none\" }}\n!0 = !{{}}");
+    if !fns.is_empty() {
+        let _ = writeln!(ll, "attributes #1 = {{ noinline nounwind \"min-legal-vector-width\"=\"512\" \"frame-pointer\"=\"none\" }}");
+    }
     ll
 }

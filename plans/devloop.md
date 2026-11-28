@@ -223,6 +223,25 @@ For a profile, `perf record -g -m 8 -- rewrite bench frame ...`:
 - The kernels are `.so`s in `$TMPDIR/asm-scratch/PID/`, gone when the next
   process starts: run `perf report` first.
 
+### The kernel build benchmark (`rewrite bench kernels`)
+
+A start room's kernel set at one `--level` under the run's flags, no tree:
+the walk and the lowering as a search builds them (no kernel cache), then
+per kernel (a TSV line) its fused and live nodes, bodies, roots, IR bytes
+and the parts it is cut into (`asm::llvm::parts`; `REFUSED` past the
+budget). `--llc` builds each ONE AT A TIME, so `llc`'s wall time is its
+own. `--ir DIR` keeps the IR, a cut kernel's also whole
+(`<sym>.whole.ll`), so `llc` can be studied on the files alone
+(`-time-passes`, `perf stat -e instructions:u`: on a loaded machine count
+instructions; peak memory with `/usr/bin/time -f %M llc ...`, not from
+inside `rewrite`, whose own high-water mark a spawned child inherits).
+`--threads 1` keeps the whole run on one core.
+
+```bash
+./safe-run.sh -- target/quick/rewrite bench kernels --room 3,0 --level r0sxfn --category any --loading-jank 4 --region 8,6 \
+    --threads 1 --ir DIR [--llc]
+```
+
 ## The fixtures
 
 `tools/fixtures.sh ensure|build|pin|verify|list NAME...` (`all`, `big`).
