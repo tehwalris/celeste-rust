@@ -33,8 +33,10 @@ use super::KernelLanes;
 /// The entries' format: a change of `Recipe` or of this layout bumps it.
 pub(crate) const KERNEL_CACHE_FORMAT: u32 = 6;
 
-/// The entries' total size past which the least recently used go.
-const CAP_BYTES: u64 = 4 << 30;
+/// The entries' total size past which the least recently used go: room
+/// for many big sets (an object room's is 1.3 GB; at 4 GB, processes evicted
+/// each other into 3-minute rebuilds).
+const CAP_BYTES: u64 = 64 << 30;
 
 /// The sources' and the profile's fingerprint (`build.rs`).
 const SOURCES: &str = env!("KERNEL_SOURCES");
@@ -210,15 +212,24 @@ impl Store {
 }
 
 /// An entry's files but its key, by name: every file its manifest lists,
-/// each checked against its line, the key against `key`'s.
+/// each checked against its line, the key against `key`'s. The files read
+/// and hashed on the machine's threads (a big set's entry holds ~1000
+/// kernels, 1.3 GB).
 fn read_entry(dir: &Path, key: &Key) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
     let manifest = std::fs::read_to_string(dir.join("manifest.txt")).context("the manifest")?;
-    let mut files = std::collections::BTreeMap::new();
-    for l in manifest.lines() {
+    let lines: Vec<&str> = manifest.lines().collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let read = crate::par::Pool::new(threads).map(lines.len(), |k| {
+        let l = lines[k];
         let name = l.split(' ').next().unwrap_or_default();
         let bytes = std::fs::read(dir.join(name)).with_context(|| name.to_string())?;
         ensure!(manifest_line(name, &bytes) == format!("{l}\n"), "{name} is not the manifest's ({l})");
-        ensure!(files.insert(name.to_string(), bytes).is_none(), "the manifest lists {name} twice");
+        Ok((name.to_string(), bytes))
+    })?;
+    let mut files = std::collections::BTreeMap::new();
+    for (name, bytes) in read {
+        ensure!(!files.contains_key(&name), "the manifest lists {name} twice");
+        files.insert(name, bytes);
     }
     ensure!(files.remove("key.txt").ok_or_else(|| anyhow!("no key.txt"))? == key.text.as_bytes(), "the stored key is not this one");
     Ok(files)

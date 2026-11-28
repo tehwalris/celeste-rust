@@ -773,15 +773,36 @@ impl<N: KernelLanes> Registry<N> {
         let key = store.map(|_| super::cache::key::<N>(run)).transpose()?;
         let (room, lag) = (run.room(), crate::trace::cart::clock_lag(&run.settings));
         if let (Some(store), Some(key)) = (store, &key) {
+            let t_key = t0.elapsed().as_secs_f64();
             if let Some(entry) = store.load::<N>(key)? {
-                let mut kernels = HashMap::new();
-                for (i, (recipe, so)) in entry.into_iter().enumerate() {
+                let t_read = t0.elapsed().as_secs_f64();
+                // Each kernel's code loaded and its kernel made on the run's
+                // workers, as a build makes them, the largest first; then put
+                // together in order. (3,0)'s 979 took 79 s one after another
+                // (`AsmKernel::of` 67 s of it), 6.9 s so.
+                let mut items: Vec<Option<(Recipe<N>, Vec<u8>)>> = entry.into_iter().map(Some).collect();
+                let made = crate::par::Pool::new(run.settings.threads()).map_mut(&mut items, |x| x.as_ref().map_or(0, |e| e.1.len() as u64), |i, item| {
+                    let (recipe, so) = item.take().ok_or_else(|| anyhow::anyhow!("cached kernel {i} taken twice"))?;
                     let loaded = Loaded::from_bytes(&so, &format!("cached_{i}"), &recipe.compiled.sym)?;
                     let k = (recipe.shape, recipe.region);
-                    anyhow::ensure!(kernels.insert(k, AsmKernel::of(recipe, loaded, room, &lag)?).is_none(), "the kernel cache's entry {} holds kernel {k:?} twice", key.name);
+                    Ok((k, AsmKernel::of(recipe, loaded, room, &lag)?))
+                })?;
+                let mut kernels = HashMap::new();
+                for (k, kernel) in made {
+                    anyhow::ensure!(kernels.insert(k, kernel).is_none(), "the kernel cache's entry {} holds kernel {k:?} twice", key.name);
                 }
+                let t_made = t0.elapsed().as_secs_f64();
                 unify(&mut kernels)?;
-                eprintln!("[asm build] {} kernels: kernel cache HIT {}, {:.2}s; kernel text {:016x}", kernels.len(), key.name, t0.elapsed().as_secs_f64(), text_digest(&kernels));
+                eprintln!(
+                    "[asm build] {} kernels: kernel cache HIT {}, {:.2}s (read and checked {:.2} s, loaded {:.2} s, unified {:.2} s); kernel text {:016x}",
+                    kernels.len(),
+                    key.name,
+                    t0.elapsed().as_secs_f64(),
+                    t_read - t_key,
+                    t_made - t_read,
+                    t0.elapsed().as_secs_f64() - t_made,
+                    text_digest(&kernels)
+                );
                 return Ok(Registry { kernels, grid: run.settings.region_grid() });
             }
         }
