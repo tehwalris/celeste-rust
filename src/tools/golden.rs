@@ -23,7 +23,9 @@
 //! LEVEL FILE`; a run valid in fixed point only dies in the tool, and the
 //! golden holds that death); `local all`, our UNSUBMITTED runs, never in
 //! the repository (`/var/tmp/float-goldens`, replayed by
-//! `trace::oracle::tests::the_local_goldens`). READ THE DIFF before
+//! `trace::oracle::tests::the_local_goldens`; its lines also name the start
+//! each run was found at, `jank=J|-`, which only that test's fixed-point
+//! replay reads: each tool plays its own start). READ THE DIFF before
 //! committing: a golden that moved means the tool's run did.
 
 use anyhow::{ensure, Context, Result};

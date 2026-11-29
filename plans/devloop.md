@@ -169,7 +169,10 @@ The steps run in four lanes:
     change that has to cost, and say which in the commit.
 - **local**: what needs the machine, not the checkout, so t0 does not run
   it. `trace::oracle::tests::the_local_goldens` replays the local store
-  `/var/tmp/float-goldens`: our unsubmitted witnesses' goldens.
+  `/var/tmp/float-goldens`: our unsubmitted witnesses' goldens, and each
+  witness replayed in the fixed engine from the start it was found at (its
+  listing line's `jank=J|-`), its first input on the frame the player is
+  created (plans/correctness.md C16).
   `trace::probe::tests::the_golden_files_are_current` runs every probe
   corpus on a real PICO-8 (`rewrite pico8 probe-goldens`) and fails where
   its golden moved (rewritten in `lua/probe/`: read the diff). Where the

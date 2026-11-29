@@ -232,7 +232,6 @@ pub fn replay(eng: &mut ReferenceEngine<Float>, trace: &[Update]) -> Result<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use celeste_core::arith::Fixed;
 
     use crate::settings::FloatTool;
 
@@ -319,55 +318,50 @@ mod tests {
         replay(&mut eng, &trace)
     }
 
-    /// THE FIXED-POINT WITNESS EXITS IN 16.16: the gemskip 100% 2500m (116)
-    /// witness, whose goldens DIE in both tools, leaves the room in the fixed
-    /// reference engine from the same IL load (the file's first input on the
-    /// player's first frame) - so the goldens' death is the arithmetic's, and
-    /// the float engine reproduces it.
+    /// THE FIXED-POINT WITNESSES EXIT IN 16.16, each from the start it was
+    /// made for:
+    /// - the gemskip 100% 2500m (116) witness, whose goldens DIE in both
+    ///   tools, from real play's start (J 1, room (0,3)'s only feasible J:
+    ///   `rewrite room`) - so the goldens' death is the arithmetic's, and
+    ///   the float engine reproduces it;
+    /// - our nodiag 700m upload (73, an IL proof), from the IL load. Room
+    ///   (6,0)'s ten platforms move with the frame count, so the route exits
+    ///   only with its first input on the frame the player is created; a
+    ///   frame later (this check's replay until plans/correctness.md C16) it
+    ///   has not left the room by its last input, on a real PICO-8 neither.
     #[test]
     fn the_fixed_point_witnesses_exit_in_fixed_point() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        exits_in_fixed_point(&root.join("gates/witnesses/gemskip100_TAS25.tas"), "gemskip100", 25).unwrap_or_else(|e| panic!("{e:#}"));
+        exits_in_fixed_point(&root.join("gates/witnesses/gemskip100_TAS25.tas"), "gemskip100", 25, Some(1)).unwrap_or_else(|e| panic!("{e:#}"));
+        exits_in_fixed_point(&root.join("tas/tasdatabase/nodiag/upload/TAS7.tas"), "nodiag", 7, None).unwrap_or_else(|e| panic!("{e:#}"));
     }
 
     /// A witness file (`[seeds]inputs`, the tools' format) of category `cat`
-    /// at `level` leaves its room on its last input in the FIXED reference
-    /// engine, from the IL load: some lineage, where an unseeded `rnd` (a
-    /// chest's shake, which no file seeds in 16.16) forks the frame, and
-    /// none before the last input.
-    fn exits_in_fixed_point(path: &std::path::Path, cat: &str, level: i16) -> Result<()> {
-        use crate::engines::reference::ReferenceEngine;
+    /// at `level` leaves its room ALIVE on its last input in the FIXED
+    /// reference engine (`concrete::witness`: its balloons and chests seeded
+    /// by the file as the tools seed them, one run), from the start it was
+    /// made for (`loading_jank`: real play's loading frame from object J, or
+    /// the IL load), its first input on the frame the player is created
+    /// (`concrete::spawn_frame`), as the tools and the PICO-8 replays play
+    /// it.
+    fn exits_in_fixed_point(path: &std::path::Path, cat: &str, level: i16, loading_jank: Option<usize>) -> Result<()> {
         let category = cat.parse().map_err(|e| anyhow!("{}: {e}", path.display()))?;
         let text = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
         let (Some(seeds), inputs) = crate::concrete::parse_tas(&text)? else { bail!("{}: not [seeds]inputs", path.display()) };
         let room = crate::game_runner::room_of_level(level);
-        let s = crate::settings::Settings { room, category, balloon_seeds: Some(seeds.join(",")), ..Default::default() };
-        let mut eng = ReferenceEngine::<Fixed>::new(&s)?;
-        let mut sts = vec![eng.start_state().clone()];
-        let at = |st: &State<RefDomain<Fixed>>| (iface::get(st, &[iface::key("room"), iface::key("x")]), iface::get(st, &[iface::key("room"), iface::key("y")]));
-        let start = at(&sts[0]);
-        let (mut k, mut frames) = (0usize, 0u32);
-        let exited = loop {
-            // The spawn's timing is every lineage's (no `rnd` before it).
-            let player = !crate::trace::widen::objects_of_type(&sts[0], "player").is_empty();
-            let input = if player { inputs.get(k).copied() } else { Some(0) };
-            let Some(input) = input else { break false };
-            k += usize::from(player);
-            frames += 1;
-            let mut next = Vec::new();
-            for st in &sts {
-                next.extend(eng.frame_states(st, input)?);
-            }
-            ensure!(next.len() <= 64, "{}: frame {frames}: {} lineages", path.display(), next.len());
-            for st in &mut next {
-                st.gc();
-            }
-            if next.iter().any(|st| at(st) != start) {
-                break true;
-            }
-            sts = next;
-        };
-        ensure!(exited && k == inputs.len(), "{}: the fixed engine {} after {k} of {} inputs (frame {frames})", path.display(), if exited { "exited" } else { "did not exit" }, inputs.len());
+        let s = crate::settings::Settings { room, category, balloon_seeds: Some(seeds.join(",")), loading_jank, ..Default::default() };
+        let first = crate::concrete::spawn_frame(&s)?;
+        let from_load: Vec<u8> = std::iter::repeat(0).take(first as usize - 1).chain(inputs.iter().copied()).collect();
+        let last = from_load.len() as u32;
+        let exit = crate::concrete::witness(&from_load, &s)?.exit;
+        let start = loading_jank.map_or("the IL load".to_string(), |j| format!("real play's loading frame from J {j}"));
+        ensure!(
+            exit == Some(last),
+            "{}: from {start}, its {} inputs from frame {first} (the player's first), the fixed engine {} (its last input's is frame {last})",
+            path.display(),
+            inputs.len(),
+            exit.map_or("does not leave the room alive".to_string(), |f| format!("leaves the room on frame {f}"))
+        );
         Ok(())
     }
 
@@ -378,7 +372,9 @@ mod tests {
 
     /// THE LOCAL GOLDENS: each tool's goldens of our unsubmitted witnesses
     /// replay as the committed ones do, and every local witness leaves its room
-    /// in the fixed engine. The store is the machine's (`./check.sh local` runs
+    /// in the fixed engine from the start it was found at: its listing line
+    /// is `KEY CATEGORY LEVEL FILE jank=J|-` (`-`: the IL load, real play's
+    /// start of 100m too). The store is the machine's (`./check.sh local` runs
     /// this); where it is absent the test says SKIPPED on its output, which
     /// nextest shows and check.sh repeats: never a silent pass.
     #[test]
@@ -404,11 +400,18 @@ mod tests {
         }
         if let Some(t) = read(&base.join("witnesses/witnesses.txt")) {
             let ws = entries(&t);
+            let mut real_play = 0;
             for w in &ws {
-                let [_, cat, level, file] = &w[..] else { panic!("a local witness line {w:?}: KEY CATEGORY LEVEL FILE") };
-                exits_in_fixed_point(&base.join(file), cat, level.parse().expect("a level")).unwrap_or_else(|e| panic!("{e:#}"));
+                let [_, cat, level, file, start] = &w[..] else { panic!("a local witness line {w:?}: KEY CATEGORY LEVEL FILE jank=J|-") };
+                let jank = match start.strip_prefix("jank=") {
+                    Some("-") => None,
+                    Some(j) => Some(j.parse().unwrap_or_else(|e| panic!("a local witness line {w:?}: J {j:?}: {e}"))),
+                    None => panic!("a local witness line {w:?}: its start {start:?} is not jank=J|-"),
+                };
+                real_play += usize::from(jank.is_some());
+                exits_in_fixed_point(&base.join(file), cat, level.parse().expect("a level"), jank).unwrap_or_else(|e| panic!("{e:#}"));
             }
-            println!("[local goldens] witnesses: {} leave their rooms in fixed point", ws.len());
+            println!("[local goldens] witnesses: {} leave their rooms in fixed point, each from its start ({real_play} in real play, {} from the IL load)", ws.len(), ws.len() - real_play);
         }
     }
 
