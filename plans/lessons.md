@@ -171,6 +171,19 @@ sounds like one of these. The full write-ups are in git history.
   rows to keep a few hundred).
 - **Every level's kernels prebuilt**: ~30 GB in room (3,0). One set is
   resident; fused graphs are dropped after assembly.
+- **Grown states expanded again instead of re-pushed** (option B of the
+  forward-overhead memo, 2026-11-29; kept unmerged on `fwd-one-pass` as
+  "wave: grown states expanded again"): byte-identical (every pin, the
+  estimate's count contract), and it deletes `run_repush`, `mark_filter`
+  and the forward's own edge-file reads (+164 -462 lines). But every grown
+  state runs the kernels and the whole emission again, and where hulls end
+  wide the grown states are 1.4-1.7x the new ones ((1,0), (3,0), (6,2)):
+  the estimate's forward 1709 -> 1935 s ((3,0) 216 -> 310 s, (1,2) 92 ->
+  146, (1,0) 11.6 -> 11.8, (6,2) 17.0 -> 17.7; re-push -260 s and idle -64
+  against emit +326, unit end +162, kernel +39, decode +32), instructions
+  outside the kernel per EDGE +34% ((3,0) s68), +23% (r62h57 f56), +7%
+  ((6,0) s115), and the kernels' share of the total 0.61 -> 1.13% with no
+  progress. Re-pushing a recorded edge is cheaper than re-deriving it.
 - **`MIMALLOC_PURGE_DELAY` 0 or 10 ms**: a unit takes ~12 ms, so freed pages
   went before the next unit reused them (3.0M faults on the reference
   frame at 0, 0.93M at 100 ms, for ~0.25 GB of peak). `rewrite` sets
