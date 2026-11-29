@@ -173,7 +173,7 @@ pub fn run(profiles: &Path, fixtures: &Path, threads: Option<usize>, save: Optio
     report::print_instructions(&rooms);
     let cold: Vec<(String, f64)> = m.forward.iter().filter_map(|f| f.cold_kernels_s.map(|s| (f.name.clone(), s))).collect();
     // (`max`: an empty sum of floats is -0.)
-    let cold_s: f64 = (cold.iter().map(|c| c.1).sum::<f64>() + m.kernels.iter().map(|k| k.set.trace_s + k.set.assemble_s).sum::<f64>()).max(0.0);
+    let cold_s: f64 = (cold.iter().map(|c| c.1).sum::<f64>() + m.kernels.iter().map(|k| k.set.wall_s + k.hit.wall_s).sum::<f64>()).max(0.0);
     if !cold.is_empty() {
         println!("[estimate] NOTE: kernels built cold this run (a cache miss after a source change; the next run loads them): {}", cold.iter().map(|(n, s)| format!("{n} {s:.1} s")).collect::<Vec<_>>().join(", "));
     }
@@ -220,9 +220,18 @@ fn measure(ps: &[Profile], fixtures: &Path, threads: Option<usize>, startup: boo
         let settings = plan::settings_of(p, threads)?;
         let level = crate::abstraction::Level::parse(&p.levels[0].spec).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
         let run = crate::settings::Run::new(&settings, level);
-        let b = crate::with_arith!(settings.arith, N => crate::compiled::asm_kernel::cold_build::<N>(&run))?;
-        println!("[estimate] kernels {name}: {} kernels built cold, trace {:.2} s, assemble {:.2} s on {} workers", b.kernels, b.trace_s, b.assemble_s, b.workers);
-        m.kernels.push(measured::Kernels { profile: name.to_string(), set: b });
+        let (b, hit) = crate::with_arith!(settings.arith, N => crate::compiled::asm_kernel::startup_sample::<N>(&run))?;
+        println!(
+            "[estimate] kernels {name}: {} kernels built cold in {:.2} s (trace {:.2} s, the kernels' pool {:.2} s on {} workers, then {:.2} s), loaded back in {:.2} s",
+            b.kernels,
+            b.wall_s,
+            b.trace_s,
+            b.pool_s,
+            b.workers,
+            b.wall_s - b.trace_s - b.pool_s,
+            hit.load_s
+        );
+        m.kernels.push(measured::Kernels { profile: name.to_string(), set: b, hit });
     }
     m.wall_s = t0.elapsed().as_secs_f64();
     Ok(m)
@@ -249,7 +258,7 @@ fn evaluate(ps: &[Profile], m: &measured::Measurements, threads: usize) -> Resul
     }
     let bwd = m.backward.iter().map(|b| plan::BackwardMeasured { name: b.name.clone(), costs: model::BackwardCosts::of(&b.run.steps, b.run.finish_s, b.run.w), in_edges: b.run.steps.iter().map(|x| x.in_edges).sum() }).collect::<Vec<_>>();
     let con = m.concrete.iter().map(|c| plan::ConcreteMeasured { profile: c.profile.clone(), step_s: c.run.work_s / c.run.steps.max(1) as f64, one_step_s: c.run.one_step_s }).collect::<Vec<_>>();
-    let ker = m.kernels.iter().map(|k| Ok(plan::KernelMeasured { profile: k.profile.clone(), costs: model::KernelCosts::of(k.set.trace_s, &k.set.walls), clock: by_name(ps, &k.profile)?.clock })).collect::<Result<Vec<_>>>()?;
+    let ker = m.kernels.iter().map(|k| Ok(plan::KernelMeasured { profile: k.profile.clone(), costs: model::KernelCosts::of(&k.set, &k.hit), clock: by_name(ps, &k.profile)?.clock, fused: k.set.fused })).collect::<Result<Vec<_>>>()?;
     Ok((plan::estimate(ps, &ker, &fwd, &bwd, &con, threads), fwd))
 }
 
