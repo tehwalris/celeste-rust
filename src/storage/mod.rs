@@ -33,12 +33,14 @@ pub mod wave;
 /// count and an order-free hash (`fNNN n hash`); with `edges` its edges by
 /// what they join and their transfers, not ids (`eNNN`); with `hulls` its
 /// states' layers and hulls (`hNNN`). Equal lines: the same states, edges
-/// and hulls.
-pub fn fingerprint<N: crate::search::rem::Rem>(dir: &std::path::Path, to: u32, edges: bool, hulls: bool, threads: usize) -> anyhow::Result<Vec<String>> {
+/// and hulls. Of the `frames` given (ascending: `ckhash` every one through
+/// its last, the estimate's check its samples').
+pub fn fingerprint<N: crate::search::rem::Rem>(dir: &std::path::Path, frames: &[u32], edges: bool, hulls: bool, threads: usize) -> anyhow::Result<Vec<String>> {
+    let to = frames.iter().copied().max().unwrap_or(0);
     let tree = layer::Tree::<N>::open(dir, to)?;
     let content = tree.space.content_hash();
     let mut out = Vec::new();
-    for frame in 0..=to {
+    for &frame in frames {
         // Past a dead frontier: empty layers.
         let (layer, _) = tree.layer(frame, None, threads)?;
         let (n, acc) = layer.content_fingerprint(&tree.space, &tree.shapes)?;
@@ -47,13 +49,13 @@ pub fn fingerprint<N: crate::search::rem::Rem>(dir: &std::path::Path, to: u32, e
     if edges {
         let eg = edges::EdgeStore::<N>::open(&dir, to)?;
         let hashes = bench::EdgeHashes::new::<N>(eg.pairs());
-        for frame in 1..=to {
+        for &frame in frames.iter().filter(|&&f| f > 0) {
             let (n, acc) = hashes.frame(&eg, frame, &content, &tree.shapes, threads)?;
             out.push(format!("e{frame:03} {n} {acc:016x}"));
         }
     }
     if hulls {
-        for frame in 0..=to {
+        for &frame in frames {
             // Past a dead frontier: no files.
             let Some(file) = tree.file(frame) else { break };
             let (new, _) = tree.layer(frame, None, threads)?;

@@ -656,6 +656,8 @@ pub struct Registry<N: KernelLanes> {
     kernels: HashMap<(u64, Option<Region>), AsmKernel<N>>,
     /// The region grid the set was built on.
     grid: Option<crate::trace::walk::RegionGrid>,
+    /// A built set's walls (none for a cache hit).
+    built: Option<KernelSet>,
 }
 
 use crate::trace::walk::Region;
@@ -663,6 +665,12 @@ use crate::trace::walk::Region;
 impl<N: KernelLanes> Registry<N> {
     pub fn len(&self) -> usize {
         self.kernels.len()
+    }
+
+    /// Its cold build's walls, where this process built it (none: the
+    /// kernel cache held it).
+    pub(crate) fn built(&self) -> Option<&KernelSet> {
+        self.built.as_ref()
     }
 
     /// Kernel `k`'s text digest (`Compiled::text_digest`): what a tool that
@@ -803,7 +811,7 @@ impl<N: KernelLanes> Registry<N> {
                     t0.elapsed().as_secs_f64() - t_made,
                     text_digest(&kernels)
                 );
-                return Ok(Registry { kernels, grid: run.settings.region_grid() });
+                return Ok(Registry { kernels, grid: run.settings.region_grid(), built: None });
             }
         }
         let refs = crate::trace::lower::lattice_kernel_refs::<N>(run)
@@ -816,21 +824,25 @@ impl<N: KernelLanes> Registry<N> {
         let n_workers = pool.workers(refs.len());
         let built = pool.map(refs.len(), |si| {
             let (region, r) = &refs[si];
+            let t = std::time::Instant::now();
             let (recipe, loaded, llc) = build_one_shape::<N>(r, (r.frame.in_rt2.shape_hash(), *region), si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
+            let wall = (recipe.fused_nodes, t.elapsed().as_secs_f64());
             let stored = store.is_some().then(|| Ok::<_, anyhow::Error>((recipe.clone(), loaded.bytes()?))).transpose()?;
             let key = (recipe.shape, recipe.region);
-            Ok((key, AsmKernel::of(recipe, loaded, room, &lag)?, stored, llc))
+            Ok((key, AsmKernel::of(recipe, loaded, room, &lag)?, stored, llc, wall))
         })?;
         let mut kernels = HashMap::new();
         let mut first: HashMap<(u64, Option<Region>), usize> = HashMap::new();
         let mut entry: Vec<(Recipe<N>, Vec<u8>)> = Vec::new();
         // The slowest `llc` (its seconds and kernel).
         let mut slowest = (0f64, 0usize);
-        for (si, ((shape, key), kernel, stored, llc)) in built.into_iter().enumerate() {
+        let mut walls = Vec::with_capacity(built.len());
+        for (si, ((shape, key), kernel, stored, llc, wall)) in built.into_iter().enumerate() {
             if llc > slowest.0 {
                 slowest = (llc, si);
             }
             entry.extend(stored);
+            walls.push(wall);
             if kernels.insert((shape, key), kernel).is_some() {
                 let slots = |i: usize| refs[i].1.frame.iface.slots.iter().map(crate::trace::iface::show).filter(|p| p.starts_with("__")).collect::<Vec<_>>();
                 anyhow::bail!(
@@ -861,7 +873,10 @@ impl<N: KernelLanes> Registry<N> {
             refs.get(slowest.1).map_or(0, |(_, r)| r.lowered.fused.len()),
             text_digest(&kernels),
         );
-        Ok(Registry { kernels, grid: run.settings.region_grid() })
+        let mut largest: Vec<u64> = walls.iter().map(|w| w.0 as u64).collect();
+        largest.sort_unstable_by(|a, b| b.cmp(a));
+        let built = KernelSet { trace_s, assemble_s: t_asm.elapsed().as_secs_f64(), workers: n_workers, kernels: kernels.len() as u64, fused: largest.iter().sum(), largest, walls, ..Default::default() };
+        Ok(Registry { kernels, grid: run.settings.region_grid(), built: Some(built) })
     }
 }
 
@@ -1416,17 +1431,48 @@ impl Drop for BuildPurgeDelay {
     }
 }
 
-fn build_registry_for_level<N: KernelLanes>(run: &crate::settings::Run) -> Registry<N> {
+/// A KERNEL SET'S BUILD (the `[asm build]` lines', a cold build's): a
+/// cache hit's load, or the tracing (the lattice walk, tracing and
+/// lowering every start-room shape) and the assembly (every kernel's LLVM
+/// IR through `llc`, `as` and `ld`) on `workers`; its kernels, their fused
+/// nodes summed, the largest kernels' (a log lists the largest by bodies,
+/// a build every one), and a build's per kernel fused nodes and wall.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KernelSet {
+    pub hit: bool,
+    pub load_s: f64,
+    pub trace_s: f64,
+    pub assemble_s: f64,
+    pub workers: usize,
+    pub kernels: u64,
+    pub fused: u64,
+    pub largest: Vec<u64>,
+    pub walls: Vec<(usize, f64)>,
+}
+
+/// THE KERNEL SET OF `run` BUILT COLD (the kernel cache neither read nor
+/// written), as a real build runs (`build_on_thread`): its build
+/// (`estimate`'s start-up sample).
+pub(crate) fn cold_build<N: KernelLanes>(run: &crate::settings::Run) -> Result<KernelSet> {
+    build_on_thread::<N>(run, false)?.built.ok_or_else(|| anyhow::anyhow!("a cold build without its walls"))
+}
+
+/// A registry built on its own big-stack thread under the build's purge
+/// delay (`cached`: through the kernel cache).
+fn build_on_thread<N: KernelLanes>(run: &crate::settings::Run, cached: bool) -> Result<Registry<N>> {
     let _purge = BuildPurgeDelay::start();
-    let level = run.level;
     let run = run.clone();
-    let built = std::thread::Builder::new()
+    std::thread::Builder::new()
         .stack_size(256 * 1024 * 1024)
-        .spawn(move || Registry::<N>::build_for_start_room(&run))
+        .spawn(move || if cached { Registry::<N>::build_for_start_room(&run) } else { Registry::<N>::build_with(&run, None) })
         .expect("spawn asm-kernel builder")
         .join()
-        .expect("asm-kernel builder panicked");
-    match built {
+        .map_err(|_| anyhow::anyhow!("the kernel builder panicked"))?
+}
+
+fn build_registry_for_level<N: KernelLanes>(run: &crate::settings::Run) -> Registry<N> {
+    let level = run.level;
+    match build_on_thread::<N>(run, true) {
         Ok(reg) => {
             eprintln!("ASM kernels ENABLED ({level}, {}): {} start-room shapes assembled", N::NAME, reg.len());
             reg

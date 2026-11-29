@@ -52,6 +52,18 @@ pub fn w_hash<C: GateWord>(node: u64, r: RegionRef<C>) -> u64 {
     h
 }
 
+/// A backward's `W` now as the gate's line counts and hashes it: its nodes,
+/// and their terms (`w_hash`) summed.
+pub fn w_line<N: Rem>(seeds: &crate::search::backward::Seeds<N>, content: &celeste_engine::exact::ContentHash, b: &crate::search::backward::Backward<'_, N>) -> (usize, u64)
+where
+    N::C: GateWord,
+{
+    b.current().fold((0, 0u64), |(n, acc), (id, r)| {
+        let (shape, key, cell) = seeds.state(id);
+        (n + 1, acc.wrapping_add(w_hash(content.state(shape, key, cell), r)))
+    })
+}
+
 /// THE `[gate]` LINES of the search in `search_dir` (`run`: the run's own
 /// settings, the threads): per level the arc phase's, then the concrete
 /// optimum's (`[gate] hH concrete optimum F inputs ..`, H in steps) or a dual

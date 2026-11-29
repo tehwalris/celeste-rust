@@ -343,11 +343,18 @@ impl<N: Rem> ForwardState<N> {
     /// them first), so `step` from here is the real forward's frame
     /// `last + 1`. Refused under another run than the tree's.
     pub fn at(dir: &std::path::Path, last: u32, run: &crate::settings::Run) -> Result<Self> {
+        Self::at_from(dir, last, run, None)
+    }
+
+    /// `at`, the visited set of frames `0..=K` read from a SNAPSHOT `(K,
+    /// path)` (`VisitedSet::write_snapshot` of the forward's own set after
+    /// frame K) instead of merged from their frame files.
+    pub(crate) fn at_from(dir: &std::path::Path, last: u32, run: &crate::settings::Run, base: Option<(u32, &std::path::Path)>) -> Result<Self> {
         run.check(dir)?;
         let s = &*run.settings;
         let edges_dir = dir.join("edges");
         let recorded = crate::prune::Recorded::read(dir)?;
-        let (visited, win_frame, frontier, skeletons) = restore_visited::<N>(dir, last, s.room, s.threads())?;
+        let (visited, win_frame, frontier, skeletons) = restore_visited::<N>(dir, last, s.room, s.threads(), base)?;
         let persisted = skeletons.shapes().into_iter().collect();
         let xfers = crate::storage::edges::XferTable::<N>::load(dir)?;
         let edges = std::sync::Arc::new(crate::storage::edges::EdgeFiles::open(&edges_dir, last)?);
@@ -436,6 +443,12 @@ impl<N: Rem> ForwardState<N> {
         Ok(stats)
     }
 
+    /// Frame `frame`'s edge file (the next, in `edges_dir`) trusted: the
+    /// later frames' re-pushes read it.
+    pub(crate) fn add_edges(&mut self, edges_dir: &std::path::Path, frame: u32) -> Result<()> {
+        std::sync::Arc::get_mut(&mut self.edges).ok_or_else(|| anyhow::anyhow!("the forward's edge files are shared"))?.add_frame(edges_dir, frame)
+    }
+
     /// Compute and checkpoint frames `frames+1 ..= to` under the tree's
     /// level -1 filter and the coarser level's `marks`; only an empty
     /// frontier stops it (the backward seeds from wins at every frame).
@@ -451,7 +464,7 @@ impl<N: Rem> ForwardState<N> {
             let frame = self.frames;
             // The frame's LAST write: every file above is trusted from here.
             crate::storage::record::set_done(dir, frame, self.xfers.pairs.len())?;
-            std::sync::Arc::get_mut(&mut self.edges).ok_or_else(|| anyhow::anyhow!("the forward's edge files are shared"))?.add_frame(&edges_dir, frame)?;
+            self.add_edges(&edges_dir, frame)?;
             log_frame(dir, frame, &stats)?;
             ensure_disk_space(dir, &mut last_free)?;
             if !won_before && self.win_frame.is_some() {
@@ -462,30 +475,51 @@ impl<N: Rem> ForwardState<N> {
     }
 }
 
-/// A level's tree through step `to` under the run's level -1 filter `want`:
-/// used as it is when it reaches `to` under a filter that serves it (none,
-/// or one at a horizon >= `to`); else resumed and extended under its own
-/// filter, or started under `want`. A tree filtered below `to` is REFUSED:
-/// its frames depend on the horizon through level -1's dropped pushes, so
-/// it cannot be raised exactly. `marks`: the coarser level's filter.
-/// `engine` is built only when frames are computed, of `run` (the tree's,
-/// checked).
+/// How far `grow_tree` grows a tree: for the search's HORIZON (step: level
+/// -1's and the orb cut's), its frames computed through step `stop` (at most
+/// the horizon), and SNAPSHOTS of the forward's own visited set after the
+/// steps given, written to their paths on the way (`VisitedSet::
+/// write_snapshot`; a forward from step 0 only: a resumed one holds a set
+/// restored from the frame files, not its own).
+pub struct Grow<'a> {
+    pub horizon: u32,
+    pub stop: u32,
+    pub snapshots: &'a [(u32, std::path::PathBuf)],
+}
+
+impl Grow<'static> {
+    /// Through the horizon, no snapshot.
+    pub fn to(horizon: u32) -> Self {
+        Grow { horizon, stop: horizon, snapshots: &[] }
+    }
+}
+
+/// A level's tree grown as `grow` says under the run's level -1 filter
+/// `want`: used as it is when it reaches the stop under a filter that
+/// serves it (none, or one at a horizon at least the horizon's); else
+/// resumed and extended under its own filter, or started under `want`. A
+/// tree filtered below the horizon is REFUSED: its frames depend on the
+/// horizon through level -1's dropped pushes, so it cannot be raised
+/// exactly. `marks`: the coarser level's filter. `engine` is built only
+/// when frames are computed, of `run` (the tree's, checked).
 pub fn grow_tree<N: Rem>(
     dir: &std::path::Path,
-    to: u32,
+    grow: Grow,
     want: Option<crate::prune::MinusOne>,
     marks: Option<&crate::prune::MarkFilter<N>>,
     run: &crate::settings::Run,
     engine: impl FnOnce() -> Result<Box<dyn FrameStep<N>>>,
     initial: impl FnOnce() -> Result<Vec<Rt2<N>>>,
 ) -> Result<ForwardResult> {
+    let (to, stop) = (grow.horizon, grow.stop);
+    anyhow::ensure!(stop <= to, "a tree grown to step {stop}, past its horizon, step {to}");
     if crate::storage::layer::frame_exists(dir, 0) {
         run.check(dir)?;
     }
     if let Some(w) = want {
         anyhow::ensure!(to <= w.h, "--level-minus-one at step {} is below the horizon, step {to}", w.h);
     }
-    let complete = tree_first_win_through::<N>(dir, to)?;
+    let complete = tree_first_win_through::<N>(dir, stop)?;
     if crate::storage::layer::frame_exists(dir, 0) {
         match crate::prune::TreeL1::recorded(dir)? {
             None => {
@@ -517,9 +551,9 @@ pub fn grow_tree<N: Rem>(
             );
         }
     }
-    if let Some(first_win) = complete {
-        eprintln!("[forward] {}: the tree reaches step {to}", dir.display());
-        return Ok(ForwardResult { win_frame: first_win, frames: to });
+    if let Some(first_win) = complete.filter(|_| grow.snapshots.is_empty()) {
+        eprintln!("[forward] {}: the tree reaches step {stop}", dir.display());
+        return Ok(ForwardResult { win_frame: first_win, frames: stop });
     }
     let engine = engine()?;
     anyhow::ensure!(engine.run().level == run.level, "the forward's engine is at {}, the tree at {}", engine.run().level, run.level);
@@ -528,7 +562,14 @@ pub fn grow_tree<N: Rem>(
         Some(st) => st,
         None => ForwardState::start(initial()?, dir, to, want, run)?,
     };
-    st.extend(engine.as_ref(), dir, to, marks)?;
+    let mut snapshots: Vec<&(u32, std::path::PathBuf)> = grow.snapshots.iter().collect();
+    snapshots.sort_by_key(|x| x.0);
+    for (k, path) in snapshots {
+        anyhow::ensure!(*k >= st.frames && *k <= stop, "{}: a snapshot after step {k} from a forward at step {} grown to {stop}", dir.display(), st.frames);
+        st.extend(engine.as_ref(), dir, *k, marks)?;
+        st.visited.write_snapshot(path)?;
+    }
+    st.extend(engine.as_ref(), dir, stop, marks)?;
     Ok(ForwardResult { win_frame: st.win_frame, frames: st.frames })
 }
 
@@ -663,15 +704,22 @@ fn absorb_frames<N: Rem>(visited: &mut crate::storage::visited::VisitedSet<N>, f
 /// batch of frames at a time: `RESUME_STATES`); its first win; frame
 /// `last`'s FRONTIER (its new states, and the states whose hull grew there
 /// with the hull they held before: their `was`); and the skeletons registry
-/// as the emissions left it.
+/// as the emissions left it. With `base` `(K, path)`, the merge of frames
+/// `0..=K` (`K < last`) is read from that SNAPSHOT instead
+/// (`VisitedSet::write_snapshot` of the tree's visited set at `K`).
 #[allow(clippy::type_complexity)]
-pub(crate) fn restore_visited<N: Rem>(dir: &std::path::Path, last: u32, room: (i16, i16), threads: usize) -> Result<(crate::storage::visited::VisitedSet<N>, Option<u32>, Frontier<N>, crate::storage::decode::Skeletons<N>)> {
+pub(crate) fn restore_visited<N: Rem>(dir: &std::path::Path, last: u32, room: (i16, i16), threads: usize, base: Option<(u32, &std::path::Path)>) -> Result<(crate::storage::visited::VisitedSet<N>, Option<u32>, Frontier<N>, crate::storage::decode::Skeletons<N>)> {
     let tree = crate::storage::layer::Tree::<N>::open(dir, last)?;
     let mut visited = crate::storage::visited::VisitedSet::<N>::new();
     for (i, &h) in tree.shapes.iter().enumerate() {
         visited.restore_shape(i as u32, h)?;
     }
     visited.keys = tree.space.clone();
+    if let Some((k, path)) = base {
+        anyhow::ensure!(k < last, "{}: a snapshot at step {k}, not before step {last}", path.display());
+        visited.read_snapshot(path)?;
+    }
+    let merged = base.map(|b| b.0);
     let mut frontier = Frontier::<N>::default();
     // The emissions' skeletons: every frame file's from frame 1 on (a
     // layer's are the registry's; frame 0's are the start's reference rows').
@@ -681,8 +729,8 @@ pub(crate) fn restore_visited<N: Rem>(dir: &std::path::Path, last: u32, room: (i
         for r in tree.file(f).filter(|_| f > 0).iter().flat_map(|x| x.header.skeletons.iter().chain(&x.header.emitted)) {
             skeletons.register(&r.template(celeste_core::room::Room::of(room))?)?;
         }
-        // Past a frontier that died: no frame.
-        let Some(file) = tree.file(f) else { continue };
+        // Past a frontier that died: no frame; in the snapshot: merged.
+        let Some(file) = tree.file(f).filter(|_| merged.is_none_or(|k| f > k)) else { continue };
         let (new, _) = tree.layer(f, (f == last).then_some(room), threads)?;
         let (hulls, mut grown) = file.frontier(threads).with_context(|| format!("{}: frame {f}'s frontier", dir.display()))?;
         let layer = u16::try_from(f).map_err(|_| anyhow::anyhow!("frame {f}: past a u16 layer"))?;

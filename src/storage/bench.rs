@@ -64,8 +64,30 @@ impl EdgeHashes {
     }
 }
 
+/// A forward step TIMED, as `bench frame` and the estimate's samples time
+/// one: the load at its start, its hardware counts (`counters`: the step
+/// counters, `count_steps`), its wall and its memory peaks
+/// (`metrics::span_peak_gb`).
+pub struct Timed {
+    pub rep: Rep,
+    pub wall_s: f64,
+    pub peak_gb: (f64, f64),
+}
+
+pub fn timed_step(counters: Option<&Counters>, workers: usize, step: impl FnOnce() -> anyhow::Result<super::stats::Stats>) -> anyhow::Result<Timed> {
+    let load = load_average();
+    crate::metrics::span_start();
+    let at = counters.map(|c| c.start());
+    let t = std::time::Instant::now();
+    let stats = step()?;
+    let wall_s = t.elapsed().as_secs_f64();
+    let counts = counters.zip(at).map(|(c, at)| c.stop(at));
+    Ok(Timed { rep: Rep { stats, workers, load, counts }, wall_s, peak_gb: crate::metrics::span_peak_gb() })
+}
+
 /// One `bench frame` rep for `print_cost` (`load`: at its start; `counts`:
 /// the rep's hardware counts, every thread's).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Rep {
     pub stats: super::stats::Stats,
     pub workers: usize,
@@ -84,7 +106,9 @@ pub struct Counters {
 
 impl Counters {
     /// The counters, disabled (open them before the threads they count
-    /// start); `None` where the kernel refuses (`perf_event_paranoid`).
+    /// start); `None` where the kernel refuses user-space counting
+    /// (`perf_event_paranoid` 3). The kernel-mode counts (cycles, page faults)
+    /// need `perf_event_paranoid` <= 1: refused, they count 0.
     pub fn open() -> Option<Counters> {
         // `perf_event_attr` (PERF_ATTR_SIZE_VER0, 64 bytes): type, size,
         // config, sample_period, sample_type, read_format, the flag bits
@@ -110,12 +134,16 @@ impl Counters {
         const PAGE_FAULTS: u64 = 2;
         let (disabled, inherit, excl_user, excl_kernel, excl_hv) = (1u64, 1u64 << 1, 1u64 << 4, 1u64 << 5, 1u64 << 6);
         let mut fds = [-1i32; 4];
-        for (fd, (kind, config, excl)) in fds.iter_mut().zip([(HW, INSTRUCTIONS, excl_kernel | excl_hv), (HW, CYCLES, excl_kernel | excl_hv), (HW, CYCLES, excl_user | excl_hv), (SW, PAGE_FAULTS, 0)]) {
+        for (k, (fd, (kind, config, excl))) in fds.iter_mut().zip([(HW, INSTRUCTIONS, excl_kernel | excl_hv), (HW, CYCLES, excl_kernel | excl_hv), (HW, CYCLES, excl_user | excl_hv), (SW, PAGE_FAULTS, 0)]).enumerate() {
             let attr = Attr { kind, size: std::mem::size_of::<Attr>() as u32, config, sample_period: 0, sample_type: 0, read_format: 0, flags: disabled | inherit | excl, wakeup_events: 0, bp_type: 0, config1: 0 };
             // SAFETY: a valid attr for the calling thread (pid 0, any cpu,
             // no group, no flags); the fd is closed in `Drop`.
             let r = unsafe { libc::syscall(libc::SYS_perf_event_open, &attr as *const Attr, 0, -1, -1, 0) };
             if r < 0 {
+                // The kernel-mode counts (cycles, page faults) may be refused.
+                if k >= 2 {
+                    continue;
+                }
                 return None;
             }
             *fd = r as i32;
@@ -126,7 +154,7 @@ impl Counters {
     /// Counting; the counts so far (`stop` subtracts: a reset would miss the
     /// exited threads' counts, which `inherit` keeps apart).
     pub fn start(&self) -> [u64; 4] {
-        for &fd in &self.fds {
+        for &fd in self.fds.iter().filter(|&&fd| fd >= 0) {
             // SAFETY: an open perf event fd; ENABLE 0x2400.
             unsafe { libc::ioctl(fd, 0x2400, 0) };
         }
@@ -142,7 +170,7 @@ impl Counters {
     /// The counts so far (every thread joined so far).
     pub(crate) fn read(&self) -> [u64; 4] {
         let mut out = [0u64; 4];
-        for (o, &fd) in out.iter_mut().zip(&self.fds) {
+        for (o, &fd) in out.iter_mut().zip(&self.fds).filter(|x| *x.1 >= 0) {
             // SAFETY: an open perf event fd: a plain read of its u64 count.
             unsafe { libc::read(fd, o as *mut u64 as *mut libc::c_void, 8) };
         }
@@ -166,7 +194,7 @@ pub(crate) fn step_counts() -> Option<[u64; 4]> {
 
 impl Drop for Counters {
     fn drop(&mut self) {
-        for &fd in &self.fds {
+        for &fd in self.fds.iter().filter(|&&fd| fd >= 0) {
             // SAFETY: our fd, closed once.
             unsafe { libc::close(fd) };
         }
@@ -239,11 +267,9 @@ pub fn print_cost(frame: u32, reps: &[Rep]) {
     }
 }
 
-/// `(files, bytes, hash)` of every file under `dir`, by relative path:
-/// `bench frame`'s `b` line, proving a frame's files byte-identical.
-pub fn dir_fingerprint(dir: &Path) -> Result<(u64, u64, u64)> {
-    use celeste_engine::runtime2::mix64;
-    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+/// Every file under `dir`, at any depth, sorted.
+pub fn files_under(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).with_context(|| d.display().to_string())? {
@@ -251,11 +277,19 @@ pub fn dir_fingerprint(dir: &Path) -> Result<(u64, u64, u64)> {
             if p.is_dir() {
                 stack.push(p);
             } else {
-                files.push((p.strip_prefix(dir)?.to_path_buf(), p));
+                files.push(p);
             }
         }
     }
     files.sort();
+    Ok(files)
+}
+
+/// `(files, bytes, hash)` of every file under `dir`, by relative path:
+/// `bench frame`'s `b` line, proving a frame's files byte-identical.
+pub fn dir_fingerprint(dir: &Path) -> Result<(u64, u64, u64)> {
+    use celeste_engine::runtime2::mix64;
+    let files: Vec<(PathBuf, PathBuf)> = files_under(dir)?.into_iter().map(|p| Ok((p.strip_prefix(dir)?.to_path_buf(), p))).collect::<Result<_>>()?;
     let (mut bytes, mut acc) = (0u64, 0u64);
     for (rel, p) in &files {
         let b = std::fs::read(p).with_context(|| p.display().to_string())?;
@@ -269,4 +303,28 @@ pub fn dir_fingerprint(dir: &Path) -> Result<(u64, u64, u64)> {
         bytes += b.len() as u64;
     }
     Ok((files.len() as u64, bytes, acc))
+}
+
+/// A run's own scratch dir, `/var/tmp/celeste-NAME-PID` (on disk: a frame's
+/// files can be GBs), removed when dropped. Never inside the tree: a check
+/// only reads its tree (the shared fixtures are read-only).
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    pub fn new(name: &str) -> Result<Self> {
+        let p = PathBuf::from(format!("/var/tmp/celeste-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).with_context(|| p.display().to_string())?;
+        Ok(Scratch(p))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }

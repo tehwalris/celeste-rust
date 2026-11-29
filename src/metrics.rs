@@ -31,12 +31,32 @@ pub fn peak_rss_gb() -> f64 {
     status_gb("VmHWM:")
 }
 
-/// The highest `RssAnon` (in KB) sampled since the last `mem_phase`.
-static PHASE_PEAK_KB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// PEAKS sampled since a reset: the highest `RssAnon` and LIVE heap
+/// (`live_heap_gb`), in KB.
+struct Peaks {
+    anon: std::sync::atomic::AtomicU64,
+    live: std::sync::atomic::AtomicU64,
+}
 
-/// The highest LIVE heap (in KB, `live_heap_gb`) sampled since the last
-/// `mem_phase`.
-static PHASE_PEAK_LIVE_KB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+impl Peaks {
+    const fn new() -> Peaks {
+        Peaks { anon: std::sync::atomic::AtomicU64::new(0), live: std::sync::atomic::AtomicU64::new(0) }
+    }
+    fn raise(&self, anon: f64, live: f64) {
+        self.anon.fetch_max((anon * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
+        self.live.fetch_max((live.max(0.0) * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// The peaks so far (GB, at least `anon` and `live`, the values now),
+    /// reset to those.
+    fn reset(&self, anon: f64, live: f64) -> (f64, f64) {
+        let take = |a: &std::sync::atomic::AtomicU64, v: f64| (a.swap((v.max(0.0) * 1e6) as u64, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6).max(v);
+        (take(&self.anon, anon), take(&self.live, live))
+    }
+}
+
+/// The peaks since the last `mem_phase`, and since the last `span_start`.
+static PHASE: Peaks = Peaks::new();
+static SPAN: Peaks = Peaks::new();
 
 /// A global allocator that COUNTS the bytes its allocations hold (the
 /// binaries wrap mimalloc in it): the LIVE heap, against which the resident
@@ -113,6 +133,36 @@ pub fn live_heap_gb() -> f64 {
     LIVE.iter().map(|s| s.0.load(std::sync::atomic::Ordering::Relaxed)).sum::<i64>() as f64 / 1e9
 }
 
+/// The sampler's period: a span shorter than it is sampled at its ends only.
+pub const SAMPLE_PERIOD: Duration = Duration::from_millis(50);
+
+/// The sampler thread: every `SAMPLE_PERIOD` the anonymous resident set and
+/// the live heap into the phase's and the span's peaks (started once).
+fn start_sampler() {
+    static SAMPLER: std::sync::Once = std::sync::Once::new();
+    SAMPLER.call_once(|| {
+        std::thread::spawn(|| loop {
+            let (anon, live) = (current_rss_gb(), live_heap_gb());
+            PHASE.raise(anon, live);
+            SPAN.raise(anon, live);
+            std::thread::sleep(SAMPLE_PERIOD);
+        });
+    });
+}
+
+/// A SPAN's memory from here (`span_peak_gb`): the sampler started, its
+/// peaks reset to now.
+pub fn span_start() {
+    start_sampler();
+    SPAN.reset(current_rss_gb(), live_heap_gb());
+}
+
+/// The span's highest anonymous resident set and live heap so far (GB;
+/// sampled every `SAMPLE_PERIOD`, and now); the span starts again here.
+pub fn span_peak_gb() -> (f64, f64) {
+    SPAN.reset(current_rss_gb(), live_heap_gb())
+}
+
 /// One line of memory at a phase boundary: the anonymous resident set now,
 /// its highest value since the previous call (a sampler thread reads it every
 /// 50 ms, started by the first call), the file-backed pages now, and
@@ -120,22 +170,13 @@ pub fn live_heap_gb() -> f64 {
 /// (`Counting`). `[mem] TAG: anon A GB (phase peak P) live heap L GB (phase
 /// peak Q) file F GB, peak H GB`.
 pub fn mem_phase(tag: &str) {
-    use std::sync::atomic::Ordering::Relaxed;
-    static SAMPLER: std::sync::Once = std::sync::Once::new();
-    SAMPLER.call_once(|| {
-        std::thread::spawn(|| loop {
-            PHASE_PEAK_KB.fetch_max((current_rss_gb() * 1e6) as u64, Relaxed);
-            PHASE_PEAK_LIVE_KB.fetch_max((live_heap_gb().max(0.0) * 1e6) as u64, Relaxed);
-            std::thread::sleep(Duration::from_millis(50));
-        });
-    });
+    start_sampler();
     let (now, live) = (current_rss_gb(), live_heap_gb());
-    let peak = PHASE_PEAK_KB.swap((now * 1e6) as u64, Relaxed) as f64 / 1e6;
-    let peak_live = PHASE_PEAK_LIVE_KB.swap((live.max(0.0) * 1e6) as u64, Relaxed) as f64 / 1e6;
+    let (peak, peak_live) = PHASE.reset(now, live);
     eprintln!(
         "[mem] {tag}: anon {now:.2} GB (phase peak {:.2}) live heap {live:.2} GB (phase peak {:.2}) file {:.2} GB, peak {:.2} GB",
-        peak.max(now),
-        peak_live.max(live),
+        peak,
+        peak_live,
         current_file_rss_gb(),
         peak_rss_gb()
     );

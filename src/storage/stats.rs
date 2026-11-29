@@ -36,6 +36,10 @@ pub trait Registry: Copy + 'static {
     fn unit(self) -> Unit;
     /// The element a time's cost is per (`None`: none).
     fn per(self) -> Option<Self>;
+    /// The stat of a column's name.
+    fn by_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|s| s.name() == name)
+    }
 }
 
 /// A REGISTRY: `NAME { Variant "column_name" Unit Per; ... }` makes the
@@ -193,6 +197,33 @@ impl<R: Registry, const K: usize> Default for Stats<R, K> {
     }
 }
 
+/// Stats saved by their columns' names (and whether the phases were timed;
+/// a bench's hardware counts are not): read back by a binary of the same
+/// registry only (another's stat is refused).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Named {
+    phases: bool,
+    stats: Vec<(String, u64)>,
+}
+
+impl<R: Registry, const K: usize> serde::Serialize for Stats<R, K> {
+    fn serialize<Ser: serde::Serializer>(&self, ser: Ser) -> Result<Ser::Ok, Ser::Error> {
+        Named { phases: self.phases, stats: R::ALL.iter().map(|&s| (s.name().to_string(), self.get(s))).collect() }.serialize(ser)
+    }
+}
+
+impl<'de, R: Registry, const K: usize> serde::Deserialize<'de> for Stats<R, K> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let n = Named::deserialize(de)?;
+        let mut st = Stats::new(n.phases);
+        for (name, v) in n.stats {
+            let s = R::by_name(&name).ok_or_else(|| serde::de::Error::custom(format!("a stat `{name}` this binary does not have")))?;
+            st.v[s.index()] = v;
+        }
+        Ok(st)
+    }
+}
+
 /// A lap of a wall timer (`Stats::lap`): its start, and the step counters'
 /// counts there.
 pub(crate) struct Lap {
@@ -300,6 +331,33 @@ impl<R: Registry, const K: usize> Stats<R, K> {
     /// `name value`.
     pub fn line(&self) -> String {
         R::ALL.iter().filter(|&&s| self.get(s) != 0).map(|&s| format!("{} {}", s.name(), self.show(s))).collect::<Vec<_>>().join(" ")
+    }
+    /// Stat `s` in its shown unit (`show`'s), unrounded.
+    pub fn shown(&self, s: R) -> f64 {
+        self.get(s) as f64 / Self::scale(s)
+    }
+    /// What a shown value is multiplied by to be stored.
+    fn scale(s: R) -> f64 {
+        match s.unit() {
+            Unit::Count | Unit::Max => 1.0,
+            Unit::Bytes => 1e9,
+            Unit::Wall | Unit::Work => 1e6,
+            Unit::Ticks => tsc_hz(),
+        }
+    }
+    /// `line`'s fields read back (to its rounding; absent: 0; an unknown
+    /// stat refused). `phases`: whether the ticks were timed.
+    pub fn parse_line(text: &str, phases: bool) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let mut st = Stats::new(phases);
+        let words: Vec<&str> = text.split_whitespace().collect();
+        anyhow::ensure!(words.len() % 2 == 0, "an odd stats line: {text}");
+        for p in words.chunks(2) {
+            let s = R::by_name(p[0]).with_context(|| format!("an unknown stat `{}`", p[0]))?;
+            let v: f64 = p[1].parse().with_context(|| format!("stat {}: {}", p[0], p[1]))?;
+            st.v[s.index()] = (v * Self::scale(s)).round() as u64;
+        }
+        Ok(st)
     }
     /// The `forward.tsv` row: every stat, `(name, shown)`.
     pub fn row(&self) -> Vec<(&'static str, String)> {

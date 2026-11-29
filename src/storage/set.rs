@@ -792,6 +792,52 @@ impl RegionSet<PlainTable> {
     }
 }
 
+/// A SNAPSHOT of a packed set's tables (a fixture's fast load,
+/// `VisitedSet::write_snapshot`): per region its blocks as they are held,
+/// their heads (key range, counts) in the file's header, their bytes its
+/// blocks (`storage::file`, placed by `At`; stored as they are, already
+/// packed).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SnapshotTables(Vec<(u32, Vec<SnapshotBlock>)>);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SnapshotBlock {
+    first: u128,
+    last: u128,
+    entries: u32,
+    states: u32,
+    infos: u32,
+    raw: u32,
+    at: super::file::At,
+}
+
+impl RegionSet<PackedTable> {
+    /// The tables' heads, and their blocks' bytes in the order the heads
+    /// place them.
+    pub(crate) fn snapshot(&self) -> (SnapshotTables, Vec<&[u8]>) {
+        let bytes: Vec<&[u8]> = self.tables.iter().flat_map(|(_, t)| t.blocks.iter().map(|b| &b.bytes[..])).collect();
+        let mut at = super::file::At::place(bytes.iter().map(|b| (b.len(), b.len()))).into_iter();
+        let tables = self
+            .tables
+            .iter()
+            .map(|(region, t)| (*region, t.blocks.iter().map(|b| SnapshotBlock { first: b.first, last: b.last, entries: b.entries, states: b.states, infos: b.infos, raw: b.raw, at: at.next().expect("an At a block") }).collect()))
+            .collect();
+        (SnapshotTables(tables), bytes)
+    }
+
+    /// The set of a snapshot's heads, its blocks read from `file` (each
+    /// table checked as `PackedTable::of_blocks` checks it).
+    pub(crate) fn of_snapshot(heads: SnapshotTables, file: &super::file::Mapped) -> Result<Self> {
+        file.ends_at(heads.0.iter().flat_map(|t| t.1.last()).map(|b| b.at.end()).max().unwrap_or(0))?;
+        let mut set = RegionSet::default();
+        for (region, blocks) in heads.0 {
+            let blocks = blocks.into_iter().map(|b| Block { first: b.first, last: b.last, entries: b.entries, states: b.states, infos: b.infos, raw: b.raw, bytes: file.stored(b.at).into() }).collect();
+            set.push(region, PackedTable::of_blocks(blocks)?)?;
+        }
+        Ok(set)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,6 +938,46 @@ mod tests {
         assert_eq!(t.lookup_info::<P8>(narrow(k.0), k.1 as u32).and_then(|x| x.1), Some(StateInfo { hull: hull(1), layer: 7 }));
         assert!(t.blocks()[1..].iter().all(|b| kept.contains(&b.bytes.as_ptr())), "a block no change fell in made again");
         assert!(!kept.contains(&t.blocks()[0].bytes.as_ptr()), "the changed block kept");
+    }
+
+    /// A packed set's snapshot reads back as it was: its regions, blocks
+    /// (key ranges, counts, bytes) and lookups; a cut or a stray byte is
+    /// refused.
+    #[test]
+    fn a_packed_set_snapshot_reads_back() {
+        let mut next = rng(0x5bd1_e995_7f4a_7c15);
+        let mut set: RegionSet<PackedTable> = RegionSet::default();
+        for region in [2u32, 9, 40] {
+            let mut ch: std::collections::BTreeMap<(u128, u8), u16> = Default::default();
+            for _ in 0..3000 {
+                ch.insert(((next() % 50_000) as u128, (next() % 64) as u8), (next() % 90) as u16);
+            }
+            let changes: Vec<Change<Fixed>> = ch.iter().map(|(&(k, c), &layer)| Change { key: narrow(k), cell: c, info: Some(StateInfo { hull: Hull::from_bytes(&next().to_le_bytes()), layer }), new: true }).collect();
+            set.table_mut(region).upsert::<P8>(&changes).unwrap();
+        }
+        let dir = crate::storage::bench::Scratch::new("set-snapshot").unwrap();
+        let path = dir.path().join("snap");
+        let (heads, bytes) = set.snapshot();
+        super::super::file::write(&path, *b"TSNP", 1, &heads, |w| bytes.iter().try_for_each(|b| Ok(w.write_all(b)?))).unwrap();
+        let file = super::super::file::Mapped::open(&path, *b"TSNP", 1, "a test snapshot").unwrap();
+        let back = RegionSet::of_snapshot(file.header().unwrap(), &file).unwrap();
+        assert_eq!(back.tables().len(), 3);
+        for ((ra, a), (rb, b)) in set.tables().iter().zip(back.tables()) {
+            assert_eq!((ra, a.len, a.states, a.infos, a.blocks.len()), (rb, b.len, b.states, b.infos, b.blocks.len()));
+            for (x, y) in a.blocks.iter().zip(&b.blocks) {
+                assert_eq!((x.first, x.last, x.entries, x.states, x.infos, x.raw, &x.bytes), (y.first, y.last, y.entries, y.states, y.infos, y.raw, &y.bytes));
+            }
+        }
+        for k in (0..50_000u128).step_by(37) {
+            for c in [0u32, 17, 63] {
+                assert_eq!(set.table(9).unwrap().lookup_info::<P8>(narrow(k), c).map(|x| x.1), back.table(9).unwrap().lookup_info::<P8>(narrow(k), c).map(|x| x.1));
+            }
+        }
+        let mut cut = std::fs::read(&path).unwrap();
+        cut.pop();
+        std::fs::write(&path, &cut).unwrap();
+        let file = super::super::file::Mapped::open(&path, *b"TSNP", 1, "a test snapshot").unwrap();
+        assert!(RegionSet::of_snapshot(file.header().unwrap(), &file).is_err(), "cut short");
     }
 
     /// Sets: plain tables pushed in region order, membership, entries by index.

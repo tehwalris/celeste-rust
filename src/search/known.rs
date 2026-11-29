@@ -52,7 +52,7 @@ impl<N: Rem> Hulls<N> {
     /// The tree in `dir` through step `horizon`.
     pub(crate) fn open(dir: &std::path::Path, horizon: u32, s: &crate::settings::Settings) -> anyhow::Result<Self> {
         let tree = crate::storage::layer::Tree::<N>::open(dir, horizon)?;
-        let (visited, ..) = crate::frame::restore_visited::<N>(dir, horizon, s.room, s.threads())?;
+        let (visited, ..) = crate::frame::restore_visited::<N>(dir, horizon, s.room, s.threads(), None)?;
         let edges = crate::storage::edges::EdgeStore::<N>::open(&dir, horizon)?;
         let starts: Vec<Sk> = tree.layer(0, None, s.threads())?.0.states_iter().collect();
         anyhow::ensure!(starts.len() == 1, "{}: {} states at frame 0", dir.display(), starts.len());

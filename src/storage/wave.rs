@@ -132,6 +132,11 @@ impl<N: Rem> Frontier<N> {
         self.old.iter().map(OldLayer::len).sum()
     }
 
+    /// The grown states' bytes allocated (their entries and hull pairs).
+    pub fn old_bytes(&self) -> usize {
+        self.old.iter().map(|l| l.entries.capacity() * std::mem::size_of::<OldEntry>() + l.hulls.capacity() * std::mem::size_of::<[HullOf<N>; 2]>()).sum()
+    }
+
     /// Its states, layers, hulls, made at `frame`: the new, then the grown.
     pub fn states(&self, frame: u32) -> impl Iterator<Item = Grown<N>> + '_ {
         super::hulls::frontier_states(&self.new, &self.hulls, frame, self.old.iter().flat_map(OldLayer::<N>::iter).map(Grown::from))

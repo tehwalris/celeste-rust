@@ -9,6 +9,7 @@ use celeste_engine::runtime2;
 use celeste_names as gen;
 
 pub(crate) mod asm_kernel;
+pub use asm_kernel::KernelSet;
 pub(crate) mod cache;
 
 pub use asm_kernel::{bench_build, KernelCost, KernelLanes, Registry, Resident, Scratch};
@@ -109,6 +110,12 @@ impl<N: KernelLanes> Kernels<N> {
 
     fn registry(&self) -> &asm_kernel::Registry<N> {
         self.registry.get_or_init(|| asm_kernel::registry::<N>(&self.run))
+    }
+
+    /// The set's cold build (tracing and assembly, seconds), where this
+    /// process built it; none where the kernel cache held it.
+    pub(crate) fn cold_build_s(&self) -> Option<f64> {
+        self.registry().built().map(|b| b.trace_s + b.assemble_s)
     }
 
     /// Kernel `k`'s text digest: a rebuilding tool's identity check.

@@ -14,6 +14,9 @@
 #                which FAILS the run, where the store or PICO-8 is absent)
 #     fixtures   every fixture rebuilt against its pinned fingerprint
 #     premerge   the pre-merge tests
+#     estimate   the estimate (`rewrite estimate run`, release): peak memory
+#                and total runtime across the profiled rooms
+#     estimate-check  its correctness pass (the samples by content)
 #     all        every tier above
 #
 # Every step prints ok/FAIL and its wall time; the run exits non-zero if any
@@ -36,7 +39,7 @@ PIN=
 for a in "$@"; do
     case $a in
         --pin) PIN=--pin ;;
-        t0 | t1 | t2 | big | perf | local | fixtures | premerge) TIERS+=("$a") ;;
+        t0 | t1 | t2 | big | perf | local | fixtures | premerge | estimate | estimate-check) TIERS+=("$a") ;;
         all) TIERS+=(t0 t1 t2 big perf local fixtures premerge) ;;
         *) usage ;;
     esac
@@ -492,6 +495,27 @@ fixtures() {
     grep -h '^\[fixtures\]' "$C/fixtures-verify.err" | sed 's/^/    /'
 }
 
+# THE ESTIMATE (plans/devloop.md "The estimate"): `estimate` builds the
+# RELEASE binary (the profiles' own) and runs `rewrite estimate run`, every
+# sample timed and the report printed (~30 s with a warm kernel cache);
+# `estimate-check` is its correctness pass, outside every timer: every
+# sample's frames, backward steps and concrete steps again, fingerprinted by
+# content against gates/estimate/ (`--pin` writes them). Both build the
+# samples' fixtures where missing (`rewrite estimate fixtures`) and read the
+# profile store (/var/tmp/celeste-profiles).
+estimate() {
+    step build-release ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --release --bins
+    step estimate-fixtures ./safe-run.sh --memory 40G -- "$RB" estimate fixtures
+    step estimate-run ./safe-run.sh --memory 40G -- "$RB" estimate run
+    cat "$C/estimate-run.out" | sed 's/^/    /'
+}
+estimatecheck() {
+    build
+    step estimate-fixtures ./safe-run.sh --memory 40G -- "$B" estimate fixtures
+    step estimate-check ./safe-run.sh --memory 40G -- "$B" estimate check $PIN
+    grep -h '^\[estimate check\]' "$C/estimate-check.out" | sed 's/^/    /'
+}
+
 # The pre-merge tests (#[ignore = "pre-merge, ..."]), one at a time (the
 # level -1 table builds).
 premerge() {
@@ -503,7 +527,7 @@ T_START=$SECONDS
 for TIER in "${TIERS[@]}"; do
     echo "[$TIER] $(uptime | sed 's/.*load/load/')"
     t=$SECONDS
-    case $TIER in perf) perftier ;; local) localgoldens ;; *) $TIER ;; esac
+    case $TIER in perf) perftier ;; local) localgoldens ;; estimate-check) estimatecheck ;; *) $TIER ;; esac
     echo "[$TIER] $((SECONDS - t)) s"
 done
 FAILED=$(paste -sd' ' "$C/failed")

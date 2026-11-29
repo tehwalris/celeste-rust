@@ -44,4 +44,10 @@ fn main() {
         std::env::var(var).unwrap_or_default().hash(&mut h);
     }
     println!("cargo:rustc-env=KERNEL_SOURCES={:016x} ({} files)", h.finish(), all.len());
+    // The profile's NAME (`quick`, `release`; cargo gives an inherited
+    // profile's base as PROFILE): the directory under the target dir.
+    let out = std::env::var("OUT_DIR").unwrap_or_default();
+    let parts: Vec<&str> = out.split('/').collect();
+    let name = parts.windows(2).rev().find(|w| w[1] == "build").map_or("unknown", |w| w[0]);
+    println!("cargo:rustc-env=BUILD_PROFILE={name}");
 }

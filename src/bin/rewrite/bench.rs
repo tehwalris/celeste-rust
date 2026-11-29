@@ -3,7 +3,7 @@
 //! one backward frame (`backward`), each repeatable; of a start room, the
 //! kernel build (`kernels`: each kernel's size and `llc`'s cost).
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use celeste_rust::frame::FrameStep;
 use celeste_rust::search::rem::Rem;
 use celeste_rust::search::tree::TreeDir;
@@ -196,17 +196,13 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
         cfg.threads(),
         celeste_rust::metrics::current_rss_gb()
     );
-    let scratch_dir = Scratch::new("bench-frame")?;
+    let scratch_dir = celeste_rust::storage::bench::Scratch::new("bench-frame")?;
     let scratch = scratch_dir.path();
-    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
     let mut lines: Option<String> = None;
     let mut costs: Vec<celeste_rust::storage::bench::Rep> = Vec::new();
     let counters = celeste_rust::storage::bench::Counters::open().map(celeste_rust::storage::bench::count_steps);
     for rep in 0..reps {
         let _ = std::fs::remove_dir_all(scratch);
-        let load = celeste_rust::storage::bench::load_average();
-        let at = counters.as_ref().map(|c| c.start());
-        let t = std::time::Instant::now();
         // A rep runs on a copy of the state; the last on the state itself
         // (no copy beside it).
         let mut copy;
@@ -217,11 +213,9 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
             &mut st
         };
         let (ckpt, edges_dir) = (scratch.join("ckpt"), scratch.join("edges"));
-        let stats = s.step(&engine, edges.then_some(edges_dir.as_path()), checkpoint.then_some(ckpt.as_path()), None)?;
-        let t_all = t.elapsed();
-        let counts = counters.as_ref().zip(at).map(|(c, at)| c.stop(at));
-        eprintln!("[bench] rep {rep}: {} | rep {:.0} ms", stats.line(), ms(t_all));
-        costs.push(celeste_rust::storage::bench::Rep { stats, workers: cfg.threads(), load, counts });
+        let timed = celeste_rust::storage::bench::timed_step(counters, cfg.threads(), || s.step(&engine, edges.then_some(edges_dir.as_path()), checkpoint.then_some(ckpt.as_path()), None))?;
+        eprintln!("[bench] rep {rep}: {} | rep {:.0} ms", timed.rep.stats.line(), timed.wall_s * 1e3);
+        costs.push(timed.rep);
         let out = s.lines(edges.then_some(scratch), checkpoint.then_some(scratch), cfg.threads())?;
         match &lines {
             None => print!("{out}"),
@@ -234,59 +228,19 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
     }
     celeste_rust::storage::bench::print_cost(frame + 1, &costs);
     if let (Some(path), Some(out)) = (&a.expect, &lines) {
-        pinned(path, out, a.pin, line_moves)?;
+        pinned(path, out, a.pin)?;
     }
     Ok(())
 }
 
-/// A PIN: `got` against the file at `path` (`moves`: every difference, as
-/// lines; none passes), or written there (`pin`).
-pub(crate) fn pinned(path: &std::path::Path, got: &str, pin: bool, moves: fn(&str, &str) -> Vec<String>) -> Result<()> {
+/// A PIN (`check::pin`): passes as pinned, or written (`pin`).
+pub(crate) fn pinned(path: &std::path::Path, got: &str, pin: bool) -> Result<()> {
+    let moved = celeste_rust::check::pin(path, got, pin)?;
     if pin {
-        std::fs::write(path, got).with_context(|| path.display().to_string())?;
         eprintln!("[bench] re-pinned {}", path.display());
-        return Ok(());
     }
-    let want = std::fs::read_to_string(path).with_context(|| format!("{}: the pin (--pin writes it)", path.display()))?;
-    let moved = moves(&want, got);
     anyhow::ensure!(moved.is_empty(), "{}: not as pinned (re-pin with --pin only on evidence):\n{}", path.display(), moved.join("\n"));
     Ok(())
-}
-
-/// The printed lines against the pinned ones of their kinds (a line's
-/// first letter: `f`, `h`, `e`, `b`).
-pub(crate) fn line_moves(want: &str, got: &str) -> Vec<String> {
-    let kinds: Vec<char> = got.lines().filter_map(|l| l.chars().next()).collect();
-    let want: Vec<&str> = want.lines().filter(|l| l.chars().next().is_some_and(|c| kinds.contains(&c))).collect();
-    let got: Vec<&str> = got.lines().collect();
-    if want == got {
-        return Vec::new();
-    }
-    want.iter().map(|l| format!("  pinned {l}")).chain(got.iter().map(|l| format!("  now    {l}"))).collect()
-}
-
-/// A run's own scratch dir, `/var/tmp/celeste-NAME-PID` (on disk: a frame's
-/// files can be GBs), removed when dropped. Never inside the tree: a check
-/// only reads its tree (the shared fixtures are read-only).
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Result<Self> {
-        let p = PathBuf::from(format!("/var/tmp/celeste-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).with_context(|| p.display().to_string())?;
-        Ok(Scratch(p))
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 /// `bench backward` of `frame` in the arithmetic of `N`, the winning sets
@@ -317,13 +271,7 @@ where
         c.step(frame)?;
         let wall = t.elapsed();
         let after = c.walls();
-        // The gate's W line: per node, its (shape, key, cell) and set, summed.
-        let (mut n, mut acc) = (0usize, 0u64);
-        for (id, r) in c.current() {
-            let (shape, key, cell) = seeds.state(id);
-            n += 1;
-            acc = acc.wrapping_add(celeste_rust::check::gate::w_hash(content.state(shape, key, cell), r));
-        }
+        let (n, acc) = celeste_rust::check::gate::w_line(&seeds, &content, &c);
         let ms = |k: usize| (after[k] - before[k]).as_secs_f64() * 1e3;
         eprintln!("[bench backward] rep {rep}: W f{frame} in {:.1} ms (read {:.1}, pull {:.1}, merge {:.1} ms)", wall.as_secs_f64() * 1e3, ms(0), ms(1), ms(2));
         let line = format!("[gate] h{horizon} W f{frame:03} {n} {acc:016x}");

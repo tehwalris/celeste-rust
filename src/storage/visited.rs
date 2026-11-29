@@ -42,6 +42,9 @@ pub(crate) struct Part<'a, N: Rem, G> {
     pub(crate) layer: u16,
 }
 
+/// A visited-set snapshot's magic (`VisitedSet::write_snapshot`).
+const SNAPSHOT: &[u8; 4] = b"CVSS";
+
 impl<N: Rem> VisitedSet<N> {
     pub(crate) fn new() -> Self {
         VisitedSet { keys: KeySpace::new(), shapes: Vec::new(), shape_idx: FxHashMap::default(), set: RegionSet::default() }
@@ -311,6 +314,26 @@ impl<N: Rem> VisitedSet<N> {
 
     pub fn alloc_bytes(&self) -> usize {
         self.set.alloc_bytes()
+    }
+
+    /// THE SNAPSHOT of the packed tables to `path` (a fixture's fast load:
+    /// `frame::restore_visited`'s base): a `storage::file` of the tree's
+    /// format, its header the states, the infos and the tables' heads.
+    pub(crate) fn write_snapshot(&self, path: &std::path::Path) -> Result<()> {
+        let (tables, bytes) = self.set.snapshot();
+        let head = (self.len() as u64, self.infos(), tables);
+        super::file::write(path, super::file::magic::<N>(SNAPSHOT), super::file::FORMAT_VERSION, &head, |w| bytes.iter().try_for_each(|b| Ok(w.write_all(b)?)))?;
+        Ok(())
+    }
+
+    /// The packed tables replaced by the snapshot at `path`, its counts
+    /// checked.
+    pub(crate) fn read_snapshot(&mut self, path: &std::path::Path) -> Result<()> {
+        let file = super::file::Mapped::open(path, super::file::magic::<N>(SNAPSHOT), super::file::FORMAT_VERSION, &format!("a visited-set snapshot of the {} arithmetic", N::NAME))?;
+        let (len, infos, tables): (u64, u64, super::set::SnapshotTables) = file.header()?;
+        self.set = super::set::RegionSet::of_snapshot(tables, &file)?;
+        anyhow::ensure!((self.len() as u64, self.infos()) == (len, infos), "{}: {} states and {} infos read, {len} and {infos} written", path.display(), self.len(), self.infos());
+        Ok(())
     }
 
 }

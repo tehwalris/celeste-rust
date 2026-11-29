@@ -378,16 +378,14 @@ impl<N: Rem> Concrete for Single<'_, '_, N> {
     }
 
     fn successors(&self, eng: &mut Self::Engine, st: &Rt2<N>, byte: u8, t: u32, known: &dyn Fn(&ExactRow) -> bool, steps: &mut u64) -> Result<(Vec<Next<Self>>, u8)> {
-        let (succ, read) = eng.frame_reads(st, byte)?;
+        let (succ, read) = expand(eng, st, byte, |b| self.0.wins(b))?;
         let mut out = Vec::new();
-        for b in succ {
+        for (b, cell, exact) in succ {
             *steps += 1;
-            let cell = crate::storage::cells::block_cells(&b)?[0];
-            if self.0.wins(&b)? {
+            let Some(exact) = exact else {
                 out.push(Next::Win(b, cell));
                 continue;
-            }
-            let exact = exact_state(&b, cell);
+            };
             if known(&exact) || !self.0.inside(&b, self.0.run.settings.clock().steps(t))? {
                 continue;
             }
@@ -454,9 +452,28 @@ pub(super) fn lookup_keys<N: Arithmetic>(b: &Rt2<N>, level: Level, seeded: bool,
     crate::frame::widened_keys(&lookup_view(b, seeded)?, level, keys)
 }
 
+/// ONE PARENT'S STEP under `byte`, as the concrete search takes it: its
+/// successors (the reference engine's `frame_reads`), each with its
+/// player's cell and, unless `wins` takes it, its exact identity; and the
+/// input bits the step read (`Covered`).
+pub(crate) type Expanded<N> = (Vec<(Rt2<N>, u32, Option<ExactRow>)>, u8);
+
+pub(crate) fn expand<N: Rem>(eng: &mut ReferenceEngine<N>, st: &Rt2<N>, byte: u8, wins: impl Fn(&Rt2<N>) -> Result<bool>) -> Result<Expanded<N>> {
+    let (succ, read) = eng.frame_reads(st, byte)?;
+    let out = succ
+        .into_iter()
+        .map(|b| {
+            let cell = crate::storage::cells::block_cells(&b)?[0];
+            let id = if wins(&b)? { None } else { Some(exact_state(&b, cell)) };
+            Ok((b, cell, id))
+        })
+        .collect::<Result<_>>()?;
+    Ok((out, read))
+}
+
 /// A concrete state's EXACT identity: canonical bytes (`exact::exact_rows`)
 /// and cell, never the widened key (sharing it need not share a fate).
-pub(super) fn exact_state<N: Arithmetic>(b: &Rt2<N>, cell: u32) -> ExactRow {
+pub(crate) fn exact_state<N: Arithmetic>(b: &Rt2<N>, cell: u32) -> ExactRow {
     let mut v = celeste_engine::exact::exact_rows(b).swap_remove(0).into_vec();
     v.extend_from_slice(&cell.to_le_bytes());
     v.into_boxed_slice()
@@ -509,7 +526,7 @@ pub(crate) fn rem_of<N: Rem>(rt2: &Rt2<N>) -> Result<(Point<N>, Point<N>)> {
 /// whether they run seeded (`Settings::concrete`): seeds fix the balloons'
 /// phases, so a run is one real run, while the tree and W keep the phase an
 /// interval, sound for every seed (`lookup_view`).
-pub(super) fn concrete_engines<N: Rem>(n: usize, run: &Settings) -> Result<(Vec<ReferenceEngine<N>>, bool)> {
+pub(crate) fn concrete_engines<N: Rem>(n: usize, run: &Settings) -> Result<(Vec<ReferenceEngine<N>>, bool)> {
     let (s, seeded) = run.concrete();
     let engines = (0..n).map(|_| ReferenceEngine::<N>::new(&s)).collect::<Result<Vec<_>>>()?;
     Ok((engines, seeded))
@@ -538,14 +555,14 @@ pub(super) fn dfs_budget() -> u64 {
 /// button that one read runs the same frame (the output writes no button),
 /// so skipping it changes only the step count: its successors are repeats.
 #[derive(Default)]
-pub(super) struct Covered(Vec<(u8, u8)>);
+pub(crate) struct Covered(Vec<(u8, u8)>);
 
 impl Covered {
-    pub(super) fn covers(&self, byte: u8) -> bool {
+    pub(crate) fn covers(&self, byte: u8) -> bool {
         self.0.iter().any(|&(b, read)| (b ^ byte) & read == 0)
     }
 
-    pub(super) fn push(&mut self, byte: u8, read: u8) {
+    pub(crate) fn push(&mut self, byte: u8, read: u8) {
         self.0.push((byte, read));
     }
 }

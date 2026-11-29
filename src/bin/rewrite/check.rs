@@ -247,7 +247,7 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
             let (lines, rows) = celeste_rust::with_arith!(t.run.settings.arith, N => celeste_rust::check::keys::check::<N>(&t, frame)?);
             print!("{lines}");
             if let Some(path) = &a.expect {
-                crate::bench::pinned(path, &lines, false, crate::bench::line_moves)?;
+                crate::bench::pinned(path, &lines, false)?;
             }
             eprintln!("[check keys] {}: step {frame} -> {}: {rows} rows' keys as the boundary keys them ({:.1} s)", t.dir.display(), frame + 1, tm.elapsed().as_secs_f64());
             Ok(())

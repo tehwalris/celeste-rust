@@ -28,9 +28,10 @@ pub fn run<N: Rem>(dir: &Path, run: &Run, to: u32, scratch: &Path) -> Result<()>
 fn compare<N: Rem>(dir: &Path, run: &Run, to: u32, scratch: &Path, engine: RefFrameStep<N>) -> Result<(usize, usize)> {
     let s = &*run.settings;
     let engine: Box<dyn crate::frame::FrameStep<N>> = Box::new(engine);
-    crate::frame::grow_tree(scratch, to, s.minus_one(), None, run, || Ok(engine), || Ok(vec![ReferenceEngine::<N>::new(s)?.initial()?.canonicalized()]))?;
-    let kernels = crate::storage::fingerprint::<N>(dir, to, true, true, s.threads())?;
-    let reference = crate::storage::fingerprint::<N>(scratch, to, true, true, s.threads())?;
+    crate::frame::grow_tree(scratch, crate::frame::Grow::to(to), s.minus_one(), None, run, || Ok(engine), || Ok(vec![ReferenceEngine::<N>::new(s)?.initial()?.canonicalized()]))?;
+    let frames: Vec<u32> = (0..=to).collect();
+    let kernels = crate::storage::fingerprint::<N>(dir, &frames, true, true, s.threads())?;
+    let reference = crate::storage::fingerprint::<N>(scratch, &frames, true, true, s.threads())?;
     let mut bad = kernels.len().abs_diff(reference.len());
     for (k, r) in kernels.iter().zip(&reference) {
         if k != r {
