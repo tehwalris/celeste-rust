@@ -31,7 +31,7 @@ impl ForwardSample {
 
     /// Its places `(step, frames)` (`p` its profile).
     pub fn places(&self, p: &Profile) -> Vec<(u32, u32)> {
-        p.levels.get(self.level).map_or(Vec::new(), |l| places_for(l, self.quantiles, self.budget_ms))
+        p.levels.get(self.level).map_or(Vec::new(), |l| places_for(l, self.quantiles, self.budget_ms, p.split))
     }
 
     /// The step its fixture is grown to.
@@ -95,8 +95,9 @@ pub const SMALL_MS: f64 = 30.0;
 /// engine's build aside), each no costlier than `budget_ms` (else the last
 /// frame before it that is: a big room is sampled at mid-size frames, the
 /// curves carry the cost per element over); each one frame from the step
-/// before, none twice.
-pub fn places_for(l: &LevelProfile, quantiles: &[f64], budget_ms: f64) -> Vec<(u32, u32)> {
+/// before, none twice. A split room's place is the frame's two steps (its
+/// unit, `ForwardCosts::of`), the first frame's aside (the build's).
+pub fn places_for(l: &LevelProfile, quantiles: &[f64], budget_ms: f64, split: bool) -> Vec<(u32, u32)> {
     let walls: Vec<(u32, f64)> = l.frames.iter().filter(|f| f.frame > 1).map(|f| (f.frame, f.get(S::Total))).collect();
     let total: f64 = walls.iter().map(|x| x.1).sum();
     let mut frames: Vec<u32> = walls.first().map(|x| x.0).into_iter().collect();
@@ -113,9 +114,14 @@ pub fn places_for(l: &LevelProfile, quantiles: &[f64], budget_ms: f64) -> Vec<(u
             frames.push(f);
         }
     }
+    if split {
+        for f in &mut frames {
+            *f = (*f - (1 - *f % 2)).max(3);
+        }
+    }
     frames.sort_unstable();
     frames.dedup();
-    frames.into_iter().map(|f| (f - 1, 1)).collect()
+    frames.into_iter().map(|f| (f - 1, if split { 2 } else { 1 })).collect()
 }
 
 /// A level's CLASS, for the samples the rooms without one of their own
@@ -269,6 +275,23 @@ pub fn forward_for<'a>(samples: &'a [ForwardMeasured], p: &Profile, li: usize) -
     samples.iter().min_by(|a, b| c.distance(&a.class).total_cmp(&c.distance(&b.class)))
 }
 
+/// A level's UNITS, the frames its estimate costs (`ForwardCosts::of`): a
+/// split room's frames' two steps together (their counts summed), else
+/// its frames.
+pub fn units(l: &LevelProfile, split: bool) -> Vec<super::profile::FrameRow> {
+    if !split {
+        return l.frames.clone();
+    }
+    let mut out: Vec<super::profile::FrameRow> = Vec::new();
+    for f in &l.frames {
+        match out.last_mut() {
+            Some(u) if u.frame.div_ceil(2) == f.frame.div_ceil(2) => u.v.iter_mut().zip(&f.v).for_each(|(a, b)| *a += b),
+            _ => out.push(f.clone()),
+        }
+    }
+    out
+}
+
 /// A profiled frame's estimate by stage (seconds; `li` its level, `s` its
 /// sample). A ladder level's filter (a level past the first, filtered by
 /// the coarser one's marks) stays as measured where its sample is a first
@@ -282,10 +305,11 @@ pub fn frame_stages(s: &ForwardMeasured, f: &super::profile::FrameRow, li: usize
     v
 }
 
-/// A forward level's estimate by stage (seconds), its frames summed.
-pub fn forward_stages(s: &ForwardMeasured, l: &LevelProfile, li: usize) -> Vec<f64> {
+/// A forward level's estimate by stage (seconds), its units summed
+/// (`split`: its room's).
+pub fn forward_stages(s: &ForwardMeasured, l: &LevelProfile, li: usize, split: bool) -> Vec<f64> {
     let mut out = vec![0.0; Stage::ALL.len()];
-    for f in &l.frames {
+    for f in &units(l, split) {
         for (o, v) in out.iter_mut().zip(frame_stages(s, f, li)) {
             *o += v;
         }
@@ -378,7 +402,7 @@ pub fn estimate(profiles: &[Profile], kernels: &[KernelMeasured], forward: &[For
         for (li, l) in p.levels.iter().enumerate() {
             match forward_for(forward, p, li) {
                 Some(s) => {
-                    let level = forward_stages(s, l, li);
+                    let level = forward_stages(s, l, li, p.split);
                     forward_instr += level.iter().sum::<f64>() * s.instr_rate.unwrap_or(0.0);
                     for (a, b) in stages.iter_mut().zip(level) {
                         *a += b;
@@ -633,8 +657,10 @@ mod tests {
             l.frames.push(super::super::profile::FrameRow { frame, v });
         }
         // Frame 1 (the engine's build) aside: 100 ms over frames 2-6.
-        assert_eq!(places_for(&l, &[0.02, 0.2, 0.5, 0.95], 1000.0), vec![(1, 1), (2, 1), (4, 1), (5, 1)]);
-        assert_eq!(places_for(&l, &[0.02, 0.95], 45.0), vec![(1, 1), (2, 1), (4, 1)], "frame 6 over the budget: frame 5");
-        assert_eq!(places_for(&l, &[], 1000.0), vec![(1, 1), (4, 1)], "the tiny and the small frame alone");
+        assert_eq!(places_for(&l, &[0.02, 0.2, 0.5, 0.95], 1000.0, false), vec![(1, 1), (2, 1), (4, 1), (5, 1)]);
+        assert_eq!(places_for(&l, &[0.02, 0.95], 45.0, false), vec![(1, 1), (2, 1), (4, 1)], "frame 6 over the budget: frame 5");
+        assert_eq!(places_for(&l, &[], 1000.0, false), vec![(1, 1), (4, 1)], "the tiny and the small frame alone");
+        // Split: frames 2, 3, 5, 6 as their units' two steps, frame 1's aside.
+        assert_eq!(places_for(&l, &[0.02, 0.2, 0.5, 0.95], 1000.0, true), vec![(2, 2), (4, 2)]);
     }
 }

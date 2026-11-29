@@ -224,7 +224,7 @@ fn evaluate(ps: &[Profile], m: &measured::Measurements, threads: usize) -> Resul
             profile: s.profile.to_string(),
             level: s.level,
             class: plan::Class::of(p, &p.levels[s.level]),
-            costs: model::ForwardCosts::of(&frames, f.threads),
+            costs: model::ForwardCosts::of(&frames, f.threads, p.split),
             memory: model::MemoryCosts::of(&frames, &f.places, &p.levels[s.level]),
             instr_rate,
             walls: frames.iter().filter_map(|f| Some((f.wall_s, p.levels[s.level].frames.iter().find(|r| r.frame == f.frame)?.get(crate::storage::stats::S::Total) / 1e3))).fold((0.0, 0.0), |a, w| (a.0 + w.0, a.1 + w.1)),

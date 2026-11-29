@@ -330,12 +330,24 @@ fn index(s: Stage) -> usize {
 }
 
 impl ForwardCosts {
-    /// From a sample's frames (`threads` its workers).
-    pub fn of(frames: &[super::sample::FrameRun], threads: usize) -> ForwardCosts {
-        let mut points: Vec<Vec<(f64, f64)>> = vec![Vec::new(); Stage::ALL.len()];
+    /// From a sample's frames (`threads` its workers; `split`: its room's
+    /// frames are two steps, each kind costed apart from the other, so its
+    /// UNIT is a frame, its two steps together: measured, (6,1) 100%'s odd
+    /// steps 948 ns a lane in wall against its even 322, and its even steps
+    /// came out +30-50% on curves of the odd ones).
+    pub fn of(frames: &[super::sample::FrameRun], threads: usize, split: bool) -> ForwardCosts {
+        let mut units: Vec<(u32, crate::storage::stats::Stats)> = Vec::new();
         for f in frames {
-            let get = |s: S| f.stats.get(s) as f64;
-            let walls = stage_walls(&f.stats, threads);
+            let unit = if split { f.frame.div_ceil(2) } else { f.frame };
+            match units.last_mut() {
+                Some(u) if u.0 == unit => u.1.merge(&f.stats),
+                _ => units.push((unit, f.stats)),
+            }
+        }
+        let mut points: Vec<Vec<(f64, f64)>> = vec![Vec::new(); Stage::ALL.len()];
+        for (_, st) in &units {
+            let get = |s: S| st.get(s) as f64;
+            let walls = stage_walls(st, threads);
             let timed: f64 = walls.iter().filter(|(s, _)| in_wave(*s) && *s != Stage::Idle).map(|x| x.1).sum();
             for (k, (stage, t)) in walls.into_iter().enumerate() {
                 let x = if stage == Stage::Idle { timed } else { stage.driver().count(get) };

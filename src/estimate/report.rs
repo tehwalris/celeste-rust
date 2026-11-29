@@ -114,7 +114,10 @@ pub fn print_room(p: &super::profile::Profile, forward: &[super::plan::ForwardMe
         println!("ROOM {} level {li} ({}), sample {}:", p.name, l.spec, s.name);
         let base = super::plan::memory_base(l);
         let (mut e_sum, mut m_sum, mut edge_gb) = ([0.0f64; 4], [0.0f64; 4], 0.0);
-        for f in &l.frames {
+        // A split room's units: its frames' two steps (`plan::units`), the
+        // memory's at the unit's last step.
+        let units = super::plan::units(l, p.split);
+        for f in &units {
             let v = super::plan::frame_stages(s, f, li);
             let part = |keep: &dyn Fn(Stage) -> bool| Stage::ALL.iter().zip(&v).filter(|(st, _)| keep(**st)).map(|x| x.1).sum::<f64>() * 1e3;
             let ckpt = |st: Stage| matches!(st, Stage::CkptFile | Stage::CkptCheck);
@@ -122,13 +125,14 @@ pub fn print_room(p: &super::profile::Profile, forward: &[super::plan::ForwardMe
             let warm = if f.frame == 1 { l.warm_s * 1e3 } else { 0.0 };
             let m = [f.get(S::Wave), f.get(S::Layer), f.get(S::Ckpt), f.get(S::Total) - warm];
             edge_gb += f.get(S::EdgeBytes);
-            let (peak, start) = (s.memory.frame(base, |x| f.get(x), edge_gb).1, s.memory.start(base.0, |x| f.get(x)));
+            let last = if p.split { l.frames.iter().rev().find(|r| r.frame.div_ceil(2) == f.frame.div_ceil(2)).unwrap_or(f) } else { f };
+            let (peak, start) = (s.memory.frame(base, |x| last.get(x), edge_gb).1, s.memory.start(base.0, |x| last.get(x)));
             for k in 0..4 {
                 e_sum[k] += e[k];
                 m_sum[k] += m[k];
             }
             if m[3] >= 0.02 * m_sum[3].max(1.0) || f.frame % 10 == 0 {
-                println!("  f{:03}: wave {:>8.0} {:>8.0} | end {:>6.0} {:>6.0} | ckpt {:>5.0} {:>5.0} | total {:>8.0} {:>8.0} ms {:>7} | start {:>6.2} {:>6.2} peak {:>6.2} {:>6.2} GB", f.frame, e[0], m[0], e[1], m[1], e[2], m[2], e[3], m[3], off(e[3], m[3]), start, f.get(S::RssStart), peak, f.get(S::Peak));
+                println!("  f{:03}: wave {:>8.0} {:>8.0} | end {:>6.0} {:>6.0} | ckpt {:>5.0} {:>5.0} | total {:>8.0} {:>8.0} ms {:>7} | start {:>6.2} {:>6.2} peak {:>6.2} {:>6.2} GB", f.frame, e[0], m[0], e[1], m[1], e[2], m[2], e[3], m[3], off(e[3], m[3]), start, last.get(S::RssStart), peak, last.get(S::Peak));
             }
         }
         println!("  TOTAL: wave {:.1} {:.1} | end {:.1} {:.1} | ckpt {:.1} {:.1} | total {:.1} {:.1} s {}", e_sum[0] / 1e3, m_sum[0] / 1e3, e_sum[1] / 1e3, m_sum[1] / 1e3, e_sum[2] / 1e3, m_sum[2] / 1e3, e_sum[3] / 1e3, m_sum[3] / 1e3, off(e_sum[3], m_sum[3]));
@@ -136,7 +140,7 @@ pub fn print_room(p: &super::profile::Profile, forward: &[super::plan::ForwardMe
         let under: Vec<String> = forward
             .iter()
             .map(|o| {
-                let e: f64 = super::plan::forward_stages(o, l, li).iter().sum();
+                let e: f64 = super::plan::forward_stages(o, l, li, p.split).iter().sum();
                 format!("{} {:.1} s {}", o.name, e, off(e * 1e3, m_sum[3]).trim())
             })
             .collect();

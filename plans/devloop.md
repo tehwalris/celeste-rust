@@ -282,7 +282,10 @@ correctness pass.
     estimate fixtures`: the level's forward under the profile's own
     `[settings]`, started for its horizon, read-only, a snapshot of the
     visited set before each place so a place loads in a read; its manifest
-    freezes the places). A sample's frames must have the profile's counts
+    freezes the places). A split room's place, and every frame its
+    estimate costs, is a frame's two steps together: its odd and even
+    steps cost apart (100% (6,1): 948 ns a lane in wall against 322), and
+    curves of one kind put the other at +30-50%. A sample's frames must have the profile's counts
     (else the fixture is not the profiled tree: fatal).
   - BACKWARD: a fixture's whole backward, every step timed.
   - CONCRETE: a room's states along its route (`prefer.txt`: the public
