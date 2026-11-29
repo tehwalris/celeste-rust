@@ -251,8 +251,9 @@ impl<D: Domain> Heap<D> {
         let mut cur = Some(scope);
         while let Some(s) = cur {
             let Some(sc) = self.scopes.get_mut(&s) else { return false };
-            if sc.vars.contains_key(name) {
-                sc.vars.insert(name.to_string(), v);
+            // In place, as `insert` would (the key stays): no String made.
+            if let Some(slot) = sc.vars.get_mut(name) {
+                *slot = v;
                 return true;
             }
             cur = sc.parent;

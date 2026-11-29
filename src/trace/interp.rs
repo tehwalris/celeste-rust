@@ -51,7 +51,7 @@ pub struct Interp<'a, D: Domain> {
     /// AST node (by address) -> its id, so one `function ... end` evaluated
     /// twice is the SAME body (the body is part of the SHAPE).
     body_ids: std::collections::HashMap<usize, BodyId>,
-    hint: Vec<String>,
+    hint: Vec<std::borrow::Cow<'a, str>>,
     /// Paths poisoned by `poison` (a Lua error), counted by reason so a
     /// modelling gap stays visible.
     pub illegal: std::collections::BTreeMap<String, usize>,
@@ -327,17 +327,17 @@ impl<'a, D: Domain> Interp<'a, D> {
                     for s in cur {
                         match exprs.get(i) {
                             Some(e) => {
-                                self.hint.push(n.clone());
+                                self.hint.push(n.into());
                                 let vs = self.eval(e, s);
                                 self.hint.pop();
                                 for (mut s, v) in vs? {
-                                    s.heap.declare(s.scope, &n, v);
+                                    s.heap.declare(s.scope, n, v);
                                     next.push(s);
                                 }
                             }
                             None => {
                                 let mut s = s;
-                                s.heap.declare(s.scope, &n, Value::Nil);
+                                s.heap.declare(s.scope, n, Value::Nil);
                                 next.push(s);
                             }
                         }
@@ -365,7 +365,7 @@ impl<'a, D: Domain> Interp<'a, D> {
                 let mut out = Vec::new();
                 for (s, tgt) in self.resolve_target(var, st)? {
                     if let Some(h) = &hint {
-                        self.hint.push(h.clone());
+                        self.hint.push(h.clone().into());
                     }
                     let vs = self.eval(e, s);
                     if hint.is_some() {
@@ -780,7 +780,7 @@ impl<'a, D: Domain> Interp<'a, D> {
             ast::Expression::Var(v) => match v {
                 ast::Var::Name(t) => {
                     let n = ident(t)?;
-                    let val = self.read_name(&n, &st);
+                    let val = self.read_name(n, &st);
                     Ok(vec![(st, val)])
                 }
                 ast::Var::Expression(ve) => {
@@ -812,11 +812,11 @@ impl<'a, D: Domain> Interp<'a, D> {
                         match field {
                             ast::Field::NameKey { key, value, .. } => {
                                 let k = ident(key)?;
-                                self.hint.push(k.clone());
+                                self.hint.push(k.into());
                                 let vs = self.eval(value, st);
                                 self.hint.pop();
                                 for (mut st, v) in vs? {
-                                    st.heap.tables.get_mut(&id).unwrap().hash.insert(k.clone(), v);
+                                    st.heap.tables.get_mut(&id).unwrap().hash.insert(k.to_owned(), v);
                                     next.push((st, id));
                                 }
                             }
@@ -1001,7 +1001,7 @@ impl<'a, D: Domain> Interp<'a, D> {
         match p {
             ast::Prefix::Name(t) => {
                 let n = ident(t)?;
-                let v = self.read_name(&n, &st);
+                let v = self.read_name(n, &st);
                 Ok(vec![(st, v)])
             }
             ast::Prefix::Expression(e) => self.eval(e, st),
@@ -1010,15 +1010,15 @@ impl<'a, D: Domain> Interp<'a, D> {
     }
 
     /// The key a `[..]` index denotes; it must be CONCRETE (the heap is).
-    fn index_key(&mut self, v: &Value<D>) -> Result<Key> {
+    fn index_key(&mut self, v: &Value<D>) -> Result<Key<'a>> {
         Ok(match v {
             Value::Str(s) => {
                 // `cart::check_absent_fields` sees only `.field`, so refuse a
                 // computed key naming an absent-as-zero field here.
-                if let Some((_, f)) = celeste_engine::widening::absent_as_zero().find(|(_, f)| s.to_string() == *f) {
+                if let Some((_, f)) = celeste_engine::widening::absent_as_zero().find(|(_, f)| **s == **f) {
                     bail!("`[\"{f}\"]` indexes an absent-as-zero field (`Stored::AbsentAsZero`) outside what cart::check_absent_fields checks");
                 }
-                Key::Field(s.to_string())
+                Key::Field(std::borrow::Cow::Owned(String::from(&**s)))
             }
             Value::Num(n) => {
                 let c = self
@@ -1032,7 +1032,7 @@ impl<'a, D: Domain> Interp<'a, D> {
         })
     }
 
-    fn get_key(&mut self, tab: &Value<D>, k: &Key, st: &State<D>) -> Result<Value<D>> {
+    fn get_key(&mut self, tab: &Value<D>, k: &Key<'a>, st: &State<D>) -> Result<Value<D>> {
         let Value::Table(t) = tab else {
             bail!("indexing a non-table: {:?}", tab)
         };
@@ -1046,20 +1046,25 @@ impl<'a, D: Domain> Interp<'a, D> {
         }
         let table = &st.heap.tables[t];
         Ok(match k {
-            Key::Field(f) => table.hash.get(f).cloned().unwrap_or(Value::Nil),
+            Key::Field(f) => table.hash.get(f.as_ref()).cloned().unwrap_or(Value::Nil),
             Key::Index(i) => table.get_index(*i).cloned().unwrap_or(Value::Nil),
         })
     }
 
-    fn set_key(&mut self, tab: &Value<D>, k: Key, v: Value<D>, st: &mut State<D>) -> Result<()> {
+    fn set_key(&mut self, tab: &Value<D>, k: Key<'a>, v: Value<D>, st: &mut State<D>) -> Result<()> {
         let Value::Table(t) = tab else {
             bail!("assigning through a non-table: {:?}", tab)
         };
         let table = st.heap.tables.get_mut(t).unwrap();
         match k {
-            Key::Field(f) => {
-                table.hash.insert(f, v);
-            }
+            // A key the table holds is overwritten in place (as `insert`
+            // would: the key stays) - no String made.
+            Key::Field(f) => match table.hash.get_mut(f.as_ref()) {
+                Some(slot) => *slot = v,
+                None => {
+                    table.hash.insert(f.into_owned(), v);
+                }
+            },
             Key::Index(i) => table.set_index(i, v),
         }
         Ok(())
@@ -1071,33 +1076,23 @@ impl<'a, D: Domain> Interp<'a, D> {
         suffixes: &[&'a ast::Suffix],
         st: State<D>,
     ) -> Result<Multi<D, Value<D>>> {
-        // A readable path, so "calling a non-function: nil" says WHICH nil.
-        let base = match p {
-            ast::Prefix::Name(t) => ident(t).unwrap_or_else(|_| "?".into()),
-            _ => "(expr)".to_string(),
-        };
-        let mut cur: Multi<D, (Value<D>, String)> = self
-            .eval_prefix(p, st)?
-            .into_iter()
-            .map(|(s, v)| (s, (v, base.clone())))
-            .collect();
-        for suffix in suffixes {
-            let mut next: Multi<D, (Value<D>, String)> = Vec::new();
-            for (st, (val, path)) in cur {
+        let mut cur: Multi<D, Value<D>> = self.eval_prefix(p, st)?;
+        for (at, suffix) in suffixes.iter().enumerate() {
+            let mut next: Multi<D, Value<D>> = Vec::new();
+            for (st, val) in cur {
                 match suffix {
                     ast::Suffix::Index(ast::Index::Dot { name, .. }) => {
-                        let k = Key::Field(ident(name)?);
-                        let p2 = format!("{}.{}", path, ident(name)?);
+                        let k = Key::Field(ident(name)?.into());
                         let v = self
                             .get_key(&val, &k, &st)
-                            .map_err(|e| anyhow!("reading {}: {:#}", p2, e))?;
-                        next.push((st, (v, p2)));
+                            .map_err(|e| anyhow!("reading {}: {:#}", path_of(p, &suffixes[..=at]), e))?;
+                        next.push((st, v));
                     }
                     ast::Suffix::Index(ast::Index::Brackets { expression, .. }) => {
                         for (st, iv) in self.eval(expression, st)? {
                             let k = self.index_key(&iv)?;
                             let v = self.get_key(&val, &k, &st)?;
-                            next.push((st, (v, format!("{}[..]", path))));
+                            next.push((st, v));
                         }
                     }
                     ast::Suffix::Call(ast::Call::AnonymousCall(
@@ -1121,10 +1116,8 @@ impl<'a, D: Domain> Interp<'a, D> {
                             }
                             let got = self
                                 .call_value(val.clone(), args, st)
-                                .map_err(|e| anyhow!("calling {}: {:#}", path, e))?;
-                            next.extend(
-                                got.into_iter().map(|(s, v)| (s, (v, format!("{}()", path)))),
-                            );
+                                .map_err(|e| anyhow!("calling {}: {:#}", path_of(p, &suffixes[..at]), e))?;
+                            next.extend(got);
                         }
                     }
                     other => bail!("unsupported suffix {:?}", other),
@@ -1132,7 +1125,7 @@ impl<'a, D: Domain> Interp<'a, D> {
             }
             cur = next;
         }
-        Ok(cur.into_iter().map(|(s, (v, _))| (s, v)).collect())
+        Ok(cur)
     }
 
     /// WHERE an assignment stores, so the left-hand side evaluates before the
@@ -1141,7 +1134,7 @@ impl<'a, D: Domain> Interp<'a, D> {
         &mut self,
         var: &'a ast::Var,
         st: State<D>,
-    ) -> Result<Multi<D, Target<D>>> {
+    ) -> Result<Multi<D, Target<'a, D>>> {
         match var {
             ast::Var::Name(t) => Ok(vec![(st, Target::Name(ident(t)?))]),
             ast::Var::Expression(e) => {
@@ -1153,7 +1146,7 @@ impl<'a, D: Domain> Interp<'a, D> {
                 for (st, target) in self.walk_suffixes(e.prefix(), init, st)? {
                     match last {
                         ast::Suffix::Index(ast::Index::Dot { name, .. }) => {
-                            out.push((st, Target::Field(target, Key::Field(ident(name)?))));
+                            out.push((st, Target::Field(target, Key::Field(ident(name)?.into()))));
                         }
                         ast::Suffix::Index(ast::Index::Brackets { expression, .. }) => {
                             for (st, iv) in self.eval(expression, st)? {
@@ -1203,12 +1196,12 @@ impl<'a, D: Domain> Interp<'a, D> {
         Ok(found)
     }
 
-    fn store(&mut self, t: &Target<D>, v: Value<D>, st: &mut State<D>) -> Result<()> {
+    fn store(&mut self, t: &Target<'a, D>, v: Value<D>, st: &mut State<D>) -> Result<()> {
         match t {
             Target::Name(name) => {
                 if !st.heap.assign(st.scope, name, v.clone()) {
                     let g = st.globals;
-                    st.heap.tables.get_mut(&g).unwrap().set_global(name.clone(), v);
+                    st.heap.tables.get_mut(&g).unwrap().set_global((*name).to_owned(), v);
                 }
             }
             Target::Field(tab, k) => self.set_key(tab, k.clone(), v, st)?,
@@ -1668,17 +1661,40 @@ enum Bound<D: Domain> {
     Symbolic(D::Num, D::Num),
 }
 
-/// A resolved table key, concrete by construction (`index_key`).
+/// A resolved table key, concrete by construction (`index_key`): a
+/// `.name` borrows the source's.
 #[derive(Clone)]
-enum Key {
-    Field(String),
+enum Key<'a> {
+    Field(std::borrow::Cow<'a, str>),
     Index(i16),
 }
 
 /// A resolved assignment TARGET, worked out before the right-hand side runs.
-enum Target<D: Domain> {
-    Name(String),
-    Field(Value<D>, Key),
+enum Target<'a, D: Domain> {
+    Name(&'a str),
+    Field(Value<D>, Key<'a>),
+}
+
+/// A readable path of a prefix and its suffixes, so "calling a
+/// non-function: nil" says WHICH nil: its name (`(expr)` for an
+/// expression), then per suffix `.name`, `[..]` or `()`. Made only for an
+/// error's message.
+fn path_of(p: &ast::Prefix, suffixes: &[&ast::Suffix]) -> String {
+    let mut out = match p {
+        ast::Prefix::Name(t) => ident(t).unwrap_or("?").to_owned(),
+        _ => "(expr)".to_string(),
+    };
+    for suffix in suffixes {
+        match suffix {
+            ast::Suffix::Index(ast::Index::Dot { name, .. }) => {
+                out.push('.');
+                out.push_str(ident(name).unwrap_or("?"));
+            }
+            ast::Suffix::Index(ast::Index::Brackets { .. }) => out.push_str("[..]"),
+            _ => out.push_str("()"),
+        }
+    }
+    out
 }
 
 fn declares_local(block: &ast::Block) -> bool {
@@ -1687,18 +1703,21 @@ fn declares_local(block: &ast::Block) -> bool {
 
 /// An assignment target spelled as a function name (`obj.is_solid`).
 fn target_hint(var: &ast::Var) -> Option<String> {
+    // A name token's text is its identifier (the token's `Display`, which
+    // this read before, wrote it and nothing else).
+    let name = |t: &full_moon::tokenizer::TokenReference| ident(t).map_or_else(|_| t.token().to_string().trim().to_string(), str::to_owned);
     match var {
-        ast::Var::Name(t) => Some(t.token().to_string().trim().to_string()),
+        ast::Var::Name(t) => Some(name(t)),
         ast::Var::Expression(ve) => {
             let mut out = match ve.prefix() {
-                ast::Prefix::Name(t) => t.token().to_string().trim().to_string(),
+                ast::Prefix::Name(t) => name(t),
                 _ => return None,
             };
             for suffix in ve.suffixes() {
                 match suffix {
-                    ast::Suffix::Index(ast::Index::Dot { name, .. }) => {
+                    ast::Suffix::Index(ast::Index::Dot { name: n, .. }) => {
                         out.push('.');
-                        out.push_str(name.token().to_string().trim());
+                        out.push_str(&name(n));
                     }
                     _ => return None,
                 }
@@ -1725,9 +1744,11 @@ fn source_text(e: &ast::Expression) -> String {
     t.trim().chars().take(60).collect()
 }
 
-fn ident(t: &full_moon::tokenizer::TokenReference) -> Result<String> {
+/// An identifier token's name, the source's (no String: a name is read on
+/// every variable access).
+fn ident(t: &full_moon::tokenizer::TokenReference) -> Result<&str> {
     match t.token_type() {
-        TokenType::Identifier { identifier } => Ok(identifier.to_string()),
+        TokenType::Identifier { identifier } => Ok(identifier.as_str()),
         other => bail!("expected an identifier, got {:?}", other),
     }
 }
