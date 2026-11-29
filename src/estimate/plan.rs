@@ -76,12 +76,13 @@ pub const FORWARD: &[ForwardSample] = &[
 /// room's (a room takes the one of its own frame).
 pub const KERNELS: &[&str] = &["any/3_0", "any/6_0"];
 
-/// THE CONCRETE SAMPLES: the breadth-first searches that dominate their
-/// category's (any% (1,2) 1,141 of its 1,215 s; 100% (4,3) 1,773 of
-/// 1,858 s, under (1,2)'s step +29%, and (6,1) 1,501 of 1,648 s, -25%). A
-/// room takes its own, else its room's in the other category (a step's
-/// cost is its room's objects'), else the first.
-pub const CONCRETE: &[ConcreteSample] = &[ConcreteSample { profile: "any/1_2" }, ConcreteSample { profile: "100/4_3" }, ConcreteSample { profile: "100/6_1" }];
+/// THE CONCRETE SAMPLES: the breadth-first searches that dominate the
+/// concrete phase (100% (4,3) 1,773 of its 1,858 s, (6,1) 1,501 of
+/// 1,648 s; any% (1,2), 1,141 of 1,215 s at `r0sxn` alone, is a 103-step
+/// depth-first try under the ladder since 2026-11-29). A room takes its
+/// own, else its room's in the other category (a step's cost is its room's
+/// objects'), else the first.
+pub const CONCRETE: &[ConcreteSample] = &[ConcreteSample { profile: "100/4_3" }, ConcreteSample { profile: "100/6_1" }];
 
 /// A SMALL frame: the first whose measured wall reaches this (ms): where
 /// a frame's overheads (its routes', units', workers') still outweigh its

@@ -459,16 +459,21 @@ pub(super) fn lookup_keys<N: Arithmetic>(b: &Rt2<N>, level: Level, seeded: bool,
 pub(crate) type Expanded<N> = (Vec<(Rt2<N>, u32, Option<ExactRow>)>, u8);
 
 pub(crate) fn expand<N: Rem>(eng: &mut ReferenceEngine<N>, st: &Rt2<N>, byte: u8, wins: impl Fn(&Rt2<N>) -> Result<bool>) -> Result<Expanded<N>> {
-    let (succ, read) = eng.frame_reads(st, byte)?;
-    let out = succ
-        .into_iter()
-        .map(|b| {
-            let cell = crate::storage::cells::block_cells(&b)?[0];
-            let id = if wins(&b)? { None } else { Some(exact_state(&b, cell)) };
-            Ok((b, cell, id))
-        })
-        .collect::<Result<_>>()?;
-    Ok((out, read))
+    use celeste_engine::stages::{count, time, St};
+    time(St::expand, || {
+        count(St::n_classes, 1);
+        let (succ, read) = time(St::frame_reads, || eng.frame_reads(st, byte))?;
+        count(St::n_leaves, succ.len() as u64);
+        let out = succ
+            .into_iter()
+            .map(|b| {
+                let cell = time(St::cells, || crate::storage::cells::block_cells(&b))?[0];
+                let id = if time(St::wins_of, || wins(&b))? { None } else { Some(time(St::exact_rows, || exact_state(&b, cell))) };
+                Ok((b, cell, id))
+            })
+            .collect::<Result<_>>()?;
+        Ok((out, read))
+    })
 }
 
 /// A concrete state's EXACT identity: canonical bytes (`exact::exact_rows`)

@@ -142,57 +142,140 @@ pub struct ConcreteRun {
     pub lines: String,
 }
 
+/// A concrete sample's states: the route's at its frames (`Replay`: to the
+/// step before its first win), its start first; where a frame forks on
+/// `rnd`, its first leaf's (a layer's first state).
+fn route_states<N: crate::search::rem::Rem>(s: &crate::settings::Settings, route: &[u8]) -> Result<Vec<celeste_engine::runtime2::Rt2<N>>> {
+    let clock = s.clock();
+    let replay = crate::search::replay::Replay::<N>::of(route, None, s)?;
+    Ok(replay.layers.into_iter().enumerate().filter(|(k, _)| clock.boundary(*k as u32)).filter_map(|(_, l)| l.into_iter().next().map(|x| x.1)).collect())
+}
+
+/// One state stepped under every input class, as the concrete search steps
+/// a parent (the reference engine, the win test, the exact identity).
+struct Parent {
+    /// Successors (the concrete search's `steps`) and input classes run.
+    steps: u64,
+    classes: u64,
+    /// Classes by their successors' count (`rnd` leaves), the last bucket
+    /// "or more".
+    by_leaves: [u64; 4],
+    secs: f64,
+    /// With `check`: per (state `k`, input, successor) its identity, by
+    /// content, summed.
+    acc: u64,
+}
+
+fn step_parent<N: crate::search::rem::Rem>(eng: &mut crate::engines::reference::ReferenceEngine<N>, st: &celeste_engine::runtime2::Rt2<N>, k: usize, cs: &crate::settings::Settings, check: bool) -> Result<Parent> {
+    use crate::search::concrete::{expand, Covered};
+    use celeste_engine::runtime2::mix64;
+    let t = Instant::now();
+    let (mut p, mut ran) = (Parent { steps: 0, classes: 0, by_leaves: [0; 4], secs: 0.0, acc: 0 }, Covered::default());
+    for byte in 0u8..64 {
+        if ran.covers(byte) {
+            continue;
+        }
+        let (succ, read) = expand(eng, st, byte, |b| Ok(crate::frame::wins_of(b, cs)?.iter().any(|&w| w)))?;
+        ran.push(byte, read);
+        p.classes += 1;
+        p.by_leaves[succ.len().min(3)] += 1;
+        for (_, _, id) in succ {
+            p.steps += 1;
+            if check {
+                let h = id.as_deref().map_or(1, |x| x.iter().fold(0u64, |h, &c| mix64(h ^ c as u64)));
+                p.acc = p.acc.wrapping_add(mix64(h ^ (k as u64) << 32 ^ (byte as u64) << 8));
+            }
+        }
+    }
+    celeste_engine::stages::flush();
+    p.secs = t.elapsed().as_secs_f64();
+    Ok(p)
+}
+
 /// The concrete steps of the room `s` along `route` (the known solution's
 /// inputs; a frame forking on `rnd` follows its first leaf), on `threads`
 /// workers.
 pub fn concrete<N: crate::search::rem::Rem>(s: &crate::settings::Settings, route: &[u8], threads: usize, check: bool) -> Result<ConcreteRun> {
-    use crate::search::concrete::{concrete_engines, expand, Covered};
-    use celeste_engine::runtime2::mix64;
+    use crate::search::concrete::concrete_engines;
     let te = Instant::now();
     let (mut engines, _) = concrete_engines::<N>(threads.max(1), s)?;
     let engines_s = te.elapsed().as_secs_f64();
     let cs = s.concrete().0;
-    // The route's states at its frames (`Replay`: to the step before its
-    // first win), its start first; where a frame forks on `rnd`, its first
-    // leaf's (a layer's first state).
-    let clock = s.clock();
-    let replay = crate::search::replay::Replay::<N>::of(route, None, s)?;
-    let path: Vec<_> = replay.layers.into_iter().enumerate().filter(|(k, _)| clock.boundary(*k as u32)).filter_map(|(_, l)| l.into_iter().next().map(|x| x.1)).collect();
-    // One state stepped under every input, as the concrete search steps a
-    // parent: (successors, seconds, their identities' hash).
-    let expand_at = |eng: &mut crate::engines::reference::ReferenceEngine<N>, k: usize| -> Result<(u64, f64, u64)> {
-        let t = Instant::now();
-        let (mut steps, mut ran, mut acc) = (0u64, Covered::default(), 0u64);
-        for byte in 0u8..64 {
-            if ran.covers(byte) {
-                continue;
-            }
-            let (succ, read) = expand(eng, &path[k], byte, |b| Ok(crate::frame::wins_of(b, &cs)?.iter().any(|&w| w)))?;
-            ran.push(byte, read);
-            for (_, _, id) in succ {
-                steps += 1;
-                if check {
-                    // Per (state, input, successor): its identity, by content.
-                    let h = id.as_deref().map_or(1, |x| x.iter().fold(0u64, |h, &c| mix64(h ^ c as u64)));
-                    acc = acc.wrapping_add(mix64(h ^ (k as u64) << 32 ^ (byte as u64) << 8));
-                }
-            }
-        }
-        Ok((steps, t.elapsed().as_secs_f64(), acc))
-    };
+    let path = route_states::<N>(s, route)?;
     // Every fourth state on ONE worker (the depth-first try's case: no
     // other worker beside it), then every state on all of them.
     let (mut one_steps, mut one_s) = (0u64, 0.0);
     for k in (0..path.len()).step_by(4) {
-        let (n, s, _) = expand_at(&mut engines[0], k)?;
-        (one_steps, one_s) = (one_steps + n, one_s + s);
+        let p = step_parent(&mut engines[0], &path[k], k, &cs, false)?;
+        (one_steps, one_s) = (one_steps + p.steps, one_s + p.secs);
     }
     let t0 = Instant::now();
-    let parts: Vec<(u64, f64, u64)> = crate::par::Pool::new(engines.len()).map_on(&mut engines, path.len(), |eng, k| expand_at(eng, k))?;
-    let steps = parts.iter().map(|p| p.0).sum();
-    let acc = parts.iter().fold(0u64, |a, p| a.wrapping_add(p.2));
+    let parts: Vec<Parent> = crate::par::Pool::new(engines.len()).map_on(&mut engines, path.len(), |eng, k| step_parent(eng, &path[k], k, &cs, check))?;
+    let steps = parts.iter().map(|p| p.steps).sum();
+    let acc = parts.iter().fold(0u64, |a, p| a.wrapping_add(p.acc));
     let lines = if check { format!("c {} {} {acc:016x}\n", path.len(), steps) } else { String::new() };
-    Ok(ConcreteRun { engines_s, states: path.len() as u64, steps, work_s: parts.iter().map(|p| p.1).sum(), wall_s: t0.elapsed().as_secs_f64(), one_step_s: one_s / one_steps.max(1) as f64, lines })
+    Ok(ConcreteRun { engines_s, states: path.len() as u64, steps, work_s: parts.iter().map(|p| p.secs).sum(), wall_s: t0.elapsed().as_secs_f64(), one_step_s: one_s / one_steps.max(1) as f64, lines })
+}
+
+/// THE CONCRETE STEP, PROBED (`rewrite estimate probe`, what the concrete
+/// step and the interpreter are hill-climbed on): a concrete sample's route
+/// states each stepped under every input class, `reps` times, on `workers`
+/// workers. Prints a step's worker time (as `concrete` measures it), its
+/// user instructions and cycles, the classes a parent and the leaves a
+/// class, the bytes a state; with `stages` the step's split by stage
+/// (`celeste_engine::stages`).
+pub fn concrete_probe<N: crate::search::rem::Rem>(s: &crate::settings::Settings, route: &[u8], workers: usize, reps: usize, stages: bool) -> Result<()> {
+    use crate::search::concrete::{concrete_engines, exact_state};
+    use celeste_engine::runtime2::Col;
+    let (mut engines, _) = concrete_engines::<N>(workers.max(1), s)?;
+    let cs = s.concrete().0;
+    let path = route_states::<N>(s, route)?;
+    // A one-row block's columns are all `Col::U` (its own heap: the vector);
+    // the shape is interned, shared.
+    let n = path.len().max(1) as f64;
+    let mean = |f: &dyn Fn(&celeste_engine::runtime2::Rt2<N>) -> Result<usize>| -> Result<f64> { Ok(path.iter().map(f).sum::<Result<usize>>()? as f64 / n) };
+    let cells = mean(&|b| Ok(b.cols.len()))?;
+    let values = mean(&|b| Ok(b.cells().iter().filter(|c| **c == celeste_engine::Cell::Val).count()))?;
+    let uniform = path.iter().all(|b| b.cols.iter().all(|c| matches!(c, Col::U(_))));
+    let block = mean(&|b| Ok(std::mem::size_of_val(b) + b.cols.capacity() * std::mem::size_of::<Col<N>>()))?;
+    let key = mean(&|b| Ok(exact_state(b, crate::storage::cells::block_cells(b)?[0]).len()))?;
+    println!("[probe] {} states: {cells:.0} cells ({values:.0} values), every column uniform {uniform}; a state's block {block:.0} B ({} B a cell), its exact identity {key:.0} B", path.len(), std::mem::size_of::<Col<N>>());
+    if stages {
+        celeste_engine::stages::enable();
+    }
+    let counters = Counters::open();
+    let at = counters.as_ref().map(Counters::start);
+    let mut parts: Vec<Parent> = Vec::new();
+    for _ in 0..reps.max(1) {
+        parts.extend(crate::par::Pool::new(engines.len()).map_on(&mut engines, path.len(), |eng, k| step_parent(eng, &path[k], k, &cs, false))?);
+    }
+    let hw = counters.as_ref().zip(at).map(|(c, a)| c.stop(a));
+    let sum = |f: &dyn Fn(&Parent) -> u64| parts.iter().map(f).sum::<u64>();
+    let (steps, classes) = (sum(&|p| p.steps).max(1), sum(&|p| p.classes).max(1));
+    let work: f64 = parts.iter().map(|p| p.secs).sum();
+    let by_leaves: Vec<u64> = (0..4).map(|k| sum(&|p| p.by_leaves[k])).collect();
+    println!(
+        "[probe] {} parents on {} workers: {classes} classes ({:.2} a parent; by successors 0/1/2/3+: {by_leaves:?}), {steps} steps ({:.3} a class); {:.1} us a step (worker time)",
+        parts.len(),
+        engines.len(),
+        classes as f64 / parts.len().max(1) as f64,
+        steps as f64 / classes as f64,
+        work / steps as f64 * 1e6
+    );
+    if let Some(c) = hw {
+        println!("[probe] a step: {:.0} user instructions, {:.0} user cycles (IPC {:.2})", c[0] as f64 / steps as f64, c[1] as f64 / steps as f64, c[0] as f64 / c[1].max(1) as f64);
+    }
+    if stages {
+        let (ns, calls) = celeste_engine::stages::take();
+        let expand = ns[celeste_engine::stages::St::expand as usize].max(1) as f64;
+        for (k, name) in celeste_engine::stages::NAMES.iter().enumerate().filter(|&(k, _)| ns[k] != 0 || calls[k] != 0) {
+            match ns[k] {
+                0 => println!("[probe] {name:<24} {:>10}", calls[k]),
+                t => println!("[probe] {name:<24} {:>10} calls {:>8.1} us a step {:>5.1}%", calls[k], t as f64 / 1e3 / steps as f64, 100.0 * t as f64 / expand),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One backward step of a sample (`W_t` from `W_{t+1}`): its counts and

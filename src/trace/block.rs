@@ -62,6 +62,8 @@ fn converted<D: Domain, N: Arithmetic>(
     num: impl Fn(&D::Num) -> Result<AV<N>>,
     boolean: impl Fn(&D::Bool) -> Result<AV<N>>,
 ) -> Result<(Rt2<N>, HashMap<Slot, u32>)> {
+    use celeste_engine::stages::{start, stop, time, St};
+    let t_convert = start();
     let globals = &st.heap.tables[&st.globals].hash;
     let buttons = match globals.get(super::game::BUTTONS) {
         Some(Value::Table(t)) => Some(*t),
@@ -76,8 +78,10 @@ fn converted<D: Domain, N: Arithmetic>(
             cx.slots.insert((st.globals, iface::key(name)), cell_of_global[g]);
         }
     }
+    stop(St::to_block_convert, t_convert);
     let (old, statics) = (cx.strings, gen::STRINGS.len());
-    let (mut rt2, new_id) = Rt2::canonical_of(1, cx.cells, cx.cols, cell_of_global, Arc::from(&old[..statics]), room);
+    let (mut rt2, new_id) = time(St::to_block_canonical_ids, || Rt2::canonical_of(1, cx.cells, cx.cols, cell_of_global, Arc::from(&old[..statics]), room));
+    let t_strings = start();
     let slots = cx.slots.into_iter().filter(|(_, c)| new_id[*c as usize] != NONE).map(|(s, c)| (s, new_id[c as usize])).collect();
     // A string's id (part of the key) is its occurrence in canonical order
     // after the static ones.
@@ -89,7 +93,8 @@ fn converted<D: Domain, N: Arithmetic>(
         }
     }
     rt2.strings = strings.into();
-    the_topology_is_the_shapes(&rt2);
+    stop(St::to_block_strings, t_strings);
+    time(St::to_block_topology, || the_topology_is_the_shapes(&rt2));
     Ok((rt2, slots))
 }
 

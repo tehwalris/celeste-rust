@@ -111,9 +111,13 @@ impl<A: Arithmetic> ReferenceEngine<A> {
     /// (`block::to_rt2`) - so an input that agrees with `byte` on the mask has
     /// the same successors.
     fn step_reads(&mut self, row: &Rt2<A>, byte: u8) -> Result<(Vec<Rt2<A>>, u8)> {
-        let mut st = from_block(row, 0, &self.fn_info, &self.base)?;
+        use celeste_engine::stages::{time, St};
+        let mut st = time(St::from_block, || from_block(row, 0, &self.fn_info, &self.base))?;
         let (leaves, mask) = self.under_buttons(&mut st, byte, &|_, _| Ok(()))?;
-        Ok((self.blocks(&leaves)?, mask))
+        let out = self.blocks(&leaves)?;
+        time(St::drop_leaves, || drop(leaves));
+        time(St::drop_state, || drop(st));
+        Ok((out, mask))
     }
 
     /// One frame of `st` under input `byte`, each path's state first `read`
@@ -127,7 +131,7 @@ impl<A: Arithmetic> ReferenceEngine<A> {
     }
 
     fn blocks(&self, leaves: &[State<RefDomain<A>>]) -> Result<Vec<Rt2<A>>> {
-        leaves.iter().map(|l| Ok(to_block(l, self.room())?.canonicalized())).collect()
+        leaves.iter().map(|l| to_block(l, self.room())).collect()
     }
 
     /// One whole GAME frame: `step` once, or under the split frame
@@ -232,7 +236,7 @@ where
             .iter()
             .map(|l| {
                 let pair = transfer_of::<A>(l).map_err(|e| e.context(ran_from(&st, None)))?;
-                Ok((to_block(l, self.room())?.canonicalized(), pair))
+                Ok((to_block(l, self.room())?, pair))
             })
             .collect()
     }
@@ -543,18 +547,23 @@ pub fn run_frame_all<'a, A: Arithmetic>(
     loop {
         it.d.cursor.reset();
         it.prints.clear();
-        let mut st = input.clone();
+        use celeste_engine::stages::{count, time, St};
+        let mut st = time(St::path_clone, || input.clone());
         read(&mut st, &mut it.d)?;
         // A path that RAISES (`Interp::poison`) ends in no state, and only then.
         it.raised.clear();
-        let ended = it.exec_block(body.nodes(), st).map_err(|e| e.context(format!("fork path {}", paths + 1)))?;
+        count(St::n_paths, 1);
+        let ended = time(St::exec, || it.exec_block(body.nodes(), st)).map_err(|e| e.context(format!("fork path {}", paths + 1)))?;
         match ended.len() {
-            0 => anyhow::ensure!(!it.raised.is_empty(), "a frame path ended in no state without a raise"),
+            0 => {
+                count(St::n_raised_paths, 1);
+                anyhow::ensure!(!it.raised.is_empty(), "a frame path ended in no state without a raise")
+            }
             1 => {
                 let (mut out, flow) = ended.into_iter().next().expect("one state");
                 anyhow::ensure!(!matches!(flow, crate::trace::interp::Flow::Break), "break at chunk toplevel");
                 // The absent-as-zero fields, as `trace_frame` writes them.
-                crate::trace::widen::materialize_absent_fields(&mut out, &mut it.d)?;
+                time(St::materialize, || crate::trace::widen::materialize_absent_fields(&mut out, &mut it.d))?;
                 outputs.push(out);
             }
             n => bail!("a frame path ended in {n} states (expected one, or none after a raise)"),
@@ -602,7 +611,14 @@ pub fn set_buttons<A: celeste_core::arith::Arithmetic>(st: &mut State<RefDomain<
 }
 
 /// A reference state as a one-lane block (no row keys) in a search from
-/// `room`.
+/// `room`, CANONICAL by construction: `block::to_rt2` makes it through
+/// `Rt2::canonical_of` (`canonical_ids` and the shape's interning) and
+/// changes only string ids after it, which `canonical_ids` does not read;
+/// and `canonical_ids` is idempotent - its objects' fields come out sorted
+/// by name, its BFS from the globals rediscovers its own numbering (every
+/// cell it keeps is reachable, children in their order), its columns come
+/// out compressed and collapsed. So `canonicalized()` on it is the identity
+/// (`a_blocks_canonical_form_is_to_blocks_own`).
 pub fn to_block<N: Arithmetic>(st: &State<RefDomain<N>>, room: &'static celeste_core::room::Room) -> Result<Rt2<N>> {
     block::to_rt2(
         st,
@@ -720,6 +736,39 @@ mod tests {
     /// input on the buttons that run read must make the same successors,
     /// exactly. Checked for all 64 inputs at states along room (1,0)'s
     /// 99-frame exit.
+    /// `to_block`'s block is already canonical (its doc says why), so the
+    /// reference step takes it as it is: every successor along two routes
+    /// (one through objects, platforms and `rnd` forks), one input a class.
+    #[test]
+    fn a_blocks_canonical_form_is_to_blocks_own() {
+        let mut checked = 0;
+        for (settings, route) in [(crate::settings::Settings::default(), "tas/room_1_0_exit_frame_99.txt"), (crate::settings::Settings { room: (1, 2), ..Default::default() }, "tas/room_1_2_exit_frame_103.txt")] {
+            let inputs = crate::concrete::read_inputs(route).expect("the route's inputs");
+            let mut eng = ReferenceEngine::<Fixed>::new(&settings).expect("ref engine");
+            let mut row = eng.initial().expect("initial state");
+            for (f, &byte) in inputs.iter().enumerate() {
+                if f % 8 == 0 {
+                    let mut ran = crate::search::concrete::Covered::default();
+                    for b in 0..64u8 {
+                        if ran.covers(b) {
+                            continue;
+                        }
+                        let (succ, read) = eng.frame_reads(&row, b).expect("frame");
+                        ran.push(b, read);
+                        for s in succ {
+                            let c = s.clone_block().canonicalized();
+                            assert!(c.shape_hash() == s.shape_hash() && c.cols == s.cols && c.strings == s.strings, "{route} f{f} input {b}: canonicalizing to_block's block changed it");
+                            checked += 1;
+                        }
+                    }
+                }
+                let Some(next) = eng.frame(&row, byte).expect("frame").into_iter().next() else { break };
+                row = next;
+            }
+        }
+        assert!(checked > 100, "{checked} successors checked");
+    }
+
     #[test]
     fn inputs_agreeing_on_the_buttons_read_make_the_same_successors() {
         let inputs = crate::concrete::read_inputs("tas/room_1_0_exit_frame_99.txt").expect("the exit's inputs");
