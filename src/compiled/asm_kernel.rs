@@ -788,8 +788,8 @@ impl<N: KernelLanes> Registry<N> {
                 let t_read = t0.elapsed().as_secs_f64();
                 // Each kernel's code loaded and its kernel made on the run's
                 // workers, as a build makes them, the largest first; then put
-                // together in order. (3,0)'s 979 took 79 s one after another
-                // (`AsmKernel::of` 67 s of it), 6.9 s so.
+                // together in order. (3,0)'s 979: 79 s one after another, 6.9 s
+                // so, 0.8 s since `dup_refs` checks candidates only.
                 let mut items: Vec<Option<(Recipe<N>, Vec<u8>)>> = entry.into_iter().map(Some).collect();
                 let made = crate::par::Pool::new(run.settings.threads()).map_mut(&mut items, |x| x.as_ref().map_or(0, |e| e.1.len() as u64), |i, item| {
                     let (recipe, so) = item.take().ok_or_else(|| anyhow::anyhow!("cached kernel {i} taken twice"))?;
