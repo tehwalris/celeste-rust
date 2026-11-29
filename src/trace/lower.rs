@@ -125,19 +125,18 @@ pub(crate) fn lattice_kernel_refs<A: GraphArith>(run: &crate::settings::Run) -> 
     let mut lw = room_constant_lattice(&Walk { run, only: None })?;
     let room = lw.room;
     // Each frame was bound by the walk in the worker arena it was traced in.
-    let frames: Vec<(Option<Region>, super::frame::Frame<A>, Bound<A>)> = std::mem::take(&mut lw.frames)
+    let mut frames: Vec<Option<(Option<Region>, super::frame::Frame<A>, Bound<A>)>> = std::mem::take(&mut lw.frames)
         .into_iter()
         .map(|((shape, region), wf)| -> Result<_> {
             let bound = wf.bound.map_err(|e| anyhow::anyhow!("the walk's frame of shape {shape} region {region:?} did not bind: {e}"))?;
-            Ok((region, wf.frame, bound))
+            Ok(Some((region, wf.frame, bound)))
         })
         .collect::<Result<Vec<_>>>()?;
     // Lower (the expensive half of a build), on the run's `--threads`
-    // workers. Each frame is taken by exactly one worker (a `Frame` is not
-    // cloned).
-    let slots: Vec<std::sync::Mutex<Option<(Option<Region>, super::frame::Frame<A>, Bound<A>)>>> = frames.into_iter().map(|x| std::sync::Mutex::new(Some(x))).collect();
-    let refs = crate::par::Pool::new(run.settings.threads()).stack(128 << 20).map(slots.len(), |i| {
-        let (key, f, mut bound) = slots[i].lock().expect("a frame's slot").take().expect("each frame is lowered once");
+    // workers, the largest graphs first (the tail). Each frame is taken by
+    // exactly one worker (a `Frame` is not cloned).
+    let refs = crate::par::Pool::new(run.settings.threads()).stack(128 << 20).map_mut(&mut frames, |x| x.as_ref().map_or(0, |(_, _, b)| b.graph.len() as u64), |_, x| {
+        let (key, f, mut bound) = x.take().expect("each frame is lowered once");
         let lowered = super::lower::lower_frame(&mut bound, Some(room));
         Ok((key, LoweredFrame { frame: f, bound, lowered }))
     })?;
