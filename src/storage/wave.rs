@@ -982,14 +982,20 @@ struct RepushScratch<N: Rem> {
     t_of: Vec<u32>,
     /// Pushes by (hull, last pushed hull, transfer).
     cache: crate::search::hull::PushCache<N>,
+    /// Per source rank of the segment, its entries around the target slot.
+    near: Vec<[u32; 9]>,
     /// Segments read, their raw bytes, their edge records, the records whose
     /// source (shape, key) is an old state's (`S::RepushSegments` on).
     read: [u64; 4],
 }
 
+/// `RepushScratch::near`'s marks: a source not looked up yet, no entry.
+const NEAR_UNSET: u32 = u32::MAX - 1;
+const NO_ENTRY: u32 = u32::MAX;
+
 impl<N: Rem> Default for RepushScratch<N> {
     fn default() -> Self {
-        RepushScratch { dec: Default::default(), accs: CellAccs::default(), t_of: Vec::new(), cache: Default::default(), read: [0; 4] }
+        RepushScratch { dec: Default::default(), accs: CellAccs::default(), t_of: Vec::new(), cache: Default::default(), near: Vec::new(), read: [0; 4] }
     }
 }
 
@@ -1020,23 +1026,29 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &rustc_hash2::FxHashMa
         // The route: asked at the first push (a route is one pushed into).
         let mut route = None;
         let dropped = (0..64u32).filter(|&c| (t_slot != none_slot || c == 0) && sink.minus_one_drop(t_shape, crate::storage::cells::cell(t_slot, c))).fold(0u64, |a, c| a | 1u64 << c);
-        let (accs, cache, t_of) = (&mut sc.accs, &mut sc.cache, &mut sc.t_of);
-        let (mut seen, mut used) = (0u64, 0u64);
+        let (accs, cache, t_of, near) = (&mut sc.accs, &mut sc.cache, &mut sc.t_of, &mut sc.near);
+        let used = &mut 0u64;
         t_of.clear();
         t_of.resize(blk.t_keys.len(), u32::MAX);
-        blk.records(|r| {
-            seen += 1;
-            let Some(cs) = cands[r.s as usize] else { return };
-            used += 1;
-            let shape = blk.sources[r.s as usize].0;
-            super::bundle::edges(r.mask & !dropped, t_slot, r.o, |c, _, s_cell| {
-                let (s_slot, s_local) = crate::storage::cells::slot_local(s_cell);
-                let s_region = super::region_of(shape, s_slot);
-                let Some(&(_, ei)) = cs.iter().find(|x| x.0 == s_region) else { return };
-                let e = layer.entries[ei as usize];
-                if e.cells >> s_local & 1 == 0 {
-                    return;
-                }
+        // Per source rank, its entries in the nine regions around the target
+        // slot, looked up at its first record (`NEAR_UNSET`: not yet; `NO_ENTRY`:
+        // no entry there): an offset under a region's side leaves one of them.
+        near.clear();
+        near.resize(blk.sources.len(), [NEAR_UNSET; 9]);
+        let per_row = crate::storage::cells::PER_ROW;
+        let (t_rx, t_ry) = ((t_slot % per_row) as i32, (t_slot / per_row) as i32);
+        // Per offset (records come grouped by it) the source slots its edges
+        // leave, at most four, each with its shift (`source_slots`) and place
+        // among the nine (9: none of them).
+        let mut slots: (u32, [(u32, u64, i32, usize); 4], usize) = (u32::MAX, [(0, 0, 0, 9); 4], 0);
+        blk.records_of(|s| cands[s as usize].is_some(), |r| {
+            *used += 1;
+            let cs = cands[r.s as usize].expect("a wanted source");
+            let (m, shape) = (r.mask & !dropped, blk.sources[r.s as usize].0);
+            // The source's entry in slot `sl` (`cs` is by region).
+            let search = |sl: u32| cs.binary_search_by_key(&super::region_of(shape, sl), |x| x.0).map_or(NO_ENTRY, |i| cs[i].1);
+            // The record's edge out of GROWN cell `s_local` of entry `e`.
+            let mut push = |e: OldEntry, c: u32, s_local: u32| {
                 edges += 1;
                 let [hull, was] = &layer.hulls[e.first as usize + (e.cells & ((1u64 << s_local) - 1)).count_ones() as usize];
                 let Some(acc) = cache.get(hull, was, r.x, || {
@@ -1056,13 +1068,81 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &rustc_hash2::FxHashMa
                     t => t,
                 };
                 accs.merge(t, c, &acc);
-            });
+            };
+            // Between grid regions, a source slot's edges are one shift of the
+            // grid (`bundle::shift_into`); into or out of `NO_CELL`, cell by cell.
+            if r.o < super::bundle::TO_NONE && t_slot != none_slot {
+                if slots.0 != r.o {
+                    slots = (r.o, [(0, 0, 0, 9); 4], 0);
+                    source_slots(t_slot, r.o, |sl, inside, k| {
+                        let (dx, dy) = ((sl % per_row) as i32 - t_rx, (sl / per_row) as i32 - t_ry);
+                        let at = if dx.abs() <= 1 && dy.abs() <= 1 { (3 * (dy + 1) + dx + 1) as usize } else { 9 };
+                        slots.1[slots.2] = (sl, inside, k, at);
+                        slots.2 += 1;
+                    });
+                }
+                let around = &mut near[r.s as usize];
+                if around[0] == NEAR_UNSET {
+                    for (at, e) in around.iter_mut().enumerate() {
+                        let (x, y) = (t_rx + at as i32 % 3 - 1, t_ry + at as i32 / 3 - 1);
+                        *e = if (0..per_row as i32).contains(&x) && (0..per_row as i32).contains(&y) { search(y as u32 * per_row + x as u32) } else { NO_ENTRY };
+                    }
+                }
+                for &(sl, inside, k, at) in &slots.1[..slots.2] {
+                    let part = m & inside;
+                    if part == 0 {
+                        continue;
+                    }
+                    // Only the source's entry there, and its grown cells.
+                    let ei = if at < 9 { around[at] } else { search(sl) };
+                    if ei == NO_ENTRY {
+                        continue;
+                    }
+                    let e = layer.entries[ei as usize];
+                    for s_local in bits(super::bundle::shift(part, k) & e.cells) {
+                        push(e, (s_local as i32 - k) as u32, s_local);
+                    }
+                }
+            } else {
+                super::bundle::edges(m, t_slot, r.o, |c, _, s_cell| {
+                    let (sl, s_local) = crate::storage::cells::slot_local(s_cell);
+                    let ei = search(sl);
+                    if ei != NO_ENTRY && layer.entries[ei as usize].cells >> s_local & 1 == 1 {
+                        push(layer.entries[ei as usize], c, s_local);
+                    }
+                });
+            }
         })?;
+        let (seen, used) = (blk.records_len() as u64, *used);
         sc.read[2] += seen;
         sc.read[3] += used;
     }
     sink.repush_chunks(&sc.accs.targets, &sc.accs.runs, &sc.accs.slots);
     Ok(edges)
+}
+
+/// The source slots (at most four, grid regions) that edges at the
+/// cell-to-cell offset code `o` into target slot `t_slot` leave:
+/// `f(slot, the target cells whose source is there, the shift to them)`
+/// (`bundle::shift_into`).
+fn source_slots(t_slot: u32, o: u32, mut f: impl FnMut(u32, u64, i32)) {
+    use crate::storage::cells::{PER_ROW, SIDE};
+    let (dx, dy) = ((o >> 11) as i32 - 1024, (o & 2047) as i32 - 1024);
+    let (side, per_row) = (SIDE as i32, PER_ROW as i32);
+    // A target cell's source is the cell less the offset: the target
+    // region's cells less it span one or two columns and rows of regions.
+    let (x0, y0) = ((t_slot % PER_ROW) as i32 * side - dx, (t_slot / PER_ROW) as i32 * side - dy);
+    for ry in y0.div_euclid(side)..=(y0 + side - 1).div_euclid(side) {
+        for rx in x0.div_euclid(side)..=(x0 + side - 1).div_euclid(side) {
+            if !(0..per_row).contains(&rx) || !(0..per_row).contains(&ry) {
+                continue;
+            }
+            let sl = (ry * per_row + rx) as u32;
+            if let Some((inside, k)) = super::bundle::shift_into(t_slot, sl, o) {
+                f(sl, inside, k);
+            }
+        }
+    }
 }
 
 /// States decoded at a time at the frame's end (a chunk of a region's).
@@ -1403,6 +1483,46 @@ mod tests {
                 "room {:?}: frame 0 is not the start",
                 s.room
             );
+        }
+    }
+
+    /// `source_slots` partitions a target region's cells as `source_cell`
+    /// does: every cell whose source is in a grid region is in exactly one
+    /// slot's mask, its source there at its index plus the slot's shift.
+    #[test]
+    fn source_slots_are_the_cells_sources() {
+        use crate::storage::bundle::{offset, source_cell};
+        use crate::storage::cells::{cell, slot_local, NO_CELL_SLOT, PER_ROW};
+        let mut v = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            v ^= v << 13;
+            v ^= v >> 7;
+            v ^= v << 17;
+            v
+        };
+        for _ in 0..20000 {
+            let t_slot = (next() % (PER_ROW as u64 * PER_ROW as u64)) as u32;
+            let (dx, dy) = ((next() % 41) as i32 - 20, (next() % 41) as i32 - 20);
+            // The offset code of (dx, dy), from a target cell whose source is
+            // on the grid.
+            let g = crate::storage::cells::GRID;
+            let Some((t, sx, sy)) = (0..64).map(|c| cell(t_slot, c)).map(|t| (t, (t % g as u32) as i32 - dx, (t / g as u32) as i32 - dy)).find(|&(_, x, y)| (0..g).contains(&x) && (0..g).contains(&y)) else { continue };
+            let o = offset((sy * g + sx) as u32, t);
+            let mut seen = 0u64;
+            source_slots(t_slot, o, |sl, inside, k| {
+                assert!(sl != NO_CELL_SLOT && inside & seen == 0, "slot {sl}: cells twice");
+                seen |= inside;
+                for c in bits(inside) {
+                    let (ss, sloc) = slot_local(source_cell(cell(t_slot, c), o));
+                    assert_eq!((ss, sloc as i32), (sl, c as i32 + k), "target slot {t_slot} offset ({dx}, {dy}) cell {c}");
+                }
+            });
+            // The cells left out have their source off the grid.
+            for c in bits(!seen) {
+                let tc = cell(t_slot, c);
+                let (x, y) = ((tc % g as u32) as i32 - dx, (tc / g as u32) as i32 - dy);
+                assert!(!(0..g).contains(&x) || !(0..g).contains(&y), "target slot {t_slot} offset ({dx}, {dy}) cell {c}: its source ({x}, {y}) in no slot");
+            }
         }
     }
 
