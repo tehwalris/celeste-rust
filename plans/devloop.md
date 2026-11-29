@@ -52,7 +52,7 @@ byte-identical, or re-pins them on evidence.
 | `local` | the local goldens, the PICO-8 probe goldens | ~2 min (the probe build) |
 | `fixtures` | every fixture rebuilt from scratch against its pin | 3-4 min |
 | `all` | the pre-merge run: every tier above and the pre-merge tests (53 s) | ~11 min (the release build in it) |
-| `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; not in `all` (they read the machine-local profile store) | ~33 s warm (+ the release build; a commit's first run builds its samples' kernels), ~4 min |
+| `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; not in `all` (they read the machine-local profile store) | ~38 s warm (+ the release build; a commit's first run builds its samples' kernels), ~4 min |
 
 Develop's ladder before this one (2026-10-16, measured against this one
 back to back, twice): t0 123 s, t1 61 s, t2 81 s, big 7 s.
@@ -250,7 +250,7 @@ inside `rewrite`, whose own high-water mark a spawned child inherits).
 
 The benchmark the performance work hill-climbs: PEAK MEMORY and TOTAL
 RUNTIME across every profiled room (any% and 100%), extrapolated from a few
-sample frames in about 33 s (a warm kernel cache, (3,0)'s 979 kernels
+sample frames in about 38 s (a warm kernel cache, (3,0)'s 979 kernels
 loaded in 9.5 s of it; a commit's first run builds the samples' kernels and
 says so), with the forward by stage and the kernels' share of the total
 (the north-star number). `./check.sh estimate`
@@ -286,9 +286,13 @@ correctness pass.
     (else the fixture is not the profiled tree: fatal).
   - BACKWARD: a fixture's whole backward, every step timed.
   - CONCRETE: a room's states along its route (`prefer.txt`: the public
-    community TAS its search preferred, never our own witness), each stepped under every
-    input class as the concrete search steps a parent (the reference
-    engine, the win test, the exact identity), on one worker and on all.
+    community TAS its search preferred, never our own witness), each
+    stepped under every input class as the concrete search steps a parent
+    (the reference engine, the win test, the exact identity), on one
+    worker and on all. The breadth-first searches that dominate their
+    category: any% (1,2), 100% (4,3) and (6,1). A step's cost is its
+    room's (its objects'), and its route's states stand for the layers'
+    only roughly: own samples -0.1%, +10% and +18% against their truths.
   - START-UP (`--startup`, ~3 min, outside the 30 s): an object room's
     kernel set built cold. Without it start-up is as the profiles measured
     it.
@@ -310,7 +314,8 @@ correctness pass.
     by nodes (the sample nearest in size);
   - the concrete search: the depth-first try on one worker, each
     breadth-first layer's steps over the workers its parents keep busy (16
-    a task);
+    a task); a room takes its own sample, else its room's in the other
+    category, else the first;
   - kernel sets (`--startup`): tracing per fused node; a kernel's build `c
     n^power` fitted over the cold build's kernels; the set's assembly its
     critical path (its largest kernel against every kernel over the

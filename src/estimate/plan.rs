@@ -64,6 +64,9 @@ pub const FORWARD: &[ForwardSample] = &[
     ForwardSample { profile: "any/3_0", level: 0, quantiles: QUANTILES, budget_ms: 5000.0, backward: true },
     ForwardSample { profile: "any/2_1", level: 0, quantiles: QUANTILES, budget_ms: 5000.0, backward: false },
     ForwardSample { profile: "any/6_0", level: 0, quantiles: QUANTILES, budget_ms: 6000.0, backward: false },
+    // A split-frame room whose key space does not grow (the class (6,1)
+    // any% takes: under the unsplit samples -11%, 100% -23%).
+    ForwardSample { profile: "100/6_1", level: 0, quantiles: QUANTILES, budget_ms: 1100.0, backward: false },
 ];
 
 /// THE START-UP SAMPLES (`estimate run --startup`; else start-up as the
@@ -73,8 +76,12 @@ pub const FORWARD: &[ForwardSample] = &[
 /// room's (a room takes the one of its own frame).
 pub const KERNELS: &[&str] = &["any/3_0", "any/6_0"];
 
-/// THE CONCRETE SAMPLES.
-pub const CONCRETE: &[ConcreteSample] = &[ConcreteSample { profile: "any/1_2" }];
+/// THE CONCRETE SAMPLES: the breadth-first searches that dominate their
+/// category's (any% (1,2) 1,141 of its 1,215 s; 100% (4,3) 1,773 of
+/// 1,858 s, under (1,2)'s step +29%, and (6,1) 1,501 of 1,648 s, -25%). A
+/// room takes its own, else its room's in the other category (a step's
+/// cost is its room's objects'), else the first.
+pub const CONCRETE: &[ConcreteSample] = &[ConcreteSample { profile: "any/1_2" }, ConcreteSample { profile: "100/4_3" }, ConcreteSample { profile: "100/6_1" }];
 
 /// A SMALL frame: the first whose measured wall reaches this (ms): where
 /// a frame's overheads (its routes', units', workers') still outweigh its
@@ -119,7 +126,7 @@ pub fn places_for(l: &LevelProfile, quantiles: &[f64], budget_ms: f64) -> Vec<(u
 /// frames of 300 ms or more, a worker's busy time per emission or
 /// re-pushed edge is 60-95 ns in every room but the split ones: (6,1) 129
 /// ns, (6,0) 435 ns - (6,0) the one room whose key space keeps growing
-/// (1632 new codes a frame against 106 at most elsewhere: its rows keyed
+/// (1632 new codes a frame against 462 at most elsewhere: its rows keyed
 /// provisionally), and every level it stands for came out 2-5x too costly
 /// ((6,1) +84%, against -7% to -12% under the others). Not whether it
 /// widens objects: a small object room's per-frame costs are a small
@@ -135,8 +142,10 @@ pub struct Class {
 }
 
 /// A level whose key space GROWS: at least this many new key codes a frame
-/// (its mean; measured 4-106 in every room but (6,0)'s 1632).
-pub const GROWTH: f64 = 400.0;
+/// (its mean; measured 4-462 in every room but (6,0)'s 1632, and 100%
+/// (2,0) at 462 costs as the rest, 95 ns an element: at 400 it took
+/// (6,0)'s sample, +134%).
+pub const GROWTH: f64 = 1000.0;
 
 impl Class {
     pub fn of(p: &Profile, l: &LevelProfile) -> Class {
@@ -297,6 +306,11 @@ fn concrete_estimate(m: &ConcreteMeasured, c: &super::profile::ConcreteProfile, 
     t
 }
 
+/// A profile's room (`<category>/<room>`: the room).
+fn room_of(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
 /// A forward level's estimated peak (`VmHWM`, GB): the most over its
 /// frames, the edges recorded so far mapped.
 fn level_peak(m: &super::model::MemoryCosts, l: &LevelProfile) -> f64 {
@@ -391,7 +405,7 @@ pub fn estimate(profiles: &[Profile], kernels: &[KernelMeasured], forward: &[For
                 .sum()
         };
         let mut concrete_from = None;
-        match (&p.concrete, concrete.iter().find(|c| c.profile == p.name).or_else(|| concrete.first())) {
+        match (&p.concrete, concrete.iter().find(|c| c.profile == p.name).or_else(|| concrete.iter().find(|c| room_of(&c.profile) == room_of(&p.name))).or_else(|| concrete.first())) {
             (Some(c), Some(m)) => {
                 est.concrete = concrete_estimate(m, c, threads);
                 concrete_from = Some(m.profile.clone());
