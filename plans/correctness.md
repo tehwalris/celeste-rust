@@ -522,3 +522,86 @@ settled here. Evidence is file:line at develop 19869c5d.
   on) a frame early, so the prologue is 22 and the exit frame 69 - a start
   shift of 1, as the runner expected (optimum 70 - (reference 70 - 69)).
   The database's count, 46f, is the same in both.
+
+## C16. The witnesses' fixed-point check played a tool file a frame late, from the IL load (FIXED, branch `c16-il-start`)
+- Found by `./check.sh local` (2026-11-29, develop da753b8a): after the
+  real-play regeneration of our witnesses, `trace::oracle`'s
+  `exits_in_fixed_point` refused the any% 700m (6,0), 2000m (3,2) and 100%
+  1300m (4,1) witnesses, which exit on a real PICO-8 (IL and real play), in
+  UCT and in Celia; the community files TAS7, TAS20 and 100% TAS13 failed
+  it alike (`did not exit after 47 of 47 inputs (frame 71)`, `97 of 97
+  (frame 175)`, `128 of 128 (frame 234)`). Those three and any% 1100m (2,1),
+  a real-play route that dies from the IL load, were left out of the local
+  listing. Feared: our IL start is not PICO-8's IL load, which every IL
+  proof of plans/results.md used.
+- NOT the engine, NOT the start (confirmed frame by frame): with the file's
+  first input on the frame the player is created, our fixed engine (the
+  minimal cart) equals the ORIGINAL cart on a real PICO-8 (`rewrite pico8
+  replay --original --trace-objects`) on every frame to the exit - the
+  player's x, y, spd and rem, every object's x, y and rem and its phase
+  fields (`step`, `off`, `offset`, `timer`, `state`, `delay`, `spr`) where
+  both carts have them (the chest's draw-only `x` during its unseeded
+  shakes aside), the exit on the same frame - for TAS7 (IL: the player
+  created on f24, exit f70 = 23 + 47 as plans/results.md has it; J 2: f23,
+  f69), TAS20 (IL and J 3: f32, f128), 100% TAS13 (IL and J 2: f26, f153),
+  TAS11 (IL: dies in both; J 5: exit f81) and gemskip 100% TAS25 (IL f142,
+  J 1 f141), and for every local witness at the IL load and at its own J
+  (90 runs, every exit frame equal).
+- CAUSE: three defects of the check itself, there since it was written
+  (`bd9446a4`, 2026-10-16):
+  1. THE ALIGNMENT. A tool file's first input plays on the PLAYER'S FIRST
+     FRAME, the one the spawn creates it on (it is appended to `objects` and
+     updates in the same frame): so the tasdatabase, UCT (its golden of TAS7
+     has input 38 on update 24, the spawn's last), Celia and the PICO-8
+     replays (`tools::pico8::Segment`) count. The check gave input 0 to
+     every frame that STARTED without a player: every file played a frame
+     late. Where the room's objects run on the frame count the late route is
+     another route: TAS7 (ten platforms) and TAS20 (balloons) do not leave
+     the room by their last input, on PICO-8 neither (TAS7 leaves on f72).
+     Elsewhere it is the same route a frame later, which also exits on its
+     last input (TAS25: f143; TAS13 with its chest seeded: f154): the check
+     passed for a run nobody plays.
+  2. THE START. Every file was replayed from the IL load; a real-play
+     witness is made for real play's start (`--loading-jank J`). TAS11 dies
+     from the IL load (PICO-8 and ours) and exits from J 5 - a frame late
+     from the IL load it happens to exit (f82, both), which is why the check
+     passed it.
+  3. THE LINEAGES. The chests' `rnd` was left unseeded (each fork a
+     lineage, the check passed if any exited) but every lineage's input
+     timing followed the FIRST lineage's player. In TAS13 the chest forks
+     two (its berry in reach or not); the first loses it and dies on f109,
+     and from then on no lineage got an input while it respawned: the
+     surviving one idled and the rest of the file went to the respawn
+     (`frame 234`). This fails TAS13 even with the alignment right.
+- FIXED: `exits_in_fixed_point(path, cat, level, J)` builds the file's run
+  from the room's load at the route's start - `concrete::spawn_frame` (the
+  creation frame, moved out of `starts`, which now calls it) less one
+  frame without input, then the file - and replays it with
+  `concrete::witness`: one run, its balloons and chests seeded by the file
+  as the tools and the PICO-8 replays seed them, leaving the room ALIVE on
+  its last input. The local listing (`/var/tmp/float-goldens`, never
+  committed) names each witness's start, `KEY CATEGORY LEVEL FILE
+  jank=J|-`: the private witness index's J, equal to `rewrite pico8
+  entry-jank` (the boot chain's) for all 46; the four are listed again.
+  `golden ... local all` reads the first four columns, as before.
+- Tests: `the_fixed_point_witnesses_exit_in_fixed_point` - the same function
+  with the same blind spot, its TAS25 passing a frame late - plays TAS25
+  from its start (J 1) and now also our nodiag 700m upload
+  (tas/tasdatabase/nodiag/upload/TAS7.tas, an IL proof, room (6,0)'s
+  platforms) from the IL load: the old check FAILS it (`did not exit after
+  50 of 50 inputs (frame 74)`), the new one passes (exit f73; a frame late
+  PICO-8 does not leave by the last input either). The new check refuses
+  TAS11 from the IL load ("does not leave the room alive") and passes it
+  from J 5; TAS7, TAS20 and TAS13 pass from the IL load and from their J.
+  `./check.sh local`: before `witnesses: 42 leave their rooms in fixed
+  point` (four unlisted), after `46 ..., each from its start (44 in real
+  play, 2 from the IL load)`. The local goldens regenerated from the
+  listing (`rewrite golden uct|celia local all`): the 45 traces each tool
+  had are byte-identical, 1100m's are added (UCT, the IL load, dies as
+  PICO-8 does there; Celia, J 5, finishes), 46 a tool. The other
+  fixed-engine replays of `tas/` files read inputs from the room's load
+  (`read_inputs`): nothing to align.
+- No result moves: the check fed only the local tier and that test. The
+  searches, their witnesses and the verdicts (`rewrite validate uploads`:
+  PICO-8, UCT, Celia; the category runner's prologue, found on PICO-8) never
+  called it, and our IL start is PICO-8's IL load (above).

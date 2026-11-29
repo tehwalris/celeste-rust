@@ -110,20 +110,9 @@ pub fn starts(s: &crate::settings::Settings) -> Result<Starts> {
 }
 
 /// The frame room `room`'s player exists from after an IL load with no
-/// input (frame f: the f-th `_update(); _draw()` after `_init()`).
+/// input (`concrete::spawn_frame`).
 fn spawn_frame(s: &crate::settings::Settings, room: (i16, i16)) -> Result<u32> {
-    let sp = crate::settings::Settings { room, loading_jank: None, ..s.clone() };
-    let mut eng = ReferenceEngine::<Fixed>::new(&sp)?;
-    let mut state = eng.initial()?;
-    for f in 1..=120 {
-        let mut next = eng.frame(&state, 0)?;
-        anyhow::ensure!(next.len() == 1, "room {room:?} frame {f}: {} leaves without input (seed its balloons: --balloon-seeds)", next.len());
-        state = next.remove(0);
-        if !crate::concrete::objects_of_type(&state, "player").is_empty() {
-            return Ok(f);
-        }
-    }
-    anyhow::bail!("room {room:?}: no player by frame 120")
+    crate::concrete::spawn_frame(&crate::settings::Settings { room, loading_jank: None, ..s.clone() })
 }
 
 #[cfg(test)]

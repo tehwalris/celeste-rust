@@ -21,8 +21,9 @@ pub fn format_input(byte: u8) -> String {
 /// THE TAS FILE FORMATS, parsed once: ours (`tas/`: input bytes, comma
 /// separated, from the room's load; `#` comment lines) and the
 /// tasdatabase's (`[s1,s2,..]`: the balloons' and chests' seeds in creation
-/// order, then the bytes from the PLAYER'S FIRST FRAME). The seeds (`None`
-/// without a `[..]` header) and the bytes.
+/// order, then the bytes from the PLAYER'S FIRST FRAME: the frame the spawn
+/// creates it on, which is its first update, `spawn_frame`). The seeds
+/// (`None` without a `[..]` header) and the bytes.
 pub fn parse_tas(text: &str) -> Result<(Option<Vec<String>>, Vec<u8>)> {
     let body: String = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
     let (seeds, body) = match body.trim_start().strip_prefix('[') {
@@ -73,6 +74,29 @@ pub fn num_at<N: Arithmetic>(rt2: &Rt2<N>, obj: u32, path: &[&str]) -> Option<N>
         }
     }
     None
+}
+
+/// The frame the start room's player is created on under `s` without input
+/// (frame f: the f-th `_update(); _draw()` from the start, real play's
+/// loading frame already run; the player exists from it on). The spawn
+/// creates it in its own update and the player updates in the same frame
+/// (it is appended to `objects`, and the loop reaches it), so this is the
+/// player's FIRST FRAME, the one a tool file's first input plays on
+/// (`parse_tas`): the tasdatabase, UniversalClassicTas, Celia and the PICO-8
+/// replays (`tools::pico8::Segment`) all count from it. No input matters
+/// before it.
+pub fn spawn_frame(s: &crate::settings::Settings) -> Result<u32> {
+    let mut eng = crate::engines::reference::ReferenceEngine::<Fixed>::new(s)?;
+    let mut state = eng.initial()?;
+    for f in 1..=120 {
+        let mut next = eng.frame(&state, 0)?;
+        anyhow::ensure!(next.len() == 1, "room {:?} frame {f}: {} leaves without input (seed its balloons: --balloon-seeds)", s.room, next.len());
+        state = next.remove(0);
+        if !objects_of_type(&state, "player").is_empty() {
+            return Ok(f);
+        }
+    }
+    anyhow::bail!("room {:?}: no player by frame 120", s.room)
 }
 
 /// A WITNESS AS THE TOOLS NEED IT (`rewrite witness`; the category
