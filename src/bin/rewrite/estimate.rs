@@ -28,6 +28,31 @@ pub enum Command {
     /// -1, kernels, forward, backward, reach, known route, depth-first,
     /// layers, other), the rooms by wall, each phase's share of the total.
     Profiles(ProfilesArgs),
+    /// THE CONCRETE STEP, PROBED: a concrete sample's route states, each
+    /// stepped under every input class (`--reps` times, on `--workers`):
+    /// a step's worker time, instructions and cycles, classes and leaves,
+    /// bytes a state; `--stages` its split by stage. What the concrete step
+    /// and the interpreter are hill-climbed on.
+    Probe(ProbeArgs),
+}
+
+#[derive(clap::Args)]
+pub struct ProbeArgs {
+    /// The profile store.
+    #[arg(long, default_value = PROFILES)]
+    profiles: PathBuf,
+    /// The sample: a profile's name (`100/4_3`), its route its `prefer.txt`.
+    #[arg(long)]
+    sample: String,
+    /// Workers (each its reference engine).
+    #[arg(long, default_value_t = 1)]
+    workers: usize,
+    /// The route's states stepped this many times over.
+    #[arg(long, default_value_t = 1)]
+    reps: usize,
+    /// The step's split by stage (`celeste_engine::stages`).
+    #[arg(long)]
+    stages: bool,
 }
 
 #[derive(clap::Args)]
@@ -88,6 +113,14 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
         Command::Fixtures(a) => celeste_rust::estimate::fixtures(&a.profiles, &a.fixtures, run.threads),
         Command::Check(a) => celeste_rust::estimate::check(&a.stores.profiles, &a.stores.fixtures, &a.pins, run.threads, a.pin),
         Command::Profiles(a) => profiles(&a),
+        Command::Probe(a) => {
+            let ps = read_profiles(&a.profiles)?;
+            let p = ps.iter().find(|p| p.name == a.sample).ok_or_else(|| anyhow::anyhow!("no profile {}", a.sample))?;
+            let settings = celeste_rust::estimate::plan::settings_of(p, Some(a.workers))?;
+            let route = p.route.as_deref().ok_or_else(|| anyhow::anyhow!("{}: no route", p.name))?;
+            println!("[probe] {}: {}", p.name, p.settings.as_deref().unwrap_or(""));
+            celeste_rust::with_arith!(settings.arith, N => celeste_rust::estimate::sample::concrete_probe::<N>(&settings, route, a.workers, a.reps, a.stages))
+        }
     }
 }
 

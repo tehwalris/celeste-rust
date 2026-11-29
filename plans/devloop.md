@@ -313,7 +313,16 @@ correctness pass.
     phase: 100% (4,3) and (6,1) (any% (1,2)'s, until the ladder made it a
     103-step depth-first try). A step's cost is its room's (its objects'),
     and its route's states stand for the layers' only roughly: +10% and
-    +18% against their truths.
+    +18% against their truths. `rewrite estimate probe --sample NAME
+    [--workers N --reps R --stages]` steps one profile's route alone: a
+    step's worker time, instructions, classes and leaves, bytes a state,
+    and (`--stages`, `celeste_engine::stages`) its split - the
+    interpreter, the block's conversions in and out, the identity. perf
+    cannot unwind the interpreter's recursion from `--call-graph dwarf`
+    (64 KB of stack is a few frames): build with `RUSTFLAGS="-C
+    target-cpu=native -C force-frame-pointers=yes"` into another
+    `CARGO_TARGET_DIR` and `perf record -e cycles:u --call-graph fp
+    --user-callchains` (`perf_event_paranoid` 2).
   - START-UP (`--startup`, ~3 min, outside the 30 s): an object room's
     kernel set built cold. Without it start-up is as the profiles measured
     it.

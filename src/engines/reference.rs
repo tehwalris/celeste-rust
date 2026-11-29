@@ -111,9 +111,13 @@ impl<A: Arithmetic> ReferenceEngine<A> {
     /// (`block::to_rt2`) - so an input that agrees with `byte` on the mask has
     /// the same successors.
     fn step_reads(&mut self, row: &Rt2<A>, byte: u8) -> Result<(Vec<Rt2<A>>, u8)> {
-        let mut st = from_block(row, 0, &self.fn_info, &self.base)?;
+        use celeste_engine::stages::{time, St};
+        let mut st = time(St::from_block, || from_block(row, 0, &self.fn_info, &self.base))?;
         let (leaves, mask) = self.under_buttons(&mut st, byte, &|_, _| Ok(()))?;
-        Ok((self.blocks(&leaves)?, mask))
+        let out = self.blocks(&leaves)?;
+        time(St::drop_leaves, || drop(leaves));
+        time(St::drop_state, || drop(st));
+        Ok((out, mask))
     }
 
     /// One frame of `st` under input `byte`, each path's state first `read`
@@ -543,18 +547,23 @@ pub fn run_frame_all<'a, A: Arithmetic>(
     loop {
         it.d.cursor.reset();
         it.prints.clear();
-        let mut st = input.clone();
+        use celeste_engine::stages::{count, time, St};
+        let mut st = time(St::path_clone, || input.clone());
         read(&mut st, &mut it.d)?;
         // A path that RAISES (`Interp::poison`) ends in no state, and only then.
         it.raised.clear();
-        let ended = it.exec_block(body.nodes(), st).map_err(|e| e.context(format!("fork path {}", paths + 1)))?;
+        count(St::n_paths, 1);
+        let ended = time(St::exec, || it.exec_block(body.nodes(), st)).map_err(|e| e.context(format!("fork path {}", paths + 1)))?;
         match ended.len() {
-            0 => anyhow::ensure!(!it.raised.is_empty(), "a frame path ended in no state without a raise"),
+            0 => {
+                count(St::n_raised_paths, 1);
+                anyhow::ensure!(!it.raised.is_empty(), "a frame path ended in no state without a raise")
+            }
             1 => {
                 let (mut out, flow) = ended.into_iter().next().expect("one state");
                 anyhow::ensure!(!matches!(flow, crate::trace::interp::Flow::Break), "break at chunk toplevel");
                 // The absent-as-zero fields, as `trace_frame` writes them.
-                crate::trace::widen::materialize_absent_fields(&mut out, &mut it.d)?;
+                time(St::materialize, || crate::trace::widen::materialize_absent_fields(&mut out, &mut it.d))?;
                 outputs.push(out);
             }
             n => bail!("a frame path ended in {n} states (expected one, or none after a raise)"),

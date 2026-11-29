@@ -291,6 +291,14 @@ impl Shape {
     /// `sig::intern`). Another structure under a registered hash - another
     /// signature, or capture targets the signature does not name - is FATAL.
     pub fn intern(cells: Vec<Cell>, globals: Vec<u32>) -> Arc<Shape> {
+        use crate::stages::{current, time, St};
+        match current() {
+            Some(St::to_block_canonical_ids) => time(St::to_block_intern, || Self::intern_inner(cells, globals)),
+            _ => Self::intern_inner(cells, globals),
+        }
+    }
+
+    fn intern_inner(cells: Vec<Cell>, globals: Vec<u32>) -> Arc<Shape> {
         let hash = sig::hash(&cells, &globals);
         let collision = || -> ! { panic!("shape: two structures under the hash {hash:#x} (a shape-hash collision, or capture targets its signature does not name)") };
         let last = LAST_SHAPE.with(|l| l.borrow().as_ref().filter(|s| s.hash == hash).cloned());
