@@ -14,7 +14,7 @@ pub enum Command {
     /// THE ESTIMATE: every sample run and timed, the cost model applied to
     /// every profiled room, the report - totals, per room and per phase
     /// against what the profiles measured, the forward by stage, the
-    /// kernel's share.
+    /// kernels' execution share.
     Run(RunArgs),
     /// THE FIXTURES: every forward sample's tree built where missing (its
     /// profile's settings, started for its horizon), read-only.

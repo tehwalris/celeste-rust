@@ -75,7 +75,7 @@ pub fn ckhash(run: &Settings, a: CkhashArgs) -> Result<()> {
     let t = a.tree.open(run)?;
     let (dir, to, cfg) = (&t.dir, t.frame(a.steps)?, &*t.run.settings);
     let (edges, hulls) = (a.edges, a.hulls);
-    let lines = celeste_rust::with_arith!(cfg.arith, N => celeste_rust::storage::fingerprint::<N>(dir, to, edges, hulls, cfg.threads())?);
+    let lines = celeste_rust::with_arith!(cfg.arith, N => celeste_rust::storage::fingerprint::<N>(dir, &(0..=to).collect::<Vec<_>>(), edges, hulls, cfg.threads())?);
     for line in lines {
         println!("{line}");
     }

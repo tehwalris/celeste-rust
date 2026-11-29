@@ -9,6 +9,7 @@ use celeste_engine::runtime2;
 use celeste_names as gen;
 
 pub(crate) mod asm_kernel;
+pub use asm_kernel::KernelSet;
 pub(crate) mod cache;
 
 pub use asm_kernel::{bench_build, KernelCost, KernelLanes, Registry, Resident, Scratch};

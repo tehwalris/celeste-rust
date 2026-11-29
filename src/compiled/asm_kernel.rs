@@ -657,7 +657,7 @@ pub struct Registry<N: KernelLanes> {
     /// The region grid the set was built on.
     grid: Option<crate::trace::walk::RegionGrid>,
     /// A built set's walls (none for a cache hit).
-    built: Option<ColdBuild>,
+    built: Option<KernelSet>,
 }
 
 use crate::trace::walk::Region;
@@ -669,7 +669,7 @@ impl<N: KernelLanes> Registry<N> {
 
     /// Its cold build's walls, where this process built it (none: the
     /// kernel cache held it).
-    pub(crate) fn built(&self) -> Option<&ColdBuild> {
+    pub(crate) fn built(&self) -> Option<&KernelSet> {
         self.built.as_ref()
     }
 
@@ -873,7 +873,9 @@ impl<N: KernelLanes> Registry<N> {
             refs.get(slowest.1).map_or(0, |(_, r)| r.lowered.fused.len()),
             text_digest(&kernels),
         );
-        let built = ColdBuild { trace_s, assemble_s: t_asm.elapsed().as_secs_f64(), workers: n_workers, kernels: walls };
+        let mut largest: Vec<u64> = walls.iter().map(|w| w.0 as u64).collect();
+        largest.sort_unstable_by(|a, b| b.cmp(a));
+        let built = KernelSet { trace_s, assemble_s: t_asm.elapsed().as_secs_f64(), workers: n_workers, kernels: kernels.len() as u64, fused: largest.iter().sum(), largest, walls, ..Default::default() };
         Ok(Registry { kernels, grid: run.settings.region_grid(), built: Some(built) })
     }
 }
@@ -1429,42 +1431,48 @@ impl Drop for BuildPurgeDelay {
     }
 }
 
-/// A kernel set's BUILD: the tracing (the lattice walk, tracing and
-/// lowering every start-room shape), the assembly (every kernel's LLVM IR
-/// through `llc`, `as` and `ld`, on `workers`), and per kernel its fused
-/// nodes and its build's wall.
-#[derive(Clone, Debug)]
-pub(crate) struct ColdBuild {
-    pub(crate) trace_s: f64,
-    pub(crate) assemble_s: f64,
-    pub(crate) workers: usize,
-    pub(crate) kernels: Vec<(usize, f64)>,
+/// A KERNEL SET'S BUILD (the `[asm build]` lines', a cold build's): a
+/// cache hit's load, or the tracing (the lattice walk, tracing and
+/// lowering every start-room shape) and the assembly (every kernel's LLVM
+/// IR through `llc`, `as` and `ld`) on `workers`; its kernels, their fused
+/// nodes summed, the largest kernels' (a log lists the largest by bodies,
+/// a build every one), and a build's per kernel fused nodes and wall.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KernelSet {
+    pub hit: bool,
+    pub load_s: f64,
+    pub trace_s: f64,
+    pub assemble_s: f64,
+    pub workers: usize,
+    pub kernels: u64,
+    pub fused: u64,
+    pub largest: Vec<u64>,
+    pub walls: Vec<(usize, f64)>,
 }
 
 /// THE KERNEL SET OF `run` BUILT COLD (the kernel cache neither read nor
-/// written): its build's walls (`estimate`'s start-up sample).
-pub(crate) fn cold_build<N: KernelLanes>(run: &crate::settings::Run) -> Result<ColdBuild> {
+/// written), as a real build runs (`build_on_thread`): its build
+/// (`estimate`'s start-up sample).
+pub(crate) fn cold_build<N: KernelLanes>(run: &crate::settings::Run) -> Result<KernelSet> {
+    build_on_thread::<N>(run, false)?.built.ok_or_else(|| anyhow::anyhow!("a cold build without its walls"))
+}
+
+/// A registry built on its own big-stack thread under the build's purge
+/// delay (`cached`: through the kernel cache).
+fn build_on_thread<N: KernelLanes>(run: &crate::settings::Run, cached: bool) -> Result<Registry<N>> {
+    let _purge = BuildPurgeDelay::start();
     let run = run.clone();
-    let reg = std::thread::Builder::new()
+    std::thread::Builder::new()
         .stack_size(256 * 1024 * 1024)
-        .spawn(move || Registry::<N>::build_with(&run, None))
+        .spawn(move || if cached { Registry::<N>::build_for_start_room(&run) } else { Registry::<N>::build_with(&run, None) })
         .expect("spawn asm-kernel builder")
         .join()
-        .map_err(|_| anyhow::anyhow!("the kernel builder panicked"))??;
-    reg.built.ok_or_else(|| anyhow::anyhow!("a cold build without its walls"))
+        .map_err(|_| anyhow::anyhow!("the kernel builder panicked"))?
 }
 
 fn build_registry_for_level<N: KernelLanes>(run: &crate::settings::Run) -> Registry<N> {
-    let _purge = BuildPurgeDelay::start();
     let level = run.level;
-    let run = run.clone();
-    let built = std::thread::Builder::new()
-        .stack_size(256 * 1024 * 1024)
-        .spawn(move || Registry::<N>::build_for_start_room(&run))
-        .expect("spawn asm-kernel builder")
-        .join()
-        .expect("asm-kernel builder panicked");
-    match built {
+    match build_on_thread::<N>(run, true) {
         Ok(reg) => {
             eprintln!("ASM kernels ENABLED ({level}, {}): {} start-room shapes assembled", N::NAME, reg.len());
             reg

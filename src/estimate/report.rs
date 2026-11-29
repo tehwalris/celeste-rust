@@ -1,5 +1,6 @@
 //! THE REPORT: the totals, per room and per phase, estimated against
-//! measured; the forward by stage; the kernel's share.
+//! measured; the forward by stage; the kernels' execution share (apart
+//! from their builds).
 
 use super::model::Stage;
 use super::plan::{RoomEstimate, CONTAMINATED};
@@ -21,7 +22,7 @@ fn cols(e: f64, t: f64) -> String {
 /// The report of `rooms`' estimate, to stdout.
 pub fn print(rooms: &[RoomEstimate]) {
     let head = |n: &str| format!("{:>8} {:>8} {:>7}", n, "measured", "off");
-    println!("{:<14} {} | {} | {} | {} | {} | {:>8}  samples; the truth's load (its own workers: 16)", "room", head("total"), head("kernels"), head("forward"), head("backward"), head("concrete"), "measured");
+    println!("{:<14} {} | {} | {} | {} | {} | {:>8}  samples; the truth's load (its own workers: 16)", "room", head("total"), head("k build"), head("forward"), head("backward"), head("concrete"), "measured");
     let mut order: Vec<&RoomEstimate> = rooms.iter().collect();
     order.sort_by(|a, b| b.truth.wall.total_cmp(&a.truth.wall));
     let mut sum = [0.0f64; 11];
@@ -37,7 +38,7 @@ pub fn print(rooms: &[RoomEstimate]) {
             }
         }
         println!(
-            "{:<14} {} | {} | {} | {} | {} | {:>8.1}  {}{}{}",
+            "{:<14} {} | {} | {} | {} | {} | {:>8.1}  {}{}{}{}",
             r.name,
             cols(v[0], v[1]),
             cols(v[2], v[3]),
@@ -48,6 +49,7 @@ pub fn print(rooms: &[RoomEstimate]) {
             r.forward_from.join(","),
             r.concrete_from.as_deref().map_or(String::new(), |c| format!(" concrete {c}")),
             r.load.map_or(String::new(), |l| format!("; truth at load {l:.0}{}", if contaminated { " CONTAMINATED" } else { "" })),
+            format!("; start-up {}", r.startup),
         );
     }
     let total = |name: &str, s: &[f64; 11]| println!("{name:<14} {} | {} | {} | {} | {} | {:>8.1}", cols(s[0], s[1]), cols(s[2], s[3]), cols(s[4], s[5]), cols(s[6], s[7]), cols(s[8], s[9]), s[10]);
@@ -67,7 +69,7 @@ pub fn print(rooms: &[RoomEstimate]) {
         println!("  {:<16} {:>9.1} s  {:>5.1}% of the forward  {:>5.1}% of the total", s.name(), t, 100.0 * t / forward, 100.0 * t / total);
     }
     let kernel = stages[Stage::ALL.iter().position(|s| *s == Stage::Kernel).expect("the kernel stage")];
-    println!("KERNEL SHARE: {:.2}% of the estimated total ({kernel:.1} s of {total:.1} s), {:.2}% of the forward", 100.0 * kernel / total, 100.0 * kernel / forward);
+    println!("KERNEL EXECUTION SHARE (the forward's kernel stage; the kernel BUILDS are the `k build` column): {:.2}% of the estimated total ({kernel:.1} s of {total:.1} s), {:.2}% of the forward", 100.0 * kernel / total, 100.0 * kernel / forward);
 }
 
 /// The peaks: per room estimated against measured (`VmHWM`), the
@@ -116,7 +118,7 @@ pub fn print_room(p: &super::profile::Profile, forward: &[super::plan::ForwardMe
         let (mut e_sum, mut m_sum, mut edge_gb) = ([0.0f64; 4], [0.0f64; 4], 0.0);
         // A split room's units: its frames' two steps (`plan::units`), the
         // memory's at the unit's last step.
-        let units = super::plan::units(l, p.split);
+        let units = super::plan::units(l, p.clock);
         for f in &units {
             let v = super::plan::frame_stages(s, f, li);
             let part = |keep: &dyn Fn(Stage) -> bool| Stage::ALL.iter().zip(&v).filter(|(st, _)| keep(**st)).map(|x| x.1).sum::<f64>() * 1e3;
@@ -125,7 +127,7 @@ pub fn print_room(p: &super::profile::Profile, forward: &[super::plan::ForwardMe
             let warm = if f.frame == 1 { l.warm_s * 1e3 } else { 0.0 };
             let m = [f.get(S::Wave), f.get(S::Layer), f.get(S::Ckpt), f.get(S::Total) - warm];
             edge_gb += f.get(S::EdgeBytes);
-            let last = if p.split { l.frames.iter().rev().find(|r| r.frame.div_ceil(2) == f.frame.div_ceil(2)).unwrap_or(f) } else { f };
+            let last = l.frames.iter().rev().find(|r| p.clock.frame_of(r.frame) == p.clock.frame_of(f.frame)).unwrap_or(f);
             let (peak, start) = (s.memory.frame(base, |x| last.get(x), edge_gb).1, s.memory.start(base.0, |x| last.get(x)));
             for k in 0..4 {
                 e_sum[k] += e[k];
@@ -140,7 +142,7 @@ pub fn print_room(p: &super::profile::Profile, forward: &[super::plan::ForwardMe
         let under: Vec<String> = forward
             .iter()
             .map(|o| {
-                let e: f64 = super::plan::forward_stages(o, l, li, p.split).iter().sum();
+                let e: f64 = super::plan::forward_stages(o, l, li, p.clock).iter().sum();
                 format!("{} {:.1} s {}", o.name, e, off(e * 1e3, m_sum[3]).trim())
             })
             .collect();

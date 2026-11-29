@@ -390,7 +390,7 @@ mod tests {
         let s = crate::settings::Settings { win_at: Some((9, 9, 101, 101)), threads: Some(4), ..Default::default() };
         let dir = crate::testutil::TestDir::new("reach");
         let run = crate::settings::Run::new(&s, crate::abstraction::Level::parse("r0sx").expect("level"));
-        crate::frame::grow_tree(&dir, 35, None, None, &run, || Ok(Box::new(crate::compiled::FrameEngine::new(&run)?)), || Ok(vec![ReferenceEngine::<Fixed>::new(&s)?.initial()?.canonicalized()])).expect("forward");
+        crate::frame::grow_tree(&dir, crate::frame::Grow::to(35), None, None, &run, || Ok(Box::new(crate::compiled::FrameEngine::new(&run)?)), || Ok(vec![ReferenceEngine::<Fixed>::new(&s)?.initial()?.canonicalized()])).expect("forward");
         let p0 = (super::super::arcs::point(0), super::super::arcs::point(0));
         let tree = crate::storage::layer::Tree::open(&dir, 35).expect("tree");
         let mut per_frame: Vec<Vec<crate::storage::Sk>> = Vec::new();

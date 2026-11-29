@@ -64,8 +64,30 @@ impl EdgeHashes {
     }
 }
 
+/// A forward step TIMED, as `bench frame` and the estimate's samples time
+/// one: the load at its start, its hardware counts (`counters`: the step
+/// counters, `count_steps`), its wall and its memory peaks
+/// (`metrics::span_peak_gb`).
+pub struct Timed {
+    pub rep: Rep,
+    pub wall_s: f64,
+    pub peak_gb: (f64, f64),
+}
+
+pub fn timed_step(counters: Option<&Counters>, workers: usize, step: impl FnOnce() -> anyhow::Result<super::stats::Stats>) -> anyhow::Result<Timed> {
+    let load = load_average();
+    crate::metrics::span_start();
+    let at = counters.map(|c| c.start());
+    let t = std::time::Instant::now();
+    let stats = step()?;
+    let wall_s = t.elapsed().as_secs_f64();
+    let counts = counters.zip(at).map(|(c, at)| c.stop(at));
+    Ok(Timed { rep: Rep { stats, workers, load, counts }, wall_s, peak_gb: crate::metrics::span_peak_gb() })
+}
+
 /// One `bench frame` rep for `print_cost` (`load`: at its start; `counts`:
 /// the rep's hardware counts, every thread's).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Rep {
     pub stats: super::stats::Stats,
     pub workers: usize,
@@ -245,11 +267,9 @@ pub fn print_cost(frame: u32, reps: &[Rep]) {
     }
 }
 
-/// `(files, bytes, hash)` of every file under `dir`, by relative path:
-/// `bench frame`'s `b` line, proving a frame's files byte-identical.
-pub fn dir_fingerprint(dir: &Path) -> Result<(u64, u64, u64)> {
-    use celeste_engine::runtime2::mix64;
-    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+/// Every file under `dir`, at any depth, sorted.
+pub fn files_under(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).with_context(|| d.display().to_string())? {
@@ -257,11 +277,19 @@ pub fn dir_fingerprint(dir: &Path) -> Result<(u64, u64, u64)> {
             if p.is_dir() {
                 stack.push(p);
             } else {
-                files.push((p.strip_prefix(dir)?.to_path_buf(), p));
+                files.push(p);
             }
         }
     }
     files.sort();
+    Ok(files)
+}
+
+/// `(files, bytes, hash)` of every file under `dir`, by relative path:
+/// `bench frame`'s `b` line, proving a frame's files byte-identical.
+pub fn dir_fingerprint(dir: &Path) -> Result<(u64, u64, u64)> {
+    use celeste_engine::runtime2::mix64;
+    let files: Vec<(PathBuf, PathBuf)> = files_under(dir)?.into_iter().map(|p| Ok((p.strip_prefix(dir)?.to_path_buf(), p))).collect::<Result<_>>()?;
     let (mut bytes, mut acc) = (0u64, 0u64);
     for (rel, p) in &files {
         let b = std::fs::read(p).with_context(|| p.display().to_string())?;

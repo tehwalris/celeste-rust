@@ -299,6 +299,10 @@ pub struct ForwardArgs {
     /// --split-frame; `settings::Clock`).
     #[arg(long)]
     steps: u32,
+    /// The search's horizon (step) the tree is started for, when it stops
+    /// short of it: level -1's and the orb cut's (default: `--steps`).
+    #[arg(long)]
+    horizon: Option<u32>,
     /// The level (`Level::parse`, e.g. `r0sxn`).
     #[arg(long, value_parser = Level::parse, default_value = "r0sx")]
     level: Level,
@@ -455,14 +459,14 @@ fn report(res: &celeste_rust::search::result::SearchResult, dir: &std::path::Pat
     }
     Ok(())
 }
-/// `rewrite forward` in arithmetic `N`: the tree at `dir` grown (or
-/// resumed) to step `to` by `engine` from `initial`; its first win, wall
-/// time and position graph printed.
-fn forward<N: celeste_rust::search::rem::Rem>(dir: &std::path::Path, to: u32, engine: Box<dyn FrameStep<N>>, initial: impl FnOnce() -> Result<Vec<Rt2<N>>>) -> Result<()> {
+/// `rewrite forward` in arithmetic `N`: the tree at `dir`, for the search
+/// horizon `horizon`, grown (or resumed) to step `to` by `engine` from
+/// `initial`; its first win, wall time and position graph printed.
+fn forward<N: celeste_rust::search::rem::Rem>(dir: &std::path::Path, to: u32, horizon: u32, engine: Box<dyn FrameStep<N>>, initial: impl FnOnce() -> Result<Vec<Rt2<N>>>) -> Result<()> {
     let t = std::time::Instant::now();
     // Resumed or started (`grow_tree`).
     let run = engine.run().clone();
-    let fwd = celeste_rust::frame::grow_tree(dir, to, run.settings.minus_one(), None, &run, || Ok(engine), initial)?;
+    let fwd = celeste_rust::frame::grow_tree(dir, celeste_rust::frame::Grow { horizon, stop: to, snapshots: &[] }, run.settings.minus_one(), None, &run, || Ok(engine), initial)?;
     let wall = t.elapsed().as_secs_f64();
     match fwd.win_frame {
         Some(h) => println!("win at f{h} ({wall:.2} s)"),
@@ -522,7 +526,7 @@ fn main() -> Result<()> {
             celeste_rust::with_arith!(cfg.arith, N => {
                 let engine: Box<dyn FrameStep<N>> = if reference { Box::new(celeste_rust::engines::reference::RefFrameStep::<N>::new(&run)?) } else { Box::new(celeste_rust::compiled::Kernels::<N>::new(&run)?) };
                 eprintln!("[fwd] engine up in {:.2} s ({level}{what}{arith})", t.elapsed().as_secs_f64());
-                forward(dir, a.steps, engine, || Ok(vec![celeste_rust::engines::reference::ReferenceEngine::<N>::new(&cfg)?.initial()?.canonicalized()]))
+                forward(dir, a.steps, a.horizon.unwrap_or(a.steps), engine, || Ok(vec![celeste_rust::engines::reference::ReferenceEngine::<N>::new(&cfg)?.initial()?.canonicalized()]))
             })
         }
         Command::Run(a) => run::run(&cfg, a),

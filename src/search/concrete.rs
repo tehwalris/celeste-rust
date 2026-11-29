@@ -378,16 +378,14 @@ impl<N: Rem> Concrete for Single<'_, '_, N> {
     }
 
     fn successors(&self, eng: &mut Self::Engine, st: &Rt2<N>, byte: u8, t: u32, known: &dyn Fn(&ExactRow) -> bool, steps: &mut u64) -> Result<(Vec<Next<Self>>, u8)> {
-        let (succ, read) = eng.frame_reads(st, byte)?;
+        let (succ, read) = expand(eng, st, byte, |b| self.0.wins(b))?;
         let mut out = Vec::new();
-        for b in succ {
+        for (b, cell, exact) in succ {
             *steps += 1;
-            let cell = crate::storage::cells::block_cells(&b)?[0];
-            if self.0.wins(&b)? {
+            let Some(exact) = exact else {
                 out.push(Next::Win(b, cell));
                 continue;
-            }
-            let exact = exact_state(&b, cell);
+            };
             if known(&exact) || !self.0.inside(&b, self.0.run.settings.clock().steps(t))? {
                 continue;
             }
@@ -452,6 +450,25 @@ pub(super) fn lookup_keys<N: Arithmetic>(b: &Rt2<N>, level: Level, seeded: bool,
         return crate::frame::widened_keys(b, level, keys);
     }
     crate::frame::widened_keys(&lookup_view(b, seeded)?, level, keys)
+}
+
+/// ONE PARENT'S STEP under `byte`, as the concrete search takes it: its
+/// successors (the reference engine's `frame_reads`), each with its
+/// player's cell and, unless `wins` takes it, its exact identity; and the
+/// input bits the step read (`Covered`).
+pub(crate) type Expanded<N> = (Vec<(Rt2<N>, u32, Option<ExactRow>)>, u8);
+
+pub(crate) fn expand<N: Rem>(eng: &mut ReferenceEngine<N>, st: &Rt2<N>, byte: u8, wins: impl Fn(&Rt2<N>) -> Result<bool>) -> Result<Expanded<N>> {
+    let (succ, read) = eng.frame_reads(st, byte)?;
+    let out = succ
+        .into_iter()
+        .map(|b| {
+            let cell = crate::storage::cells::block_cells(&b)?[0];
+            let id = if wins(&b)? { None } else { Some(exact_state(&b, cell)) };
+            Ok((b, cell, id))
+        })
+        .collect::<Result<_>>()?;
+    Ok((out, read))
 }
 
 /// A concrete state's EXACT identity: canonical bytes (`exact::exact_rows`)

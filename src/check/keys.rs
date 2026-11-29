@@ -126,15 +126,10 @@ pub fn check<N: KernelLanes>(t: &TreeDir, step: u32) -> Result<(String, usize)> 
     let engine = Kernels::<N>::new(&t.run)?;
     let mut st = ForwardState::<N>::at(&t.dir, step, &t.run)?;
     // On disk, never inside the tree (the fixtures are read-only).
-    let scratch = std::path::PathBuf::from(format!("/var/tmp/celeste-check-keys-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = crate::storage::bench::Scratch::new("check-keys")?;
     let kc = KeyCheck::default();
-    let lines = (|| {
-        st.step_with(&engine, Some(&scratch.join("edges")), None, None, Some(&kc))?;
-        st.lines(Some(&scratch), None, cfg.threads())
-    })();
-    let _ = std::fs::remove_dir_all(&scratch);
-    let (lines, rows) = (lines?, kc.rows.load(Ordering::Relaxed));
+    st.step_with(&engine, Some(&scratch.path().join("edges")), None, None, Some(&kc))?;
+    let (lines, rows) = (st.lines(Some(scratch.path()), None, cfg.threads())?, kc.rows.load(Ordering::Relaxed));
     super::differential::verdict(rows, 0, String::new)?;
     Ok((lines, rows))
 }

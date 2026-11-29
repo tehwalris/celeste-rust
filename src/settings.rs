@@ -715,6 +715,13 @@ pub struct Clock {
     pub per_frame: u32,
 }
 
+impl Default for Clock {
+    /// A step a frame (no `--split-frame`).
+    fn default() -> Self {
+        Clock { per_frame: 1 }
+    }
+}
+
 impl Clock {
     /// `frames` frames in steps.
     pub fn steps(self, frames: u32) -> u32 {

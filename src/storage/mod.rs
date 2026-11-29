@@ -33,12 +33,14 @@ pub mod wave;
 /// count and an order-free hash (`fNNN n hash`); with `edges` its edges by
 /// what they join and their transfers, not ids (`eNNN`); with `hulls` its
 /// states' layers and hulls (`hNNN`). Equal lines: the same states, edges
-/// and hulls.
-pub fn fingerprint<N: crate::search::rem::Rem>(dir: &std::path::Path, to: u32, edges: bool, hulls: bool, threads: usize) -> anyhow::Result<Vec<String>> {
+/// and hulls. Of the `frames` given (ascending: `ckhash` every one through
+/// its last, the estimate's check its samples').
+pub fn fingerprint<N: crate::search::rem::Rem>(dir: &std::path::Path, frames: &[u32], edges: bool, hulls: bool, threads: usize) -> anyhow::Result<Vec<String>> {
+    let to = frames.iter().copied().max().unwrap_or(0);
     let tree = layer::Tree::<N>::open(dir, to)?;
     let content = tree.space.content_hash();
     let mut out = Vec::new();
-    for frame in 0..=to {
+    for &frame in frames {
         // Past a dead frontier: empty layers.
         let (layer, _) = tree.layer(frame, None, threads)?;
         let (n, acc) = layer.content_fingerprint(&tree.space, &tree.shapes)?;
@@ -47,13 +49,13 @@ pub fn fingerprint<N: crate::search::rem::Rem>(dir: &std::path::Path, to: u32, e
     if edges {
         let eg = edges::EdgeStore::<N>::open(&dir, to)?;
         let hashes = bench::EdgeHashes::new::<N>(eg.pairs());
-        for frame in 1..=to {
+        for &frame in frames.iter().filter(|&&f| f > 0) {
             let (n, acc) = hashes.frame(&eg, frame, &content, &tree.shapes, threads)?;
             out.push(format!("e{frame:03} {n} {acc:016x}"));
         }
     }
     if hulls {
-        for frame in 0..=to {
+        for &frame in frames {
             // Past a dead frontier: no files.
             let Some(file) = tree.file(frame) else { break };
             let (new, _) = tree.layer(frame, None, threads)?;
@@ -61,24 +63,6 @@ pub fn fingerprint<N: crate::search::rem::Rem>(dir: &std::path::Path, to: u32, e
             out.push(format!("h{frame:03} {n} {acc:016x}"));
         }
     }
-    Ok(out)
-}
-
-/// ONE FRAME's fingerprint lines of the tree (`fingerprint`'s `f`, `h`
-/// and `e` for `frame`, in that order: `ForwardState::lines`'): what a
-/// sample of the frame must reproduce.
-pub fn fingerprint_frame<N: crate::search::rem::Rem>(dir: &std::path::Path, frame: u32, threads: usize) -> anyhow::Result<String> {
-    let tree = layer::Tree::<N>::open(dir, frame)?;
-    let content = tree.space.content_hash();
-    let (layer, _) = tree.layer(frame, None, threads)?;
-    let (n, acc) = layer.content_fingerprint(&tree.space, &tree.shapes)?;
-    let mut out = format!("f{frame:03} {n} {acc:016x}\n");
-    let file = tree.file(frame).ok_or_else(|| anyhow::anyhow!("{}: no frame file {frame}", dir.display()))?;
-    let (nh, ah) = hulls::fingerprint(file.frontier_states(&layer, threads)?.into_iter(), &tree.space, &tree.shapes)?;
-    out += &format!("h{frame:03} {nh} {ah:016x}\n");
-    let eg = edges::EdgeStore::<N>::open(dir, frame)?;
-    let (ne, ae) = bench::EdgeHashes::new::<N>(eg.pairs()).frame(&eg, frame, &content, &tree.shapes, threads)?;
-    out += &format!("e{frame:03} {ne} {ae:016x}\n");
     Ok(out)
 }
 

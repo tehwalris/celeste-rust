@@ -10,23 +10,19 @@ use std::time::Instant;
 use crate::compiled::{KernelLanes, Kernels};
 use crate::frame::{FrameStep, ForwardState};
 use crate::search::tree::TreeDir;
-use crate::storage::bench::{Counters, Scratch};
-use crate::storage::stats::Stats;
+use crate::storage::bench::{Counters, Rep, Scratch};
 
-/// One forward frame of a sample: its statistics (the phases timed), the
-/// hardware counts over its step (every thread: user instructions, user
-/// cycles, kernel-mode cycles, page faults), its wall.
-#[derive(Clone)]
+/// One forward frame of a sample: the frame it made, its step as timed
+/// (`bench::timed_step`: its statistics with the phases timed, the load,
+/// the hardware counts over every thread - user instructions, user
+/// cycles, kernel-mode cycles, page faults - its wall, its highest
+/// anonymous resident set and live heap), and its visited set after it
+/// (states, bytes).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FrameRun {
-    /// The frame it made.
     pub frame: u32,
-    pub stats: Stats,
-    pub counts: Option<[u64; 4]>,
+    pub rep: Rep,
     pub wall_s: f64,
-    /// The 1-minute load average at its start.
-    pub load: f64,
-    /// Its highest anonymous resident set and live heap (GB, sampled every
-    /// 50 ms), and its visited set after it (states, bytes).
     pub peak_gb: (f64, f64),
     pub visited: (u64, u64),
 }
@@ -63,24 +59,9 @@ pub struct Place {
 /// Every file under `dir` read once (into the page cache, as a forward's
 /// own just-written files are): its bytes.
 fn read_through(dir: &Path) -> Result<u64> {
-    use std::io::Read;
-    let mut n = 0u64;
-    let mut buf = vec![0u8; 1 << 20];
-    let Ok(rd) = std::fs::read_dir(dir) else { return Ok(0) };
-    for e in rd {
-        let p = e?.path();
-        if p.is_dir() {
-            n += read_through(&p)?;
-            continue;
-        }
-        let mut f = std::fs::File::open(&p).with_context(|| p.display().to_string())?;
-        loop {
-            let k = f.read(&mut buf)?;
-            if k == 0 {
-                break;
-            }
-            n += k as u64;
-        }
+    let mut n = 0;
+    for p in crate::storage::bench::files_under(dir)? {
+        n += std::io::copy(&mut std::fs::File::open(&p).with_context(|| p.display().to_string())?, &mut std::io::sink())?;
     }
     Ok(n)
 }
@@ -122,20 +103,13 @@ pub fn forward<N: crate::search::rem::Rem + KernelLanes>(t: &TreeDir, places: &[
             // Each frame's files apart (`lines` reads one frame's edge file).
             let dir = scratch.path().join(format!("f{frame:03}"));
             let edges = dir.join("edges");
-            let load = crate::storage::bench::load_average();
-            crate::metrics::span_start();
-            let at = counters.map(|c| c.start());
-            let t0 = Instant::now();
-            let stats = st.step(&engine, Some(&edges), Some(&dir), None)?;
-            let wall_s = t0.elapsed().as_secs_f64();
-            let counts = counters.zip(at).map(|(c, at)| c.stop(at));
-            let peak_gb = crate::metrics::span_peak_gb();
+            let timed = crate::storage::bench::timed_step(counters, threads, || st.step(&engine, Some(&edges), Some(&dir), None))?;
             st.add_edges(&edges, frame)?;
             if check {
                 out.lines += &st.lines(Some(&dir), None, threads)?;
             }
             let visited = (st.visited_len() as u64, st.visited().alloc_bytes() as u64);
-            out.frames.push(FrameRun { frame, stats, counts, wall_s, load, peak_gb, visited });
+            out.frames.push(FrameRun { frame, rep: timed.rep, wall_s: timed.wall_s, peak_gb: timed.peak_gb, visited });
         }
         drop(st);
         let _ = std::fs::remove_dir_all(scratch.path());
@@ -148,6 +122,7 @@ pub fn forward<N: crate::search::rem::Rem + KernelLanes>(t: &TreeDir, places: &[
 /// stepped under every input as the concrete search steps a parent
 /// (`Covered` inputs skipped; per successor the win test and its exact
 /// identity), on the workers.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ConcreteRun {
     /// The reference engines' start (one a worker).
     pub engines_s: f64,
@@ -163,6 +138,7 @@ pub struct ConcreteRun {
     pub one_step_s: f64,
     /// With `check`: its fingerprint line (`c STATES STEPS HASH`: per state,
     /// input and successor its exact identity, by content).
+    #[serde(skip)]
     pub lines: String,
 }
 
@@ -170,38 +146,31 @@ pub struct ConcreteRun {
 /// inputs; a frame forking on `rnd` follows its first leaf), on `threads`
 /// workers.
 pub fn concrete<N: crate::search::rem::Rem>(s: &crate::settings::Settings, route: &[u8], threads: usize, check: bool) -> Result<ConcreteRun> {
-    use crate::search::concrete::{concrete_engines, exact_state, Covered};
+    use crate::search::concrete::{concrete_engines, expand, Covered};
     use celeste_engine::runtime2::mix64;
     let te = Instant::now();
     let (mut engines, _) = concrete_engines::<N>(threads.max(1), s)?;
     let engines_s = te.elapsed().as_secs_f64();
     let cs = s.concrete().0;
-    // The route's states, its start first.
-    let mut path = vec![engines[0].initial()?.canonicalized()];
-    for (k, &byte) in route.iter().enumerate() {
-        let (next, _) = engines[0].frame_reads(path.last().expect("the start"), byte).with_context(|| format!("the route's frame {}", k + 1))?;
-        let Some(n) = next.into_iter().next() else { break };
-        if crate::frame::wins_of(&n, &cs)?.iter().any(|&w| w) {
-            break;
-        }
-        path.push(n);
-    }
+    // The route's states at its frames (`Replay`: to the step before its
+    // first win), its start first; where a frame forks on `rnd`, its first
+    // leaf's (a layer's first state).
+    let clock = s.clock();
+    let replay = crate::search::replay::Replay::<N>::of(route, None, s)?;
+    let path: Vec<_> = replay.layers.into_iter().enumerate().filter(|(k, _)| clock.boundary(*k as u32)).filter_map(|(_, l)| l.into_iter().next().map(|x| x.1)).collect();
     // One state stepped under every input, as the concrete search steps a
     // parent: (successors, seconds, their identities' hash).
-    let expand = |eng: &mut crate::engines::reference::ReferenceEngine<N>, k: usize| -> Result<(u64, f64, u64)> {
+    let expand_at = |eng: &mut crate::engines::reference::ReferenceEngine<N>, k: usize| -> Result<(u64, f64, u64)> {
         let t = Instant::now();
         let (mut steps, mut ran, mut acc) = (0u64, Covered::default(), 0u64);
         for byte in 0u8..64 {
             if ran.covers(byte) {
                 continue;
             }
-            let (succ, read) = eng.frame_reads(&path[k], byte)?;
+            let (succ, read) = expand(eng, &path[k], byte, |b| Ok(crate::frame::wins_of(b, &cs)?.iter().any(|&w| w)))?;
             ran.push(byte, read);
-            for b in succ {
+            for (_, _, id) in succ {
                 steps += 1;
-                let cell = crate::storage::cells::block_cells(&b)?[0];
-                let won = crate::frame::wins_of(&b, &cs)?.iter().any(|&w| w);
-                let id = if won { None } else { Some(std::hint::black_box(exact_state(&b, cell))) };
                 if check {
                     // Per (state, input, successor): its identity, by content.
                     let h = id.as_deref().map_or(1, |x| x.iter().fold(0u64, |h, &c| mix64(h ^ c as u64)));
@@ -215,11 +184,11 @@ pub fn concrete<N: crate::search::rem::Rem>(s: &crate::settings::Settings, route
     // other worker beside it), then every state on all of them.
     let (mut one_steps, mut one_s) = (0u64, 0.0);
     for k in (0..path.len()).step_by(4) {
-        let (n, s, _) = expand(&mut engines[0], k)?;
+        let (n, s, _) = expand_at(&mut engines[0], k)?;
         (one_steps, one_s) = (one_steps + n, one_s + s);
     }
     let t0 = Instant::now();
-    let parts: Vec<(u64, f64, u64)> = crate::par::Pool::new(engines.len()).map_on(&mut engines, path.len(), |eng, k| expand(eng, k))?;
+    let parts: Vec<(u64, f64, u64)> = crate::par::Pool::new(engines.len()).map_on(&mut engines, path.len(), |eng, k| expand_at(eng, k))?;
     let steps = parts.iter().map(|p| p.0).sum();
     let acc = parts.iter().fold(0u64, |a, p| a.wrapping_add(p.2));
     let lines = if check { format!("c {} {} {acc:016x}\n", path.len(), steps) } else { String::new() };
@@ -243,6 +212,7 @@ pub struct ArcRun {
 
 /// A backward sample's run: the edge files opened (`Seeds::load`), every
 /// step from the horizon down, W put together (`finish`).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct BackwardRun {
     pub load_s: f64,
     pub steps: Vec<ArcRun>,
@@ -251,6 +221,7 @@ pub struct BackwardRun {
     pub w: (u64, u64),
     /// With `check`: per step W's fingerprint (`[gate]`'s line: each node's
     /// (shape, key, cell) and set, summed).
+    #[serde(skip)]
     pub lines: String,
 }
 
@@ -276,12 +247,7 @@ where
         let w = |k: usize| (now[k] - walls[k]).as_secs_f64();
         steps.push(ArcRun { t: step, changed: d(A::Changed), in_edges: d(A::InEdges), emissions: d(A::Emissions), nodes: b.nodes() as f64, read_s: w(0), pull_s: w(1), merge_s: w(2) });
         if check {
-            let (mut n, mut acc) = (0usize, 0u64);
-            for (id, r) in b.current() {
-                let (shape, key, cell) = seeds.state(id);
-                n += 1;
-                acc = acc.wrapping_add(crate::check::gate::w_hash(content.state(shape, key, cell), r));
-            }
+            let (n, acc) = crate::check::gate::w_line(&seeds, &content, &b);
             lines += &format!("w{step:03} {n} {acc:016x}\n");
         }
     }

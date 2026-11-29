@@ -52,7 +52,7 @@ byte-identical, or re-pins them on evidence.
 | `local` | the local goldens, the PICO-8 probe goldens | ~2 min (the probe build) |
 | `fixtures` | every fixture rebuilt from scratch against its pin | 3-4 min |
 | `all` | the pre-merge run: every tier above and the pre-merge tests (53 s) | ~11 min (the release build in it) |
-| `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; not in `all` (they read the machine-local profile store) | ~38 s warm (+ the release build; a commit's first run builds its samples' kernels), ~4 min |
+| `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; not in `all` (they read the machine-local profile store) | ~50 s warm (+ the release build; a commit's first run builds its samples' kernels, ~3.5 min), ~4 min |
 
 Develop's ladder before this one (2026-10-16, measured against this one
 back to back, twice): t0 123 s, t1 61 s, t2 81 s, big 7 s.
@@ -250,10 +250,10 @@ inside `rewrite`, whose own high-water mark a spawned child inherits).
 
 The benchmark the performance work hill-climbs: PEAK MEMORY and TOTAL
 RUNTIME across every profiled room (any% and 100%), extrapolated from a few
-sample frames in about 38 s (a warm kernel cache, (3,0)'s 979 kernels
+sample frames in about 50 s (a warm kernel cache, (3,0)'s 979 kernels
 loaded in 9.5 s of it; a commit's first run builds the samples' kernels and
-says so), with the forward by stage and the kernels' share of the total
-(the north-star number). `./check.sh estimate`
+says so), with the forward by stage and the kernels' EXECUTION share of
+the total (the north-star number; their builds are start-up). `./check.sh estimate`
 builds the release binary and runs it; `./check.sh estimate-check` is its
 correctness pass.
 
@@ -268,7 +268,8 @@ correctness pass.
   against; a room whose truth ran beside other work (its own verdict,
   `profile.json`'s `load.contaminated`: other processes busy on more than 4
   CPUs in a quarter of its samples; else a load over 20) is CONTAMINATED
-  and left out of the CLEAN total.
+  and left out of the CLEAN total; its clean rerun (`ROOM-clean` beside it
+  in the store) is the room's truth.
 - **The samples** (`estimate::plan`, chosen by `rewrite estimate profiles`:
   per phase the rooms by their share of its measured total, and what the
   samples cover):
@@ -281,8 +282,19 @@ correctness pass.
     a FIXTURE (`/var/tmp/celeste-fixtures/estimate/<formats>/`, `rewrite
     estimate fixtures`: the level's forward under the profile's own
     `[settings]`, started for its horizon, read-only, a snapshot of the
-    visited set before each place so a place loads in a read; its manifest
-    freezes the places). A split room's place, and every frame its
+    forward's own visited set before each place so a place loads in a read;
+    its manifest freezes the places, another set of places builds it
+    again). The snapshot is the forward's own set as its frames' absorbs
+    left it (`frame::Grow`'s snapshots), not one restored from the frame
+    files (which merges frames in batches into fewer, larger blocks). The
+    layout was measured and is not why a sampled frame runs faster than
+    the forward's own: (3,0)'s f69 took 4466 ms on a restored set, 4446 on
+    the forward's, and 4673 inside the forward itself. Across the samples'
+    big frames a sampled frame is 2-11% faster than the same frame in a
+    running forward ((2,1)'s f60 4555 against 5140, (6,0)'s f115 5764
+    against 5899): a fresh process against one many frames in (its heap's
+    history, the cores' clocks under sustained load). That is the drift
+    `THE SAMPLES' FRAMES` reports. A split room's place, and every frame its
     estimate costs, is a frame's two steps together: its odd and even
     steps cost apart (100% (6,1): 948 ns a lane in wall against 322), and
     curves of one kind put the other at +30-50%. A sample's frames must have the profile's counts
@@ -337,7 +349,11 @@ correctness pass.
     the search builds its sets, or to the edge format beyond the sample's
     frames, shows only in a new profile.
 - **As measured**: level -1's tables, the arc phase's other steps, the
-  process's start and end (the report's `measured` column).
+  process's start and end (the report's `measured` column); the kernel
+  BUILDS too, without `--startup` (the report names them `kernel builds`,
+  apart from the kernels' EXECUTION in the forward, its `kernel` stage).
+  Each room's line says how warm its truth's start-up was: its kernel sets
+  the kernel cache held, its level -1 table read or built.
 
 `--save FILE` writes the samples' raw measurements; `--measured FILE`
 evaluates saved ones again (another model, newer profiles) without

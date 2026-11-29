@@ -13,39 +13,39 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 use crate::search::backward::A;
-use crate::storage::stats::{Registry, S};
+use crate::storage::stats::{Stats, S};
 
-/// One forward frame: the `[fwd]` line's stats in their shown units (`_ms`
-/// milliseconds, `_gb` GB, counts), by the registry's index.
-#[derive(Clone, Debug)]
+/// One forward frame: the `[fwd]` line's stats (`Stats::parse_line`), read
+/// in their shown units (`_ms` milliseconds, `_gb` GB, counts).
+#[derive(Clone, Copy)]
 pub struct FrameRow {
     pub frame: u32,
-    pub v: Vec<f64>,
+    pub stats: Stats,
 }
 
 impl FrameRow {
     pub fn get(&self, s: S) -> f64 {
-        self.v[s.index()]
+        self.stats.shown(s)
     }
 }
 
 /// One backward step (`[arc] fNNN:`): the arc registry's stats, and the
 /// anonymous resident set after it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy)]
 pub struct ArcRow {
     pub t: u32,
-    pub v: Vec<f64>,
+    pub stats: crate::search::backward::ArcStats,
     pub anon_gb: f64,
 }
 
 impl ArcRow {
     pub fn get(&self, s: A) -> f64 {
-        self.v[s.index()]
+        self.stats.shown(s)
     }
 }
 
 /// A level of the search: its forward's frames, its arc phase.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct LevelProfile {
     /// The level's spec (`r0sxn`).
     pub spec: String,
@@ -101,20 +101,7 @@ pub struct MemRow {
     pub peak_gb: f64,
 }
 
-/// One kernel set's build (`[asm build]`): a cache hit's load, or the
-/// tracing and the assembly on `workers`; its kernels, their fused nodes
-/// summed, and the largest kernels' (the log lists the largest by bodies).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct KernelSet {
-    pub hit: bool,
-    pub load_s: f64,
-    pub trace_s: f64,
-    pub assemble_s: f64,
-    pub workers: u64,
-    pub kernels: u64,
-    pub fused: u64,
-    pub largest: Vec<u64>,
-}
+pub use crate::compiled::KernelSet;
 
 /// The start-up's walls: the lattice walks (one for level -1's table, one
 /// for the kernels), the kernel sets (built or loaded), the level -1 table
@@ -129,7 +116,7 @@ pub struct Startup {
 }
 
 /// A ROOM'S PROFILE: one search.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Profile {
     /// Its name: the category and the room as the profile store names them
     /// (`any/1,0`).
@@ -157,9 +144,10 @@ pub struct Profile {
     pub contaminated: Option<bool>,
     pub peak_gb: Option<f64>,
     /// The log's `[settings]` line (the flags not at their defaults:
-    /// `settings::from_logged`), and whether it splits frames.
+    /// `settings::from_logged`), and its clock (`result.json`'s steps a
+    /// frame).
     pub settings: Option<String>,
-    pub split: bool,
+    pub clock: crate::settings::Clock,
     /// `result.json`'s levels (`--level`) and horizon (frames).
     pub level: String,
     pub horizon: u32,
@@ -169,18 +157,6 @@ pub struct Profile {
     pub route: Option<Vec<u8>>,
     /// The kernel set whose `N kernels:` line is still to come.
     pending: Option<KernelSet>,
-}
-
-/// `name value` pairs (`Stats::line`) into a registry's row (absent: 0).
-fn stat_pairs<R: Registry>(text: &str) -> Result<Vec<f64>> {
-    let mut v = vec![0.0; R::ALL.len()];
-    let words: Vec<&str> = text.split_whitespace().collect();
-    anyhow::ensure!(words.len() % 2 == 0, "an odd stats line: {text}");
-    for p in words.chunks(2) {
-        let s = R::ALL.iter().find(|s| s.name() == p[0]).with_context(|| format!("an unknown stat `{}`", p[0]))?;
-        v[s.index()] = p[1].parse().with_context(|| format!("stat {}: {}", p[0], p[1]))?;
-    }
-    Ok(v)
 }
 
 /// The number after `pre` in `line` (up to a space, `s` or a comma).
@@ -194,7 +170,7 @@ fn num_after(line: &str, pre: &str) -> Option<f64> {
 impl Profile {
     /// A search's log (stderr and stdout, in any order of files) and its
     /// `result.json` (optional), under the name `name`.
-    pub fn parse(name: &str, logs: &[PathBuf], result: Option<&Path>) -> Result<Profile> {
+    pub fn parse(name: &str, logs: &[PathBuf], result: Option<&crate::search::result::SearchResult>) -> Result<Profile> {
         let mut p = Profile { name: name.to_string(), ..Default::default() };
         let mut cur = LevelProfile::default();
         let mut concrete: Option<ConcreteProfile> = None;
@@ -207,13 +183,12 @@ impl Profile {
         }
         anyhow::ensure!(cur.frames.is_empty(), "{name}: a level's frames after its last `[search] level` line (a log cut short?)");
         p.concrete = concrete;
-        if let Some(r) = result.filter(|r| r.exists()) {
-            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(r)?).with_context(|| r.display().to_string())?;
-            p.wall_s = v["wall_s"].as_f64().or(p.wall_s);
-            p.peak_gb = v["peak_gb"].as_f64();
-            p.split = v["steps_per_frame"].as_u64() == Some(2);
-            p.level = v["level"].as_str().unwrap_or("").to_string();
-            p.horizon = v["horizon"].as_u64().unwrap_or(0) as u32;
+        if let Some(r) = result {
+            p.wall_s = Some(r.wall_s);
+            p.peak_gb = Some(r.peak_gb);
+            p.clock = crate::settings::Clock { per_frame: r.steps_per_frame };
+            p.level = r.level.clone();
+            p.horizon = r.horizon;
         }
         Ok(p)
     }
@@ -223,12 +198,12 @@ impl Profile {
             // `[fwd] f012 name value ...` (not `[fwd] first win`).
             let Some((f, stats)) = rest.split_once(' ') else { return Ok(()) };
             let Ok(frame) = f.parse::<u32>() else { return Ok(()) };
-            cur.frames.push(FrameRow { frame, v: stat_pairs::<S>(stats)? });
+            cur.frames.push(FrameRow { frame, stats: Stats::parse_line(stats, true)? });
         } else if let Some(rest) = line.strip_prefix("[arc] f") {
             let Some((t, rest)) = rest.split_once(": ") else { return Ok(()) };
             let Ok(t) = t.parse::<u32>() else { return Ok(()) };
             let stats = rest.split(';').next().unwrap_or("");
-            let row = ArcRow { t, v: stat_pairs::<A>(stats)?, anon_gb: num_after(rest, "anon ").unwrap_or(0.0) };
+            let row = ArcRow { t, stats: crate::search::backward::ArcStats::parse_line(stats, false)?, anon_gb: num_after(rest, "anon ").unwrap_or(0.0) };
             // After its level's `[search] level` line.
             self.last_level()?.arc.push(row);
         } else if line.starts_with("[warm] f1: engine built in ") {
@@ -290,7 +265,7 @@ impl Profile {
             } else {
                 k.trace_s = num_after(line, "trace ").unwrap_or(0.0);
                 k.assemble_s = num_after(line, "assemble ").unwrap_or(0.0);
-                k.workers = num_after(line, "s (").unwrap_or(0.0) as u64;
+                k.workers = num_after(line, "s (").unwrap_or(0.0) as usize;
             }
             self.startup.kernels.push(k);
         } else if line.starts_with("[level -1] table ready in ") {
@@ -312,7 +287,6 @@ impl Profile {
         } else if let Some(flags) = line.strip_prefix("[settings] ") {
             // The first: the search's own (a tool it runs logs none).
             if self.settings.is_none() {
-                self.split = flags.split_whitespace().any(|w| w == "--split-frame");
                 self.settings = Some(flags.to_string());
             }
         }
@@ -327,7 +301,8 @@ impl Profile {
     }
 
     /// The profile of room directory `dir` (named `name`): its logs (every
-    /// `*.log`, `*.err`, `*.out` file) and its `result.json`.
+    /// `*.log`, `*.err`, `*.out` file) and its `result.json`
+    /// (`SearchResult::read`).
     pub fn read_dir(name: &str, dir: &Path) -> Result<Profile> {
         let mut logs: Vec<PathBuf> = std::fs::read_dir(dir)
             .with_context(|| dir.display().to_string())?
@@ -336,8 +311,8 @@ impl Profile {
             .collect();
         logs.sort();
         anyhow::ensure!(!logs.is_empty(), "{}: no log (`*.log`, `*.err`, `*.out`)", dir.display());
-        let result = [dir.join("result.json"), dir.join("search/result.json")].into_iter().find(|p| p.exists());
-        let mut p = Profile::parse(name, &logs, result.as_deref())?;
+        let result = [dir.to_path_buf(), dir.join("search")].into_iter().find(|d| d.join("result.json").exists()).map(|d| crate::search::result::SearchResult::read(&d)).transpose()?;
+        let mut p = Profile::parse(name, &logs, result.as_ref())?;
         if dir.join("prefer.txt").exists() {
             p.route = Some(crate::concrete::read_inputs(&dir.join("prefer.txt").display().to_string())?);
         }

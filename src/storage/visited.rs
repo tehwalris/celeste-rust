@@ -42,6 +42,9 @@ pub(crate) struct Part<'a, N: Rem, G> {
     pub(crate) layer: u16,
 }
 
+/// A visited-set snapshot's magic (`VisitedSet::write_snapshot`).
+const SNAPSHOT: &[u8; 4] = b"CVSS";
+
 impl<N: Rem> VisitedSet<N> {
     pub(crate) fn new() -> Self {
         VisitedSet { keys: KeySpace::new(), shapes: Vec::new(), shape_idx: FxHashMap::default(), set: RegionSet::default() }
@@ -314,26 +317,21 @@ impl<N: Rem> VisitedSet<N> {
     }
 
     /// THE SNAPSHOT of the packed tables to `path` (a fixture's fast load:
-    /// `frame::restore_visited`'s base), its states and infos first.
+    /// `frame::restore_visited`'s base): a `storage::file` of the tree's
+    /// format, its header the states, the infos and the tables' heads.
     pub(crate) fn write_snapshot(&self, path: &std::path::Path) -> Result<()> {
-        use std::io::Write;
-        let tmp = path.with_extension("tmp");
-        let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-        w.write_all(&(self.len() as u64).to_le_bytes())?;
-        w.write_all(&self.infos().to_le_bytes())?;
-        self.set.write_snapshot(&mut w)?;
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        std::fs::rename(&tmp, path)?;
+        let (tables, bytes) = self.set.snapshot();
+        let head = (self.len() as u64, self.infos(), tables);
+        super::file::write(path, super::file::magic::<N>(SNAPSHOT), super::file::FORMAT_VERSION, &head, |w| bytes.iter().try_for_each(|b| Ok(w.write_all(b)?)))?;
         Ok(())
     }
 
     /// The packed tables replaced by the snapshot at `path`, its counts
     /// checked.
     pub(crate) fn read_snapshot(&mut self, path: &std::path::Path) -> Result<()> {
-        let bytes = std::fs::read(path)?;
-        anyhow::ensure!(bytes.len() >= 16, "{}: a snapshot cut short", path.display());
-        let (len, infos) = (u64::from_le_bytes(bytes[..8].try_into()?), u64::from_le_bytes(bytes[8..16].try_into()?));
-        self.set = RegionSet::read_snapshot(&bytes[16..]).map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
+        let file = super::file::Mapped::open(path, super::file::magic::<N>(SNAPSHOT), super::file::FORMAT_VERSION, &format!("a visited-set snapshot of the {} arithmetic", N::NAME))?;
+        let (len, infos, tables): (u64, u64, super::set::SnapshotTables) = file.header()?;
+        self.set = super::set::RegionSet::of_snapshot(tables, &file)?;
         anyhow::ensure!((self.len() as u64, self.infos()) == (len, infos), "{}: {} states and {} infos read, {len} and {infos} written", path.display(), self.len(), self.infos());
         Ok(())
     }

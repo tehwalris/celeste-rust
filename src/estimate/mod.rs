@@ -52,6 +52,15 @@ pub fn read_profiles(root: &Path) -> Result<Vec<Profile>> {
             out.push(Profile::read_dir(&name, &d)?);
         }
     }
+    // A CLEAN rerun (`ROOM-clean`: run again alone, after its first ran
+    // beside other work) is its room's truth.
+    let clean: Vec<String> = out.iter().filter_map(|p| p.name.strip_suffix("-clean").map(str::to_string)).collect();
+    out.retain(|p| !clean.contains(&p.name));
+    for p in &mut out {
+        if let Some(room) = p.name.strip_suffix("-clean") {
+            p.name = room.to_string();
+        }
+    }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
@@ -105,7 +114,7 @@ impl Phases {
     pub fn named(&self) -> [(&'static str, f64); 10] {
         [
             ("l1", self.l1),
-            ("kernels", self.kernels),
+            ("k build", self.kernels),
             ("forward", self.forward),
             ("backward", self.backward),
             ("reach", self.reach),
@@ -156,7 +165,7 @@ pub fn run(profiles: &Path, fixtures: &Path, threads: Option<usize>, save: Optio
     report::print_instructions(&rooms);
     let cold: Vec<(String, f64)> = m.forward.iter().filter_map(|f| f.cold_kernels_s.map(|s| (f.name.clone(), s))).collect();
     // (`max`: an empty sum of floats is -0.)
-    let cold_s: f64 = (cold.iter().map(|c| c.1).sum::<f64>() + m.kernels.iter().map(|k| k.trace_s + k.assemble_s).sum::<f64>()).max(0.0);
+    let cold_s: f64 = (cold.iter().map(|c| c.1).sum::<f64>() + m.kernels.iter().map(|k| k.set.trace_s + k.set.assemble_s).sum::<f64>()).max(0.0);
     if !cold.is_empty() {
         println!("[estimate] NOTE: kernels built cold this run (a cache miss after a source change; the next run loads them): {}", cold.iter().map(|(n, s)| format!("{n} {s:.1} s")).collect::<Vec<_>>().join(", "));
     }
@@ -183,11 +192,11 @@ fn measure(ps: &[Profile], fixtures: &Path, threads: Option<usize>, startup: boo
         let run = crate::with_arith!(t.run.settings.arith, N => sample::forward::<N>(&t, &places, false))?;
         same_frames(p, s.level, &run.frames).with_context(|| format!("the sample {}", s.name()))?;
         println!("[estimate] {}: kernels {:.2} s, loads {:.2} s, {} frames {:.2} s", s.name(), run.kernels_s, run.load_s, run.frames.len(), run.frames.iter().map(|f| f.wall_s).sum::<f64>());
-        m.forward.push(measured::Forward { name: s.name(), threads: t.run.settings.threads(), kernels_s: run.kernels_s, cold_kernels_s: run.cold_kernels_s, load_s: run.load_s, frames: run.frames.iter().map(measured::Frame::of).collect(), places: run.places.clone() });
+        m.forward.push(measured::Forward { name: s.name(), threads: t.run.settings.threads(), kernels_s: run.kernels_s, cold_kernels_s: run.cold_kernels_s, load_s: run.load_s, frames: run.frames, places: run.places });
         if s.backward {
             let run = crate::with_arith!(t.run.settings.arith, N => sample::backward::<N>(&t, s.horizon(p), false))?;
             println!("[estimate] {} backward: {} steps in {:.2} s", s.name(), run.steps.len(), run.steps.iter().map(|x| x.read_s + x.pull_s + x.merge_s).sum::<f64>() + run.finish_s);
-            m.backward.push(measured::Backward { name: s.name(), steps: run.steps, finish_s: run.finish_s, w: run.w });
+            m.backward.push(measured::Backward { name: s.name(), run });
         }
     }
     for s in plan::CONCRETE {
@@ -196,7 +205,7 @@ fn measure(ps: &[Profile], fixtures: &Path, threads: Option<usize>, startup: boo
         let route = p.route.as_deref().with_context(|| format!("{}: no route (prefer.txt, its community TAS)", p.name))?;
         let run = crate::with_arith!(settings.arith, N => sample::concrete::<N>(&settings, route, settings.threads(), false))?;
         println!("[estimate] concrete {}: {} steps in {:.2} s", s.profile, run.steps, run.wall_s);
-        m.concrete.push(measured::Concrete { profile: s.profile.to_string(), steps: run.steps, work_s: run.work_s, one_step_s: run.one_step_s, wall_s: run.wall_s });
+        m.concrete.push(measured::Concrete { profile: s.profile.to_string(), run });
     }
     for name in plan::KERNELS.iter().filter(|_| startup) {
         let p = by_name(ps, name)?;
@@ -204,8 +213,8 @@ fn measure(ps: &[Profile], fixtures: &Path, threads: Option<usize>, startup: boo
         let level = crate::abstraction::Level::parse(&p.levels[0].spec).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
         let run = crate::settings::Run::new(&settings, level);
         let b = crate::with_arith!(settings.arith, N => crate::compiled::asm_kernel::cold_build::<N>(&run))?;
-        println!("[estimate] kernels {name}: {} kernels built cold, trace {:.2} s, assemble {:.2} s on {} workers", b.kernels.len(), b.trace_s, b.assemble_s, b.workers);
-        m.kernels.push(measured::Kernels { profile: name.to_string(), trace_s: b.trace_s, assemble_s: b.assemble_s, workers: b.workers, kernels: b.kernels });
+        println!("[estimate] kernels {name}: {} kernels built cold, trace {:.2} s, assemble {:.2} s on {} workers", b.kernels, b.trace_s, b.assemble_s, b.workers);
+        m.kernels.push(measured::Kernels { profile: name.to_string(), set: b });
     }
     m.wall_s = t0.elapsed().as_secs_f64();
     Ok(m)
@@ -217,22 +226,22 @@ fn evaluate(ps: &[Profile], m: &measured::Measurements, threads: usize) -> Resul
     for f in &m.forward {
         let s = plan::FORWARD.iter().find(|s| s.name() == f.name).with_context(|| format!("a measured sample {} is no forward sample", f.name))?;
         let p = by_name(ps, s.profile)?;
-        let frames: Vec<sample::FrameRun> = f.frames.iter().map(measured::Frame::run).collect::<Result<_>>()?;
-        let instr_rate = frames.iter().map(|f| f.counts.map(|c| (c[0] as f64, f.wall_s))).collect::<Option<Vec<_>>>().map(|v| v.iter().map(|x| x.0).sum::<f64>() / v.iter().map(|x| x.1).sum::<f64>().max(1e-9));
+        let frames = &f.frames;
+        let instr_rate = frames.iter().map(|f| f.rep.counts.map(|c| (c[0] as f64, f.wall_s))).collect::<Option<Vec<_>>>().map(|v| v.iter().map(|x| x.0).sum::<f64>() / v.iter().map(|x| x.1).sum::<f64>().max(1e-9));
         fwd.push(plan::ForwardMeasured {
             name: f.name.clone(),
             profile: s.profile.to_string(),
             level: s.level,
             class: plan::Class::of(p, &p.levels[s.level]),
-            costs: model::ForwardCosts::of(&frames, f.threads, p.split),
-            memory: model::MemoryCosts::of(&frames, &f.places, &p.levels[s.level]),
+            costs: model::ForwardCosts::of(frames, f.threads, p.clock),
+            memory: model::MemoryCosts::of(frames, &f.places, &p.levels[s.level]),
             instr_rate,
             walls: frames.iter().filter_map(|f| Some((f.wall_s, p.levels[s.level].frames.iter().find(|r| r.frame == f.frame)?.get(crate::storage::stats::S::Total) / 1e3))).fold((0.0, 0.0), |a, w| (a.0 + w.0, a.1 + w.1)),
         });
     }
-    let bwd = m.backward.iter().map(|b| plan::BackwardMeasured { name: b.name.clone(), costs: model::BackwardCosts::of(&b.steps, b.finish_s, b.w), in_edges: b.steps.iter().map(|x| x.in_edges).sum() }).collect::<Vec<_>>();
-    let con = m.concrete.iter().map(|c| plan::ConcreteMeasured { profile: c.profile.clone(), step_s: c.work_s / c.steps.max(1) as f64, one_step_s: c.one_step_s }).collect::<Vec<_>>();
-    let ker = m.kernels.iter().map(|k| Ok(plan::KernelMeasured { profile: k.profile.clone(), costs: model::KernelCosts::of(k.trace_s, &k.kernels), split: by_name(ps, &k.profile)?.split })).collect::<Result<Vec<_>>>()?;
+    let bwd = m.backward.iter().map(|b| plan::BackwardMeasured { name: b.name.clone(), costs: model::BackwardCosts::of(&b.run.steps, b.run.finish_s, b.run.w), in_edges: b.run.steps.iter().map(|x| x.in_edges).sum() }).collect::<Vec<_>>();
+    let con = m.concrete.iter().map(|c| plan::ConcreteMeasured { profile: c.profile.clone(), step_s: c.run.work_s / c.run.steps.max(1) as f64, one_step_s: c.run.one_step_s }).collect::<Vec<_>>();
+    let ker = m.kernels.iter().map(|k| Ok(plan::KernelMeasured { profile: k.profile.clone(), costs: model::KernelCosts::of(k.set.trace_s, &k.set.walls), clock: by_name(ps, &k.profile)?.clock })).collect::<Result<Vec<_>>>()?;
     Ok((plan::estimate(ps, &ker, &fwd, &bwd, &con, threads), fwd))
 }
 
@@ -265,15 +274,16 @@ pub fn check(profiles: &Path, fixtures: &Path, pins: &Path, threads: Option<usiz
         let run = crate::with_arith!(t.run.settings.arith, N => sample::forward::<N>(&t, &places, true))?;
         // The sampled frames ARE the fixture's: the forward's own files hold
         // them (the snapshot, the load and the step checked against it).
-        let mut recorded = String::new();
-        for f in &run.frames {
-            recorded += &crate::with_arith!(t.run.settings.arith, N => crate::storage::fingerprint_frame::<N>(&t.dir, f.frame, t.run.settings.threads()))?;
-        }
-        if recorded == run.lines {
+        let frames: Vec<u32> = run.frames.iter().map(|f| f.frame).collect();
+        let mut recorded = crate::with_arith!(t.run.settings.arith, N => crate::storage::fingerprint::<N>(&t.dir, &frames, true, true, t.run.settings.threads()))?;
+        let mut sampled: Vec<&str> = run.lines.lines().collect();
+        recorded.sort_unstable();
+        sampled.sort_unstable();
+        if recorded == sampled {
             println!("[estimate check] {}: {} frames as the fixture's forward made them", s.name(), run.frames.len());
         } else {
             println!("[estimate check] {}: the sampled frames DIFFER from the fixture's own:", s.name());
-            recorded.lines().for_each(|l| println!("  forward {l}"));
+            recorded.iter().for_each(|l| println!("  forward {l}"));
             run.lines.lines().for_each(|l| println!("  sample  {l}"));
             failed.push(format!("{} (against its fixture)", s.name()));
         }
@@ -291,25 +301,14 @@ pub fn check(profiles: &Path, fixtures: &Path, pins: &Path, threads: Option<usiz
         runs.push((format!("concrete-{}", s.profile.replace('/', "-")), run.lines));
     }
     for (name, got) in &runs {
-        let path = pins.join(format!("{name}.lines"));
-        if pin {
-            std::fs::create_dir_all(pins)?;
-            std::fs::write(&path, got).with_context(|| path.display().to_string())?;
-            println!("[estimate check] {name}: PINNED ({} lines)", got.lines().count());
-            continue;
-        }
-        let want = std::fs::read_to_string(&path).with_context(|| format!("{}: the pin (--pin writes it)", path.display()))?;
-        if want == *got {
-            println!("[estimate check] {name}: ok ({} lines)", got.lines().count());
-        } else {
-            println!("[estimate check] {name}: DIFFERS from its pin {}", path.display());
-            for l in want.lines() {
-                println!("  pinned {l}");
+        let moved = crate::check::pin(&pins.join(format!("{name}.lines")), got, pin)?;
+        match (pin, moved.is_empty()) {
+            (true, _) => println!("[estimate check] {name}: PINNED ({} lines)", got.lines().count()),
+            (false, true) => println!("[estimate check] {name}: ok ({} lines)", got.lines().count()),
+            (false, false) => {
+                println!("[estimate check] {name}: DIFFERS from its pin:\n{}", moved.join("\n"));
+                failed.push(name.clone());
             }
-            for l in got.lines() {
-                println!("  now    {l}");
-            }
-            failed.push(name.clone());
         }
     }
     anyhow::ensure!(failed.is_empty(), "the estimate's samples differ from their pins: {} (re-pin only on evidence the sets did not move)", failed.join(", "));
@@ -325,7 +324,7 @@ fn same_frames(p: &Profile, level: usize, frames: &[sample::FrameRun]) -> Result
     for f in frames {
         let row = l.frames.iter().rev().find(|r| r.frame == f.frame).with_context(|| format!("{}: no profiled frame {}", p.name, f.frame))?;
         for s in [S::LanesIn, S::Emissions, S::RepushEdges, S::Kept, S::Edges] {
-            anyhow::ensure!(row.get(s) == f.stats.get(s) as f64, "frame {}: {} {} sampled, {} profiled: the fixture is not the profiled tree", f.frame, crate::storage::stats::Registry::name(s), f.stats.get(s), row.get(s));
+            anyhow::ensure!(row.get(s) == f.rep.stats.get(s) as f64, "frame {}: {} {} sampled, {} profiled: the fixture is not the profiled tree", f.frame, crate::storage::stats::Registry::name(s), f.rep.stats.get(s), row.get(s));
         }
     }
     Ok(())

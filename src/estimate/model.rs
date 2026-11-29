@@ -74,7 +74,7 @@ impl Stage {
         match self {
             Stage::Decode => "decode",
             Stage::KernelInput => "kernel input",
-            Stage::Kernel => "kernel",
+            Stage::Kernel => "kernel execution",
             Stage::Emit => "emit",
             Stage::UnitEnd => "unit end",
             Stage::Repush => "re-push",
@@ -330,18 +330,18 @@ fn index(s: Stage) -> usize {
 }
 
 impl ForwardCosts {
-    /// From a sample's frames (`threads` its workers; `split`: its room's
-    /// frames are two steps, each kind costed apart from the other, so its
-    /// UNIT is a frame, its two steps together: measured, (6,1) 100%'s odd
-    /// steps 948 ns a lane in wall against its even 322, and its even steps
-    /// came out +30-50% on curves of the odd ones).
-    pub fn of(frames: &[super::sample::FrameRun], threads: usize, split: bool) -> ForwardCosts {
+    /// From a sample's frames (`threads` its workers; `clock`: its room's).
+    /// Its UNIT is a frame, its steps together: a split room's two steps
+    /// cost apart from each other (measured: (6,1) 100%'s odd steps 948 ns
+    /// a lane in wall against its even 322, and its even steps came out
+    /// +30-50% on curves of the odd ones).
+    pub fn of(frames: &[super::sample::FrameRun], threads: usize, clock: crate::settings::Clock) -> ForwardCosts {
         let mut units: Vec<(u32, crate::storage::stats::Stats)> = Vec::new();
         for f in frames {
-            let unit = if split { f.frame.div_ceil(2) } else { f.frame };
+            let unit = clock.frame_of(f.frame);
             match units.last_mut() {
-                Some(u) if u.0 == unit => u.1.merge(&f.stats),
-                _ => units.push((unit, f.stats)),
+                Some(u) if u.0 == unit => u.1.merge(&f.rep.stats),
+                _ => units.push((unit, f.rep.stats)),
             }
         }
         let mut points: Vec<Vec<(f64, f64)>> = vec![Vec::new(); Stage::ALL.len()];
@@ -401,7 +401,7 @@ pub struct MemoryCosts {
 impl MemoryCosts {
     /// From a sample's frames and places, `l` its profiled level.
     pub fn of(frames: &[super::sample::FrameRun], places: &[super::sample::Place], l: &super::profile::LevelProfile) -> MemoryCosts {
-        let gb = |s: S, f: &super::sample::FrameRun| f.stats.get(s) as f64 / 1e9;
+        let gb = |s: S, f: &super::sample::FrameRun| f.rep.stats.get(s) as f64 / 1e9;
         let row = |frame: u32| l.frames.iter().find(|r| r.frame == frame);
         let per = |x: (u64, u64)| if x.0 > 0 { x.1 as f64 / x.0 as f64 } else { 0.0 };
         let big = places.iter().max_by_key(|p| p.visited.0);
@@ -421,14 +421,10 @@ impl MemoryCosts {
         // only: its tiny transient bent (6,0)'s power from 0.66 to 0.41,
         // its peak frame's transient from 6.2 GB to 4.0 against 6.17).
         let period = crate::metrics::SAMPLE_PERIOD.as_secs_f64();
-        let pts: Vec<(f64, f64)> = frames.iter().filter(|f| f.wall_s >= period).map(|f| (f.stats.get(S::Touched) as f64, f.peak_gb.0 - gb(S::RssStart, f))).filter(|p| p.0 > 0.0 && p.1 > 0.0).map(|(t, m)| (t.ln(), m.ln())).collect();
-        let n = pts.len().max(1) as f64;
-        let (mx, my) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
-        let (sxy, sxx) = pts.iter().fold((0.0, 0.0), |a, p| (a.0 + (p.0 - mx) * (p.1 - my), a.1 + (p.0 - mx) * (p.0 - mx)));
+        let pts: Vec<(f64, f64)> = frames.iter().filter(|f| f.wall_s >= period).map(|f| (f.rep.stats.get(S::Touched) as f64, f.peak_gb.0 - gb(S::RssStart, f))).collect();
         // One size fixes no power: the profiles' across their rooms (each
         // room's largest transient over its touched states: 0.48).
-        let power = if sxx > 0.0 { (sxy / sxx).clamp(0.3, 1.0) } else { 0.5 };
-        let transient = if pts.is_empty() { (0.0, 1.0) } else { ((my - power * mx).exp(), power) };
+        let transient = power_fit(&pts, 0.0, (0.3, 1.0), 0.5).unwrap_or((0.0, 1.0));
         let (sampled, profiled) = frames.iter().fold((0.0, 0.0), |a, f| (a.0 + gb(S::EdgeBytes, f), a.1 + row(f.frame).map_or(0.0, |r| r.get(S::EdgeBytes))));
         MemoryCosts { visited_b, new_b, old_b, structures, transient, edge_scale: if profiled > 0.0 { sampled / profiled } else { 1.0 } }
     }
@@ -453,6 +449,21 @@ impl MemoryCosts {
     }
 }
 
+/// `y = c x^p` over the points with both positive, fitted in log space (`p`
+/// within `clamp`); where the logs of `x` vary by no more than `spread`
+/// (their variance), `p` is `fixed`. `None`: no point.
+fn power_fit(points: &[(f64, f64)], spread: f64, clamp: (f64, f64), fixed: f64) -> Option<(f64, f64)> {
+    let pts: Vec<(f64, f64)> = points.iter().filter(|p| p.0 > 0.0 && p.1 > 0.0).map(|p| (p.0.ln(), p.1.ln())).collect();
+    if pts.is_empty() {
+        return None;
+    }
+    let n = pts.len() as f64;
+    let (mx, my) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+    let (sxy, sxx) = pts.iter().fold((0.0, 0.0), |a, p| (a.0 + (p.0 - mx) * (p.1 - my), a.1 + (p.0 - mx) * (p.0 - mx)));
+    let p = if sxx > 0.0 && sxx / n > spread { (sxy / sxx).clamp(clamp.0, clamp.1) } else { fixed };
+    Some(((my - p * mx).exp(), p))
+}
+
 /// A KERNEL SET'S BUILD COSTS, from a cold build (`estimate run
 /// --startup`): the tracing per fused node, and a kernel's build (`llc`,
 /// `as`, `ld`) as `c n^power` for its fused nodes `n`, fitted over the
@@ -472,13 +483,10 @@ impl KernelCosts {
     /// wall). Kernels of one size alone fix no power: 1 then.
     pub fn of(trace_s: f64, kernels: &[(usize, f64)]) -> KernelCosts {
         let fused: usize = kernels.iter().map(|k| k.0).sum();
-        let pts: Vec<(f64, f64)> = kernels.iter().filter(|k| k.0 > 0 && k.1 > 0.0).map(|&(n, s)| ((n as f64).ln(), s.ln())).collect();
-        let m = pts.len().max(1) as f64;
-        let (mx, my) = (pts.iter().map(|p| p.0).sum::<f64>() / m, pts.iter().map(|p| p.1).sum::<f64>() / m);
-        let (sxy, sxx) = pts.iter().fold((0.0, 0.0), |a, p| (a.0 + (p.0 - mx) * (p.1 - my), a.1 + (p.0 - mx) * (p.0 - mx)));
+        let pts: Vec<(f64, f64)> = kernels.iter().map(|&(n, s)| (n as f64, s)).collect();
         // A spread of under 2x in size fixes no power.
-        let power = if sxx / m > (2f64.ln() / 2.0).powi(2) { (sxy / sxx).clamp(1.0, 2.5) } else { 1.0 };
-        KernelCosts { trace: trace_s / fused.max(1) as f64, c: (my - power * mx).exp(), power }
+        let (c, power) = power_fit(&pts, (2f64.ln() / 2.0).powi(2), (1.0, 2.5), 1.0).unwrap_or((0.0, 1.0));
+        KernelCosts { trace: trace_s / fused.max(1) as f64, c, power }
     }
 
     /// One kernel's build of `n` fused nodes (seconds).
@@ -487,7 +495,7 @@ impl KernelCosts {
     }
 
     /// A profiled set's cold build (seconds): its tracing and its assembly.
-    pub fn set(&self, k: &super::profile::KernelSet) -> f64 {
+    pub fn set(&self, k: &crate::compiled::KernelSet) -> f64 {
         let largest = k.largest.iter().copied().max().unwrap_or(0) as f64;
         // Every kernel over the workers: the listed (largest) at their own
         // sizes, the rest at the mean of what is left.
@@ -587,7 +595,7 @@ mod tests {
         let k = KernelCosts::of(10.0, &kernels);
         assert!((k.power - 1.5).abs() < 1e-9 && (k.c - 2e-5).abs() < 1e-12, "{k:?}");
         assert!((k.trace - 10.0 / 85000.0).abs() < 1e-12);
-        let set = |largest: Vec<u64>, kernels: u64, fused: u64| super::super::profile::KernelSet { kernels, fused, largest, workers: 16, ..Default::default() };
+        let set = |largest: Vec<u64>, kernels: u64, fused: u64| crate::compiled::KernelSet { kernels, fused, largest, workers: 16, ..Default::default() };
         // One big kernel: its own build is the path.
         let one = set(vec![64000], 100, 64000 + 99 * 1000);
         assert!((k.set(&one) - (k.trace * one.fused as f64 + k.kernel(64000.0))).abs() < 1e-9);

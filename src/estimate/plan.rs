@@ -31,7 +31,7 @@ impl ForwardSample {
 
     /// Its places `(step, frames)` (`p` its profile).
     pub fn places(&self, p: &Profile) -> Vec<(u32, u32)> {
-        p.levels.get(self.level).map_or(Vec::new(), |l| places_for(l, self.quantiles, self.budget_ms, p.split))
+        p.levels.get(self.level).map_or(Vec::new(), |l| places_for(l, self.quantiles, self.budget_ms, p.clock))
     }
 
     /// The step its fixture is grown to.
@@ -46,7 +46,7 @@ impl ForwardSample {
 
     /// Its search's horizon in steps.
     pub fn horizon(&self, p: &Profile) -> u32 {
-        p.horizon * if p.split { 2 } else { 1 }
+        p.clock.steps(p.horizon)
     }
 }
 /// A CONCRETE SAMPLE: a profiled room whose route (its `prefer.txt`) the concrete steps
@@ -95,9 +95,10 @@ pub const SMALL_MS: f64 = 30.0;
 /// engine's build aside), each no costlier than `budget_ms` (else the last
 /// frame before it that is: a big room is sampled at mid-size frames, the
 /// curves carry the cost per element over); each one frame from the step
-/// before, none twice. A split room's place is the frame's two steps (its
-/// unit, `ForwardCosts::of`), the first frame's aside (the build's).
-pub fn places_for(l: &LevelProfile, quantiles: &[f64], budget_ms: f64, split: bool) -> Vec<(u32, u32)> {
+/// before, none twice. A place is a whole frame's steps (`clock`: a split
+/// room's two, its unit, `ForwardCosts::of`), the first frame's aside
+/// (the build's).
+pub fn places_for(l: &LevelProfile, quantiles: &[f64], budget_ms: f64, clock: crate::settings::Clock) -> Vec<(u32, u32)> {
     let walls: Vec<(u32, f64)> = l.frames.iter().filter(|f| f.frame > 1).map(|f| (f.frame, f.get(S::Total))).collect();
     let total: f64 = walls.iter().map(|x| x.1).sum();
     let mut frames: Vec<u32> = walls.first().map(|x| x.0).into_iter().collect();
@@ -114,14 +115,13 @@ pub fn places_for(l: &LevelProfile, quantiles: &[f64], budget_ms: f64, split: bo
             frames.push(f);
         }
     }
-    if split {
-        for f in &mut frames {
-            *f = (*f - (1 - *f % 2)).max(3);
-        }
+    // Each step its frame's first (frame 2 at least).
+    for f in &mut frames {
+        *f = clock.steps(clock.frame_of(*f).max(2) - 1) + 1;
     }
     frames.sort_unstable();
     frames.dedup();
-    frames.into_iter().map(|f| (f - 1, if split { 2 } else { 1 })).collect()
+    frames.into_iter().map(|f| (f - 1, clock.per_frame)).collect()
 }
 
 /// A level's CLASS, for the samples the rooms without one of their own
@@ -158,9 +158,9 @@ impl Class {
         let flags = p.settings.as_deref().unwrap_or("");
         let sum = |s: S| l.frames.iter().map(|f| f.get(s)).sum::<f64>();
         Class {
-            float: flags.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| w[0] == "--arith" && w[1] != "fixed"),
+            float: crate::settings::from_logged(flags).is_ok_and(|s| s.arith != crate::settings::Arith::Fixed),
             growth: sum(S::NewCodes) >= GROWTH * l.frames.len().max(1) as f64,
-            split: p.split,
+            split: p.clock.per_frame > 1,
             size: sum(S::Emissions) + sum(S::RepushEdges),
             fanout: sum(S::Emissions) / sum(S::LanesIn).max(1.0),
         }
@@ -205,8 +205,8 @@ pub struct ConcreteMeasured {
 pub struct KernelMeasured {
     pub profile: String,
     pub costs: super::model::KernelCosts,
-    /// Whether its room splits frames (a room takes the sample of its own).
-    pub split: bool,
+    /// Its room's clock (a room takes the sample of its own).
+    pub clock: crate::settings::Clock,
 }
 
 /// A backward sample as run: its costs.
@@ -221,6 +221,9 @@ pub struct BackwardMeasured {
 /// what stood for it.
 pub struct RoomEstimate {
     pub name: String,
+    /// Its truth's start-up as the kernel and level -1 caches left it
+    /// (`startup_cache`): the as-measured start-up is warm or cold.
+    pub startup: String,
     pub est: Phases,
     pub truth: super::Phases,
     /// The forward's estimate by stage, summed over its levels' frames.
@@ -275,18 +278,14 @@ pub fn forward_for<'a>(samples: &'a [ForwardMeasured], p: &Profile, li: usize) -
     samples.iter().min_by(|a, b| c.distance(&a.class).total_cmp(&c.distance(&b.class)))
 }
 
-/// A level's UNITS, the frames its estimate costs (`ForwardCosts::of`): a
-/// split room's frames' two steps together (their counts summed), else
-/// its frames.
-pub fn units(l: &LevelProfile, split: bool) -> Vec<super::profile::FrameRow> {
-    if !split {
-        return l.frames.clone();
-    }
+/// A level's UNITS, the frames its estimate costs (`ForwardCosts::of`):
+/// each frame's steps merged (`clock`: a split room's two).
+pub fn units(l: &LevelProfile, clock: crate::settings::Clock) -> Vec<super::profile::FrameRow> {
     let mut out: Vec<super::profile::FrameRow> = Vec::new();
     for f in &l.frames {
         match out.last_mut() {
-            Some(u) if u.frame.div_ceil(2) == f.frame.div_ceil(2) => u.v.iter_mut().zip(&f.v).for_each(|(a, b)| *a += b),
-            _ => out.push(f.clone()),
+            Some(u) if clock.frame_of(u.frame) == clock.frame_of(f.frame) => u.stats.merge(&f.stats),
+            _ => out.push(*f),
         }
     }
     out
@@ -306,10 +305,10 @@ pub fn frame_stages(s: &ForwardMeasured, f: &super::profile::FrameRow, li: usize
 }
 
 /// A forward level's estimate by stage (seconds), its units summed
-/// (`split`: its room's).
-pub fn forward_stages(s: &ForwardMeasured, l: &LevelProfile, li: usize, split: bool) -> Vec<f64> {
+/// (`clock`: its room's).
+pub fn forward_stages(s: &ForwardMeasured, l: &LevelProfile, li: usize, clock: crate::settings::Clock) -> Vec<f64> {
     let mut out = vec![0.0; Stage::ALL.len()];
-    for f in &units(l, split) {
+    for f in &units(l, clock) {
         for (o, v) in out.iter_mut().zip(frame_stages(s, f, li)) {
             *o += v;
         }
@@ -328,6 +327,15 @@ fn concrete_estimate(m: &ConcreteMeasured, c: &super::profile::ConcreteProfile, 
         t += l.steps as f64 * step_s / tasks;
     }
     t
+}
+
+/// A profile's start-up by its caches: the kernel sets its kernel cache
+/// held, against all, and whether the level -1 table was read from its
+/// cache or built (none: no table).
+fn startup_cache(p: &Profile) -> String {
+    let k = &p.startup.kernels;
+    let l1 = if p.startup.l1_read { ", level -1 cached" } else if p.startup.l1_build_s.is_some() { ", level -1 built" } else { "" };
+    format!("kernels {}/{} cached{l1}", k.iter().filter(|x| x.hit).count(), k.len())
 }
 
 /// A profile's room (`<category>/<room>`: the room).
@@ -402,7 +410,7 @@ pub fn estimate(profiles: &[Profile], kernels: &[KernelMeasured], forward: &[For
         for (li, l) in p.levels.iter().enumerate() {
             match forward_for(forward, p, li) {
                 Some(s) => {
-                    let level = forward_stages(s, l, li, p.split);
+                    let level = forward_stages(s, l, li, p.clock);
                     forward_instr += level.iter().sum::<f64>() * s.instr_rate.unwrap_or(0.0);
                     for (a, b) in stages.iter_mut().zip(level) {
                         *a += b;
@@ -436,23 +444,21 @@ pub fn estimate(profiles: &[Profile], kernels: &[KernelMeasured], forward: &[For
             }
             _ => est.concrete = truth.dfs + truth.bfs,
         }
-        est.kernels = match kernels.iter().find(|k| k.split == p.split).or_else(|| kernels.first()) {
+        est.kernels = match kernels.iter().find(|k| k.clock == p.clock).or_else(|| kernels.first()) {
             Some(k) => p.startup.kernels.iter().map(|s| if s.hit { s.load_s } else { k.costs.set(s) }).sum(),
             None => truth.kernels,
         };
         est.measured = truth.wall - truth.kernels - truth.forward - truth.backward - truth.dfs - truth.bfs;
         let (fp, other) = (forward_peak, other_peaks(p));
-        out.push(RoomEstimate { name: p.name.clone(), est, truth, stages, forward_from, concrete_from, peak: (fp.max(other), p.peak_gb.unwrap_or(0.0)), forward_peak: (fp, measured_forward_peak(p)), forward_instr, load: p.load, contaminated: p.contaminated.unwrap_or(p.load.is_some_and(|l| l > CONTAMINATED)) });
+        out.push(RoomEstimate { name: p.name.clone(), startup: startup_cache(p), est, truth, stages, forward_from, concrete_from, peak: (fp.max(other), p.peak_gb.unwrap_or(0.0)), forward_peak: (fp, measured_forward_peak(p)), forward_instr, load: p.load, contaminated: p.contaminated.unwrap_or(p.load.is_some_and(|l| l > CONTAMINATED)) });
     }
     out
 }
 
 /// The fixture store's directory of the file formats this binary writes.
 pub fn fixture_root(base: &Path) -> PathBuf {
-    let f = crate::settings::formats();
-    let w: Vec<&str> = f.split_whitespace().collect();
-    // `checkpoint C edges E settings S xfers X`, as tools/fixtures.sh names it.
-    base.join(format!("c{}-e{}-s{}", w.get(1).unwrap_or(&"?"), w.get(3).unwrap_or(&"?"), w.get(5).unwrap_or(&"?")))
+    // As tools/fixtures.sh names it: `c{checkpoint}-e{edges}-s{settings}`.
+    base.join(format!("c{}-e{}-s{}", crate::storage::file::FORMAT_VERSION, crate::storage::edges::VERSION, crate::settings::VERSION))
 }
 
 /// A forward sample's fixture, checked: the tree of its profile's level
@@ -470,8 +476,7 @@ pub fn fixture(root: &Path, s: &ForwardSample, run: &crate::settings::Settings) 
             Ok((a.parse()?, b.parse()?))
         })
         .collect::<Result<_>>()?;
-    let need = places.iter().map(|p| p.0 + p.1).max().unwrap_or(0);
-    anyhow::ensure!(t.last >= need, "{}: the fixture reaches step {}, its places need {need}", dir.display(), t.last);
+    t.frame(places.iter().map(|p| p.0 + p.1).max())?;
     Ok((t, places))
 }
 
@@ -485,43 +490,21 @@ pub fn settings_of(p: &Profile, threads: Option<usize>) -> Result<crate::setting
 /// BUILD a forward sample's fixture from its profile: the level's forward
 /// under the profile's settings, STARTED for the search's horizon (level
 /// -1 and the orb cut are the horizon's) and grown to the sample's last
-/// step; then made read-only, with a manifest. An existing one is kept.
+/// step (`frame::grow_tree`), a SNAPSHOT of its visited set written before
+/// each place as the forward holds it there (its blocks as its frames'
+/// absorbs left them, not a restore's batched merge: measured, the layout
+/// changes a sampled frame's wall by 2% at most); then made read-only,
+/// with a manifest. One of the same places is kept; another is built
+/// again.
 pub fn build_fixture<N: crate::search::rem::Rem + crate::compiled::KernelLanes>(root: &Path, s: &ForwardSample, p: &Profile, threads: Option<usize>) -> Result<PathBuf> {
-    use crate::frame::{FrameStep, ForwardState};
     let dir = fixture_root(root).join(s.name());
     let places_line = format!("places {}", s.places(p).iter().map(|(a, b)| format!("{a}:{b}")).collect::<Vec<_>>().join(" "));
     if let Ok(manifest) = std::fs::read_to_string(dir.join("manifest.txt")) {
-        if manifest.lines().any(|l| l == places_line) {
+        if manifest.lines().any(|l| l == places_line) && manifest.lines().any(|l| l == SNAPSHOTS) {
             return Ok(dir);
         }
-        // Other places on the same tree: its snapshots and manifest again
-        // (the tree's frames are a function of the profile's settings), the
-        // tree first grown where they need later frames (resumed, as a
-        // search resumes it).
-        let settings = settings_of(p, threads)?;
-        let steps = manifest.lines().find_map(|l| l.strip_prefix("steps ")).and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
-        writable(&dir)?;
-        if steps < s.steps(p) {
-            let l = p.levels.get(s.level).with_context(|| format!("{}: no level {}", p.name, s.level))?;
-            let level = crate::abstraction::Level::parse(&l.spec).map_err(|e| anyhow::anyhow!("{}: level {}: {e}", p.name, l.spec))?;
-            let run = crate::settings::Run::new(&settings, level);
-            let engine = crate::compiled::Kernels::<N>::new(&run)?;
-            let mut st = ForwardState::<N>::resume(&dir, &run)?.with_context(|| format!("{}: no tree to grow", dir.display()))?;
-            st.extend(&engine as &dyn FrameStep<N>, &dir, s.steps(p), None)?;
-        }
-        let snap = dir.join("snap");
-        if snap.exists() {
-            std::fs::remove_dir_all(&snap)?;
-        }
-        std::fs::create_dir_all(&snap)?;
-        for (step, _) in s.places(p).into_iter().filter(|x| x.0 > 0) {
-            ForwardState::<N>::snapshot(&dir, step - 1, &super::sample::snapshot_path(&dir, step - 1), settings.threads(), settings.room)?;
-        }
-        let steps_line = format!("steps {}", s.steps(p).max(steps));
-        let lines: Vec<String> = manifest.lines().map(|l| if l.starts_with("places ") { places_line.clone() } else if l.starts_with("steps ") { steps_line.clone() } else { l.to_string() }).collect();
-        std::fs::write(dir.join("manifest.txt"), lines.join("\n") + "\n")?;
-        read_only(&dir)?;
-        return Ok(dir);
+        set_writable(&dir, true)?;
+        std::fs::remove_dir_all(&dir)?;
     }
     anyhow::ensure!(s.level == 0, "{}: a sample of a ladder level (filtered by the coarser one's marks) is not built", s.name());
     let l = p.levels.get(s.level).with_context(|| format!("{}: no level {}", p.name, s.level))?;
@@ -532,72 +515,63 @@ pub fn build_fixture<N: crate::search::rem::Rem + crate::compiled::KernelLanes>(
     if tmp.exists() {
         std::fs::remove_dir_all(&tmp)?;
     }
-    std::fs::create_dir_all(&tmp)?;
-    let t = std::time::Instant::now();
-    let engine = crate::compiled::Kernels::<N>::new(&run)?;
-    let initial = crate::engines::reference::ReferenceEngine::<N>::new(&settings)?.initial()?.canonicalized();
-    let mut st = ForwardState::<N>::start(vec![initial], &tmp, settings.clock().steps(p.horizon), settings.minus_one(), &run)?;
-    st.extend(&engine as &dyn FrameStep<N>, &tmp, s.steps(p), None)?;
-    drop(st);
-    // A snapshot of the visited set before each place: a place loads in a
-    // read, not a merge of every frame before it.
     std::fs::create_dir_all(tmp.join("snap"))?;
-    for (step, _) in s.places(p).into_iter().filter(|x| x.0 > 0) {
-        ForwardState::<N>::snapshot(&tmp, step - 1, &super::sample::snapshot_path(&tmp, step - 1), settings.threads(), settings.room)?;
-    }
+    let t = std::time::Instant::now();
+    let snapshots: Vec<(u32, PathBuf)> = s.places(p).into_iter().filter(|x| x.0 > 0).map(|x| (x.0 - 1, super::sample::snapshot_path(&tmp, x.0 - 1))).collect();
+    let grow = crate::frame::Grow { horizon: settings.clock().steps(p.horizon), stop: s.steps(p), snapshots: &snapshots };
+    crate::frame::grow_tree::<N>(
+        &tmp,
+        grow,
+        settings.minus_one(),
+        None,
+        &run,
+        || Ok(Box::new(crate::compiled::Kernels::<N>::new(&run)?)),
+        || Ok(vec![crate::engines::reference::ReferenceEngine::<N>::new(&settings)?.initial()?.canonicalized()]),
+    )?;
     let manifest = format!(
-        "profile {}\nlevel {} {}\nsettings {}\nhorizon {}\nsteps {}\nplaces {}\nformats {}\nbuilt in {:.1} s\n",
+        "profile {}\nlevel {} {}\nsettings {}\nhorizon {}\n{places_line}\n{SNAPSHOTS}\nformats {}\nbuilt in {:.1} s\n",
         p.name,
         s.level,
         l.spec,
         p.settings.as_deref().unwrap_or(""),
         p.horizon,
-        s.steps(p),
-        s.places(p).iter().map(|(a, b)| format!("{a}:{b}")).collect::<Vec<_>>().join(" "),
         crate::settings::formats(),
         t.elapsed().as_secs_f64()
     );
     std::fs::write(tmp.join("manifest.txt"), manifest)?;
     std::fs::rename(&tmp, &dir)?;
-    read_only(&dir)?;
+    set_writable(&dir, false)?;
     Ok(dir)
 }
 
-/// Every file and directory under `dir` writable again (a fixture's
-/// snapshots made anew).
-fn writable(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut perm = std::fs::metadata(dir)?.permissions();
-    perm.set_mode(perm.mode() | 0o200);
-    std::fs::set_permissions(dir, perm)?;
-    for e in std::fs::read_dir(dir)? {
-        let p = e?.path();
-        let mut perm = std::fs::metadata(&p)?.permissions();
-        perm.set_mode(perm.mode() | 0o200);
-        std::fs::set_permissions(&p, perm)?;
-        if p.is_dir() {
-            writable(&p)?;
-        }
-    }
-    Ok(())
-}
+/// A fixture manifest's line: its snapshots are the forward's own sets.
+const SNAPSHOTS: &str = "snapshots of the forward";
 
-/// Every file and directory under `dir` read-only (a fixture is shared).
-fn read_only(dir: &Path) -> Result<()> {
+/// The tree at `dir`, every file and directory under it, made writable or
+/// read-only (`chmod -R u+w` / `a-w`): a fixture is read-only but while it
+/// is built.
+fn set_writable(dir: &Path, writable: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    let set = |p: &Path| -> Result<()> {
+        let mut perm = std::fs::metadata(p)?.permissions();
+        perm.set_mode(if writable { perm.mode() | 0o200 } else { perm.mode() & !0o222 });
+        Ok(std::fs::set_permissions(p, perm)?)
+    };
+    // A directory writable before its entries, read-only after them.
+    if writable {
+        set(dir)?;
+    }
     for e in std::fs::read_dir(dir)? {
         let p = e?.path();
         if p.is_dir() {
-            read_only(&p)?;
+            set_writable(&p, writable)?;
         } else {
-            let mut perm = std::fs::metadata(&p)?.permissions();
-            perm.set_mode(perm.mode() & !0o222);
-            std::fs::set_permissions(&p, perm)?;
+            set(&p)?;
         }
     }
-    let mut perm = std::fs::metadata(dir)?.permissions();
-    perm.set_mode(perm.mode() & !0o222);
-    std::fs::set_permissions(dir, perm)?;
+    if !writable {
+        set(dir)?;
+    }
     Ok(())
 }
 
@@ -650,17 +624,17 @@ mod tests {
     /// frame each from the step before, none twice.
     #[test]
     fn places_are_where_the_time_is() {
+        use crate::settings::Clock;
         let mut l = LevelProfile::default();
         for (frame, ms) in [(1, 5000.0), (2, 1.0), (3, 1.0), (4, 8.0), (5, 40.0), (6, 50.0)] {
-            let mut v = vec![0.0; crate::storage::stats::N];
-            v[crate::storage::stats::Registry::index(S::Total)] = ms;
-            l.frames.push(super::super::profile::FrameRow { frame, v });
+            let stats = crate::storage::stats::Stats::parse_line(&format!("total_ms {ms}"), false).unwrap();
+            l.frames.push(super::super::profile::FrameRow { frame, stats });
         }
         // Frame 1 (the engine's build) aside: 100 ms over frames 2-6.
-        assert_eq!(places_for(&l, &[0.02, 0.2, 0.5, 0.95], 1000.0, false), vec![(1, 1), (2, 1), (4, 1), (5, 1)]);
-        assert_eq!(places_for(&l, &[0.02, 0.95], 45.0, false), vec![(1, 1), (2, 1), (4, 1)], "frame 6 over the budget: frame 5");
-        assert_eq!(places_for(&l, &[], 1000.0, false), vec![(1, 1), (4, 1)], "the tiny and the small frame alone");
+        assert_eq!(places_for(&l, &[0.02, 0.2, 0.5, 0.95], 1000.0, Clock::default()), vec![(1, 1), (2, 1), (4, 1), (5, 1)]);
+        assert_eq!(places_for(&l, &[0.02, 0.95], 45.0, Clock::default()), vec![(1, 1), (2, 1), (4, 1)], "frame 6 over the budget: frame 5");
+        assert_eq!(places_for(&l, &[], 1000.0, Clock::default()), vec![(1, 1), (4, 1)], "the tiny and the small frame alone");
         // Split: frames 2, 3, 5, 6 as their units' two steps, frame 1's aside.
-        assert_eq!(places_for(&l, &[0.02, 0.2, 0.5, 0.95], 1000.0, true), vec![(2, 2), (4, 2)]);
+        assert_eq!(places_for(&l, &[0.02, 0.2, 0.5, 0.95], 1000.0, Clock { per_frame: 2 }), vec![(2, 2), (4, 2)]);
     }
 }
