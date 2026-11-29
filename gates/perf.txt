@@ -1,9 +1,9 @@
-# ./check.sh perf: one rep of each bench frame in user-space instructions of the
-# RELEASE binary (perf stat -e instructions:u over `bench-frame --reps 3` less
-# `--reps 1`, over 2: the kernel build and the tree's load cancel; 16 threads).
-# Pinned at the out files' removal (simp-s, 2026-10-20). More than 2% over
-# its pin FAILS. Re-pin (./check.sh perf --pin) only on evidence - an intended
-# speedup, or a change that has to cost - and say why in the commit.
-r62h 16878066992
-r62h57 44090834134
-f42n 4963852695
+# ./check.sh perf: each bench frame's STEP in user-space instructions of the
+# RELEASE binary (`bench frame`'s own count around the step, every thread:
+# no kernel build, load or fingerprint; the least of --reps 3; 16 threads).
+# Pinned 2026-11-29 (fwd-one-pass) when the count left the fingerprints. More
+# than 2% over its pin FAILS. Re-pin (./check.sh perf --pin) only on evidence
+# - an intended speedup, or a change that has to cost - and say why in the commit.
+r62h 13847651475
+r62h57 37369363737
+f42n 4380763670

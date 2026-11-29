@@ -14,7 +14,7 @@ use super::route::{Chunk, Routes, UnitBundles};
 use super::visited::{Key, VisitedSet};
 use crate::prune::Prunes;
 use crate::search::rem::{Pair, Rem};
-use celeste_engine::exact::{is_provisional, KeySpace, Provisional, RowKey};
+use celeste_engine::exact::{is_provisional, KeySpace, MissKey, Provisional, RowKey};
 
 /// A typed varying column of buffered rows: raw words, (low, high) pairs,
 /// or a byte per bool (0 false, 1 true, 2 unknown).
@@ -559,8 +559,10 @@ impl<N: Rem> Pusher<N> {
 pub struct UnitSink<'a, N: Rem> {
     keys: &'a KeySpace<N>,
     skeletons: &'a Skeletons<N>,
-    /// The wave's provisional keys (a code the key space lacks: a new state).
+    /// The wave's provisional keys (a code the key space lacks: a new state),
+    /// and the content of the next one, its buffer reused (`provisional_key`).
     prov: &'a Provisional<N>,
+    miss: MissKey<N>,
     /// The clocks' update classes a new shape's key is laid out under.
     lag: celeste_engine::widening::ClockLag,
     frame: u32,
@@ -601,6 +603,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
             keys: &visited.keys,
             skeletons,
             prov,
+            miss: MissKey { shape: 0, partial: (0, 0), missing: Vec::new() },
             lag: crate::trace::cart::clock_lag(s),
             frame,
             worker,
@@ -632,9 +635,12 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         self.keys
     }
 
+    /// A PROVISIONAL key: the content `fill` writes into the sink's miss
+    /// buffer (reused lane to lane), with its content hash, interned.
     #[inline]
-    pub(crate) fn provisional(&self) -> &'a Provisional<N> {
-        self.prov
+    pub(crate) fn provisional_key(&mut self, fill: impl FnOnce(&mut MissKey<N>) -> u64) -> Key {
+        let h = fill(&mut self.miss);
+        self.prov.intern(&self.miss, h)
     }
 
     /// A shape the key space lacks, emitted (`Provisional::note_shape`,
@@ -870,7 +876,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         }
         let key = match self.keys.row_keys(&w).swap_remove(0) {
             RowKey::Hit(k) => k,
-            RowKey::Miss(m) => self.prov.intern(m),
+            RowKey::Miss(m) => self.prov.intern(&m, m.content_hash()),
         };
         (w, key)
     }
