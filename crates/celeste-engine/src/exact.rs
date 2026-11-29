@@ -200,10 +200,20 @@ pub struct FieldDict<N: Arithmetic> {
     bools: [u32; 3],
     bool_placed: [u128; 3],
     /// The field's bit runs `(first bit, bits)`, low index bits first;
-    /// adjacent runs merged.
+    /// adjacent runs merged. Each run is above the last (a shape's next free
+    /// bit only grows), so an index's bits are the key's under the runs in
+    /// order of place: `masks` (the key's low and high words'), the low
+    /// word's count `low_bits` (`index_in`, PEXT).
     runs: Vec<(u8, u8)>,
+    masks: [u64; 2],
+    low_bits: u32,
     bits: u32,
 }
+
+// `FieldDict::index_in` and `place` are BMI2's PEXT and PDEP (the kernels
+// need AVX-512 anyway).
+#[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+compile_error!("celeste-engine needs BMI2 (PEXT, PDEP): build with `-C target-cpu=native` (.cargo/config.toml)");
 
 /// Numbers a field searches linearly (`FieldDict::small`).
 const SMALL: usize = 4;
@@ -233,6 +243,8 @@ impl<N: Arithmetic> FieldDict<N> {
             bools: [NONE; 3],
             bool_placed: [0; 3],
             runs: Vec::new(),
+            masks: [0; 2],
+            low_bits: 0,
             bits: 0,
         }
     }
@@ -310,40 +322,30 @@ impl<N: Arithmetic> FieldDict<N> {
         self.bits
     }
 
+    /// The field's index in key `k` (its bits under the runs, `masks`).
     #[inline]
     pub fn index_in(&self, k: Key) -> u32 {
-        if let [(pos, len)] = self.runs[..] {
-            return ((of_key(k) >> pos) as u64 & ((1u64 << len) - 1)) as u32;
-        }
-        let k = of_key(k);
-        let (mut idx, mut at) = (0u128, 0u32);
-        for &(pos, len) in &self.runs {
-            idx |= (k >> pos & ((1u128 << len) - 1)) << at;
-            at += len as u32;
-        }
-        idx as u32
+        use std::arch::x86_64::_pext_u64;
+        let [lo, hi] = self.masks;
+        // SAFETY: BMI2 is compiled in (the crate refuses to build without).
+        unsafe { (_pext_u64(k.1, lo) | _pext_u64(k.0, hi) << self.low_bits) as u32 }
     }
 
     /// The key bits the field's runs cover.
     #[inline]
     pub fn mask(&self) -> u128 {
-        self.runs.iter().fold(0u128, |m, &(pos, len)| m | ((1u128 << len) - 1) << pos)
+        (self.masks[1] as u128) << 64 | self.masks[0] as u128
     }
 
+    /// Index `idx`'s bits placed under the runs (`index_in`'s inverse, PDEP).
     #[inline]
     pub fn place(&self, idx: u32) -> u128 {
-        match self.runs.len() {
-            0 => 0,
-            1 => (idx as u128) << self.runs[0].0,
-            _ => {
-                let (mut out, mut idx) = (0u128, idx as u128);
-                for &(pos, len) in &self.runs {
-                    out |= (idx & ((1u128 << len) - 1)) << pos;
-                    idx >>= len;
-                }
-                out
-            }
-        }
+        use std::arch::x86_64::_pdep_u64;
+        let [lo, hi] = self.masks;
+        let idx = idx as u64;
+        // SAFETY: as `index_in`'s. A shift by the low word's 64 bits would
+        // leave no index bit for the high word: none then.
+        unsafe { (_pdep_u64(idx.checked_shr(self.low_bits).unwrap_or(0), hi) as u128) << 64 | _pdep_u64(idx, lo) as u128 }
     }
 
     fn push(&mut self, c: Code<N>) {
@@ -394,10 +396,14 @@ impl<N: Arithmetic> FieldDict<N> {
 
     /// A new run: every code's placed bits recomputed.
     fn add_run(&mut self, pos: u8, len: u8) {
+        assert!(self.runs.last().is_none_or(|l| l.0 + l.1 <= pos), "exact keys: a field's run at bit {pos} below its last ({:?})", self.runs.last());
         match self.runs.last_mut() {
             Some(last) if last.0 + last.1 == pos => last.1 += len,
             _ => self.runs.push((pos, len)),
         }
+        let bits = ((1u128 << len) - 1) << pos;
+        self.masks = [self.masks[0] | bits as u64, self.masks[1] | (bits >> 64) as u64];
+        self.low_bits = self.masks[0].count_ones();
         self.bits += len as u32;
         for i in 0..self.num_slots.len() {
             let s = self.num_slots[i];
@@ -1280,6 +1286,42 @@ pub fn exact_rows<N: Arithmetic>(rt2: &Rt2<N>) -> Vec<ExactRow> {
 mod tests {
     use super::*;
     use celeste_core::pico8_num::Pico8Num as P8;
+
+    /// `index_in` and `place` (PEXT, PDEP) are the runs' bits in run order,
+    /// as the loops over the runs compute them, for fields of up to 32 bits
+    /// in up to 8 runs anywhere in the key, at random keys and indices; and
+    /// `place` inverts `index_in`.
+    #[test]
+    fn a_fields_index_is_its_runs_bits_in_order() {
+        let mut v = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            v ^= v << 13;
+            v ^= v >> 7;
+            v ^= v << 17;
+            v
+        };
+        for _ in 0..2000 {
+            let mut f = FieldDict::<P8>::new();
+            let (mut pos, mut total) = ((next() % 40) as u32, 0u32);
+            for _ in 0..1 + next() % 8 {
+                let len = 1 + (next() % 8) as u32;
+                if total + len > 32 || pos + len > KEY_BITS {
+                    break;
+                }
+                f.add_run(pos as u8, len as u8);
+                (pos, total) = (pos + len + (next() % 12) as u32, total + len);
+            }
+            let index = |k: u128| f.runs.iter().fold((0u128, 0u32), |(idx, at), &(pos, len)| (idx | (k >> pos & ((1u128 << len) - 1)) << at, at + len as u32)).0 as u32;
+            let place = |i: u32| f.runs.iter().fold((0u128, i as u128), |(out, idx), &(pos, len)| (out | (idx & ((1u128 << len) - 1)) << pos, idx >> len)).0;
+            for _ in 0..50 {
+                let k = (next() as u128) << 64 | next() as u128;
+                assert_eq!(f.index_in(to_key(k)), index(k), "runs {:?} key {k:#x}", f.runs);
+                let i = (next() as u32) & (((1u64 << total) - 1) as u32);
+                assert_eq!(f.place(i), place(i), "runs {:?} index {i}", f.runs);
+                assert_eq!(f.index_in(to_key(f.place(i))), i, "runs {:?} index {i}", f.runs);
+            }
+        }
+    }
 
     /// A record's layout (the key space takes layouts).
     fn lay(r: &ShapeRecord) -> std::sync::Arc<Layout> {
