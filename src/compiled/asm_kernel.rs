@@ -493,13 +493,15 @@ struct BodyCols<N: Arithmetic> {
 }
 
 impl<N: KernelLanes> BodyCols<N> {
-    fn of(body: &AsmBody, proto: &crate::storage::unit::RowBuf<N>, own: &Template<N>) -> Result<Self> {
+    /// Body `body`'s columns in its outcome's union rows `proto` (`col_of`:
+    /// each cell's column there), its outcome's own template `own`.
+    fn of(body: &AsmBody, proto: &crate::storage::unit::RowBuf<N>, col_of: &[Option<usize>], own: &Template<N>) -> Result<Self> {
         use crate::storage::unit::TCol;
         let (mut num, mut ival, mut num_as_ival, mut bool_) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut written = vec![false; proto.cols.len()];
         for f in &body.fields {
             // A field the union holds uniform (e.g. `rem`) is not stored.
-            let Some(ci) = proto.cols.iter().position(|(cell, _)| *cell == f.cell) else {
+            let Some(ci) = col_of.get(f.cell).copied().flatten() else {
                 continue;
             };
             written[ci] = true;
@@ -800,7 +802,7 @@ impl<N: KernelLanes> Registry<N> {
                     anyhow::ensure!(kernels.insert(k, kernel).is_none(), "the kernel cache's entry {} holds kernel {k:?} twice", key.name);
                 }
                 let t_made = t0.elapsed().as_secs_f64();
-                unify(&mut kernels)?;
+                unify(&mut kernels, run.settings.threads())?;
                 eprintln!(
                     "[asm build] {} kernels: kernel cache HIT {}, {:.2}s (read and checked {:.2} s, loaded {:.2} s, unified {:.2} s); kernel text {:016x}",
                     kernels.len(),
@@ -814,16 +816,16 @@ impl<N: KernelLanes> Registry<N> {
                 return Ok(Registry { kernels, grid: run.settings.region_grid(), built: None });
             }
         }
-        let refs = crate::trace::lower::lattice_kernel_refs::<N>(run)
+        let mut refs = crate::trace::lower::lattice_kernel_refs::<N>(run)
             .context("retracing the start room for ASM kernels")?;
         let trace_s = t0.elapsed().as_secs_f64();
         let t_asm = std::time::Instant::now();
-        // The shapes in parallel on the run's `--threads` workers; a shape's
-        // build recurses deeply.
+        // The shapes in parallel on the run's `--threads` workers, the
+        // largest first (the set's critical path); a shape's build recurses
+        // deeply.
         let pool = crate::par::Pool::new(run.settings.threads()).stack(128 * 1024 * 1024);
         let n_workers = pool.workers(refs.len());
-        let built = pool.map(refs.len(), |si| {
-            let (region, r) = &refs[si];
+        let built = pool.map_mut(&mut refs, |(_, r)| r.lowered.fused.len() as u64, |si, (region, r)| {
             let t = std::time::Instant::now();
             let (recipe, loaded, llc) = build_one_shape::<N>(r, (r.frame.in_rt2.shape_hash(), *region), si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
             let wall = (recipe.fused_nodes, t.elapsed().as_secs_f64());
@@ -854,7 +856,7 @@ impl<N: KernelLanes> Registry<N> {
             }
             first.insert((shape, key), si);
         }
-        unify(&mut kernels)?;
+        unify(&mut kernels, run.settings.threads())?;
         let cached = match (store, &key) {
             (Some(store), Some(key)) => {
                 store.store::<N>(key, &entry.iter().map(|(r, so)| (r, so.as_slice())).collect::<Vec<_>>())?;
@@ -980,7 +982,7 @@ fn typed<N: Arithmetic>(ty: Ty) -> ColRepr<N> {
 /// Give every outcome template of a SHAPE the union template (a cell is
 /// typed if any outcome varies it or two disagree: `ColRepr::join`) and
 /// map every body onto its columns (`BodyCols`).
-fn unify<N: KernelLanes>(by_shape: &mut HashMap<(u64, Option<Region>), AsmKernel<N>>) -> Result<()> {
+fn unify<N: KernelLanes>(by_shape: &mut HashMap<(u64, Option<Region>), AsmKernel<N>>, threads: usize) -> Result<()> {
     let mut unions: HashMap<u64, Template<N>> = HashMap::new();
     for kernel in by_shape.values() {
         for t in &kernel.acc_templates {
@@ -999,13 +1001,8 @@ fn unify<N: KernelLanes>(by_shape: &mut HashMap<(u64, Option<Region>), AsmKernel
         }
     }
     let unions: HashMap<u64, std::sync::Arc<Template<N>>> = unions.into_iter().map(|(k, v)| (k, std::sync::Arc::new(v))).collect();
-    let mut widened = 0usize;
-    for kernel in by_shape.values_mut() {
-        apply_union(kernel, &unions)?;
-        for t in &kernel.acc_templates {
-            widened += t.union.cols.iter().zip(t.own.cols.iter()).filter(|(u, o)| !matches!(u, ColRepr::Uniform(_)) && matches!(o, ColRepr::Uniform(_))).count();
-        }
-    }
+    let mut kernels: Vec<&mut AsmKernel<N>> = by_shape.values_mut().collect();
+    let widened: usize = crate::par::Pool::new(threads).map_mut(&mut kernels, |k| k.bodies.len() as u64, |_, k| apply_union(k, &unions))?.into_iter().sum();
     let templates: usize = by_shape.values().map(|k| k.acc_templates.len()).sum();
     let bodies: usize = by_shape.values().map(|k| k.bodies.len()).sum();
     let fused: usize = by_shape.values().map(|k| k.fused_nodes).sum();
@@ -1031,21 +1028,32 @@ fn unify<N: KernelLanes>(by_shape: &mut HashMap<(u64, Option<Region>), AsmKernel
     Ok(())
 }
 
-fn apply_union<N: KernelLanes>(kernel: &mut AsmKernel<N>, unions: &HashMap<u64, std::sync::Arc<Template<N>>>) -> Result<()> {
+/// `kernel`'s outcomes given their shapes' `unions`, its bodies their
+/// columns there; the cells the unions widened uniform -> typed.
+fn apply_union<N: KernelLanes>(kernel: &mut AsmKernel<N>, unions: &HashMap<u64, std::sync::Arc<Template<N>>>) -> Result<usize> {
     for t in &mut kernel.acc_templates {
         t.union = unions
             .get(&t.shape_hash)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("no union template for output shape {:#x}", t.shape_hash))?;
     }
+    // Per outcome with a body: its union's row buffer and each cell's column there.
+    let mut protos: Vec<Option<(crate::storage::unit::RowBuf<N>, Vec<Option<usize>>)>> = (0..kernel.acc_templates.len()).map(|_| None).collect();
     let mut body_cols = Vec::with_capacity(kernel.bodies.len());
     for b in &kernel.bodies {
         let t = &kernel.acc_templates[b.outcome];
-        let proto = crate::storage::unit::RowBuf::new(&t.union);
-        body_cols.push(BodyCols::of(b, &proto, &t.own)?);
+        let (proto, col_of) = protos[b.outcome].get_or_insert_with(|| {
+            let proto = crate::storage::unit::RowBuf::new(&t.union);
+            let mut col_of = vec![None; t.union.cols.len()];
+            for (ci, (cell, _)) in proto.cols.iter().enumerate() {
+                col_of[*cell] = Some(ci);
+            }
+            (proto, col_of)
+        });
+        body_cols.push(BodyCols::of(b, proto, col_of, &t.own)?);
     }
     kernel.body_cols = body_cols;
-    Ok(())
+    Ok(kernel.acc_templates.iter().map(|t| t.union.cols.iter().zip(t.own.cols.iter()).filter(|(u, o)| !matches!(u, ColRepr::Uniform(_)) && matches!(o, ColRepr::Uniform(_))).count()).sum())
 }
 
 /// A KERNEL AS ITS BUILD LEFT IT: what tracing, lowering and assembling
@@ -1293,56 +1301,79 @@ impl<N: KernelLanes> AsmKernel<N> {
 /// a slot to compare costs more than the emission it saves). Every root
 /// slot is compared (key fields and position sources are fields); differing
 /// kinds are no ref.
+///
+/// The pairs are checked only among CANDIDATES, a superset of the refs
+/// (all pairs was quadratic: three quarters of room (3,0)'s cache hit):
+/// per place, the bodies of one outcome whose splits agree everywhere else,
+/// and the bodies of alike outcomes with the same fields and transfer slots.
 fn dup_refs(bodies: &mut [AsmBody], reads: &[emit::BodyReads], alike: &[Vec<bool>]) -> DupPairs {
     let mut ids = DupPairs::default();
-    let n = bodies.len();
-    for j in 0..n {
-        let mut refs = Vec::new();
-        for i in 0..j {
-            let (a, b) = (&bodies[i], &bodies[j]);
-            let (aa, ab) = (&reads[i].arc, &reads[j].arc);
-            if !alike[a.outcome][b.outcome] || a.splits.len() != b.splits.len() || aa.fin != ab.fin {
-                continue;
-            }
-            if a.outcome == b.outcome {
-                if a.splits.iter().zip(&b.splits).filter(|(x, y)| x != y).count() != 1 {
-                    continue;
-                }
-                assert!(a.fields.len() == b.fields.len() && a.fields.iter().zip(&b.fields).all(|(fa, fb)| fa.cell == fb.cell), "two bodies of one outcome");
-            } else if a.fields.len() != b.fields.len() || a.fields.iter().zip(&b.fields).any(|(fa, fb)| fa.cell != fb.cell) {
-                continue;
-            }
-            let mut pairs: Vec<(usize, usize, Ty)> = Vec::new();
-            let mut ok = true;
-            for (fa, fb) in a.fields.iter().zip(&b.fields) {
-                // The kinds, and the undecided-boolean guard (`may_unknown`),
-                // must agree: a masked lane skips its own body's push.
-                if fa.kind != fb.kind || fa.may_unknown != fb.may_unknown {
-                    ok = false;
-                    break;
-                }
-                if fa.off != fb.off {
-                    pairs.push((fa.off, fb.off, fa.kind));
-                }
-            }
-            for ((_, (oa, ka)), (_, (ob, kb))) in aa.read_roots().zip(ab.read_roots()) {
-                if ka != kb {
-                    ok = false;
-                    break;
-                }
-                if oa != ob {
-                    pairs.push((oa, ob, ka));
-                }
-            }
-            if ok && (a.outcome == b.outcome || pairs.is_empty()) {
-                pairs.sort_unstable_by_key(|p| (p.0, p.1));
-                pairs.dedup_by_key(|p| (p.0, p.1));
-                refs.push(DupRef { body: i, pairs: pairs.into_iter().map(|p| ids.id(p)).collect() });
-            }
+    // `alike` is equality of (shape, key prefix): an outcome's class is its
+    // first alike outcome.
+    let class: Vec<usize> = alike.iter().map(|row| row.iter().position(|&x| x).unwrap_or(usize::MAX)).collect();
+    let mut one_off: HashMap<(usize, usize, Vec<u8>), Vec<usize>> = HashMap::new();
+    let mut same_slots: HashMap<(usize, usize, bool, Vec<(usize, usize, Ty, bool)>, Vec<(usize, Ty)>), Vec<usize>> = HashMap::new();
+    for j in 0..bodies.len() {
+        let b = &bodies[j];
+        let mut cands: Vec<usize> = Vec::new();
+        for k in 0..b.splits.len() {
+            let mut rest = b.splits.clone();
+            rest.remove(k);
+            let at = one_off.entry((b.outcome, k, rest)).or_default();
+            cands.extend_from_slice(at);
+            at.push(j);
         }
+        let fields = b.fields.iter().map(|f| (f.cell, f.off, f.kind, f.may_unknown)).collect();
+        let arc = reads[j].arc.read_roots().map(|(_, r)| r).collect();
+        let at = same_slots.entry((class[b.outcome], b.splits.len(), reads[j].arc.fin, fields, arc)).or_default();
+        cands.extend_from_slice(at);
+        at.push(j);
+        cands.sort_unstable();
+        cands.dedup();
+        let refs = cands.into_iter().filter_map(|i| dup_ref(i, &bodies[i], b, &reads[i].arc, &reads[j].arc, alike, &mut ids)).collect();
         bodies[j].dup_refs = refs;
     }
     ids
+}
+
+/// Earlier body `i` (`a`) as body `b`'s dup ref (`dup_refs`), if it is one.
+fn dup_ref(i: usize, a: &AsmBody, b: &AsmBody, aa: &ArcSlots, ab: &ArcSlots, alike: &[Vec<bool>], ids: &mut DupPairs) -> Option<DupRef> {
+    if !alike[a.outcome][b.outcome] || a.splits.len() != b.splits.len() || aa.fin != ab.fin {
+        return None;
+    }
+    if a.outcome == b.outcome {
+        if a.splits.iter().zip(&b.splits).filter(|(x, y)| x != y).count() != 1 {
+            return None;
+        }
+        assert!(a.fields.len() == b.fields.len() && a.fields.iter().zip(&b.fields).all(|(fa, fb)| fa.cell == fb.cell), "two bodies of one outcome");
+    } else if a.fields.len() != b.fields.len() || a.fields.iter().zip(&b.fields).any(|(fa, fb)| fa.cell != fb.cell) {
+        return None;
+    }
+    let mut pairs: Vec<(usize, usize, Ty)> = Vec::new();
+    for (fa, fb) in a.fields.iter().zip(&b.fields) {
+        // The kinds, and the undecided-boolean guard (`may_unknown`),
+        // must agree: a masked lane skips its own body's push.
+        if fa.kind != fb.kind || fa.may_unknown != fb.may_unknown {
+            return None;
+        }
+        if fa.off != fb.off {
+            pairs.push((fa.off, fb.off, fa.kind));
+        }
+    }
+    for ((_, (oa, ka)), (_, (ob, kb))) in aa.read_roots().zip(ab.read_roots()) {
+        if ka != kb {
+            return None;
+        }
+        if oa != ob {
+            pairs.push((oa, ob, ka));
+        }
+    }
+    if a.outcome != b.outcome && !pairs.is_empty() {
+        return None;
+    }
+    pairs.sort_unstable_by_key(|p| (p.0, p.1));
+    pairs.dedup_by_key(|p| (p.0, p.1));
+    Some(DupRef { body: i, pairs: pairs.into_iter().map(|p| ids.id(p)).collect() })
 }
 
 /// Where a body's rows get player and room `x`/`y`; `None` (`NO_CELL`)
