@@ -45,7 +45,8 @@ left open is in plans/architecture.md "Open issues".
 - `plans/float.md` - the float arithmetic and the dual search.
 - `plans/level-minus-one.md` - the cost-to-go filter.
 - `plans/devloop.md` - the check ladder (`./check.sh`), the fixtures, the
-  pins, the benchmarks.
+  pins, the benchmarks, and "The estimate": the total runtime and peak
+  memory of searching every any% and 100% room, from sampled frames.
 - `plans/results.md` - every room's optimum, how it was proven, its
   witness; how to run a room.
 - `plans/lessons.md` - abandoned approaches and the measurement that killed
@@ -89,7 +90,10 @@ latter.
   REFUTED (or without a witness) and a known route PRUNED are bugs, never
   results.
 - **Measure before and after.** A performance claim needs numbers from a
-  run: instruction counts first, wall times only on a quiet machine.
+  run: instruction counts first, wall times only on a quiet machine. The
+  yardstick for the whole is the estimate (`./check.sh estimate`): quote
+  its TOTAL, THE SEARCH'S PEAK, KERNEL EXECUTION SHARE and THE SAMPLES'
+  FRAMES lines, before and after.
 - **No dead code.** The build is warning-free; keep it that way.
 - **Diagnostics are not tests.** A `#[test]` that only prints asserts
   nothing. Write a `rewrite` subcommand, or assert the finding.
@@ -147,6 +151,16 @@ wrapper took the whole session down).
   2026-10-11: serialize big runs.
 - **One cargo at a time: `./one-cargo.sh cargo ...`** (an flock on the
   build directory: a second build waits and says so).
+- **Timed runs own the machine: `flock /var/tmp/celeste-heavy.lock ...`**
+  around anything multi-core (builds, check tiers, searches, the
+  estimate, benchmarks) whenever another session or agent may be timing
+  something. A wall time measured beside another multi-core job is not a
+  measurement.
+- The profile store (`/var/tmp/celeste-profiles`: one search per room, the
+  estimate's ground truth) and the estimate's fixtures
+  (`/var/tmp/celeste-fixtures/estimate`) are machine-local and never
+  committed. A profile's `prefer.txt` is the public community file only;
+  our witnesses live in `~/celeste-private`, never in the repo.
 - Background anything over ~30 s and wait with a Monitor until-loop; do
   not poll.
 - Trees go on DISK (`/var/tmp/celeste-checkpoints`, the default
@@ -175,7 +189,9 @@ budget): a change keeps them byte-identical, or re-pins them on evidence.
 | `t2` | before handing a change over: end to end, and the slow tests | ~55 s |
 | `big` | the reference and platform frames | ~40 s |
 | `perf` | milestones and pre-merge: the instruction budget of the RELEASE build (2% over a pin fails) | ~4 min after an edit (the release build ~3.5 min, the frames 33 s) |
-| `all` | before a merge: every tier, the local goldens, every fixture rebuilt, the pre-merge tests | ~11 min |
+| `estimate` | what a change does to total runtime and peak memory over every any%/100% room (release `rewrite estimate run`) | ~50 s warm; a commit's first run builds its samples' kernels, ~3.5 min |
+| `estimate-check` | the estimate's samples by content against `gates/estimate/` (outside every timer) | ~4 min |
+| `all` | before a merge: every tier, the local goldens, every fixture rebuilt, the pre-merge tests, `estimate-check` (not `estimate`: a timing) | ~15 min |
 
 - **Run tests with NEXTEST, never bare `cargo test`** (tests mutate
   process-global state; under cargo test the suite once took 70-85 minutes
@@ -233,7 +249,8 @@ registry, `src/settings.rs`, the `rewrite` binary in `src/bin/rewrite/`).
 The checks and diagnostics are TOOLS, not core: `src/check/` (the
 differential harness, check arcs, check replay, check reference, check keys through the one
 observer seam `frame::RowCheck`, the gate's fingerprints,
-explain) and `src/ui_export.rs` (the UI export); the core names none of
+explain), `src/estimate/` (the estimate: profiles, samples, cost model,
+report) and `src/ui_export.rs` (the UI export); the core names none of
 them (a conventions test).
 Details: plans/architecture.md.
 
@@ -291,6 +308,12 @@ frame under `--split-frame`: `settings::Clock`). The most common:
 ./safe-run.sh -- ./target/quick/rewrite explain --tree DIR --step F --state S
 # A float witness against a nudged libm `sin`.
 ./safe-run.sh -- ./target/quick/rewrite robust --arith float --room X,Y [category] --inputs FILE
+# THE ESTIMATE: total runtime and peak memory over every profiled room from
+# sampled frames (--detail any/3_0: one room's lines; --startup: model the
+# start-up too, ~3 min more); its correctness pass; the profiles' breakdown.
+flock /var/tmp/celeste-heavy.lock ./safe-run.sh --memory 40G -- ./target/release/rewrite estimate run
+./safe-run.sh --memory 40G -- ./target/quick/rewrite estimate check [--pin]
+./safe-run.sh -- ./target/quick/rewrite estimate profiles
 # On a real PICO-8, headless (--original: the game as released, celeste_ocaml's celeste.lua).
 ./safe-run.sh -- ./target/quick/rewrite pico8 replay --room 1,0 --inputs tas/room_1_0_exit_frame_99.txt
 ```

@@ -17,7 +17,7 @@
 #     estimate   the estimate (`rewrite estimate run`, release): peak memory
 #                and total runtime across the profiled rooms
 #     estimate-check  its correctness pass (the samples by content)
-#     all        every tier above
+#     all        every tier above but `estimate` (a timing, not a check)
 #
 # Every step prints ok/FAIL and its wall time; the run exits non-zero if any
 # step failed. t1 and t2 run their steps in LANES side by side. `--pin`
@@ -40,7 +40,7 @@ for a in "$@"; do
     case $a in
         --pin) PIN=--pin ;;
         t0 | t1 | t2 | big | perf | local | fixtures | premerge | estimate | estimate-check) TIERS+=("$a") ;;
-        all) TIERS+=(t0 t1 t2 big perf local fixtures premerge) ;;
+        all) TIERS+=(t0 t1 t2 big perf local fixtures premerge estimate-check) ;;
         *) usage ;;
     esac
 done
@@ -497,7 +497,7 @@ fixtures() {
 
 # THE ESTIMATE (plans/devloop.md "The estimate"): `estimate` builds the
 # RELEASE binary (the profiles' own) and runs `rewrite estimate run`, every
-# sample timed and the report printed (~30 s with a warm kernel cache);
+# sample timed and the report printed (~50 s with a warm kernel cache);
 # `estimate-check` is its correctness pass, outside every timer: every
 # sample's frames, backward steps and concrete steps again, fingerprinted by
 # content against gates/estimate/ (`--pin` writes them). Both build the

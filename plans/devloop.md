@@ -52,7 +52,7 @@ byte-identical, or re-pins them on evidence.
 | `local` | the local goldens, the PICO-8 probe goldens | ~2 min (the probe build) |
 | `fixtures` | every fixture rebuilt from scratch against its pin | 3-4 min |
 | `all` | the pre-merge run: every tier above and the pre-merge tests (53 s) | ~11 min (the release build in it) |
-| `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; not in `all` (they read the machine-local profile store) | ~50 s warm (+ the release build; a commit's first run builds its samples' kernels, ~3.5 min), ~4 min |
+| `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; `all` runs `estimate-check`, not `estimate` (a timing). Both read the machine-local profile store and FAIL where it is absent | ~50 s warm (+ the release build; a commit's first run builds its samples' kernels, ~3.5 min), ~4 min |
 
 Develop's ladder before this one (2026-10-16, measured against this one
 back to back, twice): t0 123 s, t1 61 s, t2 81 s, big 7 s.
