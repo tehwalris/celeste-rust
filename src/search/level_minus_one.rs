@@ -83,9 +83,6 @@ fn most<N: Arithmetic>(a: N, b: N) -> N {
     }
 }
 
-/// More fork configurations than this in one shape is refused, not traced.
-const MAX_CONFIGS: usize = 1 << 14;
-
 /// A successor box larger than this (cells) is refused as a finding.
 const MAX_BOX: i64 = 4096;
 
@@ -419,7 +416,14 @@ impl<A: GraphArith> Table<'_, A> {
         let fruit = player.is_some() && !crate::trace::widen::objects_of_type(&st, "fly_fruit").is_empty();
         let level = crate::abstraction::Level { fruit, ..tr.it.d.level };
         let spec = crate::trace::frame::TraceSpec { roots: &roots, pin: &pin_list, ival: &ival, bounds: &bound_list, level: Some(level), level_minus_one: true, ..Default::default() };
-        let f = crate::trace::frame::trace_frame(&mut tr.it, tr.chunks, st.clone(), &spec).map_err(|e| anyhow!("level -1 trace of shape {id}: {e:#}"))?;
+        let f = match crate::trace::frame::trace_frame(&mut tr.it, tr.chunks, st.clone(), &spec) {
+            Ok(f) => f,
+            // Refused while tracing, at the fork past the cap (`Symbolic::count_configs`).
+            Err(e) => match tr.it.d.frame.over_configs.take() {
+                Some((n, arities)) => return Err(too_many_configs(id, n, &arities)),
+                None => bail!("level -1 trace of shape {id}: {e:#}"),
+            },
+        };
         let t_trace = t0.elapsed();
         let n_slots = f.iface.slots.len();
         let seeds: Vec<Seed<A>> = f
@@ -557,9 +561,16 @@ impl<A: GraphArith> Table<'_, A> {
                 forks.entry(at.0).or_insert((at.1, cmap[arena.get(i as NodeId).args[0] as usize]));
             }
         }
+        // The trace counted its configurations as it went, over the forks it
+        // minted to partition lanes; that refusal is this one only if each
+        // of them is the cone's (else it counted more than the cone holds).
+        let counted = &tr.it.d.frame.configs;
+        ensure!(counted.iter().all(|k| forks.contains_key(k)), "shape {id}: forks {counted:?} counted while tracing, but the cone holds {:?}", forks.keys().collect::<Vec<_>>());
         let arities: Vec<(u8, u8)> = forks.keys().map(|k| (*k, f.fork_ways[*k as usize])).collect();
         let n_configs: usize = arities.iter().map(|(_, w)| *w as usize).product();
-        ensure!(n_configs <= MAX_CONFIGS, "shape {id}: {n_configs} fork configurations ({arities:?})");
+        if n_configs > crate::trace::domain::MAX_CONFIGS {
+            return Err(too_many_configs(id, n_configs, &arities));
+        }
         let m = |n: &NodeId| cmap[*n as usize];
         let roots: Vec<Roots> = roots_old.iter().map(|r| Roots { live: m(&r.live), error: m(&r.error), xy: r.xy.map(|(x, y)| (m(&x), m(&y))), fields: r.fields.iter().map(m).collect() }).collect();
         let cone = Cone { graph: cone, roots, forks, arities, n_forks: f.forks };
@@ -584,6 +595,11 @@ impl<A: GraphArith> Table<'_, A> {
         Ok(())
     }
 
+}
+
+/// Shape `id` refused for its `n` fork configurations (`MAX_CONFIGS`).
+fn too_many_configs(id: usize, n: usize, arities: &[(u8, u8)]) -> anyhow::Error {
+    anyhow!("shape {id}: {n} fork configurations ({arities:?})")
 }
 
 impl<A: GraphArith> Cone<A> {
