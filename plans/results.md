@@ -47,7 +47,7 @@ is the first level whose first win equals H. (3,3) is the first arc result.
 | (6,1) | 1500 m | 89 | TAS15, offset 25 | split frame, `r0sxhn..r4sxhn, r4sxh..r15sxh, rxsx`, level -1 (178,5) steps; h176 steps refuted at level 5 | `room_6_1_exit_frame_89.txt` | 10-02 | `7c09449` | the split frame: kernels 288k -> 23k bodies, f2-f45 955 s -> 152 s, identical states |
 | (7,1) | 1600 m | 86 | TAS16, offset 27 | `r0sxhn..r4sxhn, r4sxh..r15sxh, rxsx` at h86; first win 86 from level 8 | `room_7_1_exit_frame_86.txt` | 10-01 | `2cd72d5` | the slack past the exact-object level was rem precision, refuted a frame per rung |
 | (0,2) | 1700 m | 81 | TAS17, offset 25 | `r0sxhn..r4sxhn, r4sxh..r15sxh, rxsx`, level -1 (81,5); h80 refuted at level 11 | `room_0_2_exit_frame_81.txt` | 10-01 | `2a97a47` | the map-row nibble swap (`5746919`: rows 2-3 were garbage); `tile_flag_over` read only tile row 0 for an unknown `y` (`52a368a`, a spurious 80) |
-| (1,2) | 1800 m | 103 | TAS18, offset 27, its seed | `r0sxhnp, r0sxhn, r1sxhn..r4sxhn, r4sxh..r15sxh, rxsx`; h102 refuted at level 8. RE-PROVEN 10-25 by `r0sxhn` alone (no `p`): arc bound 99, the concrete search's first win 103, 8 min | `room_1_2_exit_frame_103.txt` (seeds 0.9397, 0, rnd) | 10-02 | `f5661ef` | the platform exact at level 1 marked 253M states: keep `p` longer |
+| (1,2) | 1800 m | 103 | TAS18, offset 27, its seed | `r0sxhnp, r0sxhn, r1sxhn..r4sxhn, r4sxh..r15sxh, rxsx`; h102 refuted at level 8. RE-PROVEN 10-25 by `r0sxhn` alone (no `p`): arc bound 99, the concrete search's first win 103, 8 min. Since 11-29 `r0sxn,r0sx`: bounds 99, 103, the witness at the bound (103 depth-first steps), 69 s | `room_1_2_exit_frame_103.txt` (seeds 0.9397, 0, rnd) | 10-02 | `f5661ef` | the platform exact at level 1 marked 253M states: keep `p` longer |
 | (2,2) | 1900 m | 74 | TAS19, offset 23 | `r0sxh..r15sxh, rxsx`, level -1 (74,5); h73 refuted at level 5 | `room_2_2_exit_frame_74.txt` | 10-02 | `9a449c8` | no object to abstract |
 | (3,2) | 2000 m | 128 | TAS20, offset 31, its seeds | `r0sxhn..r4sxhn, r4sxh..r15sxh, rxsx`, level -1 (128,5); h127 refuted at level 6 | `room_3_2_exit_frame_128.txt` (TAS20's seeds, rnd) | 10-02 | `b250941` | abstract-balloon marks grew with rem (31M -> 171M) until the first exact-balloon level (6.6M) |
 | (4,2) | 2100 m | 71 | TAS21, offset 37 | `r0sxhn..r4sxhn, r4sxh..r15sxh, rxsx`, level -1 (71,5); h70 refuted at level 7 | `room_4_2_exit_frame_71.txt` (seeds 0, 0.5, rnd) | 10-02 | `540871f` | the default offset scan (20-32) found nothing: the player first exists on frame 38 |
@@ -120,7 +120,7 @@ diagonal dash, the summit ones on the flag).
 | (1,0) | any% | `r0sx` | 99 | DFS, 99 steps | 99 | 0:20 | 1.4 GB |
 | (4,0) | any% | `r0sx` | 76 | DFS, 76 steps | 76 | 0:17 | 1.9 GB |
 | (5,3) | any% | `r0sxn`, (79,5) | 78 | DFS at 78: none (4,085 steps); BFS 105,673 steps | 79 | 2:48 | 5.4 GB |
-| (1,2) | any% | `r0sxn` | 99 | DFS at 99: none (92,315 steps); BFS 20.3M steps | 103 | 23:46 | 17.8 GB |
+| (1,2) | any% | `r0sxn,r0sx` (since 11-29) | 99, 103 | DFS, 103 steps | 103 | 1:09 | 6.2 GB |
 | (6,3) | any% (summit) | `r0sx` | 55 | DFS, 55 steps | 55 | 0:05 | 0.9 GB |
 | (6,3) | gemskip any% | `r0sx`, `--frames 64` | 57 | DFS, 57 steps | 57 | 0:14 | 1.0 GB |
 | (6,0) | nodiag | split `r0sxf` | 73 | DFS, 73 steps | 73 | 8:37 | 12.8 GB |
@@ -132,7 +132,12 @@ diagonal dash, the summit ones on the flag).
 Where the bound is under the optimum the breadth-first search carries the
 proof, and it grows with the buffer, the real game's own state: (4,3) 100%
 31.2M steps and 26 GB against 8.1M and 4 GB without the buffer, (1,2) any%
-20.3M and 18 GB against 4.62M and 6.7 GB. The concrete identity modulo the
+20.3M and 18 GB against 4.62M and 6.7 GB. (1,2) any% ran `r0sxn` alone
+until 2026-11-29 (on 62bc83e3: bound 99, DFS at 99 none in 86,897 steps,
+BFS 15.75M steps, 1,214 s, 6.5 GB); the ladder's `r0sx` forward, filtered
+by `r0sxn`'s 28,322 reached nodes, takes 1.1 s and its bound is the
+optimum: the depth-first try finds the same witness in 103 steps, 69 s in
+all (develop 43d29a6b). The concrete identity modulo the
 table's EXACT entries (the dead timers) saves 0.9% (room (6,1) nodiag): it
 is not the dead fields.
 
@@ -312,10 +317,14 @@ room alone and misses it; Celia models it.
   flag: they are exact (room (6,0) split `r0sxhf`; (2,1), (1,2) `r0sxhn`).
   `--split-frame` where the kernels are
   too big ((6,0), (6,1)): `--frames` and level -1's H stay in frames.
-- **The ladder** where the level-0 bound is well below the reference; down
+- **The ladder** where the level-0 bound is below the reference; down
   to `r0sxh` (and `r0sx`) the arc bound is the answer, so a lower horizon
   is refuted by the arcs and a higher one finds the witness at the bound.
-  Count up from the bound on the kept level-0 tree.
+  A few frames of slack already pay: any% (1,2) at `r0sxn` alone, bound
+  99 against 103, is a 15.75M-step breadth-first search (20 min); with
+  `r0sxn,r0sx` the filtered `r0sx` forward takes 1.1 s, its bound is 103
+  and the witness is found at it in 103 steps (69 s in all). Count up from
+  the bound on the kept level-0 tree.
 - `--frames C --ceiling`: C is a known solution's, so a refutation or no
   witness is an error. Without one, `--frames H` with H generous.
 - `rewrite category` runs a category end to end: the real-play

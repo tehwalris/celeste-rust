@@ -30,8 +30,13 @@ use std::path::Path;
 
 use profile::Profile;
 
-/// Every room profile under `root` (`<category>/<room>/`, any depth): the
-/// directories holding a search log, by name (their path under `root`).
+/// Where the store keeps a room's REPLACED profiles (a search under
+/// another setting), never read: a room's truth is the profile in its place.
+pub const SUPERSEDED: &str = "superseded";
+
+/// Every room profile under `root` (`<category>/<room>/`, any depth, but
+/// `SUPERSEDED`): the directories holding a search log, by name (their path
+/// under `root`).
 pub fn read_profiles(root: &Path) -> Result<Vec<Profile>> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -40,6 +45,9 @@ pub fn read_profiles(root: &Path) -> Result<Vec<Profile>> {
         for e in std::fs::read_dir(&d).with_context(|| d.display().to_string())? {
             let p = e?.path();
             if p.is_dir() {
+                if p == root.join(SUPERSEDED) {
+                    continue;
+                }
                 stack.push(p);
             } else if is_search_log(&p) {
                 has_log = true;

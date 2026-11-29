@@ -272,7 +272,9 @@ correctness pass.
   `profile.json`'s `load.contaminated`: other processes busy on more than 4
   CPUs in a quarter of its samples; else a load over 20) is CONTAMINATED
   and left out of the CLEAN total; its clean rerun (`ROOM-clean` beside it
-  in the store) is the room's truth.
+  in the store) is the room's truth. A profile replaced by a search under
+  another setting moves to `superseded/` (kept, never read: any% (1,2) at
+  `r0sxn` alone, `superseded/any_1_2_r0sxn`).
 - **The samples** (`estimate::plan`, chosen by `rewrite estimate profiles`:
   per phase the rooms by their share of its measured total, and what the
   samples cover):
@@ -307,10 +309,11 @@ correctness pass.
     community TAS its search preferred, never our own witness), each
     stepped under every input class as the concrete search steps a parent
     (the reference engine, the win test, the exact identity), on one
-    worker and on all. The breadth-first searches that dominate their
-    category: any% (1,2), 100% (4,3) and (6,1). A step's cost is its
-    room's (its objects'), and its route's states stand for the layers'
-    only roughly: own samples -0.1%, +10% and +18% against their truths.
+    worker and on all. The breadth-first searches that dominate the
+    phase: 100% (4,3) and (6,1) (any% (1,2)'s, until the ladder made it a
+    103-step depth-first try). A step's cost is its room's (its objects'),
+    and its route's states stand for the layers' only roughly: +10% and
+    +18% against their truths.
   - START-UP (`--startup`, ~3 min, outside the 30 s): an object room's
     kernel set built cold. Without it start-up is as the profiles measured
     it.
