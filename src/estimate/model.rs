@@ -464,29 +464,35 @@ fn power_fit(points: &[(f64, f64)], spread: f64, clamp: (f64, f64), fixed: f64) 
     Some(((my - p * mx).exp(), p))
 }
 
-/// A KERNEL SET'S BUILD COSTS, from a cold build (`estimate run
-/// --startup`): the tracing per fused node, and a kernel's build (`llc`,
-/// `as`, `ld`) as `c n^power` for its fused nodes `n`, fitted over the
-/// build's kernels in log space (superlinear: the profiles' assembly is
-/// linear while every kernel is small, 2-4x that once one reaches 24k-86k
-/// nodes). A set's assembly is its CRITICAL PATH: the larger of its
-/// largest kernel's build and every kernel's over the workers.
+/// A KERNEL SET'S START-UP COSTS, from a sample built cold and loaded back
+/// (`estimate run --startup`), all of it from the build thread's start to
+/// its end: the tracing per fused node; a kernel's job (`llc`, `as`, `ld`,
+/// its `AsmKernel` made) as `c n^power` for its fused nodes `n`, fitted
+/// over the build's kernels in log space (superlinear: the profiles'
+/// assembly is linear while every kernel is small, 2-4x that once one
+/// reaches 24k-86k nodes); what follows the kernels' pool (`unify`, the
+/// cache's store, the thread's end) per fused node; and a cache hit's load
+/// per fused node. A build's assembly is its CRITICAL PATH: the larger of
+/// its largest kernel's job and every kernel's over the workers.
 #[derive(Clone, Debug)]
 pub struct KernelCosts {
     pub trace: f64,
     pub c: f64,
     pub power: f64,
+    pub finish: f64,
+    pub load: f64,
 }
 
 impl KernelCosts {
-    /// From a cold build: its tracing and per kernel (fused nodes, build
-    /// wall). Kernels of one size alone fix no power: 1 then.
-    pub fn of(trace_s: f64, kernels: &[(usize, f64)]) -> KernelCosts {
-        let fused: usize = kernels.iter().map(|k| k.0).sum();
-        let pts: Vec<(f64, f64)> = kernels.iter().map(|&(n, s)| (n as f64, s)).collect();
+    /// From a sample's build `cold` (its tracing, its pool, its kernels'
+    /// (fused nodes, job wall), its whole) and its load `hit`. Kernels of
+    /// one size alone fix no power: 1 then.
+    pub fn of(cold: &crate::compiled::KernelSet, hit: &crate::compiled::KernelSet) -> KernelCosts {
+        let per = |s: f64, n: u64| s / n.max(1) as f64;
+        let pts: Vec<(f64, f64)> = cold.walls.iter().map(|&(n, s)| (n as f64, s)).collect();
         // A spread of under 2x in size fixes no power.
         let (c, power) = power_fit(&pts, (2f64.ln() / 2.0).powi(2), (1.0, 2.5), 1.0).unwrap_or((0.0, 1.0));
-        KernelCosts { trace: trace_s / fused.max(1) as f64, c, power }
+        KernelCosts { trace: per(cold.trace_s, cold.fused), c, power, finish: per(cold.wall_s - cold.trace_s - cold.pool_s, cold.fused), load: per(hit.load_s, hit.fused) }
     }
 
     /// One kernel's build of `n` fused nodes (seconds).
@@ -494,8 +500,12 @@ impl KernelCosts {
         if n <= 0.0 { 0.0 } else { self.c * n.powf(self.power) }
     }
 
-    /// A profiled set's cold build (seconds): its tracing and its assembly.
+    /// A profiled set's start-up (seconds): a hit's load, a build's tracing,
+    /// assembly and what follows it.
     pub fn set(&self, k: &crate::compiled::KernelSet) -> f64 {
+        if k.hit {
+            return self.load * k.fused as f64;
+        }
         let largest = k.largest.iter().copied().max().unwrap_or(0) as f64;
         // Every kernel over the workers: the listed (largest) at their own
         // sizes, the rest at the mean of what is left.
@@ -503,7 +513,7 @@ impl KernelCosts {
         let rest = k.kernels.saturating_sub(k.largest.len() as u64) as f64;
         let left = (k.fused as f64 - k.largest.iter().sum::<u64>() as f64).max(0.0);
         let all = listed + if rest > 0.0 { rest * self.kernel(left / rest) } else { 0.0 };
-        self.trace * k.fused as f64 + self.kernel(largest).max(all / k.workers.max(1) as f64)
+        (self.trace + self.finish) * k.fused as f64 + self.kernel(largest).max(all / k.workers.max(1) as f64)
     }
 }
 
@@ -586,22 +596,29 @@ mod tests {
         assert_eq!(Curve::default().at(3.0), 0.0);
     }
 
-    /// A cold build's kernels give `llc`'s power over their sizes; a set's
-    /// assembly is its largest kernel's build or every kernel's over the
-    /// workers, whichever is longer; one size alone fixes no power.
+    /// A sample's kernels give their jobs' power over their sizes; a built
+    /// set's assembly is its largest kernel's job or every kernel's over
+    /// the workers, whichever is longer, its tracing and what follows its
+    /// pool per fused node; a hit's load per fused node; one size alone
+    /// fixes no power.
     #[test]
     fn a_kernel_set_builds_on_its_critical_path() {
-        let kernels: Vec<(usize, f64)> = [1000usize, 4000, 16000, 64000].iter().map(|&n| (n, 2e-5 * (n as f64).powf(1.5))).collect();
-        let k = KernelCosts::of(10.0, &kernels);
+        use crate::compiled::KernelSet;
+        let walls: Vec<(usize, f64)> = [1000usize, 4000, 16000, 64000].iter().map(|&n| (n, 2e-5 * (n as f64).powf(1.5))).collect();
+        let cold = KernelSet { trace_s: 10.0, pool_s: 30.0, wall_s: 42.5, fused: 85000, walls, ..Default::default() };
+        let k = KernelCosts::of(&cold, &KernelSet { hit: true, load_s: 1.7, fused: 85000, ..Default::default() });
         assert!((k.power - 1.5).abs() < 1e-9 && (k.c - 2e-5).abs() < 1e-12, "{k:?}");
-        assert!((k.trace - 10.0 / 85000.0).abs() < 1e-12);
-        let set = |largest: Vec<u64>, kernels: u64, fused: u64| crate::compiled::KernelSet { kernels, fused, largest, workers: 16, ..Default::default() };
-        // One big kernel: its own build is the path.
+        assert!((k.trace - 10.0 / 85000.0).abs() < 1e-12 && (k.finish - 2.5 / 85000.0).abs() < 1e-12 && (k.load - 2e-5).abs() < 1e-12, "{k:?}");
+        let set = |largest: Vec<u64>, kernels: u64, fused: u64| KernelSet { kernels, fused, largest, workers: 16, ..Default::default() };
+        // One big kernel: its own job is the path.
         let one = set(vec![64000], 100, 64000 + 99 * 1000);
-        assert!((k.set(&one) - (k.trace * one.fused as f64 + k.kernel(64000.0))).abs() < 1e-9);
+        assert!((k.set(&one) - ((k.trace + k.finish) * one.fused as f64 + k.kernel(64000.0))).abs() < 1e-9);
         // Many small ones: their sum over the workers.
         let many = set(vec![1000], 1600, 1_600_000);
-        assert!((k.set(&many) - (k.trace * many.fused as f64 + 1600.0 * k.kernel(1000.0) / 16.0)).abs() < 1e-6);
-        assert_eq!(KernelCosts::of(1.0, &[(2000, 0.1), (2100, 0.11)]).power, 1.0, "under 2x in size: no power");
+        assert!((k.set(&many) - ((k.trace + k.finish) * many.fused as f64 + 1600.0 * k.kernel(1000.0) / 16.0)).abs() < 1e-6);
+        // A hit: its load.
+        assert!((k.set(&KernelSet { hit: true, load_s: 99.0, ..many }) - 32.0).abs() < 1e-9);
+        let small = KernelSet { walls: vec![(2000, 0.1), (2100, 0.11)], ..Default::default() };
+        assert_eq!(KernelCosts::of(&small, &KernelSet::default()).power, 1.0, "under 2x in size: no power");
     }
 }

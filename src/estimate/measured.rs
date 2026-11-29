@@ -37,11 +37,13 @@ pub struct Concrete {
     pub run: ConcreteRun,
 }
 
-/// A cold kernel build's (`compiled::KernelSet`).
+/// A start-up sample's (`compiled::KernelSet`s): its kernel set built
+/// cold, and loaded back from the kernel cache.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Kernels {
     pub profile: String,
     pub set: crate::compiled::KernelSet,
+    pub hit: crate::compiled::KernelSet,
 }
 
 /// Every sample's measurements, and the run's own: when, at what load,

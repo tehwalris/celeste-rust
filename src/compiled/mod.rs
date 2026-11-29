@@ -115,7 +115,8 @@ impl<N: KernelLanes> Kernels<N> {
     /// The set's cold build (tracing and assembly, seconds), where this
     /// process built it; none where the kernel cache held it.
     pub(crate) fn cold_build_s(&self) -> Option<f64> {
-        self.registry().built().map(|b| b.trace_s + b.assemble_s)
+        let s = self.registry().set();
+        (!s.hit).then_some(s.trace_s + s.assemble_s)
     }
 
     /// Kernel `k`'s text digest: a rebuilding tool's identity check.

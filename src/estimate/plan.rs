@@ -71,10 +71,12 @@ pub const FORWARD: &[ForwardSample] = &[
 
 /// THE START-UP SAMPLES (`estimate run --startup`; else start-up as the
 /// profiles measured it): profiles whose level-0 kernel set is built cold
-/// (the kernel cache neither read nor written): an object room's, whose
-/// tracing and largest kernels are the costly ones, and a split-frame
-/// room's (a room takes the one of its own frame).
-pub const KERNELS: &[&str] = &["any/3_0", "any/6_0"];
+/// into a scratch kernel cache and loaded back from it
+/// (`asm_kernel::startup_sample`): an object room's, whose tracing and
+/// largest kernels are the costly ones, a typical room's (its tracing per
+/// node half the object room's), and a split-frame room's (a set takes
+/// the one of its own frame nearest in size).
+pub const KERNELS: &[&str] = &["any/3_0", "any/0_3", "any/6_0"];
 
 /// THE CONCRETE SAMPLES: the breadth-first searches that dominate the
 /// concrete phase (100% (4,3) 1,773 of its 1,858 s, (6,1) 1,501 of
@@ -206,8 +208,10 @@ pub struct ConcreteMeasured {
 pub struct KernelMeasured {
     pub profile: String,
     pub costs: super::model::KernelCosts,
-    /// Its room's clock (a room takes the sample of its own).
+    /// Its room's clock and its set's fused nodes (a set takes the sample
+    /// of its own clock nearest in size).
     pub clock: crate::settings::Clock,
+    pub fused: u64,
 }
 
 /// A backward sample as run: its costs.
@@ -445,10 +449,16 @@ pub fn estimate(profiles: &[Profile], kernels: &[KernelMeasured], forward: &[For
             }
             _ => est.concrete = truth.dfs + truth.bfs,
         }
-        est.kernels = match kernels.iter().find(|k| k.clock == p.clock).or_else(|| kernels.first()) {
-            Some(k) => p.startup.kernels.iter().map(|s| if s.hit { s.load_s } else { k.costs.set(s) }).sum(),
-            None => truth.kernels,
+        // Per set the sample of its clock nearest in fused nodes: the
+        // tracing's cost a node is a room's (any% (3,0)'s 10 us, a typical
+        // room's 5-7).
+        let near = |s: &crate::compiled::KernelSet| {
+            let size = |k: &&KernelMeasured| (k.fused.max(1) as f64 / s.fused.max(1) as f64).ln().abs();
+            let own: Vec<&KernelMeasured> = kernels.iter().filter(|k| k.clock == p.clock).collect();
+            let from = if own.is_empty() { kernels.iter().collect() } else { own };
+            from.into_iter().min_by(|a, b| size(a).total_cmp(&size(b)))
         };
+        est.kernels = if kernels.is_empty() { truth.kernels } else { p.startup.kernels.iter().map(|s| near(s).map_or(0.0, |k| k.costs.set(s))).sum() };
         est.measured = truth.wall - truth.kernels - truth.forward - truth.backward - truth.dfs - truth.bfs;
         let (fp, other) = (forward_peak, other_peaks(p));
         out.push(RoomEstimate { name: p.name.clone(), startup: startup_cache(p), est, truth, stages, forward_from, concrete_from, peak: (fp.max(other), p.peak_gb.unwrap_or(0.0)), forward_peak: (fp, measured_forward_peak(p)), forward_instr, load: p.load, contaminated: p.contaminated.unwrap_or(p.load.is_some_and(|l| l > CONTAMINATED)) });

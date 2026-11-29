@@ -324,8 +324,10 @@ correctness pass.
     `CARGO_TARGET_DIR` and `perf record -e cycles:u --call-graph fp
     --user-callchains` (`perf_event_paranoid` 2).
   - START-UP (`--startup`, ~3 min, outside the 30 s): an object room's
-    kernel set built cold. Without it start-up is as the profiles measured
-    it.
+    kernel set and a split room's built cold into a scratch kernel cache,
+    as a miss builds and stores it, then loaded back from it, as a hit
+    (`asm_kernel::startup_sample`), each timed from its build thread's
+    start to its end. Without it start-up is as the profiles measured it.
 - **The model** (`estimate::model`):
   - a forward frame is 18 STAGES (decode, kernel input, kernel, emit, unit
     end, re-push, regions, the wave's idle, the frame end's steps, the
@@ -346,10 +348,13 @@ correctness pass.
     breadth-first layer's steps over the workers its parents keep busy (16
     a task); a room takes its own sample, else its room's in the other
     category, else the first;
-  - kernel sets (`--startup`): tracing per fused node; a kernel's build `c
-    n^power` fitted over the cold build's kernels; the set's assembly its
-    critical path (its largest kernel against every kernel over the
-    workers);
+  - kernel sets (`--startup`), every profiled set, built or loaded: a
+    build's tracing per fused node, its assembly's critical path (its
+    largest kernel's job against every kernel's over the workers; a job
+    `c n^power` fitted over the sample's kernels, `llc`, `as`, `ld` and its
+    `AsmKernel` made) and what follows the kernels' pool (`unify`, the
+    cache's store, the thread's end) per fused node; a hit's load per
+    fused node;
   - memory: per frame the room's own base (its first frame's anonymous
     set and file pages), the visited set's, the frontier's and the grown
     states' bytes per state as the sample's largest place holds them, on
