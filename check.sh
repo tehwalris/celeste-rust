@@ -497,7 +497,7 @@ fixtures() {
 
 # THE ESTIMATE (plans/devloop.md "The estimate"): `estimate` builds the
 # RELEASE binary (the profiles' own) and runs `rewrite estimate run`, every
-# sample timed and the report printed (~50 s with a warm kernel cache);
+# sample timed and the report printed (~40 s with a warm kernel cache);
 # `estimate-check` is its correctness pass, outside every timer: every
 # sample's frames, backward steps and concrete steps again, fingerprinted by
 # content against gates/estimate/ (`--pin` writes them). Both build the

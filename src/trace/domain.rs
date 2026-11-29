@@ -360,6 +360,8 @@ pub struct Symbolic<A: GraphArith> {
     lane_memo: rustc_hash::FxHashMap<NodeId, bool>,
     /// `reads_unknown_atom`'s memo: structural, like `lane_memo`.
     atom_memo: rustc_hash::FxHashMap<NodeId, bool>,
+    /// `unknown_select`'s memo: structural, like `lane_memo`.
+    select_memo: rustc_hash::FxHashMap<NodeId, bool>,
     /// These three depend on the input cells' types (the graph's
     /// `cell_kind`; dropped by `forget_intervals`).
     undecidable_memo: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, bool>>,
@@ -398,7 +400,15 @@ pub struct FrameScratch<A: GraphArith> {
     /// (`frame::trace_frame`'s `merge_refused_on`, `set_merge_refused`).
     merge_refused: Vec<u32>,
     merge_refused_memo: rustc_hash::FxHashMap<NodeId, bool>,
+    /// Level -1's counted forks (`Symbolic::count_configs`), sorted, and
+    /// the configurations and arities that passed `MAX_CONFIGS`.
+    pub configs: Vec<u8>,
+    pub over_configs: Option<(usize, Vec<(u8, u8)>)>,
 }
+
+/// More fork configurations than this in one level -1 shape is refused
+/// (level -1 specializes every one).
+pub const MAX_CONFIGS: usize = 1 << 14;
 
 
 impl<A: GraphArith> Symbolic<A> {
@@ -541,17 +551,13 @@ impl<A: GraphArith> Symbolic<A> {
     /// on some lanes), so operations distribute over the arms and the unknown is
     /// never an arithmetic operand. EXACT: `op(Sel(c, t, f)) = Sel(c, op(t),
     /// op(f))`, same error.
-    fn unknown_select(&self, n: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
-        fn holds<A: GraphArith>(g: &Graph<A>, n: NodeId) -> bool {
-            let node = g.get(n);
-            match node.op {
-                Op::UnknownNum { .. } => true,
-                Op::Sel => holds(g, node.args[1]) || holds(g, node.args[2]),
-                _ => false,
-            }
-        }
+    fn unknown_select(&mut self, n: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
         let node = self.graph.get(n);
-        (node.op == Op::Sel && holds(&self.graph, n)).then(|| (node.args[0], node.args[1], node.args[2]))
+        if node.op != Op::Sel {
+            return None;
+        }
+        let (c, t, f) = (node.args[0], node.args[1], node.args[2]);
+        selects_unknown(&self.graph, &mut self.select_memo, n).then_some((c, t, f))
     }
 
     /// Is anything unknown in the traced set (the fly fruit)? Enables
@@ -772,6 +778,25 @@ impl<A: GraphArith> Symbolic<A> {
             self.frame.fork_memo.insert((*v, p.cut), (d, (value, valid)));
         }
         Fork { value, valid, id: d }
+    }
+
+    /// LEVEL -1 counts the configurations of the forks that partition the
+    /// lanes (`FrameScratch::configs`) as they are minted, and refuses fork
+    /// `d` once their arities multiply past `MAX_CONFIGS`: the trace stops
+    /// there, not after (room (6,0) 100%'s shape traced 16 minutes to be
+    /// refused).
+    fn count_configs(&mut self, d: u8) -> Result<()> {
+        if !self.frame.configs.contains(&d) {
+            self.frame.configs.push(d);
+            self.frame.configs.sort_unstable();
+        }
+        let arities: Vec<(u8, u8)> = self.frame.configs.iter().map(|&k| (k, self.graph.fork_ways(k))).collect();
+        let n = arities.iter().fold(1usize, |p, (_, w)| p.saturating_mul(*w as usize));
+        if n > MAX_CONFIGS {
+            self.frame.over_configs = Some((n, arities));
+            bail!("{n} fork configurations, past {MAX_CONFIGS}");
+        }
+        Ok(())
     }
 
     /// THE unknown boolean an output widening writes: one hash-consed node,
@@ -1060,6 +1085,9 @@ impl<A: GraphArith> Domain for Symbolic<A> {
             Cut::Ints => bail!("a split cuts at the floors or the rounds, not the whole numbers"),
         };
         let f = self.fork(v, Partition { cut, ways, memo: true }, origin);
+        if self.uncapped_ways && !self.graph.is_literal_fork(f.value) {
+            self.count_configs(f.id)?;
+        }
         Ok((f.value, f.valid))
     }
 
@@ -1290,6 +1318,35 @@ fn cone_any<A: GraphArith>(g: &Graph<A>, memo: &mut rustc_hash::FxHashMap<NodeId
     memo[&n]
 }
 
+/// Does select `n` reach the unknown number through the arms of selects
+/// (not their conditions)? Memoized per select in `memo`: nested selects
+/// share their arms, and the tree they unfold to is exponential (room
+/// (6,0) 100%'s level -1 shape traced 16 minutes in it, unmemoized).
+fn selects_unknown<A: GraphArith>(g: &Graph<A>, memo: &mut rustc_hash::FxHashMap<NodeId, bool>, n: NodeId) -> bool {
+    // An arm that is no select answers itself.
+    let leaf = |x: NodeId| match g.get(x).op {
+        Op::UnknownNum { .. } => Some(true),
+        Op::Sel => None,
+        _ => Some(false),
+    };
+    let mut stack: Vec<(NodeId, bool)> = vec![(n, false)];
+    while let Some((x, expanded)) = stack.pop() {
+        if memo.contains_key(&x) {
+            continue;
+        }
+        let a = &g.get(x).args;
+        let arms = [a[1], a[2]];
+        if expanded {
+            let v = arms.iter().any(|&y| leaf(y).unwrap_or_else(|| memo[&y]));
+            memo.insert(x, v);
+        } else {
+            stack.push((x, true));
+            stack.extend(arms.iter().filter(|&&y| leaf(y).is_none()).map(|&y| (y, false)));
+        }
+    }
+    memo[&n]
+}
+
 /// The `move` fork's arity: exact speed plus a rem within one grid cell
 /// spans at most two floors.
 pub const MOVE_WAYS: u8 = 2;
@@ -1317,6 +1374,60 @@ mod tests {
 
     fn p(v: i16) -> P8 {
         P8::from_i16(v)
+    }
+
+    /// SELECTS OF SELECTS are judged once per select: two chains of 64
+    /// selects, each select's arms the level below's two (a tree of 2^64
+    /// paths), over the unknown number and a number at the bottom, and over
+    /// two numbers.
+    #[test]
+    fn nested_selects_are_judged_once_each() {
+        for unknown in [true, false] {
+            let mut d = Symbolic::<P8>::default();
+            let mut s = if unknown { d.unknown_num(false) } else { d.konst(p(1)) };
+            let mut t = d.konst(p(2));
+            for i in 0..64 {
+                let (c, e) = (2 * i, 2 * i + 1);
+                d.graph.set_cell_kind(c, Ty::Bool);
+                d.graph.set_cell_kind(e, Ty::Bool);
+                let (c, e) = (d.graph.leaf(Op::Cell(c)), d.graph.leaf(Op::Cell(e)));
+                (s, t) = (d.graph.fold(Op::Sel, vec![c, s, t]), d.graph.fold(Op::Sel, vec![e, s, t]));
+            }
+            assert_eq!(d.unknown_select(s).is_some(), unknown);
+            assert!(d.select_memo.len() <= 128, "{} selects judged", d.select_memo.len());
+        }
+    }
+
+    /// LEVEL -1 IS REFUSED WHILE TRACING: the `split` whose arity takes the
+    /// counted configurations past `MAX_CONFIGS` fails there, with the count
+    /// and arities so far (level -1's refusal); a second split of one value
+    /// is its fork again, a literal's fork counts nothing, and a trace at
+    /// another level (ways capped) counts none.
+    #[test]
+    fn a_level_minus_one_trace_is_refused_at_the_fork_past_the_cap() {
+        for level_minus_one in [true, false] {
+            let mut d = Symbolic::<P8>::default();
+            d.uncapped_ways = level_minus_one;
+            let cells: Vec<NodeId> = (0..3)
+                .map(|i| {
+                    d.graph.set_cell_kind(i, Ty::Ival);
+                    d.graph.leaf(Op::Cell(i))
+                })
+                .collect();
+            d.forget_intervals();
+            let literal = d.graph.leaf(Op::Const(P8::lit(p(0)), P8::lit(p(3))));
+            for (v, ways) in [(cells[0], 128), (cells[0], 128), (literal, 4), (cells[1], 128)] {
+                d.split(Cut::Floors, &v, ways).expect("at most the cap");
+            }
+            let past = d.split(Cut::Floors, &cells[2], 2);
+            if level_minus_one {
+                assert_eq!(d.frame.configs, [0, 2, 3]);
+                assert!(past.is_err());
+                assert_eq!(d.frame.over_configs, Some((2 * MAX_CONFIGS, vec![(0, 128), (2, 128), (3, 2)])));
+            } else {
+                assert!(past.is_ok() && d.frame.configs.is_empty() && d.frame.over_configs.is_none());
+            }
+        }
     }
 
     /// THE ROUND FORK (doubles): `rem + ox` of an interval remainder, forked

@@ -113,7 +113,12 @@ weakened:
 
 Still refused or not converging: the summit (it measures the room exit) and
 the platform rooms (6,0), (2,1), (1,2), in fixed and float (measured at
-`p`; not tried since the platforms are exact).
+`p`). With the platforms exact, 100% (6,0) at S = 5 is refused in 21 s:
+shape 4 has 123,904 fork configurations (ten platforms' 2-way forks, the
+player's 11 x 11), past `MAX_CONFIGS` (16,384). The count is kept while
+tracing (`Symbolic::count_configs`), and the trace stops at the fork past
+the cap; it took 988 s before, 965 of them in a tree walk of nested
+selects (`selects_unknown`, now memoized).
 
 ## Deferred: the off-screen lane
 
