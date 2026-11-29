@@ -683,6 +683,27 @@ pub struct MissKey<N: Arithmetic> {
     pub missing: Vec<(u32, Code<N>)>,
 }
 
+impl<N: Arithmetic> MissKey<N> {
+    /// A missing code's TERM of the content hash (`content_hash`).
+    #[inline]
+    pub fn term(cell: u32, code: Code<N>) -> u64 {
+        mix64(((cell as u64) << 8 | code.kind as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ N::fold(code.word()))
+    }
+
+    /// The content hash of shape `shape`, packed fields `partial` and
+    /// missing codes whose terms sum to `terms`: a SUM, so the parts of a
+    /// content hash apart (the emission's uniform part once an outcome).
+    #[inline]
+    pub fn hash_with(shape: u64, partial: Key, terms: u64) -> u64 {
+        mix64(shape ^ partial.0.wrapping_mul(0xc2b2_ae3d_27d4_eb4f) ^ partial.1.rotate_left(31)).wrapping_add(terms)
+    }
+
+    /// Its content hash (`Provisional::intern`'s).
+    pub fn content_hash(&self) -> u64 {
+        Self::hash_with(self.shape, self.partial, self.missing.iter().fold(0u64, |s, &(c, code)| s.wrapping_add(Self::term(c, code))))
+    }
+}
+
 /// What a key space gained: shapes, codes (with their indices) and bit runs
 /// (with their places). Recorded per frame; a replay is order-free.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1145,8 +1166,23 @@ const PROV_SHARDS: usize = 256;
 /// `PROVISIONAL | shard << 32` (high word), local number (low word). Ids
 /// depend on scheduling; the translation turns them into final keys.
 pub struct Provisional<N: Arithmetic> {
-    shards: Vec<Mutex<(FxHashMap<MissKey<N>, u32>, Vec<MissKey<N>>)>>,
+    shards: Vec<Mutex<ProvShard<N>>>,
     shapes: Mutex<FxHashMap<u64, std::sync::Arc<Layout>>>,
+}
+
+/// A shard's contents, each held once, by local number; per content hash
+/// its last content (`by_hash`) and per content the one before it of that
+/// hash (`next`, `NONE` ends): a content is hashed once and cloned once.
+struct ProvShard<N: Arithmetic> {
+    by_hash: FxHashMap<u64, u32>,
+    next: Vec<u32>,
+    list: Vec<MissKey<N>>,
+}
+
+impl<N: Arithmetic> Default for ProvShard<N> {
+    fn default() -> Self {
+        ProvShard { by_hash: FxHashMap::default(), next: Vec::new(), list: Vec::new() }
+    }
 }
 
 impl<N: Arithmetic> Default for Provisional<N> {
@@ -1171,29 +1207,32 @@ impl<N: Arithmetic> Provisional<N> {
         self.shapes.lock().expect("the provisional shapes").get(&hash).cloned()
     }
 
-    pub fn intern(&self, m: MissKey<N>) -> Key {
-        use std::hash::{BuildHasher, Hash, Hasher};
-        let mut h = rustc_hash::FxBuildHasher.build_hasher();
-        m.hash(&mut h);
-        let shard = (mix64(h.finish()) >> 56) as usize & (PROV_SHARDS - 1);
+    /// The provisional key of content `m`, whose `content_hash` is `h`
+    /// (cloned only the first time: then `h` is checked).
+    pub fn intern(&self, m: &MissKey<N>, h: u64) -> Key {
+        let shard = (mix64(h) >> 56) as usize & (PROV_SHARDS - 1);
         let mut g = self.shards[shard].lock().expect("a provisional shard");
-        let (map, list) = &mut *g;
-        let n = match map.get(&m) {
-            Some(&n) => n,
-            None => {
-                let n = list.len() as u32;
-                list.push(m.clone());
-                map.insert(m, n);
-                n
+        let ProvShard { by_hash, next, list } = &mut *g;
+        let head = by_hash.get(&h).copied().unwrap_or(NONE);
+        let mut e = head;
+        while e != NONE {
+            if list[e as usize] == *m {
+                return (PROVISIONAL | shard as u64, e as u64);
             }
-        };
+            e = next[e as usize];
+        }
+        assert!(h == m.content_hash(), "exact keys: a provisional content of shape {:#x} under another's hash", m.shape);
+        let n = list.len() as u32;
+        list.push(m.clone());
+        next.push(head);
+        by_hash.insert(h, n);
         (PROVISIONAL | shard as u64, n as u64)
     }
 
     pub fn content(&self, k: Key) -> MissKey<N> {
         debug_assert!(is_provisional(k));
         let g = self.shards[(k.0 & !PROVISIONAL) as usize].lock().expect("a provisional shard");
-        g.1[k.1 as usize].clone()
+        g.list[k.1 as usize].clone()
     }
 }
 

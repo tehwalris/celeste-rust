@@ -1263,6 +1263,10 @@ impl<N: KernelLanes> AsmKernel<N> {
                     _ => key_fields.push(f),
                 }
             }
+            // By cell: a row's missing codes are merged from them
+            // (`emit::miss_key`).
+            key_fields.sort_unstable_by_key(|f| f.cell);
+            follow_fields.sort_unstable_by_key(|f| f.0.cell);
             // Every follower, and its leader, is per-row or uniform in each
             // outcome (else a row's follower would go unchecked).
             for &c in t.layout.deps().iter().flat_map(|d| std::iter::once(&d.leader).chain(&d.followers)) {
