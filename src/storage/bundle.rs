@@ -446,11 +446,21 @@ impl<'a> Block<'a> {
 
     /// Every record, in the block's order (`put_record`'s: the fields from
     /// the level on, the level's a delta past the first record).
-    pub(crate) fn records(&self, mut f: impl FnMut(&Ranked)) -> Result<()> {
+    pub(crate) fn records(&self, f: impl FnMut(&Ranked)) -> Result<()> {
+        self.records_of(|_| true, f)
+    }
+
+    /// The records of the sources `wanted` says (by rank), in the block's
+    /// order. A source comes with the run of level-4 records after it (its
+    /// next targets: the order is by mask, offset, transfer, source,
+    /// target): one not wanted, the run's varints are stepped over, not
+    /// decoded.
+    pub(crate) fn records_of(&self, mut wanted: impl FnMut(u32) -> bool, mut f: impl FnMut(&Ranked)) -> Result<()> {
         let b = self.body;
         let mut pos = 0usize;
         let mut r = Ranked { s: 0, t: 0, x: 0, o: 0, mask: 0 };
-        for k in 0..self.n {
+        let mut k = 0usize;
+        while k < self.n {
             ensure!(pos < b.len(), "an edge block ends at its record {k} of {}", self.n);
             let l = b[pos] as usize;
             pos += 1;
@@ -472,10 +482,27 @@ impl<'a> Block<'a> {
                 r.s = field(3, r.s, b, &mut pos);
             }
             r.t = field(4, r.t, b, &mut pos);
+            k += 1;
+            if l <= 3 && !wanted(r.s) {
+                // A level-4 record is its level byte and one varint.
+                while k < self.n && b.get(pos) == Some(&4) {
+                    pos += 1;
+                    while b.get(pos).is_some_and(|&x| x & 0x80 != 0) {
+                        pos += 1;
+                    }
+                    (pos, k) = (pos + 1, k + 1);
+                }
+                continue;
+            }
             f(&r);
         }
         ensure!(pos == b.len(), "an edge block did not decode to its end ({pos} of {} bytes)", b.len());
         Ok(())
+    }
+
+    /// Its records' count.
+    pub(crate) fn records_len(&self) -> usize {
+        self.n
     }
 
     /// Every bundle, keys resolved.
@@ -590,6 +617,17 @@ mod tests {
         Block::open(&back).unwrap().bundles(|b| got.push(b)).unwrap();
         got.sort_unstable();
         assert_eq!(got, bundles);
+        // `records_of`: exactly the wanted sources' records, in order.
+        let blk = Block::open(&back).unwrap();
+        let mut all = Vec::new();
+        blk.records(|r| all.push(*r)).unwrap();
+        assert_eq!(all.len(), blk.records_len());
+        for m in [0u32, 1, 2, 3, 7] {
+            let wanted = |s: u32| (s.wrapping_mul(2_654_435_761) >> 7) % 8 <= m;
+            let mut some = Vec::new();
+            blk.records_of(wanted, |r| some.push(*r)).unwrap();
+            assert_eq!(some, all.iter().copied().filter(|r| wanted(r.s)).collect::<Vec<_>>(), "sources wanted below {m}");
+        }
         // The region phase's encoder writes what `encode` does.
         let mut ids: Vec<Key> = bundles.iter().map(|b| b.t_key).collect();
         ids.sort_unstable();

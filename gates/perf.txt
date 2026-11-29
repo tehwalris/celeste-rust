@@ -4,6 +4,6 @@
 # Pinned 2026-11-29 (fwd-one-pass) when the count left the fingerprints. More
 # than 2% over its pin FAILS. Re-pin (./check.sh perf --pin) only on evidence
 # - an intended speedup, or a change that has to cost - and say why in the commit.
-r62h 13847651475
-r62h57 37369363737
-f42n 4380763670
+r62h 13256995934
+r62h57 33199745826
+f42n 4325406881
