@@ -420,13 +420,11 @@ big() {
     grep -hE '^\[bench\] (kernels|rep)' "$C/frame-r60s.err" | sed 's/^/    /' | cut -c1-200
 }
 
-# THE INSTRUCTION BUDGET (gates/perf.txt): a bench frame's one rep in
-# user-space instructions, counted by `perf stat -e instructions:u` over a
-# 3-rep and a 1-rep run of the RELEASE binary's `bench frame` (their
-# difference over 2: the kernel build, the tree's load and the process
-# start cancel; the rep's fingerprints are in it). Instructions do not move
-# with the machine's load as walls do (run to run within ~0.2%). 16 threads
-# always (the pin's).
+# THE INSTRUCTION BUDGET (gates/perf.txt): a bench frame's STEP in
+# user-space instructions of the RELEASE binary, as `bench frame` counts it
+# (its counters around the step alone, every thread: no kernel build, no
+# load, no fingerprint), the least of 3 reps. Instructions do not move with
+# the machine's load as walls do. 16 threads always (the pin's).
 PERF_PINS=gates/perf.txt
 perftier() {
     build
@@ -437,29 +435,20 @@ perftier() {
     step perf-f42n perfcount f42n 60
     cat "$C"/perf-*.line 2> /dev/null | sed 's/^/    /'
 }
-# perfcount NAME FRAME: one rep of the fixture's frame (its f/h/e lines the
+# perfcount NAME FRAME: the fixture's frame's step (its f/h/e lines the
 # pinned ones: the work measured is the pinned work) against its line in
 # gates/perf.txt: more than 2% over FAILS; more than 2% under passes, and
 # says to re-pin.
 perfcount() {
     local name=$1 f=$2
-    local n i1 i3 rep pin
+    local rep pin
     rm -f "$C/perf-$name.line"
-    # The kernel cache warmed first (`compiled::cache`): both counted runs
-    # load the kernels, so their build cancels; one that built them and one
-    # that loaded them would not.
-    ./safe-run.sh --memory "$MEM" -- "$RB" bench frame --tree "$F/$name" --step "$f" --threads 16 --reps 0 > /dev/null 2> "$C/perf-$name-warm.err" || return 1
-    for n in 1 3; do
-        ./safe-run.sh --memory "$MEM" -- perf stat -x, -e instructions:u -o "$C/perf-$name-$n.stat" -- "$RB" bench frame --tree "$F/$name" --step "$f" --edges --threads 16 --expect "$G/$name.frame" --reps "$n" > "$C/perf-$name-$n.frame" || return 1
-    done
-    i1=$(awk -F, '$3 ~ /^instructions/ {print $1}' "$C/perf-$name-1.stat")
-    i3=$(awk -F, '$3 ~ /^instructions/ {print $1}' "$C/perf-$name-3.stat")
-    [[ $i1 =~ ^[0-9]+$ && $i3 =~ ^[0-9]+$ ]] || { echo "perf stat counted no instructions ($C/perf-$name-1.stat): perf missing, or perf_event_paranoid > 2?" >&2; return 1; }
-    rep=$(( (i3 - i1) / 2 ))
-    (( rep > 0 )) || { echo "$name: $rep instructions a rep: implausible: a run built kernels the other did not?" | tee "$C/perf-$name.line" >&2; return 1; }
+    ./safe-run.sh --memory "$MEM" -- "$RB" bench frame --tree "$F/$name" --step "$f" --edges --threads 16 --expect "$G/$name.frame" --reps 3 > "$C/perf-$name.frame" 2> "$C/perf-$name.err" || return 1
+    rep=$(grep -oP '^\[bench\] rep \d+: .* \| \K\d+(?= instructions$)' "$C/perf-$name.err" | sort -n | head -1)
+    [[ $rep =~ ^[0-9]+$ ]] || { echo "bench frame counted no instructions ($C/perf-$name.err): perf_event_paranoid > 2?" >&2; return 1; }
     if [[ $PIN == --pin ]]; then
         if grep -q "^$name " "$PERF_PINS"; then sed -i "s/^$name .*/$name $rep/" "$PERF_PINS"; else echo "$name $rep" >> "$PERF_PINS"; fi
-        echo "re-pinned $name: $rep instructions a rep" | tee "$C/perf-$name.line" >&2
+        echo "re-pinned $name: $rep instructions a step" | tee "$C/perf-$name.line" >&2
         return
     fi
     pin=$(awk -v n="$name" '$1 == n {print $2}' "$PERF_PINS")
@@ -468,8 +457,8 @@ perfcount() {
     awk -v r="$rep" -v p="$pin" -v n="$name" 'BEGIN {
         d = 100 * (r - p) / p
         implausible = d > 20 || d < -20
-        note = implausible ? ": IMPLAUSIBLE: a run built kernels the other did not?" : (d > 2 ? ": OVER BUDGET" : (d < -2 ? ": faster, re-pin (./check.sh perf --pin) to keep the gain" : ""))
-        printf "%s: %.3f G instructions a rep, pinned %.3f G (%+.2f%%)%s\n", n, r / 1e9, p / 1e9, d, note
+        note = implausible ? ": IMPLAUSIBLE: another frame, or a broken count?" : (d > 2 ? ": OVER BUDGET" : (d < -2 ? ": faster, re-pin (./check.sh perf --pin) to keep the gain" : ""))
+        printf "%s: %.3f G instructions a step, pinned %.3f G (%+.2f%%)%s\n", n, r / 1e9, p / 1e9, d, note
         exit d > 2 || implausible
     }' | tee "$C/perf-$name.line" >&2
 }

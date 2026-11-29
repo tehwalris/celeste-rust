@@ -214,7 +214,9 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
         };
         let (ckpt, edges_dir) = (scratch.join("ckpt"), scratch.join("edges"));
         let timed = celeste_rust::storage::bench::timed_step(counters, cfg.threads(), || s.step(&engine, edges.then_some(edges_dir.as_path()), checkpoint.then_some(ckpt.as_path()), None))?;
-        eprintln!("[bench] rep {rep}: {} | rep {:.0} ms", timed.rep.stats.line(), timed.wall_s * 1e3);
+        // The step's own user instructions (every thread; the perf tier's).
+        let counted = timed.rep.counts.map_or(String::new(), |c| format!(" | {} instructions", c[0]));
+        eprintln!("[bench] rep {rep}: {} | rep {:.0} ms{counted}", timed.rep.stats.line(), timed.wall_s * 1e3);
         costs.push(timed.rep);
         let out = s.lines(edges.then_some(scratch), checkpoint.then_some(scratch), cfg.threads())?;
         match &lines {

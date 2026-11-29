@@ -146,24 +146,27 @@ The steps run in four lanes:
 - **big**: frame-r62h57 (the reference frame (6,2) 100% f56 -> f57: 800,821
   new states, 27M edges re-pushed) and frame-r60s (the platform frame step
   70 -> 71), with their b lines.
-- **perf, the instruction budget** (`gates/perf.txt`): one rep's user-space
-  instructions on three bench frames, of the RELEASE binary (fat LTO, one
-  codegen unit; the tier builds it): r62h f50 (18.86 G), r62h57 f56
-  (45.42 G) and float f42n f60 (6.00 G), pinned from develop
-  `fa251711`.
-  - The count is `perf stat -e instructions:u` of a `bench frame --reps 3`
-    run, less a `--reps 1` run, over 2, after a `--reps 0` run that fills
-    the kernel cache: both counted runs load the kernels, so the kernels,
-    the tree's load and the start cancel out. Always 16 threads.
+- **perf, the instruction budget** (`gates/perf.txt`): one STEP's
+  user-space instructions on three bench frames, of the RELEASE binary (fat
+  LTO, one codegen unit; the tier builds it): r62h f50 (13.85 G), r62h57
+  f56 (37.37 G) and float f42n f60 (4.38 G), pinned 2026-11-29 (`fwd-one-pass`).
+  - The count is `bench frame`'s own (`storage::bench::Counters`, every
+    thread, around the step alone: no kernel build, no tree load, no
+    fingerprint), each rep's on its `[bench] rep` line; the least of
+    `--reps 3`. Always 16 threads. Until 2026-11-29 it was `perf stat` of
+    a 3-rep run less a 1-rep run, over 2, which counted each rep's
+    fingerprint and copy too: 11-17% of the count (r62h57 43.70 G against
+    the step's 37.37 G).
   - Not the quick binary: its 16 codegen units re-partition on unrelated
     edits (the wave's generics are instantiated in the binary crate), and
     a diagnostic's edit in `rewrite.rs` moved all three frames by +2.2-3.1%
     (2026-10-16). Release, and quick at one codegen unit, are stable
     across such edits.
   - A frame more than 2% over its pin FAILS. One more than 2% under says to
-    re-pin. One more than 20% off either way FAILS as implausible (a run
-    that built its kernels against one that loaded them), never a re-pin.
-  - Run to run the counts stay within 0.2% at load 30-190. A loop injected
+    re-pin. One more than 20% off either way FAILS as implausible (another
+    frame, or a broken count), never a re-pin.
+  - Rep to rep and run to run the step's count stays within 0.04%; the old
+    count's within 0.2% at load 30-190. A loop injected
     into the wave, adding 0.73 G a rep, failed r62h (+3.7%) and f42n
     (+11.9%); r62h57 passed at +1.5%.
   - Re-pin (`./check.sh perf --pin`) only for an intended speedup, or a
