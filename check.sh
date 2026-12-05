@@ -1,7 +1,7 @@
 #!/bin/bash
 # THE CHECK LADDER (plans/devloop.md: what each tier runs and pins).
 #
-#   ./check.sh TIER... [--pin] [--pin-baseline], the tiers run in order:
+#   ./check.sh TIER... [--pin] [--pin-baseline] [--content], the tiers run in order:
 #     t0         the unit tests (the #[ignore]d aside): the pre-commit run
 #     t1         single frames from the fixtures, 16.16 and float: THE
 #                REFACTOR GATE
@@ -23,6 +23,11 @@
 #                room's every level, by digest
 #     all        every tier above but `estimate` (a timing) and `kernels`
 #
+# THE FAST LOOP: t1 and big take the steps to run (`t1:frame-r62h,frame-r42n`:
+# only those, their fixtures and the build), and `--content` compares the frames'
+# states, hulls and edges but not their files' bytes (the `b` line): while a
+# storage format is changing, never at a merge.
+#
 # Every step prints ok/FAIL and its wall time; the run exits non-zero if any
 # step failed. t1 and t2 run their steps in LANES side by side. `--pin`
 # writes the outputs as the new pins (gates/) instead of comparing (t1, t2,
@@ -39,17 +44,22 @@ usage() {
     exit 2
 }
 TIERS=()
-PIN= BASELINE=
+PIN= BASELINE= CONTENT=
 for a in "$@"; do
     case $a in
         --pin) PIN=--pin ;;
         --pin-baseline) BASELINE=1 ;;
+        --content) CONTENT=--content ;;
+        t1:?* | big:?*) TIERS+=("$a") ;;
         t0 | t1 | t2 | big | real | perf | local | fixtures | premerge | estimate | estimate-check | kernels) TIERS+=("$a") ;;
         all) TIERS+=(t0 t1 t2 big real perf local fixtures premerge estimate-check) ;;
         *) usage ;;
     esac
 done
 [[ ${#TIERS[@]} -gt 0 ]] || usage
+for a in "${TIERS[@]}"; do
+    [[ -z $CONTENT || ( -z $PIN && $a =~ ^(t1|big)(:|$) ) ]] || { echo "--content is t1's and big's alone, and pins nothing" >&2; exit 2; }
+done
 TIER=${TIERS[0]}
 T=${CARGO_TARGET_DIR:-$PWD/target}
 B=$T/quick/rewrite
@@ -70,10 +80,17 @@ mkdir -p "$C"
 # The failed and skipped steps, by name (lanes are subshells: a file).
 : > "$C/failed"
 : > "$C/skipped"
+# The steps to run (`,NAME,NAME,`; empty: all).
+ONLY=
 
 # step NAME CMD...: run CMD (its output in $C/NAME.*), report ok/FAIL and time.
 step() {
     local name=$1; shift
+    if [[ -n $ONLY && $ONLY != *,$name,* && $name != build* && $name != fixtures* ]]; then
+        rm -f "$C/$name.out" "$C/$name.err"
+        return
+    fi
+    echo "$name" >> "$C/ran"
     local t0=$EPOCHREALTIME
     if "$@" > "$C/$name.out" 2> "$C/$name.err"; then
         printf '[%s] %-26s ok    %5.1f s\n' "$TIER" "$name" "$(awk "BEGIN{print $EPOCHREALTIME - $t0}")"
@@ -89,6 +106,14 @@ step() {
 # too), without which the steps after it would test the binary of an earlier one.
 must() {
     step "$@" || { echo "[$TIER] $1 FAILED: the run stops, nothing after it was checked"; exit 1; }
+}
+
+# needed FIXTURE...: those the steps to run use (a step is VERB-FIXTURE).
+needed() {
+    local n
+    for n in "$@"; do
+        [[ -n $ONLY && $ONLY != *-$n,* ]] || echo "$n"
+    done
 }
 
 # lane NAME FUNC: run FUNC's steps in the background, in order; `lanes`
@@ -155,7 +180,7 @@ t0() {
 # the b line over the bytes of every file it wrote); timings shown.
 frame() {
     local name=$1 f=$2
-    ./safe-run.sh --memory "$MEM" -- "$B" bench frame --tree "$F/$name" --step "$f" --edges --checkpoint --threads "$TH" --expect "$G/$name.frame" $PIN > "$C/$name.frame"
+    ./safe-run.sh --memory "$MEM" -- "$B" bench frame --tree "$F/$name" --step "$f" --edges --checkpoint --threads "$TH" --expect "$G/$name.frame" $PIN $CONTENT > "$C/$name.frame"
 }
 
 # keycheck NAME STEP: the step's rows' keys recomputed at the boundary
@@ -214,8 +239,8 @@ backward() {
 
 t1() {
     build
-    step fixtures tools/fixtures.sh ensure r10 r62h r42n r42x r10arc f10 f42n f42x f10arc r60s
-    grep -h '^\[fixtures\]' "$C/fixtures.err"
+    step fixtures tools/fixtures.sh ensure $(needed r10 r62h r42n r42x r10arc f10 f42n f42x f10arc r60s)
+    grep -hs '^\[fixtures\]' "$C/fixtures.err"
     # One lane a fixture family.
     lane r10 t1_r10
     lane r62h t1_r62h
@@ -224,12 +249,12 @@ t1() {
     lane f10 t1_f10
     lane f42 t1_f42
     lanes
-    for n in r10 r62h r42n; do grep -hE '^\[bench\] rep 0' "$C/frame-$n.err" | sed "s/^/    $n /" | cut -c1-200; done
-    grep -h '^\[bench backward\] rep 0' "$C/backward-r10arc.err" | sed 's/^/    /'
-    for s in r10 r62h r42n f10 f42n; do grep -h '^\[check widen\] step' "$C/widen-$s.out" | sed 's/^/    /'; done
-    for s in refcheck-r10 refcheck-r42x refcheck-f10 refcheck-f42x; do grep -h '^\[check ref\] [0-9]' "$C/$s.out" | sed "s/^/    /"; done
-    for s in arccheck-r10 arccheck-r42x arccheck-f10 arccheck-f42x; do grep -h '^agreement' "$C/$s.out" | sed "s/^/    /" | cut -c1-200; done
-    for s in replay-r42n replay-f42n; do grep -h '^\[check replay\]' "$C/$s.out" | sed "s/^/    /" | cut -c1-220; done
+    for n in r10 r62h r42n; do grep -hsE '^\[bench\] rep 0' "$C/frame-$n.err" | sed "s/^/    $n /" | cut -c1-200; done
+    grep -hs '^\[bench backward\] rep 0' "$C/backward-r10arc.err" | sed 's/^/    /'
+    for s in r10 r62h r42n f10 f42n; do grep -hs '^\[check widen\] step' "$C/widen-$s.out" | sed 's/^/    /'; done
+    for s in refcheck-r10 refcheck-r42x refcheck-f10 refcheck-f42x; do grep -hs '^\[check ref\] [0-9]' "$C/$s.out" | sed "s/^/    /"; done
+    for s in arccheck-r10 arccheck-r42x arccheck-f10 arccheck-f42x; do grep -hs '^agreement' "$C/$s.out" | sed "s/^/    /" | cut -c1-200; done
+    for s in replay-r42n replay-f42n; do grep -hs '^\[check replay\]' "$C/$s.out" | sed "s/^/    /" | cut -c1-220; done
 }
 t1_r10() {
     step frame-r10 frame r10 55
@@ -423,13 +448,13 @@ widen60() {
 
 big() {
     build
-    step fixtures-big tools/fixtures.sh ensure r62h57 r60s
+    step fixtures-big tools/fixtures.sh ensure $(needed r62h57 r60s)
     step frame-r62h57 frame r62h57 56
-    grep -hE '^\[bench\] (kernels|rep)|^\[phases\]' "$C/frame-r62h57.err" | sed 's/^/    /' | cut -c1-220
+    grep -hsE '^\[bench\] (kernels|rep)|^\[phases\]' "$C/frame-r62h57.err" | sed 's/^/    /' | cut -c1-220
     # The platform kernels' frame (step 70 -> 71): its lines are t2's
     # forward60's too; their build is ~20-40 s of tracing.
     step frame-r60s frame r60s 70
-    grep -hE '^\[bench\] (kernels|rep)' "$C/frame-r60s.err" | sed 's/^/    /' | cut -c1-200
+    grep -hsE '^\[bench\] (kernels|rep)' "$C/frame-r60s.err" | sed 's/^/    /' | cut -c1-200
 }
 
 # REAL SEARCHES (gates/real/pins.txt): rooms searched to their real exits at
@@ -573,13 +598,19 @@ premerge() {
 }
 
 T_START=$SECONDS
-for TIER in "${TIERS[@]}"; do
+for a in "${TIERS[@]}"; do
+    TIER=${a%%:*} ONLY=
+    [[ $a == *:* ]] && ONLY=,${a#*:},
+    : > "$C/ran"
     echo "[$TIER] $(uptime | sed 's/.*load/load/')"
     t=$SECONDS
     case $TIER in perf) perftier ;; local) localgoldens ;; estimate-check) estimatecheck ;; *) $TIER ;; esac
+    for n in ${ONLY//,/ }; do
+        grep -qx "$n" "$C/ran" || { echo "[$TIER] $n: no such step"; echo "$n" >> "$C/failed"; }
+    done
     echo "[$TIER] $((SECONDS - t)) s"
 done
 FAILED=$(paste -sd' ' "$C/failed")
 SKIPPED=$(paste -sd' ' "$C/skipped")
-echo "[$(IFS=+; echo "${TIERS[*]}")] $((SECONDS - T_START)) s; $([[ -n $FAILED ]] && echo "FAILED: $FAILED" || { [[ -n $SKIPPED ]] && echo "FAILED, nothing compared" || echo "all ok"; })${SKIPPED:+ (SKIPPED: $SKIPPED)}"
+echo "[$(IFS=+; echo "${TIERS[*]}")] $((SECONDS - T_START)) s; $([[ -n $FAILED ]] && echo "FAILED: $FAILED" || { [[ -n $SKIPPED ]] && echo "FAILED, nothing compared" || echo "all ok"; })${SKIPPED:+ (SKIPPED: $SKIPPED)}${CONTENT:+ (content only: no byte compared; run without --content before a merge)}"
 [[ -z $FAILED && -z $SKIPPED ]]

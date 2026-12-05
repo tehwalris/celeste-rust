@@ -12,10 +12,10 @@ pub mod keys;
 pub mod reference;
 pub mod replay;
 
-/// A PIN: `got` against the file at `path` without its lines of the kinds in
-/// `omit` (a line's first letter; those this run does not print), every
-/// difference returned (`line_moves`; none: as pinned), or written there
-/// instead (`write`).
+/// A PIN: `got` against the file at `path`, both without their lines of the
+/// kinds in `omit` (a line's first letter: those this run does not print or
+/// compare), every difference returned (`line_moves`; none: as pinned), or
+/// written there instead (`write`).
 pub fn pin(path: &std::path::Path, got: &str, omit: &str, write: bool) -> anyhow::Result<Vec<String>> {
     use anyhow::Context;
     if write {
@@ -33,8 +33,8 @@ pub fn pin(path: &std::path::Path, got: &str, omit: &str, write: bool) -> anyhow
 /// `omit`: every line of both where they differ (a missing line, or none
 /// printed, is a difference).
 fn line_moves(want: &str, got: &str, omit: &str) -> Vec<String> {
-    let want: Vec<&str> = want.lines().filter(|l| !l.starts_with(|c| omit.contains(c))).collect();
-    let got: Vec<&str> = got.lines().collect();
+    let kept = |text| str::lines(text).filter(|l| !l.starts_with(|c| omit.contains(c))).collect::<Vec<&str>>();
+    let (want, got) = (kept(want), kept(got));
     if want == got {
         return Vec::new();
     }

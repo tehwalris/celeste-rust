@@ -59,7 +59,7 @@ byte-identical, or re-pins them on evidence.
 | `perf` | the instruction budget: the RELEASE build, measured; milestones and `all`, not every change | ~4 min after an edit (the release build ~3.5 min, the frames 33 s) |
 | `local` | the local goldens, the PICO-8 probe goldens | ~2 min (the probe build) |
 | `fixtures` | every fixture rebuilt from scratch against its pin | 3-4 min |
-| `all` | the pre-merge run: every tier above and the pre-merge tests (53 s) | ~14 min (the release build in it) |
+| `all` | the pre-merge run: every tier above and the pre-merge tests (53 s) | ~18 min after an edit (the release build and every kernel set in it) |
 | `kernels` | every profiled room's generated code by digest: after a tracer or emitter refactor, and nightly; not in `all` | ~16 min |
 | `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; `all` runs `estimate-check`, not `estimate` (a timing). Both read the machine-local profile store and FAIL where it is absent | ~40 s warm (+ the release build; a commit's first run builds its samples' kernels, ~3.5 min), ~4 min |
 
@@ -117,6 +117,42 @@ them from its records (and refuse them as flags).
 | widen-r10, -r62h, -r42n, -f10, -f42n | `check widen`: the widening table's two sides agree on every stored row and 64 rows' emissions |
 | backward-r10arc, -f10arc | one arc backward step, W f45 of h56 |
 | replay-r42n, -f42n | `check replay`: the tree replayed from its recorded graph under level -1 reaches exactly its states, and its frontiers by content (states, layers, hulls), at every frame |
+
+### The storage loop: single frames, content only
+
+For work on how states are stored (the visited set, the frontier, the frame
+files):
+
+```bash
+./check.sh --content t1:frame-r62h        # one frame
+./check.sh --content t1:frame-r10,frame-r62h,frame-r42n big:frame-r62h57,frame-r60s
+```
+
+- `t1:STEP,...` and `big:STEP,...` run only the steps named (as the tiers
+  print them), with the build and their fixtures; a name that ran nothing
+  FAILS.
+- `--content` compares a frame's states, hulls and edges (the `f`, `h`, `e`
+  lines) but not the bytes of its files (the `b` line); the files are still
+  written, read back and checked. Skip `b` only WHILE A FORMAT IS CHANGING,
+  NEVER AT A MERGE: merge on `t1` and `big` without it, the `b` lines re-pinned
+  in the commit that changed the format. It is refused with any other tier and
+  with `--pin`, and the last line of the run says what was not compared.
+- Time (2026-12-05, idle machine): 0.8 s a frame, 2.8 s the five above, with
+  their kernels cached. The first run after an edit to the sources takes
+  36-40 s for one frame: the quick build 32 s, then the frame's kernels (3 s
+  r10, 7 s r62h, 5 s r42n, 22 s r60s; the cache's key covers all of `src/`).
+- A frame loads the visited set from the fixture's frames, through the code
+  that absorbs each frame, then steps once: what the last step stores is
+  checked by the next step alone (`t2`'s forwards).
+
+| step | frame | covers |
+|---|---|---|
+| `t1:frame-r62h` | (6,2) f50 | the usual one: 305k states in, 2.1M visited, 8.3M edges re-pushed, 669k hulls grown |
+| `big:frame-r62h57` | (6,2) f56 | LARGE and RE-PUSH HEAVY: 705k in, 5.7M visited, 27M edges re-pushed, 1.3M hulls grown |
+| `t1:frame-r42n` | (4,2) f60 | an OBJECT ROOM, its objects widened, under level -1: 48k in, 370k visited |
+| `big:frame-r60s` | (6,0) step 70 | a PLATFORM ROOM, split frame, keys with followers, a key space that grows: 73k in, 430k visited, almost no re-push |
+| `t1:frame-r10` | (1,0) f55 | no objects: 85k in, 795k visited |
+| `t1:frame-f10`, `t1:frame-f42n` | the same in doubles | the float hulls (another point type) |
 
 ### t2: end to end
 

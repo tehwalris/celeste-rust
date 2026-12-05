@@ -70,6 +70,10 @@ pub struct FrameArgs {
     /// `--edges`, its `b` without `--checkpoint`); with `--pin`: written to it.
     #[arg(long)]
     expect: Option<PathBuf>,
+    /// Compare no `b` line (the files' bytes), only the states, hulls and
+    /// edges: while a storage format is changing, never at a merge.
+    #[arg(long, requires = "expect", conflicts_with = "pin")]
+    content: bool,
     /// Write `--expect` instead of comparing (a re-pin: only on evidence,
     /// said in the commit).
     #[arg(long)]
@@ -230,7 +234,7 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
     }
     celeste_rust::storage::bench::print_cost(frame + 1, &costs);
     if let (Some(path), Some(out)) = (&a.expect, &lines) {
-        let omit = if !edges { "eb" } else if !checkpoint { "b" } else { "" };
+        let omit = if !edges { "eb" } else if !checkpoint || a.content { "b" } else { "" };
         pinned(path, out, omit, a.pin)?;
     }
     Ok(())
