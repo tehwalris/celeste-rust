@@ -294,7 +294,7 @@ mod tests {
         let loading_jank = match tool {
             FloatTool::Uct => None,
             FloatTool::Celia => {
-                let j = crate::starts::celia_jank((x.parse()?, y.parse()?))?;
+                let j = crate::trace::cart::celia_jank((x.parse()?, y.parse()?))?;
                 ensure!(j.map_or("-".to_string(), |j| j.to_string()) == field("jank")?, "Celia's J {j:?} is not the manifest's");
                 j
             }

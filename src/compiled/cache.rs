@@ -5,16 +5,17 @@
 //!
 //! An entry is keyed on everything the set is a function of, so a hit is
 //! the set this binary would build:
-//! - the sources compiled into the binary or read as its program (`build.rs`:
-//!   src/, crates/, lua/, cart/, the manifests) and its profile;
+//! - the sources a kernel is a function of, and the profile (`build.rs`: the
+//!   tracer's crate and those below it, lua/, cart/, the manifests; every
+//!   source file under the feature `full-kernel-key`);
 //! - the traced program's text (`trace::cart::sources`);
 //! - the run's settings (all of them but the thread count and the
 //!   diagnostics, which change no kernel) and the level;
 //! - the toolchain: `llc`'s version and flags, `as`'s and `ld`'s versions
 //!   (`transpile::asm::toolchain`), and the C library's version.
 //!
-//! Every commit misses: entries serve the processes of one build (a check
-//! run's steps, a search's levels and restarts). An entry is
+//! An edit outside those sources hits; one inside misses (a search's levels and
+//! restarts and a check run's steps share the entries either way). An entry is
 //! `ROOT/k<FORMAT>/<key>/`: the key's text, the recipes, one shared object
 //! per kernel and a manifest of every file's hash, checked on load (a
 //! mismatch is a loud miss and a rebuild, never a use). Written to a
@@ -27,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, ensure, Context, Result};
 
-use super::asm_kernel::Recipe;
+use celeste_tracer::recipe::Recipe;
 use super::KernelLanes;
 
 /// The entries' format: a change of `Recipe` or of this layout bumps it.

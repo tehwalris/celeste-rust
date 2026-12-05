@@ -119,7 +119,7 @@ where
     N::C: Faulty,
 {
     let (dir, to, level, cfg) = (o.dir, o.to, o.run.level, &*o.run.settings);
-    o.run.check(dir)?;
+    crate::settings::check(&o.run, dir)?;
     let ids = crate::compiled::ids();
     let graph = EdgeStore::<N>::open(&dir, to)?;
     let rem_cells = |rt2: &Rt2<N>| celeste_engine::shape::Anchors::of(rt2).player_xy(rt2, ids.f_rem).map(|(x, y)| (x as usize, y as usize));

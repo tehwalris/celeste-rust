@@ -26,10 +26,10 @@
 use anyhow::{bail, Result};
 use celeste_core::arith::Fixed;
 
-use super::cart::{fresh_state, run_one};
-use super::domain::Symbolic;
-use super::heap::Value;
-use super::interp::Interp;
+use crate::trace::cart::{fresh_state, run_one};
+use crate::trace::domain::Symbolic;
+use crate::trace::heap::Value;
+use crate::trace::interp::Interp;
 
 /// Run one corpus file in the tracer, after the game's Lua builtins, and
 /// return what it printed.
@@ -43,7 +43,7 @@ fn read(p: &str) -> Result<String> {
 
 /// `run_probe` of a corpus's source text.
 fn run_corpus_source(corpus: &str) -> Result<Vec<String>> {
-    let src = format!("{}\n{}\n{corpus}", super::cart::BUILTIN_LEVEL_3, super::cart::BUILTIN_LEVEL_4);
+    let src = format!("{}\n{}\n{corpus}", crate::trace::cart::BUILTIN_LEVEL_3, crate::trace::cart::BUILTIN_LEVEL_4);
     let ast = full_moon::parse(&src).map_err(|e| anyhow::anyhow!("parse: {}", e))?;
     let mut it: Interp<Symbolic<Fixed>> = Interp::new(Symbolic::default());
     let mut st = fresh_state::<Symbolic<Fixed>>(&mut it.d);

@@ -39,6 +39,17 @@ crates/celeste-core     numbers (Pico8Num 16.16, LuaF64: `Arithmetic`),       de
 crates/celeste-names    FROZEN name tables (GLOBAL_NAMES order = canonical      deps: -
                         cell order; append only)
 crates/celeste-engine   Rt2 blocks, exact keys, the widening table          deps: core, names
+crates/celeste-tracer   the tracer, from the Lua to a kernel set's recipes   deps: core, names,
+                        (all a kernel is a function of: the cache's key)       engine
+  trace/                interp, state, heap, domain (Symbolic) and refdomain
+                        (RefDomain), frame (one frame traced), split (the
+                        split pass), widen, error, walk (the lattice walk),
+                        lower, bind, block (states <-> blocks), cart
+  transpile/            graph IR, eval (the one abstract evaluation), garith,
+                        lowering, asm (the LLVM IR emitter and its doubles,
+                        call-outs, jit)
+  recipe, settings      what a kernel's build leaves; the run's settings (flags);
+                        par, game_runner
 celeste-rust (src/)
   frame.rs              the forward (ForwardState: start, resume, extend),
                         trees (grow_tree), wins
@@ -59,16 +70,9 @@ celeste-rust (src/)
                         inspect, level_minus_one
                         (the cost-to-go table, its one builder), robust (a
                         float witness against the libm)
-  trace/                the tracer: interp, state, heap, domain (Symbolic) and
-                        refdomain (RefDomain), frame (one frame traced), split
-                        (the split pass), widen, error, walk (the lattice
-                        walk), lower, bind, block (states <-> blocks), cart;
-                        oracle and probe (test-only)
   engines/              the reference engine (`reference`: the interpreter
-                        over RefDomain as a frame step)
-  transpile/            graph IR, eval (the one abstract evaluation), garith,
-                        lowering, asm (the LLVM IR emitter and its doubles,
-                        call-outs, jit)
+                        over RefDomain as a frame step); the tracer's tests
+                        that run an engine (oracle, probe)
   compiled/             FrameEngine, the kernel registry, emission, the
                         kernel cache
   check/                the tools outside the core, which names none of
@@ -79,9 +83,9 @@ celeste-rust (src/)
                         boundary, through `frame::RowCheck`), gate (the arc
                         gate's fingerprints, the arc phase rerun), explain
                         (a kernel's decline, rebuilt)
-  settings.rs           the run's settings (flags), the tree's record
+  settings.rs           the tree's record of its run, a binary's startup
   starts.rs             the feasible loading-jank J's and their classes
-  par.rs, metrics.rs, concrete.rs, game_runner.rs
+  metrics.rs, concrete.rs
   bin/rewrite/          the search and its commands (main), the checks of a
                         tree (check), benches (bench), diagnostics (diag),
                         one concrete run (run), level -1 (l1: table, probe,
@@ -111,10 +115,10 @@ reference for semantics only.
    `ld`) and loaded with dlopen. Nothing is checked in; what runs is what
    the tracer makes of this checkout's Lua. A set built once is kept in the
    KERNEL CACHE (`compiled::cache`, `/var/tmp/celeste-kernels`), keyed on
-   every source file, the build profile, the toolchain (`llc`'s version and
-   flags, `as`, `ld`) and glibc, the program, the arithmetic, the level and
-   the settings: only the same build of the same sources loads it again
-   (the `[asm build]` line says HIT or MISS).
+   the tracer's crate and those below it (build.rs), the build profile, the
+   toolchain (`llc`'s version and flags, `as`, `ld`) and glibc, the program,
+   the arithmetic, the level and the settings: an edit to `src/` loads it
+   again, one to the tracer builds it (the `[asm build]` line says HIT or MISS).
 
 To the outer loop a state is opaque: `(shape, key, cell)`.
 
@@ -602,7 +606,7 @@ forward's row observer (`frame::RowCheck`, `check keys`).
   table's two sides agree), `check arcs` (every edge has a transfer;
   sampled transfers probed with the reference inside and outside their
   guards). `kernel lanes: missed 0` in every log.
-- **The float oracle** (`trace::oracle`): the float reference engine
+- **The float oracle** (`engines::oracle`): the float reference engine
   against UniversalClassicTas's and Celia's state after every update, bit
   for bit (`gates/uct`, `gates/celia`: database files and our submitted
   routes only).

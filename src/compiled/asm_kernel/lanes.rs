@@ -15,11 +15,10 @@ use celeste_core::lua_f64::LuaF64;
 use celeste_core::pico8_num::Pico8Num as P8;
 use celeste_engine::runtime2::POS_WHOLE;
 
-use crate::transpile::garith::GraphArith;
 
 /// The lanes of an arithmetic the kernels compute in (one the assembler
 /// compiles).
-pub trait KernelLanes: crate::search::rem::Rem + GraphArith + crate::transpile::asm::CallLanes {
+pub trait KernelLanes: crate::search::rem::Rem + celeste_tracer::recipe::Traced + crate::transpile::asm::CallLanes {
     /// The 16 lanes of the value slot at byte `off` (`half`: the halves'
     /// distance in this buffer; 16.16 has none).
     fn col(buf: &[u8], half: usize, off: usize) -> [Self::Raw; 16];

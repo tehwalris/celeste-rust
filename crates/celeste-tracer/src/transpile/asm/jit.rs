@@ -32,9 +32,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 fn scratch_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        root.push("target");
-        root.push("asm-scratch");
+        let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/asm-scratch"));
         if let Ok(entries) = std::fs::read_dir(&root) {
             for e in entries.flatten() {
                 let pid = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok());
@@ -89,11 +87,11 @@ fn unique_stem(tag: &str) -> String {
 /// cut into functions of 8k (`parts::PartSize::KERNELS`), at ~0.43 G
 /// instructions of `llc` per thousand; one past 500k (`parts::BUDGET`) is
 /// refused before `llc` runs.
-pub(crate) const LLC_FLAGS: &[&str] = &["-O2", "-mattr=+avx512f,+avx512bw,+avx512dq,+avx512vl", "-relocation-model=pic", "-x86-use-vzeroupper=false", "-no-integrated-as"];
+pub const LLC_FLAGS: &[&str] = &["-O2", "-mattr=+avx512f,+avx512bw,+avx512dq,+avx512vl", "-relocation-model=pic", "-x86-use-vzeroupper=false", "-no-integrated-as"];
 
 /// The toolchain the kernels are built by, for the kernel cache's key:
 /// `llc`'s version and flags, `as`'s and `ld`'s versions; read once.
-pub(crate) fn toolchain() -> &'static str {
+pub fn toolchain() -> &'static str {
     static T: OnceLock<String> = OnceLock::new();
     T.get_or_init(|| {
         let version = |tool: &str, arg: &str, pick: fn(&str) -> bool| {
@@ -115,7 +113,7 @@ pub(crate) fn toolchain() -> &'static str {
 /// forms) or an MXCSR write (`ldmxcsr`: the rounding mode and subnormal
 /// handling are the process's, checked, never set). The emitter sets no
 /// flag that lets `llc` fuse; this scan of `llc`'s text is the check.
-pub(crate) fn refuse_forbidden(asm: &str) -> Result<()> {
+pub fn refuse_forbidden(asm: &str) -> Result<()> {
     for (n, line) in asm.lines().enumerate() {
         let mn = line.split_whitespace().next().unwrap_or("");
         if mn.starts_with("vfm") || mn.starts_with("vfnm") || mn.starts_with("ldmxcsr") || mn.starts_with("vldmxcsr") {
@@ -271,5 +269,31 @@ impl Drop for Loaded {
             dlclose(self.handle);
         }
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A kernel text holding a fused multiply-add or an MXCSR write is refused
+    /// before it is assembled (`llc`'s tab-separated text included).
+    #[test]
+    fn a_fused_multiply_add_is_refused() {
+        for text in ["\tvfmadd231pd\t%zmm1, %zmm2, %zmm3\n", "    vfnmsub213sd %xmm1, %xmm2, %xmm3\n", "\tldmxcsr\t(%rsp)\n"] {
+            let asm = format!("\t.text\n\t.globl\tk\nk:\n{text}\tretq\n");
+            let e = super::refuse_forbidden(&asm).expect_err("refused");
+            assert!(format!("{e}").contains("forbidden"), "{e}");
+        }
+        super::refuse_forbidden("\tvmulpd\t%zmm1, %zmm2, %zmm3\n\tvaddpd\t%zmm3, %zmm4, %zmm5\n").expect("a multiply and an add are no fused multiply-add");
+    }
+
+    /// `llc`'s stack frame, read off its text for the call's stack check: the
+    /// prologue's `subq` (a large immediate annotated, `# imm = 0x...`), the
+    /// kernel's own and, cut into parts, its largest part's on top.
+    #[test]
+    fn the_stack_frame_is_read_off_llcs_text() {
+        let whole = "\t.type\tk,@function\nk:\n\tpushq\t%rbp\n\tsubq\t$44104, %rsp                    # imm = 0xAC48\n";
+        assert_eq!(super::frame_of(whole), 44104 + 128);
+        let cut = format!("{whole}\t.type\tk.p0,@function\nk.p0:\n\tsubq\t$72, %rsp\n\t.type\tk.p1,@function\nk.p1:\n\tsubq\t$4096, %rsp                    # imm = 0x1000\n");
+        assert_eq!(super::frame_of(&cut), 44104 + 128 + 8 + 4096 + 128);
     }
 }
