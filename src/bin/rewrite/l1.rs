@@ -17,6 +17,18 @@ pub enum Command {
     /// The room, the category and every other setting are the TREE's (its
     /// record), never the command line's: a settings flag is refused.
     Probe(ProbeArgs),
+    /// STUDY: a cached table against simpler distances.
+    Compare {
+        #[arg(long)]
+        table: std::path::PathBuf,
+    },
+    /// STUDY: the box distances against a cached table.
+    Against {
+        #[arg(long)]
+        table: std::path::PathBuf,
+    },
+    /// STUDY: how far one traced frame moves the player, per cell.
+    Reach(ReachArgs),
     /// The table against a known solution: none of its states may be too late.
     ///
     /// Its concrete states (reference engine) at every frame f before the
@@ -31,6 +43,15 @@ pub struct TableArgs {
     /// The table's speed bound S (px per frame).
     #[arg(long, default_value_t = 5)]
     spd: i32,
+}
+
+#[derive(clap::Args)]
+pub struct ReachArgs {
+    /// Is the player ever in a wall? (One evaluation per pair of whole amounts.)
+    #[arg(long)]
+    walls: bool,
+    #[arg(long, value_parser = celeste_rust::abstraction::Level::parse, default_value = "r0sx")]
+    level: celeste_rust::abstraction::Level,
 }
 
 #[derive(clap::Args)]
@@ -78,6 +99,19 @@ pub fn run(cfg: &Settings, c: Command) -> Result<()> {
             let t = std::time::Instant::now();
             let table = level_minus_one::table(a.spd, cfg)?;
             println!("level -1 table: {} entries, start d {}, fingerprint {:016x}, {:.1} s", table.len(), table.start_d, table.fingerprint(), t.elapsed().as_secs_f64());
+            Ok(())
+        }
+        Command::Compare { table } => {
+            print!("{}", celeste_rust::search::l1_study::compare(&table, cfg.room)?);
+            Ok(())
+        }
+        Command::Against { table } => {
+            print!("{}", celeste_rust::search::l1_study::against(&table, cfg)?);
+            Ok(())
+        }
+        Command::Reach(a) => {
+            let f = if a.walls { celeste_rust::search::l1_study::walls } else { celeste_rust::search::l1_study::displacements };
+            print!("{}", f(cfg, a.level)?);
             Ok(())
         }
         Command::Probe(a) => {

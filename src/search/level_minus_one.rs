@@ -989,6 +989,10 @@ pub struct CostToGo {
 }
 
 impl CostToGo {
+    pub(crate) fn of(d: rustc_hash::FxHashMap<(u64, i16, i16), u32>, start_d: u32) -> Self {
+        CostToGo { d, start_d }
+    }
+
     pub fn len(&self) -> usize {
         self.d.len()
     }
@@ -1001,7 +1005,7 @@ impl CostToGo {
     }
 
     /// Its entries `(shape hash, x, y, d)`, sorted.
-    fn entries(&self) -> Vec<(u64, i16, i16, u32)> {
+    pub(crate) fn entries(&self) -> Vec<(u64, i16, i16, u32)> {
         let mut es: Vec<(u64, i16, i16, u32)> = self.d.iter().map(|(&(h, x, y), &v)| (h, x, y, v)).collect();
         es.sort_unstable();
         es
@@ -1053,7 +1057,9 @@ pub fn table(speed: i32, s: &crate::settings::Settings) -> Result<&'static CostT
     if let Some((_, t)) = tables.iter().find(|(k, _)| *k == key) {
         return Ok(t);
     }
-    measures_the_exit(s)?;
+    if speed != 0 {
+        measures_the_exit(s)?;
+    }
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let t = std::time::Instant::now();
     let owned = s.clone();
@@ -1077,6 +1083,10 @@ fn measures_the_exit(s: &crate::settings::Settings) -> Result<()> {
 }
 
 fn cost_to_go(spd_px: i32, threads: usize, s: &crate::settings::Settings) -> Result<CostToGo> {
+    // `S = 0`: the table from the traced frames as they are (`l1_box`, branch `l1-simple`).
+    if spd_px == 0 {
+        return super::l1_box::cost_to_go(s, true);
+    }
     let (path, key) = cache_file(spd_px, s)?;
     match CostToGo::load(&path) {
         Ok(Some(t)) => {
@@ -1176,7 +1186,7 @@ fn cache_file(spd_px: i32, s: &crate::settings::Settings) -> Result<(PathBuf, St
 
 impl CostToGo {
     /// The table at `path`, `None` when there is none.
-    fn load(path: &FsPath) -> Result<Option<CostToGo>> {
+    pub(crate) fn load(path: &FsPath) -> Result<Option<CostToGo>> {
         if !path.exists() {
             return Ok(None);
         }
