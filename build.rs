@@ -1,13 +1,16 @@
-//! THE SOURCES' FINGERPRINT for the kernel cache (`compiled::cache`): a
-//! hash of every file that compiles into the binary or that it reads as its
-//! program (src/, crates/, lua/, cart/, the manifests, this script), and
-//! the build's profile. A kernel set cached by one build is only ever
-//! loaded by a build of the same sources.
+//! THE KERNEL CACHE'S KEY (`compiled::cache`): a hash of every file a kernel
+//! is a function of, and the build's profile. That is the tracer's crate and
+//! those below it (`crates/`), the Lua and the cart it embeds, and the
+//! manifests: `src/` is above them, so no file of it can change a kernel
+//! (`conventions` checks what the compiler read of them against `TREES`).
+//! Under the feature `full-kernel-key` (`./check.sh all`) it is every source
+//! file: a kernel set cached by a build is then only ever loaded by a build
+//! of the same sources.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-const TREES: [&str; 4] = ["src", "crates", "lua", "cart"];
+const TREES: [&str; 3] = ["crates", "lua", "cart"];
 const FILES: [&str; 3] = ["Cargo.toml", "Cargo.lock", "build.rs"];
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -25,8 +28,10 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
+    let full = std::env::var_os("CARGO_FEATURE_FULL_KERNEL_KEY").is_some();
+    let trees: Vec<&str> = TREES.into_iter().chain(full.then_some("src")).collect();
     let mut all: Vec<PathBuf> = FILES.iter().map(PathBuf::from).collect();
-    for t in TREES {
+    for t in &trees {
         files(Path::new(t), &mut all);
         println!("cargo:rerun-if-changed={t}");
     }
@@ -44,6 +49,7 @@ fn main() {
         std::env::var(var).unwrap_or_default().hash(&mut h);
     }
     println!("cargo:rustc-env=KERNEL_SOURCES={:016x} ({} files)", h.finish(), all.len());
+    println!("cargo:rustc-env=KERNEL_TREES={}", TREES.join(" "));
     // The profile's NAME (`quick`, `release`; cargo gives an inherited
     // profile's base as PROFILE): the directory under the target dir.
     let out = std::env::var("OUT_DIR").unwrap_or_default();

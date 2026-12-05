@@ -467,7 +467,7 @@ fn forward<N: celeste_rust::search::rem::Rem>(dir: &std::path::Path, to: u32, ho
     let t = std::time::Instant::now();
     // Resumed or started (`grow_tree`).
     let run = engine.run().clone();
-    let fwd = celeste_rust::frame::grow_tree(dir, celeste_rust::frame::Grow { horizon, stop: to, snapshots: &[] }, run.settings.minus_one(), None, &run, || Ok(engine), initial)?;
+    let fwd = celeste_rust::frame::grow_tree(dir, celeste_rust::frame::Grow { horizon, stop: to, snapshots: &[] }, celeste_rust::prune::MinusOne::of(&run.settings), None, &run, || Ok(engine), initial)?;
     let wall = t.elapsed().as_secs_f64();
     match fwd.win_frame {
         Some(h) => println!("win at f{h} ({wall:.2} s)"),

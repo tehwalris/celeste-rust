@@ -56,10 +56,10 @@ pub const FRAME_CODE: &str = "_update()\n_draw()";
 /// THE TRACED PROGRAM, part of the binary (as the cart's data,
 /// `celeste_core::cart_data::CART`): the builtins written in Lua, the
 /// minimal cart, and `--split-frame`'s `_update`.
-pub const BUILTIN_LEVEL_3: &str = include_str!("../../lua/builtin_level_3.lua");
-pub const BUILTIN_LEVEL_4: &str = include_str!("../../lua/builtin_level_4.lua");
-pub const MINIMAL_CART: &str = include_str!("../../lua/celeste-minimal.lua");
-const SPLIT_FRAME_UPDATE: &str = include_str!("../../lua/split-frame.lua");
+pub const BUILTIN_LEVEL_3: &str = include_str!("../../../../lua/builtin_level_3.lua");
+pub const BUILTIN_LEVEL_4: &str = include_str!("../../../../lua/builtin_level_4.lua");
+pub const MINIMAL_CART: &str = include_str!("../../../../lua/celeste-minimal.lua");
+const SPLIT_FRAME_UPDATE: &str = include_str!("../../../../lua/split-frame.lua");
 
 /// The cart's Lua under settings `s` (the room, the category's patches, the
 /// loading frame, the balloon seeds, the split cart).
@@ -249,6 +249,14 @@ pub fn room_objects((rx, ry): (i16, i16)) -> Vec<RoomObject> {
         }
     }
     out
+}
+
+/// The J Celia's IL load into `room` applies (cctas.lua `load_level`, offset
+/// 0): the previous room's object count at its load, the title left out;
+/// `None` for the first room (no previous room, no jank).
+pub fn celia_jank(room: (i16, i16)) -> Result<Option<usize>> {
+    let Some(prev) = crate::game_runner::previous_room(room) else { return Ok(None) };
+    Ok(Some(room_objects(prev).len()))
 }
 
 /// The start room's LOADING FRAME as a real transition runs it
@@ -453,35 +461,4 @@ pub fn boot<'a, D: Domain>(it: &mut Interp<'a, D>, chunks: &'a Chunks, room: (i1
     let mut st = run_one(it, &chunks.top, st)?;
     inject_tile_flag_at(&mut st);
     run_one(it, &chunks.init, st)
-}
-
-#[cfg(test)]
-mod tests {
-    use celeste_core::arith::Fixed;
-    use crate::engines::reference::ReferenceEngine;
-
-    /// The dash starts each category allows, through the reference engine
-    /// (the kernels trace the same patched source): room (1,0), the player
-    /// standing after 40 idle frames, then a dash with up+right, right, up
-    /// or no direction held. A forbidden start raises: no successor.
-    #[test]
-    fn nodiag_and_onlydiag_forbid_exactly_their_dashes() {
-        const DASH: u8 = 32;
-        const RIGHT: u8 = 2;
-        const UP: u8 = 4;
-        let starts = [DASH | RIGHT | UP, DASH | RIGHT, DASH | UP, DASH];
-        // The cart is read when an engine is built, under its settings.
-        let successors = |s: crate::settings::Settings| -> Vec<usize> {
-            let mut eng = ReferenceEngine::<Fixed>::new(&s).expect("engine");
-            let mut row = eng.initial().expect("initial");
-            for _ in 0..40 {
-                row = eng.step_one(&row, 0).expect("idle frame");
-            }
-            starts.iter().map(|&b| eng.step(&row, b).expect("dash frame").len()).collect()
-        };
-        use crate::settings::{Category, Settings};
-        assert_eq!(successors(Settings::default()), [1, 1, 1, 1], "any%: every dash start");
-        assert_eq!(successors(Settings { category: Category::Nodiag, ..Default::default() }), [0, 1, 1, 1], "nodiag: all but the diagonal");
-        assert_eq!(successors(Settings { category: Category::Onlydiag, ..Default::default() }), [1, 0, 0, 0], "onlydiag: the diagonal only");
-    }
 }

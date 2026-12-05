@@ -24,6 +24,7 @@ pub(crate) const NO_CELL: u32 = (GRID * GRID) as u32;
 /// a multiple of `SIDE` px). A SLOT is a region's place on the grid,
 /// row-major, `NO_CELL`'s last.
 pub(crate) const SIDE: u32 = 8;
+const _: () = assert!(SIDE as i32 == crate::trace::walk::STORAGE_REGION, "a kernel region holds whole storage regions");
 const _: () = assert!(SIDE * SIDE == 64 && ORIGIN % SIDE as i32 == 0, "a storage region's cells are a u64 mask, on the grid's origin");
 pub(crate) const PER_ROW: u32 = GRID as u32 / SIDE;
 /// Slots per shape: the grid's regions and `NO_CELL`'s.
@@ -66,6 +67,11 @@ pub fn cell_of(x: i32, y: i32) -> Result<u32> {
         ));
     }
     Ok((gy * GRID + gx) as u32)
+}
+
+/// The kernel region of a row's input cell; `None` for a row without a player.
+pub fn region_of(grid: crate::trace::walk::RegionGrid, cell: u32) -> Option<crate::trace::walk::Region> {
+    cell_xy(cell).map(|(x, y)| grid.of(x, y))
 }
 
 /// A cell's start-room-relative pixels; `None` for `NO_CELL`.

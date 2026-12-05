@@ -21,7 +21,7 @@ fn roots_under<A: GraphArith>(graph: &Graph<A>, cfg: &[u8], need: &[bool], want:
 /// share nodes, the boolean layer decided, and candidates that write the
 /// same row fused. Returns the fused graph and one body per distinct
 /// (outcome, row).
-pub(crate) fn specialize_frame<A: GraphArith>(
+pub fn specialize_frame<A: GraphArith>(
     graph: &Graph<A>,
     outs: &[Roots],
     forks: u8,
@@ -228,7 +228,7 @@ fn fuse<A: GraphArith>(mut sp: Graph<A>, cands: Vec<Body>) -> (Graph<A>, Vec<Bod
 /// Outcome `oi`'s field constants: a field every body of the outcome
 /// computes as one compile-time constant node holds that `AV` in EVERY row
 /// (`OutField::uniform`; a widened field keeps its unknown number).
-pub(crate) fn konst_fields<A: GraphArith>(fused: &Graph<A>, bodies: &[Body], oi: usize, fields: &mut [OutField<A>]) {
+pub fn konst_fields<A: GraphArith>(fused: &Graph<A>, bodies: &[Body], oi: usize, fields: &mut [OutField<A>]) {
     use celeste_engine::runtime2::AV;
     let mine: Vec<&Vec<NodeId>> = bodies.iter().filter(|b| b.outcome == oi).map(|b| &b.roots.fields).collect();
     let Some(first) = mine.first() else {

@@ -564,7 +564,7 @@ pub fn build_fixture<N: crate::search::rem::Rem + crate::compiled::KernelLanes>(
     crate::frame::grow_tree::<N>(
         &tmp,
         grow,
-        settings.minus_one(),
+        crate::prune::MinusOne::of(&settings),
         None,
         &run,
         || Ok(Box::new(crate::compiled::Kernels::<N>::new(&run)?)),

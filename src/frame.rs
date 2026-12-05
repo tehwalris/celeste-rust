@@ -291,7 +291,7 @@ impl<N: Rem> ForwardState<N> {
         let mut rec = crate::storage::record::Record::read(dir)?.unwrap_or_default();
         rec.retain(|k| k == crate::prune::MarkFilter::<N>::KEY);
         rec.write(dir)?;
-        run.write(dir)?;
+        crate::settings::write(run, dir)?;
         let recorded = crate::prune::Recorded::start(dir, to, minus_one, s)?;
         // The start has no player yet (`rem::start_point`'s premise):
         // `seed` keys it as it is, so a player's remainder would be stored
@@ -350,7 +350,7 @@ impl<N: Rem> ForwardState<N> {
     /// path)` (`VisitedSet::write_snapshot` of the forward's own set after
     /// frame K) instead of merged from their frame files.
     pub(crate) fn at_from(dir: &std::path::Path, last: u32, run: &crate::settings::Run, base: Option<(u32, &std::path::Path)>) -> Result<Self> {
-        run.check(dir)?;
+        crate::settings::check(run, dir)?;
         let s = &*run.settings;
         let edges_dir = dir.join("edges");
         let recorded = crate::prune::Recorded::read(dir)?;
@@ -514,7 +514,7 @@ pub fn grow_tree<N: Rem>(
     let (to, stop) = (grow.horizon, grow.stop);
     anyhow::ensure!(stop <= to, "a tree grown to step {stop}, past its horizon, step {to}");
     if crate::storage::layer::frame_exists(dir, 0) {
-        run.check(dir)?;
+        crate::settings::check(run, dir)?;
     }
     if let Some(w) = want {
         anyhow::ensure!(to <= w.h, "--level-minus-one at step {} is below the horizon, step {to}", w.h);
@@ -1281,7 +1281,7 @@ mod tests {
         let with = |f: u32, axis: u32, v: P8| with_player_field(&row, f, axis, v);
         let runs = |r: &Rt2<P8>| -> bool {
             let cells = crate::storage::cells::block_cells(r).expect("cells");
-            assert!(grid.of_cell(cells[0]).is_some(), "the lane has a region");
+            assert!(crate::storage::cells::region_of(grid, cells[0]).is_some(), "the lane has a region");
             kernel_runs(&registry, r, &s, &crate::storage::visited::VisitedSet::new())
         };
         let px = |n: i16| P8::from_i16(n);
