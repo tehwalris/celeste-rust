@@ -103,6 +103,28 @@ both ways, all kernels' 78.8 -> 79.2 G (sampled by DSO), the frames'
 fingerprints identical. Its kernel set's build at 16 workers: `llc` 5.02
 -> 3.98 T instructions, assemble 68 -> 40 s.
 
+## Room (6,0)'s platforms as one joint key field (2026-12-05, against develop `0acc0f5e`)
+
+Any% (6,0) as the profile runs it (`--room 6,0 --split-frame
+--loading-jank 2 --level r0sxf`, release, 16 threads, load 11-15): a
+fresh forward to step 116 with each binary, then `bench frame --step 114
+--reps 3 --phases` on its own tree. BEFORE the platforms keyed by the first
+one's (key dependencies, 562 follower cells a shape), AFTER the joint field
+(`shape::JOINT`). Every frame's states, edges and hulls identical
+(`ckhash --edges --hulls` f0-f116), the kernel text identical (`901e9764`).
+
+| | before | after |
+|---|---|---|
+| step 114 -> 115: user instructions | 547.0 G (5,101 an emission) | 353.0 G (3,292) |
+| the emission's own symbols (`emit_with`, the follower checks, `intern`, `targets`, the key reads), an emission | ~1,520 | ~770 |
+| step wall (min of 3) | 3.60 s | 2.37 s |
+| decode / emit worker-s | 4.46 / 14.15 | 1.71 / 7.09 |
+| the key finalization (serial) / the wins' decode | 467 / 274 ms | 10 / 93 ms |
+| the forward's frames 2-116 (wall, sum of `total_ms`) | 51.9 s | 28.3 s |
+| of which the key finalization | 11.1 s | 0.2 s |
+| key bits at step 116 | 48 | 42 |
+| the kernel set's build (cold: trace, assemble) | 15.0-15.6 s, 3.7-3.8 s | 15.6 s, 3.8 s |
+
 ## The kernels' backend (2026-10-27, LLVM IR + `llc`)
 
 The hand-written backend (2a639ea7) against the LLVM one (the branch

@@ -277,9 +277,9 @@ t1_r42() {
     step refcheck-r42x refcheck r42x 55
     step arccheck-r42x arccheck r42x
 }
-# The platform room: its rows' keys recomputed at the boundary, every
-# FOLLOWER checked (`exact::Deps`: room (6,0)'s ten platforms keyed by the
-# first one's), against the kernels' emission; the pinned f/h/e lines.
+# The platform room: its rows' keys, with the JOINT field (`shape::JOINT`:
+# room (6,0)'s ten platforms' tuple), recomputed at the boundary against the
+# kernels' emission; the pinned f/h/e lines.
 t1_r60() {
     step keycheck-r60s keycheck r60s 70
 }
@@ -430,11 +430,10 @@ reference60f() {
 }
 
 # The platform room in REAL PLAY: its loading frame from object 2 (the boot
-# chain's J) leaves the first platform an update behind the other nine, two
-# update classes, three key dependencies (`widening::ClockLag`,
-# plans/correctness.md C15). A fresh forward to step 52 (the player's first
-# steps), its every row's followers checked by the kernels' emission; then
-# the last step's rows keyed at the boundary (`check keys`).
+# chain's J) leaves the first platform an update behind the other nine
+# (plans/correctness.md C15): their tuples are not the IL load's. A fresh
+# forward to step 52 (the player's first steps); then the last step's rows
+# keyed at the boundary (`check keys`).
 keys60j() {
     ./safe-run.sh --memory "$MEM" -- "$B" forward --room 6,0 --level r0sxf --steps 52 --split-frame --loading-jank 2 --tree "$C/t2/p60j" > /dev/null || return 1
     ./safe-run.sh --memory "$MEM" -- "$B" check keys --tree "$C/t2/p60j" --step 51 --threads "$TH"

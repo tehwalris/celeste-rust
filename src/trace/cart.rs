@@ -276,17 +276,6 @@ fn minimal_index(room: (i16, i16), j: usize) -> usize {
     1 + room_objects(room).iter().take(j.saturating_sub(1)).filter(|o| o.minimal).count()
 }
 
-/// The CLOCKS' update classes the loading frame leaves (`widening::ClockLag`):
-/// per clock, its instances among the minimal cart's objects before the
-/// first one `apply_loading_frame` updates, which trail the rest by one
-/// update. The IL load (no `--loading-jank`) has none.
-pub fn clock_lag(s: &crate::settings::Settings) -> celeste_engine::widening::ClockLag {
-    use celeste_engine::widening::{ClockLag, CLOCKS};
-    let Some(j) = s.loading_jank else { return ClockLag::IL };
-    let before: Vec<RoomObject> = room_objects(s.room).into_iter().filter(|o| o.minimal).take(minimal_index(s.room, j) - 1).collect();
-    ClockLag::new(std::array::from_fn(|c| before.iter().filter(|o| o.kind == CLOCKS[c].objects).count() as u16))
-}
-
 #[cfg(test)]
 mod loading_frame_tests {
     /// Room (3,1) is the spawn, the `message` (original cart only), then the

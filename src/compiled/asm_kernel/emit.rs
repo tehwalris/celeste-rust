@@ -5,8 +5,9 @@
 //!
 //! Bodies share output slots (one per distinct root node), so a slice's
 //! bodies repeat each other's reads. A kernel's EMISSION PLAN (`Plan`) lists
-//! the distinct READS - a key field of an output shape (`KeyField`), a
-//! transfer's root set (`ArcSlots`), a cell's position sources (`PosSrc`),
+//! the distinct READS - a key field of an output shape (`KeyRead`: one
+//! cell's, or the joint field's tuple), a transfer's root set (`ArcSlots`), a
+//! cell's position sources (`PosSrc`),
 //! level -1's (shape, cell column) - once, each body naming its own by
 //! index. A slice evaluates each read ONCE over the union of the lanes the
 //! bodies that name it take (`Cols`), lanes of equal values in one probe;
@@ -19,7 +20,7 @@ use std::collections::HashMap;
 use anyhow::Result;
 
 use celeste_core::arith::Arithmetic;
-use celeste_engine::exact::{follower_violation, Code, FieldDict, Follow, MissKey, ShapeKeys};
+use celeste_engine::exact::{Code, FieldDict, MissKey, ShapeKeys, NONE};
 use celeste_engine::shape::KeyRole;
 use celeste_engine::runtime2::Rt2;
 
@@ -189,26 +190,23 @@ impl KeyField {
         miss
     }
 
-    /// The lanes whose code is `c` (a FOLLOWER's check against its record).
+    /// The lanes of `of` whose slot holds lane `r`'s value (so its code).
     #[inline]
-    fn eq_code<N: KernelLanes>(&self, buf: &[u8], half: usize, c: Code<N>) -> u16 {
-        if self.read == Read::Bool {
-            let (v, k) = N::masks(buf, half, self.root);
-            return if c == Code::boolean(Some(true)) {
-                k & v
-            } else if c == Code::boolean(Some(false)) {
-                k & !v
-            } else if c == Code::boolean(None) {
-                !k
-            } else {
-                0
-            };
+    fn same_as<N: KernelLanes>(&self, buf: &[u8], half: usize, r: usize, of: u16) -> u16 {
+        match self.read {
+            Read::Bool => {
+                let (v, k) = N::masks(buf, half, self.root);
+                bool_same(v, k, r, of)
+            }
+            Read::Num | Read::PosNum => {
+                let c = N::col(buf, half, self.root);
+                of & N::eq_lanes(&c, c[r])
+            }
+            Read::Ival | Read::PosIval => {
+                let (lo, hi) = (N::col(buf, half, self.root), N::col(buf, half, self.root + 64));
+                of & N::eq_lanes(&lo, lo[r]) & N::eq_lanes(&hi, hi[r])
+            }
         }
-        if !c.is_num() {
-            return 0;
-        }
-        let (lo, hi) = self.num_words::<N>(buf, half);
-        N::eq_word(&lo, &hi, c.word())
     }
 
     /// Lane `i`'s code.
@@ -228,6 +226,84 @@ impl KeyField {
             }
             Read::PosNum => pos(w(base), w(base)),
             Read::PosIval => pos(w(base), w(base + 64)),
+        }
+    }
+}
+
+/// A KEY FIELD's read at emission: one cell's slot, or the JOINT field's
+/// members (`shape::JOINT`), each a slot or a constant of the outcome, read
+/// as one tuple.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum KeyRead<N: Arithmetic> {
+    One(KeyField),
+    Joint { cell: u32, members: Box<[Member<N>]> },
+}
+
+/// A joint member at emission: per row, or the outcome's constant.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Member<N: Arithmetic> {
+    Slot(KeyField),
+    Konst(Code<N>),
+}
+
+impl<N: KernelLanes> KeyRead<N> {
+    /// The cell its field goes by (`Layout::keyed`).
+    #[inline]
+    pub(super) fn cell(&self) -> u32 {
+        match self {
+            KeyRead::One(f) => f.cell,
+            KeyRead::Joint { cell, .. } => *cell,
+        }
+    }
+
+    /// THE KEY READ of the lanes `need` (`KeyField::eval`'s): a joint
+    /// field's lanes of one tuple looked up once, each tuple by content.
+    #[inline]
+    fn eval(&self, buf: &[u8], half: usize, d: &FieldDict<N>, need: u16, placed: &mut Placed, row: &mut Vec<Code<N>>) -> u16 {
+        let members = match self {
+            KeyRead::One(f) => return f.eval::<N>(buf, half, d, need, placed),
+            KeyRead::Joint { members, .. } => members,
+        };
+        let mut miss = 0u16;
+        let mut left = need;
+        while left != 0 {
+            let r = left.trailing_zeros() as usize;
+            let mut same = left;
+            for m in members.iter() {
+                if let Member::Slot(f) = m {
+                    same = f.same_as::<N>(buf, half, r, same);
+                }
+            }
+            left &= !same;
+            row.clear();
+            row.extend(members.iter().map(|m| m.code(buf, half, r)));
+            match d.find_row(row) {
+                NONE => {
+                    placed.fill(same, 0);
+                    miss |= same;
+                }
+                i => placed.fill(same, d.place(i)),
+            }
+        }
+        miss
+    }
+
+    /// Lane `i`'s codes, in order (a joint field's tuple).
+    #[inline]
+    fn codes(&self, buf: &[u8], half: usize, i: usize, mut push: impl FnMut(Code<N>)) {
+        match self {
+            KeyRead::One(f) => push(f.code::<N>(buf, half, i)),
+            KeyRead::Joint { members, .. } => members.iter().for_each(|m| push(m.code(buf, half, i))),
+        }
+    }
+}
+
+impl<N: KernelLanes> Member<N> {
+    #[inline]
+    fn code(&self, buf: &[u8], half: usize, i: usize) -> Code<N> {
+        match self {
+            Member::Slot(f) => f.code::<N>(buf, half, i),
+            Member::Konst(c) => *c,
         }
     }
 }
@@ -364,112 +440,58 @@ fn cells_of<N: KernelLanes>(set: &PosSet, buf: &[u8], half: usize, need: u16, st
     }
 }
 
-/// Key dependencies a shape may hold (`exact::Deps`) at emission.
-pub(super) const MAX_DEPS: usize = 4;
-
 /// An outcome's uniform fields in a key space: the packed codes that hit,
-/// the `(cell, code)` of those that miss; which dependencies' leaders are
-/// among those (`exact::Deps`, a bit each), and per dependency the leader
-/// index its uniform followers were last checked at (`NONE`: none yet).
-/// Per set of dependencies whose leader a lane missed (a bit each, not
-/// none), the missing codes and those dependencies' uniform followers', by
-/// cell: the uniform part of the lane's content (`miss_key`), made once;
-/// each part with its codes' content-hash terms summed (`MissKey::term`).
+/// and the `(cell, code)` of those that miss (`MissKey`'s, by the cell each
+/// goes by), with their content-hash terms summed (`MissKey::term`): the
+/// uniform part of a lane's content (`miss_key`), made once.
 pub(super) struct PartKey<N: Arithmetic> {
     pub key: u128,
     pub missing: Vec<(u32, Code<N>)>,
     missing_terms: u64,
-    leader_missing: u32,
-    checked: [u32; MAX_DEPS],
-    with_followers: [Option<(Vec<(u32, Code<N>)>, u64)>; 1 << MAX_DEPS],
 }
 
 impl<N: Arithmetic> Default for PartKey<N> {
     fn default() -> Self {
-        PartKey { key: 0, missing: Vec::new(), missing_terms: 0, leader_missing: 0, checked: [celeste_engine::exact::NONE; MAX_DEPS], with_followers: Default::default() }
+        PartKey { key: 0, missing: Vec::new(), missing_terms: 0 }
     }
-}
-
-/// The content-hash terms of `codes`, summed (`MissKey::term`).
-fn terms<N: Arithmetic>(codes: &[(u32, Code<N>)]) -> u64 {
-    codes.iter().fold(0u64, |s, &(c, code)| s.wrapping_add(MissKey::<N>::term(c, code)))
 }
 
 impl<N: Arithmetic> PartKey<N> {
-    /// `t`'s uniform fields in `sk` (`None`: a shape the key space lacks),
-    /// the template's layout (signature and key dependencies) checked
-    /// against the key space's.
+    /// `t`'s uniform fields (those whose every cell is uniform in it) in
+    /// `sk` (`None`: a shape the key space lacks, every one missing), the
+    /// template's layout checked against the key space's.
     pub(super) fn of(t: &super::AccTemplate<N>, sk: Option<&ShapeKeys<N>>) -> PartKey<N> {
-        use celeste_engine::exact::NONE;
-        let Some(sk) = sk else { return PartKey { missing: t.uniform.clone(), missing_terms: terms(&t.uniform), leader_missing: u32::MAX, ..PartKey::default() } };
-        let (have, want) = (sk.layout(), &t.layout);
-        assert!(have.deps() == want.deps() || have.sig() != want.sig(), "exact keys: shape {:#x} under two key layouts", t.shape_hash);
-        assert!(**have == **want, "exact keys: two shapes under the hash {:#x} (a shape-hash collision)", t.shape_hash);
+        if let Some(sk) = sk {
+            let (have, want) = (sk.layout(), &t.layout);
+            assert!(have.joint() == want.joint() || have.sig() != want.sig(), "exact keys: shape {:#x} under two key layouts", t.shape_hash);
+            assert!(**have == **want, "exact keys: two shapes under the hash {:#x} (a shape-hash collision)", t.shape_hash);
+        }
+        let uniform = |c: u32| t.uniform.binary_search_by_key(&c, |u| u.0).ok().map(|i| t.uniform[i].1);
         let mut p = PartKey::default();
-        for &(c, code) in &t.uniform {
-            let d = sk.field(c as usize).unwrap_or_else(|| panic!("uniform cell {c} is not a value cell of shape {:#x}", t.shape_hash));
-            match d.find(code) {
-                NONE => p.missing.push((c, code)),
-                i => p.key |= d.place(i),
+        let mut row = Vec::new();
+        for (c, cells) in t.layout.fields() {
+            row.clear();
+            row.extend(cells.iter().map_while(|&m| uniform(m)));
+            if row.len() < cells.len() {
+                continue;
+            }
+            let d = sk.map(|sk| sk.field(c as usize).unwrap_or_else(|| panic!("uniform cell {c} is not a field of shape {:#x}", t.shape_hash)));
+            match d.map_or(NONE, |d| d.find_row(&row)) {
+                NONE => p.missing.extend(row.iter().map(|&code| (c, code))),
+                i => p.key |= d.expect("a hit has its dictionary").place(i),
             }
         }
-        for (g, fl) in sk.follows().iter().enumerate() {
-            if p.missing.iter().any(|m| m.0 == fl.leader()) {
-                p.leader_missing |= 1 << g;
-            }
-        }
-        p.missing_terms = terms(&p.missing);
+        p.missing_terms = p.missing.iter().fold(0u64, |s, &(c, code)| s.wrapping_add(MissKey::<N>::term(c, code)));
         p
     }
-
-    /// The uniform part of a lane's content whose leaders missed in the
-    /// dependencies `missed` (a bit each; `follow`: the outcome's uniform
-    /// followers, by cell), made on first use.
-    fn make_uniform(&mut self, missed: usize, follow: &[(u32, u32, u32, Code<N>)]) {
-        if missed == 0 || self.with_followers[missed].is_some() {
-            return;
-        }
-        let (mut a, mut b) = (self.missing.iter().copied().peekable(), follow.iter().filter(|u| missed >> u.0 & 1 == 1).map(|&(_, _, c, code)| (c, code)).peekable());
-        let mut out: Vec<(u32, Code<N>)> = Vec::with_capacity(self.missing.len() + follow.len());
-        while let Some(e) = match (a.peek(), b.peek()) {
-            (Some(x), Some(y)) => if x.0 < y.0 { a.next() } else { b.next() },
-            (Some(_), None) => a.next(),
-            (None, _) => b.next(),
-        } {
-            assert!(out.last().is_none_or(|l| l.0 < e.0), "exact keys: cell {} twice, or out of order, in an outcome's uniform codes", e.0);
-            out.push(e);
-        }
-        let t = terms(&out);
-        self.with_followers[missed] = Some((out, t));
-    }
-
-    /// The uniform part of a lane's content and its terms summed
-    /// (`make_uniform`, made before).
-    #[inline]
-    fn uniform(&self, missed: usize) -> (&[(u32, Code<N>)], u64) {
-        match missed {
-            0 => (&self.missing, self.missing_terms),
-            m => self.with_followers[m].as_ref().map(|(v, t)| (v.as_slice(), *t)).expect("the uniform part is made before the lanes'"),
-        }
-    }
-}
-
-/// The dependencies whose leader lane `i` missed (`lead_miss`), a bit each.
-#[inline]
-fn missed_deps(lead_miss: &[u16; MAX_DEPS], i: usize) -> usize {
-    lead_miss.iter().enumerate().fold(0, |m, (g, &l)| m | ((l >> i & 1) as usize) << g)
 }
 
 /// What a body reads at emission, as indices into its kernel's `Plan`.
 pub(super) struct BodyPlan {
     /// Its output shape (`Plan::shapes`).
     shape: u32,
-    /// Its key fields (`Plan::reads`), as `Plan::body_reads[reads]`.
+    /// Its key fields (`Plan::reads`), as `Plan::body_reads[reads]`, by cell.
     reads: std::ops::Range<u32>,
-    /// Per dependency of its shape (`exact::Deps`), its leader's read where
-    /// per-row; its per-row followers, as `Plan::follows[follows]`.
-    leaders: Vec<Option<u32>>,
-    follows: std::ops::Range<u32>,
     arc: u32,
     pos: u32,
     /// Its (output shape, position set) column (`Plan::columns`).
@@ -478,16 +500,13 @@ pub(super) struct BodyPlan {
 
 /// A kernel's EMISSION PLAN (module doc): its distinct reads, each body's
 /// by index.
-pub(super) struct Plan {
+pub(super) struct Plan<N: Arithmetic> {
     /// The output shapes (`AccTemplate::shape_hash`).
     shapes: Vec<u64>,
     /// Key fields: (output shape, field) - a field's dictionary is its
     /// shape's.
-    reads: Vec<(u32, KeyField)>,
+    reads: Vec<(u32, KeyRead<N>)>,
     body_reads: Vec<u32>,
-    /// Per-row followers (each with its dependency and slot), checked per
-    /// body.
-    follows: Vec<(KeyField, u32, u32)>,
     /// Transfer root sets, each with the outcome of its first body (named
     /// by a decode failure).
     arcs: Vec<(ArcSlots, usize)>,
@@ -499,14 +518,11 @@ pub(super) struct Plan {
 }
 
 /// What a body reads at emission, before the plan interns it.
-pub(super) struct BodyReads {
+pub(super) struct BodyReads<N: Arithmetic> {
     pub outcome: usize,
     pub shape: u64,
-    pub key_fields: Vec<KeyField>,
-    /// The per-row followers (`exact::Deps`) with their dependency and
-    /// slot, and each dependency's leader cell.
-    pub follow_fields: Vec<(KeyField, u32, u32)>,
-    pub leaders: Vec<u32>,
+    /// Its per-row key fields, by cell.
+    pub key_fields: Vec<KeyRead<N>>,
     pub arc: ArcSlots,
     pub pos: PosSet,
 }
@@ -519,40 +535,19 @@ fn intern<T: Clone + Eq + std::hash::Hash>(v: &mut Vec<T>, at: &mut HashMap<T, u
     })
 }
 
-/// A body's dependency reads (`Plan::follow_layout`): per dependency its
-/// leader's cell where per-row, and its per-row followers as `(cell,
-/// dependency, slot)`.
-#[cfg(test)]
-pub(crate) type FollowLayout = (Vec<Option<u32>>, Vec<(u32, u32, u32)>);
-
-impl Plan {
-    /// Body `bi`'s dependency reads.
-    #[cfg(test)]
-    pub(super) fn follow_layout(&self, bi: usize) -> FollowLayout {
-        let b = &self.bodies[bi];
-        let leaders = b.leaders.iter().map(|r| r.map(|r| self.reads[r as usize].1.cell)).collect();
-        let follows = self.follows[b.follows.start as usize..b.follows.end as usize].iter().map(|&(f, g, slot)| (f.cell, g, slot)).collect();
-        (leaders, follows)
-    }
-
+impl<N: Arithmetic> Plan<N> {
     /// The plan of a kernel's bodies (in body order).
-    pub(super) fn of(bodies: &[BodyReads]) -> Plan {
-        let mut p = Plan { shapes: Vec::new(), reads: Vec::new(), body_reads: Vec::new(), follows: Vec::new(), arcs: Vec::new(), pos: Vec::new(), columns: Vec::new(), bodies: Vec::with_capacity(bodies.len()) };
+    pub(super) fn of(bodies: &[BodyReads<N>]) -> Plan<N> {
+        let mut p = Plan { shapes: Vec::new(), reads: Vec::new(), body_reads: Vec::new(), arcs: Vec::new(), pos: Vec::new(), columns: Vec::new(), bodies: Vec::with_capacity(bodies.len()) };
         let (mut shapes, mut reads, mut arcs, mut pos, mut columns) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let mut arc_sets: Vec<ArcSlots> = Vec::new();
         for b in bodies {
             let shape = intern(&mut p.shapes, &mut shapes, b.shape);
             let first = p.body_reads.len() as u32;
-            let mut leaders = vec![None; b.leaders.len()];
             for f in &b.key_fields {
-                let r = intern(&mut p.reads, &mut reads, (shape, *f));
+                let r = intern(&mut p.reads, &mut reads, (shape, f.clone()));
                 p.body_reads.push(r);
-                if let Some(g) = b.leaders.iter().position(|&l| l == f.cell) {
-                    leaders[g] = Some(r);
-                }
             }
-            let follows = p.follows.len() as u32..(p.follows.len() + b.follow_fields.len()) as u32;
-            p.follows.extend_from_slice(&b.follow_fields);
             let n = arc_sets.len();
             let arc = intern(&mut arc_sets, &mut arcs, b.arc);
             if arc as usize == n {
@@ -560,7 +555,7 @@ impl Plan {
             }
             let ps = intern(&mut p.pos, &mut pos, b.pos);
             let column = intern(&mut p.columns, &mut columns, (shape, ps));
-            p.bodies.push(BodyPlan { shape, reads: first..p.body_reads.len() as u32, leaders, follows, arc, pos: ps, column });
+            p.bodies.push(BodyPlan { shape, reads: first..p.body_reads.len() as u32, arc, pos: ps, column });
         }
         p
     }
@@ -603,7 +598,7 @@ fn sized<T: Clone + Default>(v: &mut Vec<T>, n: usize) {
 }
 
 impl Cols {
-    fn reset(&mut self, plan: &Plan) {
+    fn reset<N: Arithmetic>(&mut self, plan: &Plan<N>) {
         zeroed(&mut self.take, plan.bodies.len());
         zeroed(&mut self.read_need, plan.reads.len());
         sized(&mut self.read_miss, plan.reads.len());
@@ -637,6 +632,8 @@ pub(super) struct Slice<'a, N: Arithmetic> {
     /// Per outcome, its uniform fields keyed (`PartKey`, by key space
     /// generation).
     pub parts: &'a mut [(u64, PartKey<N>)],
+    /// A joint field's tuple, read (`KeyRead::eval`).
+    pub row: &'a mut Vec<Code<N>>,
 }
 
 impl<N: KernelLanes> AsmKernel<N> {
@@ -651,7 +648,7 @@ impl<N: KernelLanes> AsmKernel<N> {
 
     fn emit_with(&self, c: &mut Cols, s: Slice<N>, sink: &mut crate::storage::unit::UnitSink<N>) {
         let plan = &self.plan;
-        let Slice { chunk, lanes, buf, half, takes, parts } = s;
+        let Slice { chunk, lanes, buf, half, takes, parts, row } = s;
         c.reset(plan);
         c.take[..takes.len()].copy_from_slice(takes);
         let bodies = || (0..plan.bodies.len()).filter(|&bi| takes[bi] != 0);
@@ -708,15 +705,15 @@ impl<N: KernelLanes> AsmKernel<N> {
         if !any {
             return;
         }
-        for (r, &(shape, f)) in plan.reads.iter().enumerate() {
+        for (r, (shape, f)) in plan.reads.iter().enumerate() {
             let need = c.read_need[r];
             if need == 0 {
                 continue;
             }
-            c.read_miss[r] = match sks[shape as usize] {
+            c.read_miss[r] = match sks[*shape as usize] {
                 Some(sk) => {
-                    let d = sk.field(f.cell as usize).unwrap_or_else(|| panic!("key field cell {} is not a value cell of shape {:#x}", f.cell, sk.layout().hash()));
-                    f.eval::<N>(buf, half, d, need, &mut c.read_placed[r])
+                    let d = sk.field(f.cell() as usize).unwrap_or_else(|| panic!("key field cell {} is not a field of shape {:#x}", f.cell(), sk.layout().hash()));
+                    f.eval(buf, half, d, need, &mut c.read_placed[r], row)
                 }
                 // A shape the key space lacks: every lane new, its partial
                 // key empty.
@@ -757,7 +754,7 @@ impl<N: KernelLanes> AsmKernel<N> {
             if parts[body.outcome].0 != generation {
                 parts[body.outcome] = (generation, PartKey::of(template, sk));
             }
-            let part = &mut parts[body.outcome].1;
+            let part = &parts[body.outcome].1;
             let mut packed = Placed::splat(part.key);
             let mut miss = 0u16;
             for &r in &plan.body_reads[b.reads.start as usize..b.reads.end as usize] {
@@ -769,21 +766,13 @@ impl<N: KernelLanes> AsmKernel<N> {
                 miss |= c.read_miss[r as usize];
             }
             miss &= take;
-            // THE FOLLOWERS (`exact::Deps`): where the leader hit, checked
-            // against the record (FATAL on a difference); where it missed,
-            // the row's content carries them.
-            let lead_miss = if b.leaders.is_empty() { [0u16; MAX_DEPS] } else { self.follow_lanes(bi, sk, part, &packed, take, &c.read_miss, buf, half) };
             let provisional = if part.missing.is_empty() { miss } else { take };
-            for i in lanes_of(provisional) {
-                part.make_uniform(missed_deps(&lead_miss, i), &template.uniform_follow);
-            }
-            let part = &*part;
             let mut out_keys = [(0u64, 0u64); 16];
             for i in lanes_of(take) {
                 out_keys[i] = if provisional >> i & 1 == 0 {
                     (packed.0[1][i], packed.0[0][i])
                 } else {
-                    sink.provisional_key(|m| self.miss_key(m, bi, buf, half, i, &c.read_miss, shape, packed.get(i), part.uniform(missed_deps(&lead_miss, i)), &lead_miss))
+                    sink.provisional_key(|m| self.miss_key(m, bi, buf, half, i, &c.read_miss, shape, packed.get(i), part))
                 };
             }
             let targets = &c.targets[b.column as usize];
@@ -797,113 +786,35 @@ impl<N: KernelLanes> AsmKernel<N> {
 
     /// Body `bi`'s lane `i`'s exact content where a code is missing, into
     /// `m`: its fields that hit packed (`partial`), and by cell the codes
-    /// missing - the outcome's and, per dependency whose leader missed the
-    /// lane (`lead_miss`), its uniform followers' (`uniform`, by cell:
-    /// `PartKey::make_uniform`), the body's fields whose read missed the lane
-    /// (`read_miss`) and those dependencies' per-row followers (the plan's
-    /// reads and followers are by cell, `AsmKernel::of`) -
-    /// `exact::KeySpace::row_keys`' content. The few per-row codes are put
-    /// in place among the uniform ones, copied in runs: no sort. A cell twice
-    /// is FATAL. Returns its content hash (the uniform part's terms summed
-    /// once, `PartKey::uniform`).
+    /// missing - the outcome's uniform ones (`part`) and those of the body's
+    /// fields whose read missed the lane (`read_miss`; a joint field's tuple
+    /// under its cell) - `exact::KeySpace::row_keys`' content. The few
+    /// per-row fields are put in place among the uniform ones, copied in
+    /// runs: no sort. A field twice is FATAL. Returns its content hash (the
+    /// uniform part's terms summed once).
     #[allow(clippy::too_many_arguments)]
-    fn miss_key(&self, m: &mut MissKey<N>, bi: usize, buf: &[u8], half: usize, i: usize, read_miss: &[u16], shape: u64, partial: u128, (uniform, uniform_terms): (&[(u32, Code<N>)], u64), lead_miss: &[u16; MAX_DEPS]) -> u64 {
+    fn miss_key(&self, m: &mut MissKey<N>, bi: usize, buf: &[u8], half: usize, i: usize, read_miss: &[u16], shape: u64, partial: u128, part: &PartKey<N>) -> u64 {
         let b = &self.plan.bodies[bi];
-        let missed = |g: u32| lead_miss[g as usize] >> i & 1 == 1;
-        let mut reads = self.plan.body_reads[b.reads.start as usize..b.reads.end as usize]
-            .iter()
-            .filter(|&&k| read_miss[k as usize] >> i & 1 == 1)
-            .map(|&k| {
-                let f = &self.plan.reads[k as usize].1;
-                (f.cell, f.code::<N>(buf, half, i))
-            })
-            .peekable();
-        let mut follows = self.plan.follows[b.follows.start as usize..b.follows.end as usize].iter().filter(|x| missed(x.1)).map(|&(f, _, _)| (f.cell, f.code::<N>(buf, half, i))).peekable();
+        let uniform = &part.missing[..];
         (m.shape, m.partial) = (shape, ((partial >> 64) as u64, partial as u64));
         m.missing.clear();
-        let (mut at, mut last, mut h) = (0usize, None, uniform_terms);
-        while let Some(e) = match (reads.peek(), follows.peek()) {
-            (Some(x), Some(y)) => if x.0 < y.0 { reads.next() } else { follows.next() },
-            (Some(_), None) => reads.next(),
-            (None, _) => follows.next(),
-        } {
-            let k = at + uniform[at..].partition_point(|u| u.0 < e.0);
-            assert!(last.is_none_or(|l| l < e.0) && uniform.get(k).is_none_or(|u| u.0 != e.0), "exact keys: shape {shape:#x} body {bi}: cell {} twice, or out of order, in a row's content", e.0);
-            m.missing.extend_from_slice(&uniform[at..k]);
-            m.missing.push(e);
-            h = h.wrapping_add(MissKey::<N>::term(e.0, e.1));
-            (at, last) = (k, Some(e.0));
+        let (mut at, mut last, mut h) = (0usize, None, part.missing_terms);
+        for &k in &self.plan.body_reads[b.reads.start as usize..b.reads.end as usize] {
+            if read_miss[k as usize] >> i & 1 == 0 {
+                continue;
+            }
+            let f = &self.plan.reads[k as usize].1;
+            let c = f.cell();
+            let j = at + uniform[at..].partition_point(|u| u.0 < c);
+            assert!(last.is_none_or(|l| l < c) && uniform.get(j).is_none_or(|u| u.0 != c), "exact keys: shape {shape:#x} body {bi}: field {c} twice, or out of order, in a row's content");
+            m.missing.extend_from_slice(&uniform[at..j]);
+            f.codes(buf, half, i, |code| {
+                h = h.wrapping_add(MissKey::<N>::term(c, code));
+                m.missing.push((c, code));
+            });
+            (at, last) = (j, Some(c));
         }
         m.missing.extend_from_slice(&uniform[at..]);
         MissKey::<N>::hash_with(shape, m.partial, h)
-    }
-
-    /// Body `bi`'s lanes `take` per dependency of its shape: those whose
-    /// leader missed (returned: their content carries the followers), the
-    /// others' followers CHECKED (`check_follows`). Out of line: the
-    /// emission of a shape without dependencies only tests for them.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn follow_lanes(&self, bi: usize, sk: Option<&ShapeKeys<N>>, part: &mut PartKey<N>, packed: &Placed, take: u16, read_miss: &[u16], buf: &[u8], half: usize) -> [u16; MAX_DEPS] {
-        let mut lead_miss = [0u16; MAX_DEPS];
-        for (g, &leader) in self.plan.bodies[bi].leaders.iter().enumerate() {
-            lead_miss[g] = match (sk, leader) {
-                (None, _) => take,
-                _ if part.leader_missing >> g & 1 == 1 => take,
-                (Some(_), Some(r)) => read_miss[r as usize] & take,
-                (Some(_), None) => 0,
-            };
-            if let Some(sk) = sk {
-                self.check_follows(bi, sk, g, part, packed, take & !lead_miss[g], buf, half);
-            }
-        }
-        lead_miss
-    }
-
-    /// THE FOLLOWER CHECK of dependency `g` on body `bi`'s `lanes` (their
-    /// leader hit): per distinct leader index among them, every follower's
-    /// code is the one the key space recorded with it - the outcome's
-    /// uniform ones once an index (`PartKey::checked`), the per-row ones
-    /// lane-parallel. A difference is FATAL (`exact::follower_violation`).
-    #[allow(clippy::too_many_arguments)]
-    fn check_follows(&self, bi: usize, sk: &ShapeKeys<N>, g: usize, part: &mut PartKey<N>, packed: &Placed, lanes: u16, buf: &[u8], half: usize) {
-        let fl: &Follow<N> = &sk.follows()[g];
-        let ld = sk.field(fl.leader() as usize).expect("the leader is keyed");
-        let mask = ld.mask();
-        let (m0, m1) = (mask as u64, (mask >> 64) as u64);
-        let b = &self.plan.bodies[bi];
-        let follows = &self.plan.follows[b.follows.start as usize..b.follows.end as usize];
-        let uniform = &self.acc_templates[self.bodies[bi].outcome].uniform_follow;
-        let mut left = lanes;
-        while left != 0 {
-            let r = left.trailing_zeros() as usize;
-            let (k0, k1) = (packed.0[0][r] & m0, packed.0[1][r] & m1);
-            let mut same = 0u16;
-            for i in lanes_of(left) {
-                if packed.0[0][i] & m0 == k0 && packed.0[1][i] & m1 == k1 {
-                    same |= 1 << i;
-                }
-            }
-            left &= !same;
-            let idx = ld.index_in((packed.0[1][r], packed.0[0][r]));
-            assert!((idx as usize) < ld.len(), "exact keys: shape {:#x}: a leader index {idx} past its {} codes", sk.layout().hash(), ld.len());
-            let at = |lane: usize| format!("the kernels' emission, body {bi} lane {lane}");
-            if part.checked[g] != idx {
-                for &(_, slot, cell, code) in uniform.iter().filter(|u| u.0 as usize == g) {
-                    if fl.code(slot as usize, idx) != code {
-                        follower_violation(sk.layout().hash(), fl.leader(), ld.code(idx), idx, cell, code, fl.code(slot as usize, idx), &at(r));
-                    }
-                }
-                part.checked[g] = idx;
-            }
-            for &(f, _, slot) in follows.iter().filter(|f| f.1 as usize == g) {
-                let want = fl.code(slot as usize, idx);
-                let eq = f.eq_code::<N>(buf, half, want) & same;
-                if eq != same {
-                    let lane = (same & !eq).trailing_zeros() as usize;
-                    follower_violation(sk.layout().hash(), fl.leader(), ld.code(idx), idx, f.cell, f.code::<N>(buf, half, lane), want, &at(lane));
-                }
-            }
-        }
     }
 }

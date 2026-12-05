@@ -28,9 +28,9 @@ byte-identical, or re-pins them on evidence.
 - **The float and dual gates** (t2), and the float twins' frames (t1).
 - **The differential checks against the reference engine**:
   - t1: `check ref`, `check arcs` (and `check arcs --fault action` must fail),
-    `check keys` and `check widen`; `keycheck-r60s`, the one fixture whose
-    keys have FOLLOWERS (room (6,0)'s ten platforms, `exact::Deps`), every
-    row's key recomputed at the boundary with its followers checked;
+    `check keys` and `check widen`; `keycheck-r60s`, the fixture whose keys
+    hold a JOINT field (room (6,0)'s ten platforms, `shape::JOINT`), every
+    row's key recomputed at the boundary;
   - t2: `reference10[f]`, the reference engine's forward tree equal to the
     kernels', f0-f27 with edges and hulls, fixed and float; `reference60f`,
     the same at the fruit level (the r60s fixture to step 48);
@@ -150,7 +150,7 @@ files):
 | `t1:frame-r62h` | (6,2) f50 | the usual one: 305k states in, 2.1M visited, 8.3M edges re-pushed, 669k hulls grown |
 | `big:frame-r62h57` | (6,2) f56 | LARGE and RE-PUSH HEAVY: 705k in, 5.7M visited, 27M edges re-pushed, 1.3M hulls grown |
 | `t1:frame-r42n` | (4,2) f60 | an OBJECT ROOM, its objects widened, under level -1: 48k in, 370k visited |
-| `big:frame-r60s` | (6,0) step 70 | a PLATFORM ROOM, split frame, keys with followers, a key space that grows: 73k in, 430k visited, almost no re-push |
+| `big:frame-r60s` | (6,0) step 70 | a PLATFORM ROOM, split frame, keys with a joint field, a key space that grows: 73k in, 430k visited, almost no re-push |
 | `t1:frame-r10` | (1,0) f55 | no objects: 85k in, 795k visited |
 | `t1:frame-f10`, `t1:frame-f42n` | the same in doubles | the float hulls (another point type) |
 
@@ -169,12 +169,12 @@ The steps run in four lanes:
   `hull10[f]` (`check replay` over the kernels' tree to f36: its recorded
   edges reproduce its states and frontiers at every frame);
 - **platforms**: `forward60-platforms` (room (6,0) `r0sxf` split frame to
-  step 71, its ten platforms exact and keyed by the first one's; its
+  step 71, its ten platforms exact, one joint field; its
   `ckhash --edges --hulls` the r60s pin), `widen-r60s`, `reference60f`
   (`check reference` of the r60s fixture to step 48: the fruit level), and
-  `keys60-real-play` (the room in real play, `--loading-jank 2`: the
-  platforms in two update classes, a fresh forward to step 52 and `check
-  keys` of its last step; plans/correctness.md C15);
+  `keys60-real-play` (the room in real play, `--loading-jank 2`: the first
+  platform an update behind the other nine, a fresh forward to step 52 and
+  `check keys` of its last step; plans/correctness.md C15);
 - **slow**: the `slow, ` tests. These are the hull forward between the exact
   reach and the widened forward (f34), the bounds the region and platform
   kernels check, the split frame at a near level, a run killed before its

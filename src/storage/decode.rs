@@ -48,9 +48,10 @@ pub(crate) fn decode_rows<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>,
     };
     let mut out = Rt2::new(n, skel.shape.clone(), Vec::with_capacity(skel.cols.len()), skel.strings.clone(), skel.room);
     out.row_keys = rows.iter().map(|r| r.0).collect();
-    // Every value cell but the position's, from the key, by its role.
+    // Every value cell but the position's, from the key, by its role: its
+    // field's (a joint member's slot of its tuple).
     for c in 0..skel.cols.len() {
-        let f = match layout.role(c as u32) {
+        let (f, slot) = match layout.role(c as u32) {
             KeyRole::Structure => {
                 out.cols.push(skel.cols[c].empty());
                 continue;
@@ -60,31 +61,19 @@ pub(crate) fn decode_rows<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>,
                 out.cols.push(Col::U(AV::Nil));
                 continue;
             }
-            KeyRole::Value | KeyRole::Leader(_) => s.field(c).ok_or_else(|| anyhow!("decode: shape {shape:016x} cell {c} has no dictionary"))?,
-            KeyRole::Follower { dep, slot } => {
-                // The code its leader's index recorded.
-                let (g, slot) = (dep as usize, slot as usize);
-                let mut b = Builder::new(skel.cols[c], n);
-                let fl = &s.follows()[g];
-                let lead = s.field(fl.leader() as usize).ok_or_else(|| anyhow!("decode: shape {shape:016x}: the leader is not keyed"))?;
-                runs.iter()
-                    .try_for_each(|&(k, lo, hi)| {
-                        let i = lead.index_in(k);
-                        ensure!((i as usize) < lead.len(), "decode: shape {shape:016x} leader cell {}: index {i} past the dictionary's {}", fl.leader(), lead.len());
-                        b.push(fl.code(slot, i), hi - lo)
-                    })
-                    .with_context(|| format!("decode: shape {shape:016x} follower cell {c}"))?;
-                out.cols.push(b.finish());
-                continue;
-            }
+            KeyRole::Value | KeyRole::Joint(_) => s.field_of(c as u32).ok_or_else(|| anyhow!("decode: shape {shape:016x} cell {c} has no dictionary"))?,
         };
         let mut b = Builder::new(skel.cols[c], n);
         // A field without bits holds its one code in every row.
         if f.bits() == 0 {
             ensure!(f.len() == 1, "decode: shape {shape:016x} cell {c}: no bits for {} codes", f.len());
-            b.push(f.code(0), n)
+            b.push(f.row(0)[slot], n)
         } else {
-            runs.iter().try_for_each(|&(k, lo, hi)| b.push(code_in(f, c, k)?, hi - lo))
+            runs.iter().try_for_each(|&(k, lo, hi)| {
+                let i = f.index_in(k);
+                ensure!((i as usize) < f.len(), "decode: shape {shape:016x} cell {c}: index {i} past the dictionary's {}", f.len());
+                b.push(f.row(i)[slot], hi - lo)
+            })
         }
         .with_context(|| format!("decode: shape {shape:016x} cell {c}"))?;
         out.cols.push(b.finish());

@@ -21,7 +21,7 @@ use crate::transpile::graph::Ty;
 
 mod emit;
 mod lanes;
-use emit::{ArcSlots, KeyField, PartKey, PosSrc};
+use emit::{ArcSlots, KeyField, KeyRead, Member, PartKey, PosSrc};
 pub(crate) use emit::{RawWords, RAW_WORDS};
 pub use lanes::KernelLanes;
 
@@ -143,12 +143,10 @@ impl DupRef {
 /// constants, so the append emits rows already at the boundary.
 struct AccTemplate<N: Arithmetic> {
     shape_hash: u64,
-    /// The key's uniform fields: every KEYED value cell uniform at the
-    /// boundary, at its WIDENED value, as `(cell, code)` by cell.
+    /// Every value cell uniform at the boundary, at its WIDENED value, as
+    /// `(cell, code)` by cell: the key's uniform fields (`emit::PartKey`)
+    /// and a joint field's constant members.
     uniform: Vec<(u32, Code<N>)>,
-    /// The uniform FOLLOWERS (`exact::Deps`, the layout's): `(dependency,
-    /// slot, cell, code)` by cell.
-    uniform_follow: Vec<(u32, u32, u32, Code<N>)>,
     /// The shape's key layout (checked against the key space's).
     layout: std::sync::Arc<Layout>,
     /// This outcome's own template: a field's column typed, or uniform where
@@ -187,7 +185,7 @@ struct AsmKernel<N: KernelLanes> {
     bodies: Vec<AsmBody>,
     dup_pairs: DupPairs,
     /// What the bodies read at emission (`emit`).
-    plan: emit::Plan,
+    plan: emit::Plan<N>,
     acc_templates: Vec<AccTemplate<N>>,
     forks: u8,
     /// Per body: where its roots go in the shape's union columns (`unify`).
@@ -234,7 +232,7 @@ impl<N: KernelLanes> AsmKernel<N> {
         let ctx = AsmCtx::<N>::new(&env as *const CollisionEnv as *const c_void);
         // Per-thread reused buffers: a fresh allocation faults every page.
         let mut sc = Scratch::take(self);
-        let Scratch { inbuf, outbuf, took, takes, parts, dups, .. } = &mut sc;
+        let Scratch { inbuf, outbuf, took, takes, parts, dups, row, .. } = &mut sc;
         dups.next(self.dup_pairs.pairs.len());
 
         // Utilization tallies, into the sink's stats at the end.
@@ -296,7 +294,7 @@ impl<N: KernelLanes> AsmKernel<N> {
                 n_lanes += take.count_ones() as u64;
             }
         }
-        self.emit(emit::Slice { chunk, lanes, buf: outbuf, half: ohalf, takes, parts }, sink);
+        self.emit(emit::Slice { chunk, lanes, buf: outbuf, half: ohalf, takes, parts, row }, sink);
         if t_emit != 0 {
             sink.stats.tick(S::PhEmit, t_emit);
         }
@@ -450,6 +448,8 @@ pub struct Scratch<N: KernelLanes> {
     /// Per outcome, its uniform fields keyed in the key space of generation
     /// `.0` (`PartKey`).
     parts: Vec<(u64, PartKey<N>)>,
+    /// A joint field's tuple (`emit::KeyRead::eval`).
+    row: Vec<Code<N>>,
 }
 
 impl<N: KernelLanes> Scratch<N> {
@@ -469,6 +469,7 @@ impl<N: KernelLanes> Scratch<N> {
                     takes: vec![0u16; k.bodies.len()],
                     dups: DupMemo::default(),
                     parts: (0..k.acc_templates.len()).map(|_| (0, PartKey::default())).collect(),
+                    row: Vec::new(),
                 },
             }
         })
@@ -687,20 +688,11 @@ impl<N: KernelLanes> Registry<N> {
         text_digest(&self.kernels)
     }
 
-    /// Its kernels' KEY LAYOUTS (`exact::Deps`), in key order: per outcome
-    /// its record and uniform followers, per body its leaders' and per-row
-    /// followers' cells (a cached set's must be the fresh one's).
+    /// Its kernels' outcomes' KEY LAYOUTS and uniform codes, in key order
+    /// (a cached set's must be the fresh one's).
     #[cfg(test)]
     pub(crate) fn key_layouts(&self) -> Vec<KeyLayout<N>> {
-        let mut out: Vec<KeyLayout<N>> = self
-            .kernels
-            .iter()
-            .map(|(k, v)| {
-                let outcomes = v.acc_templates.iter().map(|t| (t.layout.record(), t.uniform_follow.clone())).collect();
-                let bodies = (0..v.plan.bodies.len()).map(|bi| v.plan.follow_layout(bi)).collect();
-                (*k, outcomes, bodies)
-            })
-            .collect();
+        let mut out: Vec<KeyLayout<N>> = self.kernels.iter().map(|(k, v)| (*k, v.acc_templates.iter().map(|t| (t.layout.record(), t.uniform.clone())).collect())).collect();
         out.sort_unstable_by_key(|l| l.0);
         out
     }
@@ -773,7 +765,7 @@ impl<N: KernelLanes> Registry<N> {
     pub(crate) fn build_with(run: &crate::settings::Run, store: Option<&super::cache::Store>) -> Result<Registry<N>> {
         let t0 = std::time::Instant::now();
         let key = store.map(|_| super::cache::key::<N>(run)).transpose()?;
-        let (room, lag) = (run.room(), crate::trace::cart::clock_lag(&run.settings));
+        let room = run.room();
         if let (Some(store), Some(key)) = (store, &key) {
             let t_key = t0.elapsed().as_secs_f64();
             if let Some(entry) = store.load::<N>(key)? {
@@ -787,7 +779,7 @@ impl<N: KernelLanes> Registry<N> {
                     let (recipe, so) = item.take().ok_or_else(|| anyhow::anyhow!("cached kernel {i} taken twice"))?;
                     let loaded = Loaded::from_bytes(&so, &format!("cached_{i}"), &recipe.compiled.sym)?;
                     let k = (recipe.shape, recipe.region);
-                    Ok((k, AsmKernel::of(recipe, loaded, room, &lag)?))
+                    Ok((k, AsmKernel::of(recipe, loaded, room)?))
                 })?;
                 let mut kernels = HashMap::new();
                 for (k, kernel) in made {
@@ -824,7 +816,7 @@ impl<N: KernelLanes> Registry<N> {
             let (recipe, loaded, llc) = build_one_shape::<N>(r, (r.frame.in_rt2.shape_hash(), *region), si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
             let stored = store.is_some().then(|| Ok::<_, anyhow::Error>((recipe.clone(), loaded.bytes()?))).transpose()?;
             let (key, fused) = ((recipe.shape, recipe.region), recipe.fused_nodes);
-            let kernel = AsmKernel::of(recipe, loaded, room, &lag)?;
+            let kernel = AsmKernel::of(recipe, loaded, room)?;
             // The kernel's whole job, its `AsmKernel` made.
             Ok((key, kernel, stored, llc, (fused, t.elapsed().as_secs_f64())))
         })?;
@@ -980,7 +972,7 @@ pub(crate) fn ir_digest<N: KernelLanes>(run: &crate::settings::Run) -> Result<(u
 
 /// A kernel's key layout (`Registry::key_layouts`).
 #[cfg(test)]
-pub(crate) type KeyLayout<N> = ((u64, Option<Region>), Vec<(celeste_engine::exact::ShapeRecord, Vec<(u32, u32, u32, Code<N>)>)>, Vec<emit::FollowLayout>);
+pub(crate) type KeyLayout<N> = ((u64, Option<Region>), Vec<(celeste_engine::exact::ShapeRecord, Vec<(u32, Code<N>)>)>);
 
 /// A kernel set's text, fingerprinted: each kernel's (shape, region) and
 /// text digest (`Compiled::text_digest`), in key order.
@@ -1152,25 +1144,20 @@ impl<N: Arithmetic> Outcome<N> {
 }
 
 impl<N: Arithmetic> AccTemplate<N> {
-    /// The accumulator of template `own`: its shape's layout, its key laid
-    /// out as the shape declares under the update classes `lag`
-    /// (`widening::key_deps`), and the key's uniform fields (every value
-    /// cell uniform here, at its widened value, by its role: a follower's
-    /// among `uniform_follow`).
-    fn of(own: Template<N>, lag: &celeste_engine::widening::ClockLag) -> Result<AccTemplate<N>> {
+    /// The accumulator of template `own`: its shape's key layout
+    /// (`Layout::of`), and its uniform value cells' codes (at their widened
+    /// values, by role).
+    fn of(own: Template<N>) -> AccTemplate<N> {
         let shape_hash = own.shape_hash();
-        let layout = std::sync::Arc::new(Layout::of(&own.empty(), lag));
-        anyhow::ensure!(layout.deps().len() <= emit::MAX_DEPS, "shape {shape_hash:#x}: {} key dependencies, past the emission's {}", layout.deps().len(), emit::MAX_DEPS);
-        let (mut uniform, mut uniform_follow) = (Vec::new(), Vec::new());
-        for c in layout.value_cells() {
-            let ColRepr::Uniform(v) = own.cols[c as usize] else { continue };
-            match layout.role(c) {
-                // The followers are no dictionary's: theirs is the record by leader.
-                KeyRole::Follower { dep, slot } => uniform_follow.push((dep as u32, slot as u32, c, layout.code(c, v))),
-                _ => uniform.push((c, layout.code(c, v))),
-            }
-        }
-        Ok(AccTemplate { shape_hash, uniform, uniform_follow, layout, union: std::sync::Arc::new(own.clone()), own })
+        let layout = std::sync::Arc::new(Layout::of(&own.empty()));
+        let uniform = layout
+            .value_cells()
+            .filter_map(|c| match own.cols[c as usize] {
+                ColRepr::Uniform(v) => Some((c, layout.code(c, v))),
+                _ => None,
+            })
+            .collect();
+        AccTemplate { shape_hash, uniform, layout, union: std::sync::Arc::new(own.clone()), own }
     }
 }
 
@@ -1252,13 +1239,12 @@ fn build_one_shape<N: KernelLanes>(
 }
 
 impl<N: KernelLanes> AsmKernel<N> {
-    /// The kernel of `recipe`, its code `loaded`, in `room` under the
-    /// clocks' update classes `lag`: its accumulator templates, its
-    /// bodies on their slots with what each reads at emission
-    /// (`emit::Plan`), the earlier bodies each repeats.
-    fn of(recipe: Recipe<N>, loaded: Loaded, room: &'static Room, lag: &celeste_engine::widening::ClockLag) -> Result<AsmKernel<N>> {
+    /// The kernel of `recipe`, its code `loaded`, in `room`: its
+    /// accumulator templates, its bodies on their slots with what each reads
+    /// at emission (`emit::Plan`), the earlier bodies each repeats.
+    fn of(recipe: Recipe<N>, loaded: Loaded, room: &'static Room) -> Result<AsmKernel<N>> {
         let Recipe { shape: recipe_shape, compiled, forks, fused_nodes, may_unknown, bodies, outcomes, .. } = recipe;
-        let acc_templates: Vec<AccTemplate<N>> = outcomes.iter().map(|o| AccTemplate::of(o.template(room), lag)).collect::<Result<_>>()?;
+        let acc_templates: Vec<AccTemplate<N>> = outcomes.iter().map(|o| AccTemplate::of(o.template(room))).collect();
         let off = |s: u32| compiled.root_offsets[s as usize] as usize;
         let kind = |s: u32| compiled.root_kinds[s as usize];
         let mut asm_bodies = Vec::with_capacity(bodies.len());
@@ -1268,38 +1254,40 @@ impl<N: KernelLanes> AsmKernel<N> {
             let t = &acc_templates[b.outcome];
             let fields = b.fields.iter().map(|&(cell, s)| AsmField { cell: cell as usize, off: off(s), kind: kind(s), may_unknown: may_unknown[s as usize] }).collect();
             // A uniform field is the key's constant prefix, not a per-lane
-            // field; the FOLLOWERS (`exact::Deps`) are checked, not keyed.
-            // A number stored `[v, v]` keys as the number.
-            let (mut key_fields, mut follow_fields) = (Vec::new(), Vec::new());
-            for &(cell, s) in b.fields.iter().filter(|(cell, _)| !matches!(t.own.cols[*cell as usize], ColRepr::Uniform(_))) {
-                let role = t.layout.role(cell);
-                let f = KeyField::new(cell, off(s), kind(s), role)?;
-                match role {
-                    KeyRole::Follower { dep, slot } => follow_fields.push((f, dep as u32, slot as u32)),
-                    _ => key_fields.push(f),
+            // field. A number stored `[v, v]` keys as the number. The JOINT
+            // field is one read of its members, each per row or the
+            // outcome's constant; its every member uniform, it is uniform.
+            let per_row = |cell: u32| b.fields.iter().find(|f| f.0 == cell && !matches!(t.own.cols[cell as usize], ColRepr::Uniform(_))).map(|f| f.1);
+            let mut key_fields: Vec<KeyRead<N>> = Vec::new();
+            for (c, cells) in t.layout.fields() {
+                if t.layout.role(c) != KeyRole::Joint(0) {
+                    if let Some(s) = per_row(c) {
+                        key_fields.push(KeyRead::One(KeyField::new(c, off(s), kind(s), t.layout.role(c))?));
+                    }
+                    continue;
+                }
+                let members: Vec<Member<N>> = cells
+                    .iter()
+                    .map(|&m| match (per_row(m), t.uniform.binary_search_by_key(&m, |u| u.0)) {
+                        (Some(s), _) => Ok(Member::Slot(KeyField::new(m, off(s), kind(s), t.layout.role(m))?)),
+                        (None, Ok(i)) => Ok(Member::Konst(t.uniform[i].1)),
+                        (None, Err(_)) => Err(anyhow::anyhow!("shape {recipe_shape:#x} outcome {}: the joint field's cell {m} is neither per-row nor uniform: it would go unkeyed", b.outcome)),
+                    })
+                    .collect::<Result<_>>()?;
+                if members.iter().any(|m| matches!(m, Member::Slot(_))) {
+                    key_fields.push(KeyRead::Joint { cell: c, members: members.into() });
                 }
             }
-            // By cell: a row's missing codes are merged from them
-            // (`emit::miss_key`).
-            key_fields.sort_unstable_by_key(|f| f.cell);
-            follow_fields.sort_unstable_by_key(|f| f.0.cell);
-            // Every follower, and its leader, is per-row or uniform in each
-            // outcome (else a row's follower would go unchecked).
-            for &c in t.layout.deps().iter().flat_map(|d| std::iter::once(&d.leader).chain(&d.followers)) {
-                let seen = key_fields.iter().any(|f: &KeyField| f.cell == c) || follow_fields.iter().any(|f| f.0.cell == c) || t.uniform.iter().any(|u| u.0 == c) || t.uniform_follow.iter().any(|u| u.2 == c);
-                anyhow::ensure!(seen, "shape {:#x} outcome {}: the key dependency's cell {c} is neither per-row nor uniform: it would go unchecked", recipe_shape, b.outcome);
-            }
-            let leaders: Vec<u32> = t.layout.deps().iter().map(|d| d.leader).collect();
             let arc = ArcSlots { roots: b.arc.0.map(|s| (off(s), kind(s))), fin: b.arc.1 };
             asm_bodies.push(AsmBody { outcome: b.outcome, splits: b.splits, fields, error_off: off(b.error), live_off: off(b.live), dup_refs: Vec::new() });
-            reads.push(emit::BodyReads { outcome: b.outcome, shape: t.shape_hash, key_fields, follow_fields, leaders, arc, pos: None });
+            reads.push(emit::BodyReads { outcome: b.outcome, shape: t.shape_hash, key_fields, arc, pos: None });
         }
         for (b, rd) in asm_bodies.iter().zip(reads.iter_mut()) {
             rd.pos = pos_sources(&acc_templates[b.outcome].own, &b.fields)?;
         }
-        // ALIKE outcomes: one shape and one key prefix (the uniform fields and
-        // followers), so their rows agree where their fields do.
-        let alike: Vec<Vec<bool>> = acc_templates.iter().map(|a| acc_templates.iter().map(|b| a.shape_hash == b.shape_hash && a.uniform == b.uniform && a.uniform_follow == b.uniform_follow).collect()).collect();
+        // ALIKE outcomes: one shape and one key prefix (the uniform value
+        // cells), so their rows agree where their fields do.
+        let alike: Vec<Vec<bool>> = acc_templates.iter().map(|a| acc_templates.iter().map(|b| a.shape_hash == b.shape_hash && a.uniform == b.uniform).collect()).collect();
         let dup_pairs = dup_refs(&mut asm_bodies, &reads, &alike);
         let plan = emit::Plan::of(&reads);
         Ok(AsmKernel {
@@ -1320,7 +1308,7 @@ impl<N: KernelLanes> AsmKernel<N> {
 /// Every body's `dup_refs`: the earlier bodies of its outcome one fork away,
 /// with the root slots to compare on a lane; and every earlier body of an
 /// ALIKE outcome (`alike[a][b]`: one shape and one key prefix, the uniform
-/// fields and followers) that emits from the very SAME slots - fields and transfer - so
+/// value cells) that emits from the very SAME slots - fields and transfer - so
 /// on every lane both take it emits the same row, edge and transfer: proven
 /// here, nothing to compare. The jump buffer makes those: widened, a
 /// released button may jump too, so a press and no press reach the same
@@ -1333,7 +1321,7 @@ impl<N: KernelLanes> AsmKernel<N> {
 /// (all pairs was quadratic: three quarters of room (3,0)'s cache hit):
 /// per place, the bodies of one outcome whose splits agree everywhere else,
 /// and the bodies of alike outcomes with the same fields and transfer slots.
-fn dup_refs(bodies: &mut [AsmBody], reads: &[emit::BodyReads], alike: &[Vec<bool>]) -> DupPairs {
+fn dup_refs<N: Arithmetic>(bodies: &mut [AsmBody], reads: &[emit::BodyReads<N>], alike: &[Vec<bool>]) -> DupPairs {
     let mut ids = DupPairs::default();
     // `alike` is equality of (shape, key prefix): an outcome's class is its
     // first alike outcome.

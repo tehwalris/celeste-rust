@@ -1104,7 +1104,7 @@ mod tests {
         let mut space = celeste_engine::exact::KeySpace::<P8>::new();
         let mut adds = Default::default();
         for shape in [1, 9] {
-            let rec = celeste_engine::exact::ShapeRecord { hash: shape, sig: vec![1, u32::MAX], pos: None, deps: Vec::new() };
+            let rec = celeste_engine::exact::ShapeRecord { hash: shape, sig: vec![1, u32::MAX], pos: None, joint: Vec::new() };
             space.add_shape(&std::sync::Arc::new(celeste_engine::shape::Layout::from_record(&rec).expect("a layout")), &mut adds);
             space.add_codes(shape, 0, &[celeste_engine::exact::Code::num(0, 0), celeste_engine::exact::Code::num(1, 1)], &mut adds);
         }
@@ -1132,7 +1132,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("celeste-marks-arith-{}.bin", std::process::id()));
         let mut space = KeySpace::<Float>::new();
         let mut adds = Default::default();
-        let rec = ShapeRecord { hash: 1, sig: vec![1, u32::MAX], pos: None, deps: Vec::new() };
+        let rec = ShapeRecord { hash: 1, sig: vec![1, u32::MAX], pos: None, joint: Vec::new() };
         space.add_shape(&std::sync::Arc::new(celeste_engine::shape::Layout::from_record(&rec).expect("a layout")), &mut adds);
         space.add_codes(1, 0, &[Code::<Float>::num(0, 0), Code::<Float>::num(1.5f64.to_bits(), 2.5f64.to_bits())], &mut adds);
         let mut v = Visited::<Float>::new(space);
@@ -1329,52 +1329,6 @@ mod tests {
         assert!(text.lines().any(|l| l.contains("the bound it checks") && l.contains("Restrict")), "no Restrict premise named:\n{text}");
         let fine = crate::check::explain::explain_row::<P8>(&run, &with_player_field(&row, ids.f_spd, ids.f_x, at)).expect("explained");
         assert!(fine.contains("no body declines the row"), "{fine}");
-    }
-
-    /// THE KERNELS' EMISSION CHECKS THE FOLLOWERS (`exact::Deps`): room
-    /// (6,0)'s first three steps keyed (its ten platforms keyed by the first
-    /// one's), the second step's row runs against its record; with the second
-    /// platform's `x` (a follower of the first one's `rem.x`) recorded as
-    /// another number at every leader index, the same step is FATAL at the
-    /// emission.
-    #[test]
-    #[ignore = "slow, ./check.sh t2 runs it: room (6,0)'s split kernels, ~40 CPU-s"]
-    fn the_kernels_emission_checks_the_followers() {
-        let s = Settings { room: (6, 0), split_frame: true, ..Default::default() };
-        let level = Level::parse("r0sxf").expect("level");
-        let registry = crate::compiled::asm_kernel::registry(&crate::settings::Run::new(&s, level));
-        let mut reference = ReferenceEngine::<P8>::new(&s).expect("ref engine");
-        let start = reference.initial().expect("start");
-        let one = reference.step_one(&start, 0).expect("step 1");
-        let two = reference.step_one(&one, 0).expect("step 2");
-        let rows: Vec<Rt2<P8>> = [start, one, two]
-            .into_iter()
-            .map(|mut r| {
-                r.widen_to(level);
-                r.canonicalized()
-            })
-            .collect();
-        let mut visited = crate::storage::visited::VisitedSet::new();
-        crate::storage::wave::seed(&mut visited, &rows, Hull::full(), &s).expect("the steps keyed");
-        assert!(kernel_runs(&registry, &rows[1], &s, &visited), "the second step runs against its own record");
-        let ty = celeste_names::global("platform");
-        let mut adds = visited.keys.to_additions();
-        let mut corrupted = 0;
-        for r in &rows {
-            let platforms = r.objects_of_type(ty);
-            let x = r.obj_field_cell(platforms[1], celeste_names::field("x")).expect("the second platform's x");
-            let deps = celeste_engine::widening::key_deps(r, &crate::trace::cart::clock_lag(&s));
-            assert!(deps.len() == 2 && deps[1].followers.contains(&x), "the second platform's x follows the first one's rem.x: {deps:?}");
-            for code in adds.codes.iter_mut().filter(|c| c.0 == r.shape_hash() && c.1 == x) {
-                code.3 = celeste_engine::exact::Code::of(AV::Num(P8::from_i16(1000)));
-                corrupted += 1;
-            }
-        }
-        assert!(corrupted > 0, "the follower's records");
-        visited.keys = celeste_engine::exact::KeySpace::from_additions(adds).expect("the records replay");
-        let fatal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel_runs(&registry, &rows[1], &s, &visited))).expect_err("a follower other than its record is FATAL");
-        let msg = fatal.downcast_ref::<String>().cloned().unwrap_or_default();
-        assert!(msg.contains("declared key dependency is VIOLATED") && msg.contains("the kernels' emission"), "{msg}");
     }
 
     /// A DYING EXIT IS NO WIN (plans/correctness.md C8), nor a witness's

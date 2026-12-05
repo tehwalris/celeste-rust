@@ -523,6 +523,18 @@ settled here. Evidence is file:line at develop 19869c5d.
   shift of 1, as the runner expected (optimum 70 - (reference 70 - 69)).
   The database's count, 46f, is the same in both.
 
+- SUPERSEDED (2026-12-05, branch `platform-key`): the dependency and its
+  update classes are gone. The platforms' `x`, `last`, `spd.x` and `rem.x`
+  are ONE key field whose codes are the whole tuples of their values
+  (`shape::JOINT`, plans/architecture.md "Keys"): exact by construction,
+  whatever the platforms do (an update class, a restart: another tuple), so
+  there is no declaration for real play to break and nothing to check per
+  row. `keys60-real-play` stays (real play's start against `check keys`);
+  `storage::wave::tests::the_platforms_are_one_joint_field` keys the J 2
+  start and four steps (three tuples) and decodes them. Measured: the J 2
+  forward to step 116 has every frame's states, edges and hulls equal to
+  the dependencies' (plans/lessons.md, "Platforms keyed by a leader").
+
 ## C16. The witnesses' fixed-point check played a tool file a frame late, from the IL load (FIXED, branch `c16-il-start`)
 - Found by `./check.sh local` (2026-11-29, develop da753b8a): after the
   real-play regeneration of our witnesses, `trace::oracle`'s
