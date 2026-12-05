@@ -962,6 +962,22 @@ pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::
     Ok(())
 }
 
+/// THE KERNELS' CODE, fingerprinted (`rewrite estimate kernels`): `run`'s
+/// start-room set traced, lowered and emitted as a build does, not built (so
+/// no toolchain in it): its kernels, and their IR's digest in key order.
+pub(crate) fn ir_digest<N: KernelLanes>(run: &crate::settings::Run) -> Result<(usize, u64)> {
+    use crate::storage::bench::bytes_hash;
+    let mut refs = crate::trace::lower::lattice_kernel_refs::<N>(run).context("retracing the start room for ASM kernels")?;
+    let pool = crate::par::Pool::new(run.settings.threads()).stack(128 * 1024 * 1024);
+    let mut irs = pool.map_mut(&mut refs, |(_, r)| r.lowered.fused.len() as u64, |si, (region, r)| {
+        let shape = r.frame.in_rt2.shape_hash();
+        let (_, ll) = crate::transpile::asm::compile(&r.lowered.fused, &root_slots(&r.lowered.bodies).0, &kernel_sym(shape, si))?;
+        Ok(((shape, *region), bytes_hash(ll.len() as u64, ll.as_bytes())))
+    })?;
+    irs.sort_unstable();
+    Ok((irs.len(), irs.iter().fold(0, |h, (_, ir)| bytes_hash(h, &ir.to_le_bytes()))))
+}
+
 /// A kernel's key layout (`Registry::key_layouts`).
 #[cfg(test)]
 pub(crate) type KeyLayout<N> = ((u64, Option<Region>), Vec<(celeste_engine::exact::ShapeRecord, Vec<(u32, u32, u32, Code<N>)>)>, Vec<emit::FollowLayout>);

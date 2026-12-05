@@ -343,6 +343,29 @@ pub fn check(profiles: &Path, fixtures: &Path, pins: &Path, threads: Option<usiz
     Ok(())
 }
 
+/// THE KERNELS' DIGESTS (`compiled::ir_digest`): the code the tracer and the
+/// emitter make of every profiled room's every level, against its pin in
+/// `pins` (`kernels.txt`; `pin` writes it): what shows that a refactor of
+/// either changed nothing.
+pub fn kernels(profiles: &Path, pins: &Path, threads: Option<usize>, pin: bool) -> Result<()> {
+    let mut out = String::new();
+    for p in &frozen_profiles(profiles)? {
+        let settings = plan::settings_of(p, threads)?;
+        for l in &p.levels {
+            let t = std::time::Instant::now();
+            let level = crate::abstraction::Level::parse(&l.spec).map_err(|e| anyhow::anyhow!("{}: {e}", p.name))?;
+            let run = crate::settings::Run::new(&settings, level);
+            let (n, ir) = crate::with_arith!(settings.arith, N => crate::compiled::ir_digest::<N>(&run)).with_context(|| format!("{} {}", p.name, l.spec))?;
+            let line = format!("{} {} {n} {ir:016x}", p.name, l.spec);
+            println!("[estimate kernels] {line} ({:.1} s)", t.elapsed().as_secs_f64());
+            out += &(line + "\n");
+        }
+    }
+    let moved = crate::check::pin(&pins.join("kernels.txt"), &out, "", pin)?;
+    anyhow::ensure!(moved.is_empty(), "the kernels' code moved (re-pin only for a deliberate change):\n{}", moved.join("\n"));
+    Ok(())
+}
+
 /// A sample's frames are its profile's: their counts (new states in,
 /// emissions, re-pushed edges, kept, edges) the profiled frames' - else the
 /// fixture is not the profiled tree, and its costs stand for nothing.

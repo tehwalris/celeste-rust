@@ -41,6 +41,10 @@ byte-identical, or re-pins them on evidence.
 - **Real searches** (real): seven rooms to their real exits at their known
   optimum.
 - **The instruction budget** (perf).
+- **The generated code** (kernels, NIGHTLY): the kernels' IR of every profiled
+  room's every level, by digest (`gates/estimate/kernels.txt`). A tracer or
+  emitter refactor that changed nothing leaves it as it is; the pins above only
+  say the results did not move.
 
 ## The ladder
 
@@ -55,7 +59,8 @@ byte-identical, or re-pins them on evidence.
 | `perf` | the instruction budget: the RELEASE build, measured; milestones and `all`, not every change | ~4 min after an edit (the release build ~3.5 min, the frames 33 s) |
 | `local` | the local goldens, the PICO-8 probe goldens | ~2 min (the probe build) |
 | `fixtures` | every fixture rebuilt from scratch against its pin | 3-4 min |
-| `all` | the pre-merge run: every tier above and the pre-merge tests (53 s) | ~11 min (the release build in it) |
+| `all` | the pre-merge run: every tier above and the pre-merge tests (53 s) | ~14 min (the release build in it) |
+| `kernels` | every profiled room's generated code by digest: after a tracer or emitter refactor, and nightly; not in `all` | ~16 min |
 | `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; `all` runs `estimate-check`, not `estimate` (a timing). Both read the machine-local profile store and FAIL where it is absent | ~40 s warm (+ the release build; a commit's first run builds its samples' kernels, ~3.5 min), ~4 min |
 
 Develop's ladder before this one (2026-10-16, measured against this one
@@ -469,6 +474,7 @@ Say which in the commit.
   `forward60`, which compares with the r60s fixture's pin (`fixtures.sh
   pin r60s` writes it);
 - `./check.sh perf --pin`: the instruction budget.
+- `./check.sh kernels --pin`: the kernels' digests.
 
 `git diff gates/` shows what moved. A file-format change rebuilds every
 fixture (`ensure` does it) and moves every hash pin: `pin all`, `pin big`,

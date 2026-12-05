@@ -19,7 +19,9 @@
 #     estimate   the estimate (`rewrite estimate run`, release): peak memory
 #                and total runtime across the profiled rooms
 #     estimate-check  its correctness pass (the samples by content)
-#     all        every tier above but `estimate` (a timing, not a check)
+#     kernels    NIGHTLY (~16 min): the generated code of every profiled
+#                room's every level, by digest
+#     all        every tier above but `estimate` (a timing) and `kernels`
 #
 # Every step prints ok/FAIL and its wall time; the run exits non-zero if any
 # step failed. t1 and t2 run their steps in LANES side by side. `--pin`
@@ -41,7 +43,7 @@ PIN=
 for a in "$@"; do
     case $a in
         --pin) PIN=--pin ;;
-        t0 | t1 | t2 | big | real | perf | local | fixtures | premerge | estimate | estimate-check) TIERS+=("$a") ;;
+        t0 | t1 | t2 | big | real | perf | local | fixtures | premerge | estimate | estimate-check | kernels) TIERS+=("$a") ;;
         all) TIERS+=(t0 t1 t2 big real perf local fixtures premerge estimate-check) ;;
         *) usage ;;
     esac
@@ -544,6 +546,15 @@ estimatecheck() {
     step estimate-fixtures ./safe-run.sh --memory 40G -- "$B" estimate fixtures
     step estimate-check ./safe-run.sh --memory 40G -- "$B" estimate check $PIN
     grep -h '^\[estimate check\]' "$C/estimate-check.out" | sed 's/^/    /'
+}
+
+# THE KERNELS' DIGESTS (gates/estimate/kernels.txt): the code the tracer and
+# the emitter make of every profiled room's every level, traced and emitted but
+# not built. The strongest evidence that a tracer refactor changed nothing;
+# too slow for `all`.
+kernels() {
+    build
+    step kernel-digests ./safe-run.sh --memory 40G -- "$B" estimate kernels --threads "$TH" $PIN
 }
 
 # The pre-merge tests (#[ignore = "pre-merge, ..."]), one at a time (the

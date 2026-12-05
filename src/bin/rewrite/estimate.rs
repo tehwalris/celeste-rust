@@ -24,6 +24,9 @@ pub enum Command {
     /// edges; a concrete sample's successors) against its pin
     /// (`gates/estimate/NAME.lines`). A difference fails.
     Check(CheckArgs),
+    /// THE KERNELS' DIGESTS: every profiled room's every level traced and
+    /// emitted, its kernels' IR against its pin (`gates/estimate/kernels.txt`).
+    Kernels(CheckArgs),
     /// THE PROFILES' BREAKDOWN: per room its measured wall by phase (level
     /// -1, kernels, forward, backward, reach, known route, depth-first,
     /// layers, other), the rooms by wall, each phase's share of the total.
@@ -118,6 +121,7 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
         Command::Run(a) => celeste_rust::estimate::run(&a.stores.profiles, &a.stores.fixtures, run.threads, a.save.as_deref(), a.measured.as_deref(), a.startup, a.detail.as_deref()),
         Command::Fixtures(a) => celeste_rust::estimate::fixtures(&a.profiles, &a.fixtures, run.threads),
         Command::Check(a) => celeste_rust::estimate::check(&a.stores.profiles, &a.stores.fixtures, &a.pins, run.threads, a.pin),
+        Command::Kernels(a) => celeste_rust::estimate::kernels(&a.stores.profiles, &a.pins, run.threads, a.pin),
         Command::Profiles(a) => profiles(&a),
         Command::Probe(a) => {
             let ps = read_profiles(&a.profiles)?;
