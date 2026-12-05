@@ -29,14 +29,15 @@ impl ForwardSample {
         format!("{}-l{}", self.profile.replace('/', "-"), self.level)
     }
 
-    /// Its places `(step, frames)` (`p` its profile).
-    pub fn places(&self, p: &Profile) -> Vec<(u32, u32)> {
-        p.levels.get(self.level).map_or(Vec::new(), |l| places_for(l, self.quantiles, self.budget_ms, p.clock))
+    /// Its places `(step, frames)`, FROZEN (`FROZEN`).
+    pub fn places(&self) -> Vec<(u32, u32)> {
+        let name = self.name();
+        frozen("places").find_map(|l| l.strip_prefix(name.as_str())?.strip_prefix(' ')).and_then(parse_places).unwrap_or_else(|| panic!("{name}: no places in gates/estimate/profiles.txt (rewrite estimate profiles --pin)"))
     }
 
     /// The step its fixture is grown to.
     pub fn steps(&self, p: &Profile) -> u32 {
-        let places = self.places(p).iter().map(|p| p.0 + p.1).max().unwrap_or(0);
+        let places = self.places().iter().map(|p| p.0 + p.1).max().unwrap_or(0);
         if self.backward {
             places.max(self.horizon(p))
         } else {
@@ -57,6 +58,42 @@ pub struct ConcreteSample {
 
 /// The quantiles of a level's measured forward time its places are at.
 pub const QUANTILES: &[f64] = &[0.02, 0.5];
+
+/// THE ESTIMATE'S FROZEN INPUTS (`gates/estimate/profiles.txt`): the
+/// profiled rooms (`room NAME`: a lost profile fails, rather than make the
+/// total look faster) and each forward sample's places (`places SAMPLE
+/// STEP:FRAMES ...`), which follow the profiles' walls and would move the
+/// samples' pins with every new profile. `rewrite estimate profiles --pin`
+/// writes it from the profile store.
+const FROZEN: &str = include_str!("../../gates/estimate/profiles.txt");
+
+/// The lines of `FROZEN` of `kind`, without it.
+pub(super) fn frozen(kind: &'static str) -> impl Iterator<Item = &'static str> {
+    FROZEN.lines().filter_map(move |l| l.strip_prefix(kind)?.strip_prefix(' '))
+}
+
+/// `step:frames` words.
+fn parse_places(text: &str) -> Option<Vec<(u32, u32)>> {
+    text.split_whitespace().map(|p| p.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))).collect()
+}
+
+fn show_places(places: &[(u32, u32)]) -> String {
+    places.iter().map(|(a, b)| format!("{a}:{b}")).collect::<Vec<_>>().join(" ")
+}
+
+/// `FROZEN` as the profiles `ps` choose it now (`places_for`).
+pub fn frozen_text(ps: &[Profile]) -> Result<String> {
+    let mut out = "# The estimate's profiled rooms and its forward samples' places, frozen\n# (`rewrite estimate profiles --pin` writes them from the profile store).\n".to_string();
+    for p in ps {
+        out += &format!("room {}\n", p.name);
+    }
+    for s in FORWARD {
+        let p = ps.iter().find(|p| p.name == s.profile).with_context(|| format!("{}: no profile", s.profile))?;
+        let l = p.levels.get(s.level).with_context(|| format!("{}: no level {}", s.profile, s.level))?;
+        out += &format!("places {} {}\n", s.name(), show_places(&places_for(l, s.quantiles, s.budget_ms, p.clock)));
+    }
+    Ok(out)
+}
 
 /// THE FORWARD SAMPLES.
 pub const FORWARD: &[ForwardSample] = &[
@@ -480,13 +517,7 @@ pub fn fixture(root: &Path, s: &ForwardSample, run: &crate::settings::Settings) 
     // Its places as built (the profile's measured times chose them once).
     let manifest = std::fs::read_to_string(dir.join("manifest.txt")).with_context(|| format!("{}: no manifest", dir.display()))?;
     let line = manifest.lines().find_map(|l| l.strip_prefix("places ")).with_context(|| format!("{}: no places in its manifest", dir.display()))?;
-    let places: Vec<(u32, u32)> = line
-        .split_whitespace()
-        .map(|p| {
-            let (a, b) = p.split_once(':').with_context(|| format!("a place `{p}`"))?;
-            Ok((a.parse()?, b.parse()?))
-        })
-        .collect::<Result<_>>()?;
+    let places = parse_places(line).with_context(|| format!("{}: the places `{line}`", dir.display()))?;
     t.frame(places.iter().map(|p| p.0 + p.1).max())?;
     Ok((t, places))
 }
@@ -509,7 +540,7 @@ pub fn settings_of(p: &Profile, threads: Option<usize>) -> Result<crate::setting
 /// again.
 pub fn build_fixture<N: crate::search::rem::Rem + crate::compiled::KernelLanes>(root: &Path, s: &ForwardSample, p: &Profile, threads: Option<usize>) -> Result<PathBuf> {
     let dir = fixture_root(root).join(s.name());
-    let places_line = format!("places {}", s.places(p).iter().map(|(a, b)| format!("{a}:{b}")).collect::<Vec<_>>().join(" "));
+    let places_line = format!("places {}", show_places(&s.places()));
     if let Ok(manifest) = std::fs::read_to_string(dir.join("manifest.txt")) {
         if manifest.lines().any(|l| l == places_line) && manifest.lines().any(|l| l == SNAPSHOTS) {
             return Ok(dir);
@@ -528,7 +559,7 @@ pub fn build_fixture<N: crate::search::rem::Rem + crate::compiled::KernelLanes>(
     }
     std::fs::create_dir_all(tmp.join("snap"))?;
     let t = std::time::Instant::now();
-    let snapshots: Vec<(u32, PathBuf)> = s.places(p).into_iter().filter(|x| x.0 > 0).map(|x| (x.0 - 1, super::sample::snapshot_path(&tmp, x.0 - 1))).collect();
+    let snapshots: Vec<(u32, PathBuf)> = s.places().into_iter().filter(|x| x.0 > 0).map(|x| (x.0 - 1, super::sample::snapshot_path(&tmp, x.0 - 1))).collect();
     let grow = crate::frame::Grow { horizon: settings.clock().steps(p.horizon), stop: s.steps(p), snapshots: &snapshots };
     crate::frame::grow_tree::<N>(
         &tmp,
@@ -617,8 +648,8 @@ pub fn print_coverage(profiles: &[Profile]) {
         let Some(p) = profiles.iter().find(|p| p.name == s.profile) else { continue };
         let l = &p.levels[s.level];
         let at = |f: u32| l.frames.iter().find(|r| r.frame == f);
-        let ms: Vec<String> = s.places(p).iter().map(|&(st, _)| at(st + 1).map_or("?".into(), |r| format!("f{} {:.0} ms ({:.1}M visited)", st + 1, r.get(S::Total), r.get(S::Visited) / 1e6))).collect();
-        let sum: f64 = s.places(p).iter().filter_map(|&(st, _)| at(st + 1)).map(|r| r.get(S::Total)).sum();
+        let ms: Vec<String> = s.places().iter().map(|&(st, _)| at(st + 1).map_or("?".into(), |r| format!("f{} {:.0} ms ({:.1}M visited)", st + 1, r.get(S::Total), r.get(S::Visited) / 1e6))).collect();
+        let sum: f64 = s.places().iter().filter_map(|&(st, _)| at(st + 1)).map(|r| r.get(S::Total)).sum();
         cost += sum;
         println!("PLACES {}: {} = {:.1} s of frames", s.name(), ms.join(", "), sum / 1e3);
     }

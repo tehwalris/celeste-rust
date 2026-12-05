@@ -304,7 +304,7 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
         }
     };
     let file_seeds = seeds.join(",");
-    // 2. the search; `lower`: again, to an earlier horizon over the same trees.
+    // 2. the search; `lower`: again, over the same trees, to our witness's exit.
     let search = |l1: bool, lower: Option<u32>| -> Result<Option<(i32, Option<Value>, f64)>> {
         let horizon = horizon.context("no horizon")?;
         let mut flags: Vec<String> = vec!["--category".into(), cat.to_string()];
@@ -328,10 +328,12 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
         let mem = job.opt_str("mem").unwrap_or("60G");
         let mut cmd = std::process::Command::new(safe_run());
         cmd.args(["--memory", mem, "--"]).arg(cx.binary).args(["search", "--room", &room_s, "--frames", &lower.unwrap_or(horizon).to_string()]);
-        if to.is_none() || lower.is_some() {
+        // (A reference UniversalClassicTas gave, the file not exiting on a
+        // PICO-8, is no known solution: its route is tried, not expected.)
+        if lower.is_some() || (to.is_none() && reference.is_some()) {
             cmd.arg("--ceiling");
         }
-        cmd.args(["--level", job.str("levels")?]).arg("--prefer").arg(&prefer).arg("--search-dir").arg(&tree).args(&flags);
+        cmd.args(["--level", job.str("levels")?]).arg("--prefer").arg(if lower.is_some() { jd.join("witness.txt") } else { prefer.clone() }).arg("--search-dir").arg(&tree).args(&flags);
         let log = std::fs::File::create(jd.join(if lower.is_some() { "search-optimum.log" } else { "search.log" }))?;
         cmd.current_dir(env!("CARGO_MANIFEST_DIR")).stdout(log.try_clone()?).stderr(log);
         let t = std::time::Instant::now();

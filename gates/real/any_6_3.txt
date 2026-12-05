@@ -1,0 +1,2 @@
+# any (6_3): the public community TAS (CelesteClassic/tasdatabase classic/any/TAS31.tas), behind its 23-frame prologue: the known route of `./check.sh real`.
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,18,2,2,0,18,2,38,2,2,2,2,2,2,2,2,2,2,18,2,38,2,2,2,2,2,2,2,2,2,2,2,2,2,2

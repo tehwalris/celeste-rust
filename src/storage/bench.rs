@@ -293,16 +293,20 @@ pub fn dir_fingerprint(dir: &Path) -> Result<(u64, u64, u64)> {
     let (mut bytes, mut acc) = (0u64, 0u64);
     for (rel, p) in &files {
         let b = std::fs::read(p).with_context(|| p.display().to_string())?;
-        let mut h = mix64(b.len() as u64 ^ rel.to_string_lossy().bytes().fold(0u64, |a, c| mix64(a ^ c as u64)));
-        for w in b.chunks(8) {
-            let mut x = [0u8; 8];
-            x[..w.len()].copy_from_slice(w);
-            h = mix64(h ^ u64::from_le_bytes(x));
-        }
-        acc = acc.rotate_left(5) ^ h;
+        let name = rel.to_string_lossy().bytes().fold(0u64, |a, c| mix64(a ^ c as u64));
+        acc = acc.rotate_left(5) ^ bytes_hash(mix64(b.len() as u64 ^ name), &b);
         bytes += b.len() as u64;
     }
     Ok((files.len() as u64, bytes, acc))
+}
+
+/// `bytes` hashed on from `h`, the same in every build (a pin's).
+pub(crate) fn bytes_hash(h: u64, bytes: &[u8]) -> u64 {
+    bytes.chunks(8).fold(h, |h, w| {
+        let mut x = [0u8; 8];
+        x[..w.len()].copy_from_slice(w);
+        celeste_engine::runtime2::mix64(h ^ u64::from_le_bytes(x))
+    })
 }
 
 /// A run's own scratch dir, `/var/tmp/celeste-NAME-PID` (on disk: a frame's
