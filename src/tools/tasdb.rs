@@ -99,14 +99,22 @@ pub fn read(path: &Path) -> Result<(Vec<String>, Vec<u8>)> {
     Ok((seeds.unwrap_or_default(), inputs))
 }
 
+/// `git ARGS` in the clone: its output.
+fn git(args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("git").arg("-C").arg(root()).args(args).output()?;
+    anyhow::ensure!(out.status.success(), "git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+/// What is published NOW: the clone's `origin/master` from GitHub (its
+/// working tree stays).
+pub fn fetch() -> Result<()> {
+    git(&["fetch", "--quiet", "origin", "+refs/heads/master:refs/remotes/origin/master"]).map(drop)
+}
+
 /// The file of `cat`'s level `level` as PUBLISHED (`origin/master` as last
 /// fetched, whatever the clone has checked out); `None`: it has none.
 pub fn published(cat: Cat, level: i16) -> Result<Option<String>> {
-    let git = |args: &[&str]| -> Result<String> {
-        let out = std::process::Command::new("git").arg("-C").arg(root()).args(args).output()?;
-        anyhow::ensure!(out.status.success(), "git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-        Ok(String::from_utf8(out.stdout)?)
-    };
     let file = format!("classic/{cat}/{}", file_of_level(level));
     let there = !git(&["ls-tree", "--name-only", "origin/master", &file])?.is_empty();
     there.then(|| git(&["show", &format!("origin/master:{file}")])).transpose()

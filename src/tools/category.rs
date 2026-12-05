@@ -33,13 +33,17 @@
 //!    VALID in REAL PLAY (`uploads::check`: the boot chain on a real PICO-8
 //!    and Celia), `real_play` in the result; both files through
 //!    UniversalClassicTas for information;
-//! 5. an improvement gets a web UI run (`rewrite export-ui`, `runs.json`).
+//! 5. an improvement gets a web UI run (`rewrite export-ui`, `runs.json`);
+//! 6. every job gets the new site's data (`rewrite site`), in the private
+//!    `SITE`: its run replayed and, over the tree at its optimum, what the
+//!    search tried.
 //!
 //! The results: one JSON line per job in OUTDIR/results.jsonl, its keys in
 //! the order the job set them.
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::chain;
@@ -50,6 +54,9 @@ use crate::settings::{Category, Settings};
 
 /// The web UI's data.
 const UI: &str = "/var/tmp/celeste-ui/data";
+
+/// The site's private data (what of it is public: `rewrite site publish`).
+const SITE: &str = "/var/tmp/celeste-ui/staging/data";
 
 /// A job's keys: what a jobs file gives, and what `expand` adds.
 const JOB_KEYS: &[&str] = &["cat", "room", "name", "offset", "levels", "l1", "mem", "flags", "tag", "timeout", "reuse", "to", "keep_tree", "witness", "jank"];
@@ -296,33 +303,36 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
             release_tree();
         }
     };
-    // 2. the search.
-    let search = |l1: bool| -> Result<Option<(i32, Option<Value>, f64)>> {
+    let file_seeds = seeds.join(",");
+    // 2. the search; `lower`: again, to an earlier horizon over the same trees.
+    let search = |l1: bool, lower: Option<u32>| -> Result<Option<(i32, Option<Value>, f64)>> {
         let horizon = horizon.context("no horizon")?;
         let mut flags: Vec<String> = vec!["--category".into(), cat.to_string()];
         flags.extend(job.0.get("flags").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
         flags.extend(["--loading-jank".into(), jank.map_or("none".into(), |j| j.to_string())]);
         // The concrete steps under the community file's balloon seeds ([]:
         // 0): the witness is then one real run under them.
-        flags.push(format!("--concrete-balloon-seeds={}", seeds.join(",")));
+        flags.push(format!("--concrete-balloon-seeds={file_seeds}"));
         if l1 {
             flags.extend(["--level-minus-one".into(), format!("{horizon},5")]);
         }
-        release_tree();
+        if lower.is_none() {
+            release_tree();
+        }
         // `reuse`: a level-0 tree of this room and level, moved in so the
         // search reuses it.
-        if let Some(back) = reuse.as_ref().filter(|b| b.is_dir()) {
+        if let Some(back) = reuse.as_ref().filter(|b| lower.is_none() && b.is_dir()) {
             std::fs::create_dir_all(&tree)?;
             std::fs::rename(back, tree.join("level00"))?;
         }
         let mem = job.opt_str("mem").unwrap_or("60G");
         let mut cmd = std::process::Command::new(safe_run());
-        cmd.args(["--memory", mem, "--"]).arg(cx.binary).args(["search", "--room", &room_s, "--frames", &horizon.to_string()]);
-        if to.is_none() {
+        cmd.args(["--memory", mem, "--"]).arg(cx.binary).args(["search", "--room", &room_s, "--frames", &lower.unwrap_or(horizon).to_string()]);
+        if to.is_none() || lower.is_some() {
             cmd.arg("--ceiling");
         }
         cmd.args(["--level", job.str("levels")?]).arg("--prefer").arg(&prefer).arg("--search-dir").arg(&tree).args(&flags);
-        let log = std::fs::File::create(jd.join("search.log"))?;
+        let log = std::fs::File::create(jd.join(if lower.is_some() { "search-optimum.log" } else { "search.log" }))?;
         cmd.current_dir(env!("CARGO_MANIFEST_DIR")).stdout(log.try_clone()?).stderr(log);
         let t = std::time::Instant::now();
         let limit = job.0.get("timeout").and_then(Value::as_u64).unwrap_or(4 * 3600);
@@ -340,11 +350,11 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
         }
         None => {
             let l1 = job.0.get("l1").and_then(Value::as_bool).unwrap_or(true);
-            let mut done = search(l1)?;
+            let mut done = search(l1, None)?;
             if let Some((rc, Some(rec), _)) = &done {
                 if *rc != 0 && l1 && rec["verdict"] == "level_minus_one_refused" {
                     res.set("l1", "refused");
-                    done = search(false)?;
+                    done = search(false, None)?;
                 }
             }
             let Some((rc, rec, secs)) = done else {
@@ -429,6 +439,8 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
     // input). UniversalClassicTas has no loading frame and computes in
     // doubles: information only. When the file's seeds die, the balloons'
     // phases are nudged (still optimal: the bound holds for every seed).
+    // The run's file for the site: the upload, else the first candidate.
+    let mut file_of_ours: Option<PathBuf> = None;
     if let Some(level) = level {
         let db = love::play(Tool::Uct, level, &dbpath, cat.gemskip(), None)?;
         res.set("uct_db", format!("{} {} inputs", if db.finished { "finished" } else { "NOT finished" }, db.count));
@@ -454,6 +466,12 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
         // first (the file's seeds at the reference's cut), not the last tried.
         let mut tried: Vec<(i64, Vec<String>, String)> = Vec::new();
         let file = entry.file.clone().context("an entry with a file")?;
+        if let Some((sd, cut)) = tries.first() {
+            let dir = jd.join(cat.to_string());
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(&file), tasdb::text(sd, py_tail(&ours, *cut)))?;
+            file_of_ours = Some(dir.join(&file));
+        }
         for (sd, cut) in tries {
             if sd != seeds && replay_exit(r, room, &ours, &sd, cat, jank)?.0 != Some(opt) {
                 continue;
@@ -473,6 +491,7 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
                 std::fs::create_dir_all(&up)?;
                 std::fs::copy(&mine, up.join(&file))?;
                 res.set("upload", up.join(&file).to_string_lossy().to_string());
+                file_of_ours = Some(up.join(&file));
                 let o = love::play(Tool::Uct, level, &mine, cat.gemskip(), None)?;
                 res.set("uct_ours", format!("{} {} inputs (information only)", if o.finished { "finished" } else { o.status.as_str() }, o.count));
                 break;
@@ -508,8 +527,40 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
             res.set("ui", format!("room{}{cat}", room_s.replace(',', "")));
         }
     }
+    // 6. the site's data: the replay, then what the search tried, its trees
+    // read at the optimum (a later horizon's marks are not the record's).
+    if let Some(tas) = &file_of_ours {
+        let data = || -> Result<()> {
+            rewrite(cx, [OsStr::new("site"), "replay".as_ref(), "--out".as_ref(), SITE.as_ref(), tas.as_ref()])?;
+            if job.truthy("witness") {
+                return Ok(());
+            }
+            if horizon.is_some_and(|h| opt < h) {
+                let l1 = job.0.get("l1").and_then(Value::as_bool).unwrap_or(true) && res.get("l1").is_none();
+                let (rc, ..) = search(l1, Some(opt))?.context("the search at the optimum timed out")?;
+                anyhow::ensure!(rc == 0, "the search at the optimum failed (exit {rc})");
+            }
+            rewrite(cx, [OsStr::new("site"), "heat".as_ref(), "--search-dir".as_ref(), tree.as_ref(), "--out".as_ref(), SITE.as_ref()])
+        };
+        if let Err(ex) = data() {
+            res.set("site_error", format!("{ex:#}").chars().take(200).collect::<String>());
+        }
+    }
     drop_tree();
     Ok(res)
+}
+
+/// `rewrite ARGS` (the runner's binary) under a memory cap, to its end.
+fn rewrite<'a>(cx: &Ctx, args: impl IntoIterator<Item = &'a OsStr>) -> Result<()> {
+    let mut cmd = std::process::Command::new(safe_run());
+    cmd.arg("--").arg(cx.binary).args(args).current_dir(env!("CARGO_MANIFEST_DIR"));
+    let what = format!("{cmd:?}");
+    let ex = super::run_with_timeout(&mut cmd, std::time::Duration::from_secs(3600))?.with_context(|| format!("{what} timed out"))?;
+    if !ex.status.success() {
+        let err = String::from_utf8_lossy(&ex.stderr);
+        bail!("{}", err.trim().lines().last().unwrap_or(&what));
+    }
+    Ok(())
 }
 
 /// Python's `xs[:c]` (`c` negative: from the end).
@@ -536,17 +587,13 @@ fn ui(cx: &Ctx, jd: &Path, entry: &tasdb::Entry, res: &Row, cat: Category, room_
     // The paths start the room as the search and the replays do (its loading frame).
     std::fs::write(jd.join("align.txt"), align(&cx.runner, room, cat, name, prologue, &crate::concrete::read_inputs(&jd.join("witness.txt").to_string_lossy())?, Some(&paths), seeds, jank)?)?;
     let rid = format!("room{}{cat}", room_s.replace(',', ""));
-    let mut cmd = std::process::Command::new(safe_run());
-    cmd.arg("--").arg(cx.binary).args(["export-ui", "--search-dir"]).arg(jd.join("tree")).arg("--out").arg(Path::new(UI).join(&rid)).arg("--witness").arg(paths.join("ours.txt")).arg("--reference").arg(paths.join("reference.txt"));
+    let (tree, out, ours_path, reference_path) = (jd.join("tree"), Path::new(UI).join(&rid), paths.join("ours.txt"), paths.join("reference.txt"));
+    let mut args: Vec<&OsStr> = vec!["export-ui".as_ref(), "--search-dir".as_ref(), tree.as_ref(), "--out".as_ref(), out.as_ref(), "--witness".as_ref(), ours_path.as_ref(), "--reference".as_ref(), reference_path.as_ref()];
     // The UI's download IS the upload file.
     if let Some(up) = res.get("upload").and_then(Value::as_str) {
-        cmd.args(["--download", up]);
+        args.extend([OsStr::new("--download"), up.as_ref()]);
     }
-    let ex = super::run_with_timeout(cmd.current_dir(env!("CARGO_MANIFEST_DIR")), std::time::Duration::from_secs(3600))?.context("export-ui timed out")?;
-    if !ex.status.success() {
-        let err = String::from_utf8_lossy(&ex.stderr);
-        bail!("export-ui: {}", err.trim().lines().last().unwrap_or("export-ui failed"));
-    }
+    rewrite(cx, args).context("export-ui")?;
     let runs_path = Path::new(UI).join("runs.json");
     let mut runs: Value = serde_json::from_str(&std::fs::read_to_string(&runs_path)?)?;
     let list = runs["runs"].as_array_mut().context("runs.json: no runs")?;

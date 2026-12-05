@@ -5,10 +5,13 @@
 //! `OUT/CAT/LEVEL.json` (`Replay`), `OUT/CAT/LEVEL.heat.json` (`heat::Heat`,
 //! where a search's tree was there to read) and `OUT/site.json` (`Site`), made
 //! from them. OUT holds private runs and the game's graphics: never the
-//! repository.
+//! repository. What of it the public may see: `publish`.
 
 mod heat;
 pub(crate) mod marks;
+mod publish;
+
+pub use publish::publish;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -26,6 +29,8 @@ const CATEGORIES: &[&str] = &["any", "100"];
 /// A room's runs.
 #[derive(Serialize)]
 struct Replay {
+    /// `map`.
+    map: String,
     /// The frames before the player's first: the clock is 0 at `start`.
     start: u32,
     ours: Run,
@@ -86,6 +91,14 @@ fn player(calls: &str) -> String {
     calls.split_once('<').and_then(|(_, c)| c.split_once('>')).map_or("", |(c, _)| c.trim_matches(';')).to_string()
 }
 
+/// The game this build plays: its map and flags, hashed. A private map's data
+/// says so wherever it is copied (`publish`).
+fn map() -> String {
+    let cart = &celeste_core::cart_data::CART;
+    let bytes = cart.map_grid().iter().chain(cart.flag_bytes());
+    format!("{:016x}", bytes.fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)))
+}
+
 /// A file's inputs less the blank ones at its end: the run it is.
 fn inputs(tas: &str) -> Result<Vec<u8>> {
     let mut inputs = crate::concrete::parse_tas(tas)?.1;
@@ -110,14 +123,14 @@ fn replay(file: &Path, out: &Path) -> Result<()> {
     };
     eprintln!("[site] {cat} {level}: {length} frames, the database's {:?}", record.as_ref().map(|r| r.frames));
     let ours = Run { tas, frames: length, draws: frames.iter().map(|f| f.calls.clone()).collect() };
-    write(&path(out, cat.name(), level, "json"), &Replay { start, ours, record, screens: frames.into_iter().map(|f| f.screen).collect() })
+    write(&path(out, cat.name(), level, "json"), &Replay { map: map(), start, ours, record, screens: frames.into_iter().map(|f| f.screen).collect() })
 }
 
 /// THE REPLAYS of `files` (`CAT/TASn.tas`, in the database's format), `jobs`
 /// at a time, and the site's index. One that fails is reported, the rest go on.
 pub fn replays(files: &[PathBuf], out: &Path, jobs: usize) -> Result<()> {
     let failed = crate::par::map(files, jobs, |f| replay(f, out).map_err(|e| eprintln!("[site] {}: {e:#}", f.display())).is_err());
-    index(out)?;
+    index(out, draws::graphics()?)?;
     let n = failed.iter().filter(|f| **f).count();
     anyhow::ensure!(n == 0, "{n} of {} replays failed", files.len());
     Ok(())
@@ -130,7 +143,7 @@ pub fn heat(dir: &Path, out: &Path, cfg: &Settings) -> Result<()> {
     let cat = Cat::try_from(crate::search::tree::TreeDir::open(&tree, cfg)?.run.settings.category)?;
     let heat = heat::heat(dir, &res, cfg.threads())?;
     write(&path(out, cat.name(), tasdb::level_of(res.room), "heat.json"), &heat)?;
-    index(out)
+    index(out, draws::graphics()?)
 }
 
 fn path(out: &Path, cat: &str, level: i16, ext: &str) -> PathBuf {
@@ -142,19 +155,23 @@ fn write(path: &Path, value: &impl Serialize) -> Result<()> {
     std::fs::write(path, serde_json::to_string(value)?).with_context(|| format!("writing {}", path.display()))
 }
 
+/// A data file (`None`: not there).
+fn read(p: &Path) -> Result<Option<serde_json::Value>> {
+    p.exists().then(|| serde_json::from_str(&std::fs::read_to_string(p)?).with_context(|| format!("parsing {}", p.display()))).transpose()
+}
+
 /// `OUT/site.json` from the files there.
-fn index(out: &Path) -> Result<()> {
+fn index(out: &Path, sprites: Vec<String>) -> Result<()> {
     let cart = &celeste_core::cart_data::CART;
     let tiles = |level: i16| -> String {
         let (x, y) = tasdb::room_of(level);
         (0..16).flat_map(|ty| (0..16).map(move |tx| (tx, ty))).map(|(tx, ty)| format!("{:02x}", cart.map_grid()[(y as usize * 16 + ty) * 128 + x as usize * 16 + tx])).collect()
     };
-    let read = |p: PathBuf| -> Result<Option<serde_json::Value>> { p.exists().then(|| Ok(serde_json::from_str(&std::fs::read_to_string(&p)?)?)).transpose() };
     let mut runs: BTreeMap<_, BTreeMap<_, _>> = Default::default();
     for cat in CATEGORIES {
         for level in 1..=LEVELS {
-            let Some(r) = read(path(out, cat, level, "json"))? else { continue };
-            let heat = read(path(out, cat, level, "heat.json"))?;
+            let Some(r) = read(&path(out, cat, level, "json"))? else { continue };
+            let heat = read(&path(out, cat, level, "heat.json"))?;
             if let Some(h) = &heat {
                 let exit = r["screens"].as_array().map_or(0, |s| s.len() as u64 + 1);
                 anyhow::ensure!(h["frames"] == exit, "{cat} {level}: the run leaves on frame {exit}, the search's record on {}", h["frames"]);
@@ -166,7 +183,7 @@ fn index(out: &Path) -> Result<()> {
             runs.entry(*cat).or_default().insert(level, (frames, r["record"]["frames"].as_u64(), heat.is_some(), poster.to_string()));
         }
     }
-    write(&out.join("site.json"), &Site { sprites: draws::graphics()?, flags: cart.flag_bytes()[..128].to_vec(), rooms: (1..=LEVELS).map(tiles).collect(), runs })
+    write(&out.join("site.json"), &Site { sprites, flags: cart.flag_bytes()[..128].to_vec(), rooms: (1..=LEVELS).map(tiles).collect(), runs })
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ function story(c: Category, level: number, replay: Replay, entry: Entry): string
   const against = !record ? "." : gain ? `: ${frames(gain)} faster than the best run in the community's database, the gray ghost.` : record.draws.length ? ", as fast as the best run in the community's database (the gray ghost, where they part)." : ", and is the best run in the community's database.";
   return [
     `This run leaves ${nameOf(level)}${berry} after ${frames(ours.frames)} (${seconds(ours.frames)})${against}`,
-    `A program tried every way to play the room, and none is faster.${entry[2] ? " You can watch it do so." : ""}`,
+    `A program searched every way to play the room, in a model of the game, and found nothing faster.${entry[2] ? " You can watch it do so." : ""}`,
     "The replay is a recording of the real game, running on a real PICO-8.",
   ];
 }
@@ -156,7 +156,7 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
     header,
     h("main.room", {},
       h("section.stage", {}, canvas, h("div.controls", {}, playing, clock, slow), lines.root),
-      h("section.about", {}, entry[2] && every, legend, ...story(c, level, replay, entry).map((s) => h("p", {}, s)), h("div.actions", {}, share, save), video),
+      h("section.about", {}, entry[2] && every, legend, ...story(c, level, replay, entry).map((s) => h("p", {}, s)), h("div.actions", {}, share, save), video, h("p.more", {}, h("a", { href: "#how" }, "How it works, and what it can't show"))),
     ),
   );
   // Every pixel of the game a whole number of the screen's.

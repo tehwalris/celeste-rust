@@ -20,6 +20,8 @@ const MIDDLE: i32 = 4;
 /// A room's `heat.json`. Frames count from the room's load, as the replay's.
 #[derive(Serialize)]
 pub(super) struct Heat {
+    /// `super::map`.
+    map: String,
     /// The frame the record run leaves the room on.
     pub(super) frames: u32,
     /// Per pixel, row by row: the first frame a player can be there (two hex
@@ -56,7 +58,9 @@ impl Layers {
 /// The states of the tree in `dir` (and, of `marks`, the marked ones), whole
 /// frames only, the won ones (in the next room) left out.
 fn read<N: crate::search::rem::Rem>(dir: &Path, clock: Clock, steps: u32, marks: Option<&MarkedSet>, threads: usize) -> Result<Layers> {
-    let tree = Tree::<N>::open(dir, last_frame(dir).with_context(|| format!("{}: no frames", dir.display()))?)?;
+    // (A tree grown for a later horizon goes on past this search's.)
+    let last = last_frame(dir).with_context(|| format!("{}: no frames", dir.display()))?;
+    let tree = Tree::<N>::open(dir, last.min(steps))?;
     let frames = clock.frame_of(steps) as usize;
     let mut regions: std::collections::BTreeMap<u32, (u64, Vec<(usize, usize)>)> = Default::default();
     for (f, file) in tree.frames.iter().enumerate().filter(|(f, _)| clock.boundary(*f as u32)) {
@@ -140,6 +144,7 @@ pub(super) fn heat(dir: &Path, res: &SearchResult, threads: usize) -> Result<Hea
         reached[p] = u8::try_from(f).context("a room of 256 frames")?;
     }
     Ok(Heat {
+        map: super::map(),
         frames: res.horizon,
         reached: reached.iter().map(|f| format!("{f:02x}")).collect(),
         on_pace: paced.spans.iter().map(|&(p, a, b)| format!("{:02x}{:02x}{a:02x}{b:02x}", p % SIDE, p / SIDE)).collect(),

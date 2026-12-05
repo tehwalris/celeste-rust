@@ -364,6 +364,19 @@ pub enum SiteCommand {
         #[arg(long)]
         out: std::path::PathBuf,
     },
+    /// A folder the public may see: the page, and of the data the runs that
+    /// are the community database's own files as fetched now. The others are
+    /// withheld whole, and nothing overrides it. Nothing is uploaded.
+    Publish {
+        #[arg(long)]
+        data: std::path::PathBuf,
+        /// The built page (`npm run build:v2`).
+        #[arg(long, default_value = "ui/v2/dist")]
+        page: std::path::PathBuf,
+        /// The folder, made new.
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
 }
 
 #[derive(clap::Args)]
@@ -594,6 +607,7 @@ fn main() -> Result<()> {
         ),
         Command::Site(SiteCommand::Replay { files, out, jobs }) => celeste_rust::site::replays(&files, &out, jobs),
         Command::Site(SiteCommand::Heat { search_dir, out }) => celeste_rust::site::heat(&search_dir, &out, &cfg),
+        Command::Site(SiteCommand::Publish { data, page, out }) => celeste_rust::site::publish(&data, &page, &out),
         Command::Room => {
             let mut room = serde_json::to_value(celeste_rust::starts::starts(&cfg)?)?;
             let c = cfg.category;

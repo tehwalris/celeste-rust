@@ -37,8 +37,8 @@ export function mapPage(root: HTMLElement, site: Site, c: Category) {
   const tabs = CATEGORIES.map((x) => h("a", { href: `#${x.id}`, "aria-current": x.id === c && "page" }, x.label));
   root.replaceChildren(
     h("main.map", {},
-      h("h1", {}, "The fastest way through every room"),
-      h("p.lead", {}, "Celeste Classic, played by a program that tried every possible way. No run can be faster than these."),
+      h("h1", {}, "Celeste Classic's fastest known runs"),
+      h("p.lead", {}, "A program searched every way to play each room, in a model of the game, and found nothing faster. ", h("a", { href: "#how" }, "How it works")),
       h("div.switch", {}, h("nav", { "aria-label": "Category" }, ...tabs), h("p", {}, CATEGORIES.find((x) => x.id === c)!.what)),
       h("ol.rooms", {}, ...LEVELS.map((l) => card(site, c, l))),
     ),
