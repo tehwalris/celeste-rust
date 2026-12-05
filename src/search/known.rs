@@ -126,6 +126,11 @@ fn check<N: KernelLanes>(route: &Route<N>, p: &Pruning<N>) -> anyhow::Result<Opt
         return Ok(None);
     };
     let frame = clock.frame_of(*exit);
+    // A seeded run's winning leaf may be the next room just loaded, its
+    // balloons' `y` not yet bobbed: their seeded phases have no view in the
+    // tree (`lookup_view`), so the winning step is taken as the tree takes it.
+    let unseeded: Vec<(u32, Rt2<N>)> = if seeded { tree_leaves(&run, *exit, winners, route.inputs, &p.side.run.settings)? } else { Vec::new() };
+    let winners = if seeded { &unseeded } else { winners };
     // Per step and state: the first check it fails (`None`: it passes), and
     // where the tree holds it (with `hulls`: its state and remainder).
     let mut verdicts: Vec<Vec<Option<Miss>>> = Vec::with_capacity(run.layers.len());
@@ -215,8 +220,9 @@ fn check<N: KernelLanes>(route: &Route<N>, p: &Pruning<N>) -> anyhow::Result<Opt
                 crate::search::inspect::player_summary(b, 0)
             );
         }
-        if miss(s).is_some_and(|m| m.lost) {
-            match explain(&run, idx, s, seeded, p) {
+        if s > last || miss(s).is_some_and(|m| m.lost) {
+            let want = if s <= last { &run.layers[s][idx[s]].1 } else { &winners[*k].1 };
+            match explain(&run, idx, s, want, seeded, p) {
                 Ok(lines) => lines.iter().for_each(|l| eprintln!("[known]   {l}")),
                 Err(e) => eprintln!("[known]   (the kernels' successors could not be shown: {e:#})"),
             }
@@ -230,11 +236,31 @@ fn check<N: KernelLanes>(route: &Route<N>, p: &Pruning<N>) -> anyhow::Result<Opt
     )
 }
 
+/// The winning leaves of a seeded run's exit at step `exit`, made by the
+/// tree's own engine (unseeded: its `rnd` an interval) from the same
+/// parents: what the forward's filters saw.
+fn tree_leaves<N: KernelLanes>(run: &super::replay::Replay<N>, exit: u32, winners: &[(u32, Rt2<N>)], inputs: &[u8], s: &crate::settings::Settings) -> anyhow::Result<Vec<(u32, Rt2<N>)>> {
+    let mut eng = crate::engines::reference::ReferenceEngine::<N>::new(s)?;
+    let byte = inputs[s.clock().frame_of(exit) as usize - 1];
+    let mut parents: Vec<u32> = winners.iter().map(|w| w.0).collect();
+    parents.dedup();
+    let mut out = Vec::new();
+    for w in parents {
+        for b in eng.step(&run.layers[exit as usize - 1][w as usize].1, byte)? {
+            if crate::frame::wins_of(&b, s)?.iter().any(|&x| x) {
+                out.push((w, b));
+            }
+        }
+    }
+    anyhow::ensure!(!out.is_empty(), "the route's exit at step {exit} does not win under the tree's own engine");
+    Ok(out)
+}
+
 /// Why the forward lost the route's state at step `s` (no prune drops it):
 /// the tree's row a frame before, stepped by the level's kernels; the state
 /// among the successors (made, not kept) or not (a SOUNDNESS gap in the
 /// kernels), and the nearest ones.
-fn explain<N: KernelLanes>(run: &super::replay::Replay<N>, idx: &[usize], s: usize, seeded: bool, p: &Pruning<N>) -> anyhow::Result<Vec<String>> {
+fn explain<N: KernelLanes>(run: &super::replay::Replay<N>, idx: &[usize], s: usize, want: &Rt2<N>, seeded: bool, p: &Pruning<N>) -> anyhow::Result<Vec<String>> {
     use crate::search::inspect::{brief, project_onto, Proj};
     let per_frame = p.side.run.settings.clock().per_frame as usize;
     let s0 = s.checked_sub(per_frame).ok_or_else(|| anyhow::anyhow!("the start is the tree's"))?;
@@ -252,7 +278,7 @@ fn explain<N: KernelLanes>(run: &super::replay::Replay<N>, idx: &[usize], s: usi
         blocks = crate::storage::wave::one_frame(&kernels, blocks, layer + 1 + k as u32)?.0;
     }
     let kset: std::collections::BTreeSet<Proj> = blocks.into_iter().flat_map(|mut b| project_onto(&mut b, p.side.run.level)).collect();
-    let want = project_onto(&mut lookup_view(&run.layers[s][idx[s]].1, seeded)?, p.side.run.level).remove(0);
+    let want = project_onto(&mut lookup_view(want, seeded)?, p.side.run.level).remove(0);
     let made = kset.contains(&want);
     let mut out = vec![format!(
         "the kernels from its state at step {s0} (the tree's row, layer {layer}, state {}): {} successors at step {s}; the route's state is {}",
@@ -444,6 +470,19 @@ fn verdict<N: Rem>(b: &Rt2<N>, s: u32, exit: u32, from: Option<Held<N>>, seeded:
 mod tests {
     use crate::settings::Settings;
     use celeste_core::pico8_num::Pico8Num as P8;
+
+    /// A BALLOON JUST LOADED IS THE TREE'S ALREADY: its `rnd` phase an
+    /// interval and its `y` exact (not yet bobbed), so the seeded view leaves
+    /// it. Seeding it looked up the winning leaf of a route into room (6,1)
+    /// at a `y` the tree never stored: `[known] PRUNED` for a live route.
+    #[test]
+    fn the_seeded_view_leaves_a_loaded_balloon() {
+        let s = Settings { room: (6, 1), ..Default::default() };
+        let start = crate::engines::reference::ReferenceEngine::<P8>::new(&s).expect("engine").initial().expect("start").canonicalized();
+        assert!(!start.objects_of_type(crate::compiled::ids().g_balloon).is_empty(), "the room has balloons");
+        let view = super::lookup_view(&start, true).expect("a view");
+        assert_eq!(celeste_engine::exact::exact_rows(&view), celeste_engine::exact::exact_rows(&start));
+    }
 
     /// A WRONG CUT IS NAMED, WITH ITS STEP: room (1,0)'s arc gate (the win
     /// at (9,101), h35, its known route) passes `search --prefer` and

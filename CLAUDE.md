@@ -38,7 +38,7 @@ left open is in plans/architecture.md "Open issues".
 - `plans/architecture.md` - the system as it is: interfaces, the tracer and
   kernel model, keys, the hull forward and its storage, the recorded edges,
   the search, the checks, open issues.
-- `plans/abstractions.md` - every level flag (`f n`; the remainder and the
+- `plans/abstractions.md` - every level flag (`f n o`; the remainder and the
   buttons' memory - held buttons, the jump buffer - are widened at every
   level; moving platforms are always exact): what it widens, why it is sound, what refutes
   it (the widening table).

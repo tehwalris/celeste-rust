@@ -581,10 +581,10 @@ impl<N: Arithmetic> Rt2<N> {
 
 impl<N: Arithmetic> Rt2<N> {
     /// The BOUNDARY: level-0 widenings and canonical renumbering (the GC)
-    /// into the canonical shape, lanes kept.
-    pub fn boundary_canonicalize(&mut self) {
+    /// into the canonical shape, lanes kept (`level`'s: an exact bob stays).
+    pub fn boundary_canonicalize(&mut self, level: crate::widening::Level) {
         self.boundary_prepare();
-        self.widen_to(crate::widening::Level::EXACT);
+        self.widen_to(crate::widening::Level { bob_exact: level.bob_exact, ..crate::widening::Level::EXACT });
         self.boundary_finish();
     }
 }

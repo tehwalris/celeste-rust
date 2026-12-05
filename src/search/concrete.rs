@@ -499,6 +499,11 @@ pub(super) fn lookup_view<N: Arithmetic>(row: &Rt2<N>, seeded: bool) -> Result<R
     let num = N::from_fixed_raw;
     for obj in rt2.objects_of_type(ids.g_balloon) {
         let (Some(oc), Some(yc), Some(sc)) = (rt2.obj_field_cell(obj, ids.f_offset), rt2.obj_field_cell(obj, ids.f_y), rt2.obj_field_cell(obj, ids.f_start)) else { continue };
+        // Unseeded (an interval: a room loaded by the tree's own `rnd`), it
+        // is the tree's already.
+        if !matches!(rt2.cols[oc as usize].at(0), AV::Num(_)) {
+            continue;
+        }
         let AV::Num(start) = rt2.cols[sc as usize].at(0) else { anyhow::bail!("a balloon's `start` is not a number") };
         let bob = |f: fn(N, N) -> Option<N>| f(start, num(BALLOON_BOB_RAW)).ok_or_else(|| anyhow::anyhow!("a balloon's bob out of range"));
         rt2.cols[oc as usize] = Col::U(AV::Ival(num(0), num(BALLOON_PERIOD_RAW)));

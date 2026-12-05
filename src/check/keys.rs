@@ -27,12 +27,13 @@ use crate::storage::unit::RowBuf;
 #[derive(Default)]
 pub(crate) struct KeyCheck {
     rows: AtomicUsize,
+    level: crate::abstraction::Level,
 }
 
 impl<N: Rem> RowCheck<N> for KeyCheck {
     fn emitted(&self, rows: &RowBuf<N>, keys: &KeySpace<N>, prov: &Provisional<N>, skeletons: &Skeletons<N>) -> Result<()> {
         let block = rows.to_rt2();
-        emitted_keys(&block, keys, prov);
+        emitted_keys(&block, self.level, keys, prov);
         // A packed row's key and cell decode to it.
         let keep: Vec<u32> = (0..block.width as u32).filter(|&r| !is_provisional(block.row_keys[r as usize])).collect();
         if !keep.is_empty() {
@@ -46,7 +47,7 @@ impl<N: Rem> RowCheck<N> for KeyCheck {
     }
 
     fn stored(&self, rows: &Rt2<N>, cells: &[u32], keys: &KeySpace<N>) -> Result<()> {
-        stored_keys(rows, keys);
+        stored_keys(rows, self.level, keys);
         for (c, want) in crate::storage::cells::block_cells(rows)?.into_iter().zip(cells) {
             ensure!(c == *want, "a state decoded at cell {c}, not its own {want}");
         }
@@ -59,9 +60,9 @@ impl<N: Rem> RowCheck<N> for KeyCheck {
 /// nothing (structure, shape hash), and every row's key is what the key
 /// space makes of the boundary's row (packed, or provisional of equal
 /// content). Panics with the rows and cells that differ.
-fn emitted_keys<N: Arithmetic>(acc: &Rt2<N>, keys: &KeySpace<N>, prov: &Provisional<N>) {
+fn emitted_keys<N: Arithmetic>(acc: &Rt2<N>, level: crate::abstraction::Level, keys: &KeySpace<N>, prov: &Provisional<N>) {
     let mut b = acc.clone_block();
-    b.boundary_canonicalize();
+    b.boundary_canonicalize(level);
     let want = keys.row_keys(&b);
     let bad: Vec<usize> = (0..acc.width)
         .filter(|&i| match &want[i] {
@@ -101,9 +102,9 @@ fn emitted_keys<N: Arithmetic>(acc: &Rt2<N>, keys: &KeySpace<N>, prov: &Provisio
 /// A block the forward STORES (a layer's rows, decoded at the frame's
 /// end): the boundary over a copy keeps its shape and structure, and the
 /// key space keys its rows as stored. Panics otherwise.
-fn stored_keys<N: Arithmetic>(blk: &Rt2<N>, keys: &KeySpace<N>) {
+fn stored_keys<N: Arithmetic>(blk: &Rt2<N>, level: crate::abstraction::Level, keys: &KeySpace<N>) {
     let mut b = blk.clone_block();
-    b.boundary_canonicalize();
+    b.boundary_canonicalize(level);
     let got: Vec<Option<(u64, u64)>> = keys.lookup_keys(&b);
     let same = got.iter().zip(&blk.row_keys).all(|(g, w)| *g == Some(*w));
     assert!(
@@ -127,7 +128,7 @@ pub fn check<N: KernelLanes>(t: &TreeDir, step: u32) -> Result<(String, usize)> 
     let mut st = ForwardState::<N>::at(&t.dir, step, &t.run)?;
     // On disk, never inside the tree (the fixtures are read-only).
     let scratch = crate::storage::bench::Scratch::new("check-keys")?;
-    let kc = KeyCheck::default();
+    let kc = KeyCheck { level: t.run.level, ..Default::default() };
     st.step_with(&engine, Some(&scratch.path().join("edges")), None, None, Some(&kc))?;
     let (lines, rows) = (st.lines(Some(scratch.path()), None, cfg.threads())?, kc.rows.load(Ordering::Relaxed));
     super::differential::verdict(rows, 0, String::new)?;
