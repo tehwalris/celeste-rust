@@ -73,6 +73,17 @@ pub fn read_profiles(root: &Path) -> Result<Vec<Profile>> {
     Ok(out)
 }
 
+/// The profiles under `root`, which are exactly the frozen rooms
+/// (`plan::FROZEN`): a lost one would read as a speedup.
+fn frozen_profiles(root: &Path) -> Result<Vec<Profile>> {
+    let ps = read_profiles(root)?;
+    let want: Vec<&str> = plan::frozen("room").collect();
+    let lost: Vec<&str> = want.iter().copied().filter(|n| !ps.iter().any(|p| p.name == *n)).collect();
+    let new: Vec<&str> = ps.iter().map(|p| p.name.as_str()).filter(|n| !want.contains(n)).collect();
+    anyhow::ensure!(lost.is_empty() && new.is_empty(), "{}: not the frozen profiles: lost {lost:?}, new {new:?} (a deliberate change: rewrite estimate profiles --pin)", root.display());
+    Ok(ps)
+}
+
 /// A search's log: a `*.log`/`*.err` file with a `[search] room` line.
 fn is_search_log(p: &Path) -> bool {
     p.extension().is_some_and(|x| x == "log" || x == "err") && std::fs::read_to_string(p).is_ok_and(|t| t.contains("[search] room "))
@@ -147,7 +158,7 @@ pub const PROFILES: &str = "/var/tmp/celeste-profiles";
 /// there. `threads`: the samples' workers (the profiles' count).
 pub fn run(profiles: &Path, fixtures: &Path, threads: Option<usize>, save: Option<&Path>, measured: Option<&Path>, startup: bool, room: Option<&str>) -> Result<()> {
     let t0 = std::time::Instant::now();
-    let ps = read_profiles(profiles)?;
+    let ps = frozen_profiles(profiles)?;
     anyhow::ensure!(!ps.is_empty(), "{}: no profile", profiles.display());
     println!("[estimate] {} profiles read in {:.2} s", ps.len(), t0.elapsed().as_secs_f64());
     let m: measured::Measurements = match measured {
@@ -196,7 +207,7 @@ fn measure(ps: &[Profile], fixtures: &Path, threads: Option<usize>, startup: boo
         let p = by_name(ps, s.profile)?;
         let settings = plan::settings_of(p, threads)?;
         let (t, places) = plan::fixture(fixtures, s, &settings)?;
-        anyhow::ensure!(places == s.places(p), "{}: its fixture's places {places:?} are not the profile's {:?} (rewrite estimate fixtures updates them)", s.name(), s.places(p));
+        anyhow::ensure!(places == s.places(), "{}: its fixture's places {places:?} are not the frozen {:?} (rewrite estimate fixtures updates them)", s.name(), s.places());
         let run = crate::with_arith!(t.run.settings.arith, N => sample::forward::<N>(&t, &places, false))?;
         same_frames(p, s.level, &run.frames).with_context(|| format!("the sample {}", s.name()))?;
         println!("[estimate] {}: kernels {:.2} s, loads {:.2} s, {} frames {:.2} s", s.name(), run.kernels_s, run.load_s, run.frames.len(), run.frames.iter().map(|f| f.wall_s).sum::<f64>());
@@ -264,7 +275,7 @@ fn evaluate(ps: &[Profile], m: &measured::Measurements, threads: usize) -> Resul
 
 /// THE FIXTURES: every forward sample's built where missing.
 pub fn fixtures(profiles: &Path, fixtures: &Path, threads: Option<usize>) -> Result<()> {
-    let ps = read_profiles(profiles)?;
+    let ps = frozen_profiles(profiles)?;
     for s in plan::FORWARD {
         let p = ps.iter().find(|p| p.name == s.profile).with_context(|| format!("the sample's profile {} is not in {}", s.profile, profiles.display()))?;
         let settings = plan::settings_of(p, threads)?;
@@ -282,7 +293,7 @@ pub fn fixtures(profiles: &Path, fixtures: &Path, threads: Option<usize>) -> Res
 /// sample's pin in `pins` (`NAME.lines`); `pin` writes the pins. A
 /// difference FAILS, every line shown.
 pub fn check(profiles: &Path, fixtures: &Path, pins: &Path, threads: Option<usize>, pin: bool) -> Result<()> {
-    let ps = read_profiles(profiles)?;
+    let ps = frozen_profiles(profiles)?;
     let by_name = |n: &str| ps.iter().find(|p| p.name == n).with_context(|| format!("the sample's profile {n} is not in {}", profiles.display()));
     let (mut runs, mut failed): (Vec<(String, String)>, Vec<String>) = (Vec::new(), Vec::new());
     for s in plan::FORWARD {

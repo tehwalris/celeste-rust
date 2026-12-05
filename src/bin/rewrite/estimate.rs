@@ -27,6 +27,8 @@ pub enum Command {
     /// THE PROFILES' BREAKDOWN: per room its measured wall by phase (level
     /// -1, kernels, forward, backward, reach, known route, depth-first,
     /// layers, other), the rooms by wall, each phase's share of the total.
+    /// `--pin` freezes the rooms and the samples' places
+    /// (`gates/estimate/profiles.txt`).
     Profiles(ProfilesArgs),
     /// THE CONCRETE STEP, PROBED: a concrete sample's route states, each
     /// stepped under every input class (`--reps` times, on `--workers`):
@@ -105,6 +107,10 @@ pub struct ProfilesArgs {
     /// The profile store.
     #[arg(long, default_value = PROFILES)]
     profiles: PathBuf,
+    /// Freeze the rooms and the samples' places as the store has them now (a
+    /// deliberate new set: the fixtures are rebuilt and their pins move).
+    #[arg(long)]
+    pin: bool,
 }
 
 pub fn run(run: &Settings, c: Command) -> Result<()> {
@@ -128,6 +134,11 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
 fn profiles(a: &ProfilesArgs) -> Result<()> {
     let ps = read_profiles(&a.profiles)?;
     anyhow::ensure!(!ps.is_empty(), "{}: no profile (a directory with a search's log)", a.profiles.display());
+    if a.pin {
+        std::fs::write("gates/estimate/profiles.txt", celeste_rust::estimate::plan::frozen_text(&ps)?)?;
+        println!("frozen: gates/estimate/profiles.txt (built in: rebuild, then `rewrite estimate fixtures`)");
+        return Ok(());
+    }
     let mut rows: Vec<(String, Phases, f64)> = ps.iter().map(|p| (p.name.clone(), Phases::of(p), p.peak_gb.unwrap_or(0.0))).collect();
     rows.sort_by(|a, b| b.1.wall.total_cmp(&a.1.wall));
     let names: Vec<&str> = rows[0].1.named().iter().map(|x| x.0).collect();

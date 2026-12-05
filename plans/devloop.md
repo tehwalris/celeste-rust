@@ -279,6 +279,11 @@ correctness pass.
   in the store) is the room's truth. A profile replaced by a search under
   another setting moves to `superseded/` (kept, never read: any% (1,2) at
   `r0sxn` alone, `superseded/any_1_2_r0sxn`).
+- **Frozen** (`gates/estimate/profiles.txt`): the list of profiled rooms (a
+  lost or new one fails: a lost one would read as a speedup) and the
+  samples' places, which follow the profiles' walls and would move the
+  samples' pins with every new profile. `rewrite estimate profiles --pin`
+  renews both from the store; a renewal that moves a place moves its pins.
 - **The samples** (`estimate::plan`, chosen by `rewrite estimate profiles`:
   per phase the rooms by their share of its measured total, and what the
   samples cover):
@@ -287,13 +292,13 @@ correctness pass.
     (the first of 30 ms: the overheads of few elements) and the frames at
     quantiles of the level's measured time, each capped at the sample's
     budget (a big room is sampled at its largest affordable frame), one
-    frame each, from
-    a FIXTURE (`/var/tmp/celeste-fixtures/estimate/<formats>/`, `rewrite
+    frame each, chosen once and frozen (above), from a FIXTURE
+    (`/var/tmp/celeste-fixtures/estimate/<formats>/`, `rewrite
     estimate fixtures`: the level's forward under the profile's own
     `[settings]`, started for its horizon, read-only, a snapshot of the
     forward's own visited set before each place so a place loads in a read;
-    its manifest freezes the places, another set of places builds it
-    again). The snapshot is the forward's own set as its frames' absorbs
+    another set of places builds it again). The snapshot is the
+    forward's own set as its frames' absorbs
     left it (`frame::Grow`'s snapshots), not one restored from the frame
     files (which merges frames in batches into fewer, larger blocks). The
     layout was measured and is not why a sampled frame runs faster than
