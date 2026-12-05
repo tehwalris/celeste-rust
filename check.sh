@@ -8,6 +8,8 @@
 #     t2         end to end, and the slow tests
 #     big        the reference frame (6,2) 100% f56 -> f57 and the platform
 #                frame
+#     real       whole searches of seven rooms to their real exits: bounds,
+#                optimum and witness
 #     perf       the RELEASE binary's instruction budget (gates/perf.txt;
 #                more than 2% over FAILS)
 #     local      the local goldens and the PICO-8 probe goldens (SKIPPED,
@@ -22,7 +24,7 @@
 # Every step prints ok/FAIL and its wall time; the run exits non-zero if any
 # step failed. t1 and t2 run their steps in LANES side by side. `--pin`
 # writes the outputs as the new pins (gates/) instead of comparing (t1, t2,
-# big, perf): only on evidence, and say why in the commit. Builds the quick binary first (perf:
+# big, real, perf): only on evidence, and say why in the commit. Builds the quick binary first (perf:
 # the release one too). Env: CARGO_TARGET_DIR, CELESTE_FIXTURES, CHECK_DIR
 # (the scratch, default per checkout: /var/tmp/celeste-check-NAME-HASH, so
 # two worktrees' runs never share it), THREADS (default 16; the frame
@@ -39,8 +41,8 @@ PIN=
 for a in "$@"; do
     case $a in
         --pin) PIN=--pin ;;
-        t0 | t1 | t2 | big | perf | local | fixtures | premerge | estimate | estimate-check) TIERS+=("$a") ;;
-        all) TIERS+=(t0 t1 t2 big perf local fixtures premerge estimate-check) ;;
+        t0 | t1 | t2 | big | real | perf | local | fixtures | premerge | estimate | estimate-check) TIERS+=("$a") ;;
+        all) TIERS+=(t0 t1 t2 big real perf local fixtures premerge estimate-check) ;;
         *) usage ;;
     esac
 done
@@ -425,6 +427,37 @@ big() {
     # forward60's too; their build is ~20-40 s of tracing.
     step frame-r60s frame r60s 70
     grep -hE '^\[bench\] (kernels|rep)' "$C/frame-r60s.err" | sed 's/^/    /' | cut -c1-200
+}
+
+# REAL SEARCHES (gates/real/pins.txt): rooms searched to their real exits at
+# their known optimum, as their profiles ran (level -1, the objects ladder, a
+# 100% room), the public community TAS the known route (gates/real/NAME.txt):
+# per room the arc bounds, the optimum and a digest of the witness's inputs
+# (never our inputs: the repo is public). Every other search of the ladder has
+# a synthetic win (`--win-at`), which level -1 refuses.
+real() {
+    build
+    rm -rf "$C/real" "$C/real.txt"
+    mkdir -p "$C/real"
+    realroom any_6_3 --room 6,3 --loading-jank 7 --concrete-balloon-seeds= --level r0sx --frames 55
+    realroom any_4_2 --room 4,2 --loading-jank 6 --concrete-balloon-seeds=0,0,0,0,0,0 --level r0sxn --level-minus-one 71,5 --frames 71
+    realroom any_5_0 --room 5,0 --loading-jank 3 --concrete-balloon-seeds=0.636 --level r0sxn --frames 77
+    realroom any_7_2 --room 7,2 --loading-jank 2 --concrete-balloon-seeds= --level r0sx --level-minus-one 94,5 --frames 94
+    realroom any_1_0 --room 1,0 --loading-jank 2 --concrete-balloon-seeds= --level r0sx --frames 99
+    realroom any_7_0 --room 7,0 --loading-jank 11 --concrete-balloon-seeds=0 --level r0sxn,r0sx --level-minus-one 84,5 --frames 84
+    realroom 100_4_3 --room 4,3 --category 100 --loading-jank 5 --concrete-balloon-seeds=0,0,0 --level r0sxn,r0sxo --level-minus-one 109,5 --frames 109
+    step real-pins same "$C/real.txt" gates/real/pins.txt
+}
+# realroom NAME FLAGS...: one search, its line into $C/real.txt.
+realroom() {
+    step "real-$1" realsearch "$@"
+}
+realsearch() {
+    local name=$1 d=$C/real/$1 f; shift
+    ./safe-run.sh --memory 20G -- "$B" search --threads "$TH" "$@" --ceiling --prefer "gates/real/$name.txt" --search-dir "$d" > "$d.out" || return 1
+    f=$(grep -oP '^OPTIMAL win frame: \K\d+' "$d.out") || return 1
+    echo "$name bounds $(grep -oP '^ARC BOUND: no win before f\K\d+' "$d.out" | paste -sd,) optimum $f witness $(tail -1 "$d/witness_frame_$f.txt" | sha256sum | cut -c1-16)" >> "$C/real.txt"
+    rm -rf "$d"
 }
 
 # THE INSTRUCTION BUDGET (gates/perf.txt): a bench frame's STEP in
