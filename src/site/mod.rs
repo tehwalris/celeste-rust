@@ -56,9 +56,9 @@ struct Site {
     flags: Vec<u8>,
     /// Per level its 16x16 tiles, two hex digits each.
     rooms: Vec<String>,
-    /// Per category and level the run's frames, the record's, and whether
-    /// there is a heat file.
-    runs: BTreeMap<&'static str, BTreeMap<i16, (u64, Option<u64>, bool)>>,
+    /// Per category and level the run's frames, the record's, whether there
+    /// is a heat file, and the draw calls of the first frame with its player.
+    runs: BTreeMap<&'static str, BTreeMap<i16, (u64, Option<u64>, bool, String)>>,
 }
 
 /// The rooms of the game, the title aside.
@@ -159,8 +159,11 @@ fn index(out: &Path) -> Result<()> {
                 let exit = r["screens"].as_array().map_or(0, |s| s.len() as u64 + 1);
                 anyhow::ensure!(h["frames"] == exit, "{cat} {level}: the run leaves on frame {exit}, the search's record on {}", h["frames"]);
             }
-            let frames = r["ours"]["frames"].as_u64().with_context(|| format!("{cat} {level}: no frames"))?;
-            runs.entry(*cat).or_default().insert(level, (frames, r["record"]["frames"].as_u64(), heat.is_some()));
+            let (ours, start) = (&r["ours"], r["start"].as_u64().unwrap_or(0) as usize);
+            // (A run that dashes at once freezes its first frames.)
+            let poster = ours["draws"].as_array().and_then(|d| d.iter().skip(start).filter_map(|d| d.as_str()).find(|d| !d.is_empty()));
+            let (Some(frames), Some(poster)) = (ours["frames"].as_u64(), poster) else { anyhow::bail!("{cat} {level}: no replay") };
+            runs.entry(*cat).or_default().insert(level, (frames, r["record"]["frames"].as_u64(), heat.is_some(), poster.to_string()));
         }
     }
     write(&out.join("site.json"), &Site { sprites: draws::graphics()?, flags: cart.flag_bytes()[..128].to_vec(), rooms: (1..=LEVELS).map(tiles).collect(), runs })

@@ -1,5 +1,5 @@
 // Every frame of every replay, drawn as the page draws it, against the hash of
-// the real PICO-8's screen: `node v2/check.ts DATA`.
+// the real PICO-8's screen: `npm run check:v2 DATA`.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -7,13 +7,13 @@ import { Screen, bytes, parse } from "./screen.ts";
 
 const dir = process.argv[2];
 const site = JSON.parse(fs.readFileSync(path.join(dir, "site.json"), "utf8"));
-const art = { sheet: Uint8Array.from(site.sprites.join(""), (c: string) => parseInt(c, 16)), flags: site.flags };
+const art = { sheet: Uint8Array.from(site.sprites.join(""), (c) => parseInt(c, 16)), flags: site.flags };
 let [frames, bad] = [0, 0];
-for (const [cat, levels] of Object.entries<object>(site.runs)) {
+for (const [cat, levels] of Object.entries(site.runs)) {
   for (const level of Object.keys(levels)) {
     const { ours, screens } = JSON.parse(fs.readFileSync(path.join(dir, cat, `${level}.json`), "utf8"));
     const screen = new Screen(art, bytes(site.rooms[Number(level) - 1]));
-    ours.draws.forEach((d: string, f: number) => {
+    ours.draws.forEach((d, f) => {
       // A frozen frame draws nothing: the screen stays.
       if (d) screen.draw(parse(d));
       frames++;
