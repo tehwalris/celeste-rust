@@ -8,7 +8,7 @@
 //! (`XferTable::merge`): a function of the search, not of the threads.
 
 use anyhow::{ensure, Context, Result};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -495,18 +495,6 @@ impl<N: Rem> EdgeStore<N> {
                 Ok(acc)
             },
         )
-    }
-
-    /// The distinct `(source cell, target cell)` pairs of frame `frame`'s
-    /// edges (`Sk::cell`: the player's position cell, `NO_CELL` without one).
-    pub(crate) fn cell_pairs(&self, frame: u32, threads: usize) -> Result<FxHashSet<(u32, u32)>> {
-        let mut all = FxHashSet::default();
-        for part in self.par_scan(frame, threads, FxHashSet::default, |acc, e| {
-            acc.insert((e.src.cell(), e.dst.cell()));
-        })? {
-            all.extend(part);
-        }
-        Ok(all)
     }
 
     /// Every edge of frame `frame`, as a list, sorted.

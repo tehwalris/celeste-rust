@@ -235,7 +235,7 @@ the `dashes` list; the orb's `freeze=10` (room (5,2)) is not marked.
 Room (3,3) at h172:
 
 ```bash
-./safe-run.sh -- ./target/quick/rewrite search --level-minus-one 172,5 \
+./safe-run.sh -- ./target/quick/rewrite search --level-minus-one 172 \
     --search-dir /var/tmp/arc33-172 --frames 172 --room 3,3 --level r0sxn
 ./safe-run.sh -- ./target/quick/rewrite export-ui --search-dir /var/tmp/arc33-172 \
     --out /var/tmp/celeste-ui/data/room33arc172

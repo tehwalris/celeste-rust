@@ -268,7 +268,7 @@ HIT or MISS.
 One binary documents itself: `rewrite --help` (the search, every
 diagnostic, `run`: one concrete run), `rewrite <command> --help` (`rewrite
 check --help`: the checks of a tree; `rewrite bench --help`; `rewrite l1
---help`: the level -1 table, its probe and check). The settings flags
+--help`: the level -1 table and its check). The settings flags
 (`--room`, the category, `--level-minus-one`, `--threads` (which also sizes
 the startup walk and the kernel build; default one per physical core), ...)
 are shared
@@ -286,12 +286,12 @@ frame under `--split-frame`: `settings::Clock`). The most common:
 ./safe-run.sh -- ./target/release/rewrite search --room 1,0 --frames 99 --ceiling --search-dir DIR
 # An object room with the objects ladder, level -1 and the known route checked.
 ./safe-run.sh -- ./target/release/rewrite search --room 7,0 --level r0sxn,r0sx \
-    --level-minus-one 84,5 --frames 84 --ceiling --search-dir DIR --prefer tas/FILE.txt
+    --level-minus-one 84 --frames 84 --ceiling --search-dir DIR --prefer tas/FILE.txt
 # In the float tools' doubles (Celia's start and seeds by default).
 ./safe-run.sh -- ./target/release/rewrite search --arith float --room 7,0 ...
 # THE DUAL SEARCH: the shortest file valid in both arithmetics (plans/float.md).
 ./safe-run.sh --memory 40G -- ./target/release/rewrite dual --room 0,3 --category gemskip100 \
-    --loading-jank 1 --level r0sxn,r0sx --level-minus-one 150,5 --frames 150 --search-dir DIR
+    --loading-jank 1 --level r0sxn,r0sx --frames 150 --search-dir DIR
 # A known solution against every pruning step of a finished search (every
 # prune of the forward, `Prunes::each`, and the arc phase's checks; a failure
 # names the prune and the step; settings, levels and horizon from its records).

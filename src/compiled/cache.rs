@@ -39,7 +39,7 @@ pub(crate) const KERNEL_CACHE_FORMAT: u32 = 6;
 const CAP_BYTES: u64 = 64 << 30;
 
 /// The sources' and the profile's fingerprint (`build.rs`).
-const SOURCES: &str = env!("KERNEL_SOURCES");
+pub(crate) const SOURCES: &str = env!("KERNEL_SOURCES");
 
 /// Where the entries live.
 pub(crate) struct Store {
