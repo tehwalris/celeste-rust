@@ -150,9 +150,12 @@ fn path(out: &Path, cat: &str, level: i16, ext: &str) -> PathBuf {
     out.join(cat).join(format!("{level}.{ext}"))
 }
 
+/// Whole or not at all: the page and other exports read these files meanwhile.
 fn write(path: &Path, value: &impl Serialize) -> Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::create_dir_all(path.parent().expect("a directory"))?;
-    std::fs::write(path, serde_json::to_string(value)?).with_context(|| format!("writing {}", path.display()))
+    std::fs::write(&tmp, serde_json::to_string(value)?).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
 }
 
 /// A data file (`None`: not there).

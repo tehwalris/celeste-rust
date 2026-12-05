@@ -8,18 +8,20 @@ served, the new one at
 
 | file | |
 |---|---|
-| `main.ts` | the pages' addresses: `#any`, `#100` the map, `#any/7` a room |
+| `main.ts` | the pages' addresses: `#any`, `#100` the map, `#any/7` a room, `#how` |
 | `map.ts` | the map: every room in the game's order |
 | `room.ts` | a room: the replay, its controls, "Show every possibility", the sentences, the downloads |
 | `timeline.ts` | the one time axis: the buttons pressed per frame, under a slider |
 | `picture.ts` | a frame: the run, the database's as a gray ghost, the two heatmap layers, clouds and snow |
 | `screen.ts` | a PICO-8 screen drawn from the game's own draw calls |
+| `how.html` | "How it works": the search and its limits |
 | `video.ts` | the replay as an MP4 (loaded when asked for) |
 | `data.ts`, `dom.ts` | the data's types and fetches; element helpers |
 
-**The data** (`src/site/`, its format in `mod.rs`) is made by two commands and
-holds private runs and the game's graphics: it stays in a staging directory,
-never in the repository. All its frames are game frames from the room's load.
+**The data** (`src/site/`, its format in `mod.rs`) holds private runs and the
+game's graphics: it stays in `/var/tmp/celeste-ui/staging/data`, never in the
+repository. The category runner adds every job's to it; by hand:
+All its frames are game frames from the room's load.
 
 ```bash
 # Runs (CAT/TASn.tas, as the tasdatabase takes them) in real play on a real
@@ -32,8 +34,13 @@ cd ui && npm run check:v2 DATA     # every frame against the real PICO-8's scree
 npm run build:v2                   # -> v2/dist/, static; DATA goes beside it as data/
 ```
 
+**A public folder** is built, never uploaded, by `rewrite site publish --data
+DATA --out PUBLIC`: the built page, and of the data only the runs that are the
+community database's own files as fetched that moment. Every other run is
+withheld whole, nothing overrides it, and data of another map is refused.
+
 A room costs 13-60 kB for its replay and ~35 kB for its heat (a fifth of that
-gzipped), the page 7 kB of script.
+gzipped), the page 9 kB of script.
 
 # Search UI (the old one)
 
