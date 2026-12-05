@@ -1,7 +1,7 @@
 #!/bin/bash
 # THE CHECK LADDER (plans/devloop.md: what each tier runs and pins).
 #
-#   ./check.sh TIER... [--pin], the tiers run in order:
+#   ./check.sh TIER... [--pin] [--pin-baseline], the tiers run in order:
 #     t0         the unit tests (the #[ignore]d aside): the pre-commit run
 #     t1         single frames from the fixtures, 16.16 and float: THE
 #                REFACTOR GATE
@@ -10,8 +10,8 @@
 #                frame
 #     real       whole searches of seven rooms to their real exits: bounds,
 #                optimum and witness
-#     perf       the RELEASE binary's instruction budget (gates/perf.txt;
-#                more than 2% over FAILS)
+#     perf       the RELEASE binary's instruction budget: more than 0.5% over
+#                its pin (gates/perf.txt) or 1% over the frozen baseline FAILS
 #     local      the local goldens and the PICO-8 probe goldens (SKIPPED,
 #                which FAILS the run, where the store or PICO-8 is absent)
 #     fixtures   every fixture rebuilt against its pinned fingerprint
@@ -39,10 +39,11 @@ usage() {
     exit 2
 }
 TIERS=()
-PIN=
+PIN= BASELINE=
 for a in "$@"; do
     case $a in
         --pin) PIN=--pin ;;
+        --pin-baseline) BASELINE=1 ;;
         t0 | t1 | t2 | big | real | perf | local | fixtures | premerge | estimate | estimate-check | kernels) TIERS+=("$a") ;;
         all) TIERS+=(t0 t1 t2 big real perf local fixtures premerge estimate-check) ;;
         *) usage ;;
@@ -467,7 +468,6 @@ realsearch() {
 # (its counters around the step alone, every thread: no kernel build, no
 # load, no fingerprint), the least of 3 reps. Instructions do not move with
 # the machine's load as walls do. 16 threads always (the pin's).
-PERF_PINS=gates/perf.txt
 perftier() {
     build
     must build-release ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --release --bins
@@ -479,29 +479,37 @@ perftier() {
 }
 # perfcount NAME FRAME: the fixture's frame's step (its f/h/e lines the
 # pinned ones: the work measured is the pinned work) against its line in
-# gates/perf.txt: more than 2% over FAILS; more than 2% under passes, and
-# says to re-pin.
+# gates/perf.txt: more than 0.5% over FAILS, as does more than 1% over its line
+# in the FROZEN baseline (gates/perf-baseline.txt, which many small passes
+# cannot creep past); more than 0.5% under passes, and says to re-pin. (Run to
+# run the count moves 0.02%.) `--pin` writes the pins, `--pin-baseline` the
+# baseline.
 perfcount() {
-    local name=$1 f=$2
-    local rep pin
+    local name=$1 f=$2 rep pin base to
     rm -f "$C/perf-$name.line"
     ./safe-run.sh --memory "$MEM" -- "$RB" bench frame --tree "$F/$name" --step "$f" --edges --threads 16 --expect "$G/$name.frame" --reps 3 > "$C/perf-$name.frame" 2> "$C/perf-$name.err" || return 1
     rep=$(grep -oP '^\[bench\] rep \d+: .* \| \K\d+(?= instructions$)' "$C/perf-$name.err" | sort -n | head -1)
     [[ $rep =~ ^[0-9]+$ ]] || { echo "bench frame counted no instructions ($C/perf-$name.err): perf_event_paranoid > 2?" >&2; return 1; }
-    if [[ $PIN == --pin ]]; then
-        if grep -q "^$name " "$PERF_PINS"; then sed -i "s/^$name .*/$name $rep/" "$PERF_PINS"; else echo "$name $rep" >> "$PERF_PINS"; fi
-        echo "re-pinned $name: $rep instructions a step" | tee "$C/perf-$name.line" >&2
+    to=${PIN:+gates/perf.txt}${BASELINE:+ gates/perf-baseline.txt}
+    if [[ -n $to ]]; then
+        for f in $to; do
+            if grep -q "^$name " "$f"; then sed -i "s/^$name .*/$name $rep/" "$f"; else echo "$name $rep" >> "$f"; fi
+        done
+        echo "re-pinned $name in $to: $rep instructions a step" | tee "$C/perf-$name.line" >&2
         return
     fi
-    pin=$(awk -v n="$name" '$1 == n {print $2}' "$PERF_PINS")
-    [[ -n $pin ]] || { echo "$name: no pin in $PERF_PINS (./check.sh perf --pin)" >&2; return 1; }
+    pin=$(awk -v n="$name" '$1 == n {print $2}' gates/perf.txt)
+    base=$(awk -v n="$name" '$1 == n {print $2}' gates/perf-baseline.txt)
+    [[ -n $pin && -n $base ]] || { echo "$name: no pin or no baseline (./check.sh perf --pin, --pin-baseline)" >&2; return 1; }
     # More than 20% either way is no change of the code's: FAIL, no re-pin.
-    awk -v r="$rep" -v p="$pin" -v n="$name" 'BEGIN {
+    awk -v r="$rep" -v p="$pin" -v b="$base" -v n="$name" 'BEGIN {
         d = 100 * (r - p) / p
+        t = 100 * (r - b) / b
         implausible = d > 20 || d < -20
-        note = implausible ? ": IMPLAUSIBLE: another frame, or a broken count?" : (d > 2 ? ": OVER BUDGET" : (d < -2 ? ": faster, re-pin (./check.sh perf --pin) to keep the gain" : ""))
-        printf "%s: %.3f G instructions a step, pinned %.3f G (%+.2f%%)%s\n", n, r / 1e9, p / 1e9, d, note
-        exit d > 2 || implausible
+        over = d > 0.5 || t > 1
+        note = implausible ? ": IMPLAUSIBLE: another frame, or a broken count?" : (over ? ": OVER BUDGET" : (d < -0.5 ? ": faster, re-pin (./check.sh perf --pin) to keep the gain" : ""))
+        printf "%s: %.3f G instructions a step, pinned %.3f G (%+.2f%%), baseline %.3f G (%+.2f%%)%s\n", n, r / 1e9, p / 1e9, d, b / 1e9, t, note
+        exit over || implausible
     }' | tee "$C/perf-$name.line" >&2
 }
 

@@ -178,11 +178,14 @@ The steps run in four lanes:
     a diagnostic's edit in `rewrite.rs` moved all three frames by +2.2-3.1%
     (2026-10-16). Release, and quick at one codegen unit, are stable
     across such edits.
-  - A frame more than 2% over its pin FAILS. One more than 2% under says to
-    re-pin. One more than 20% off either way FAILS as implausible (another
-    frame, or a broken count), never a re-pin.
-  - Rep to rep and run to run the step's count stays within 0.04%; the old
-    count's within 0.2% at load 30-190. A loop injected
+  - A frame more than 0.5% over its pin FAILS, and so does one more than 1%
+    over its FROZEN BASELINE (`gates/perf-baseline.txt`, the pins when the
+    refactor started, which only `--pin-baseline` writes): many small steps
+    cannot creep past it. One more than 0.5% under says to re-pin. One more
+    than 20% off either way FAILS as implausible (another frame, or a broken
+    count), never a re-pin.
+  - Run to run the step's count stays within 0.02-0.04%; the old count's
+    within 0.2% at load 30-190. A loop injected
     into the wave, adding 0.73 G a rep, failed r62h (+3.7%) and f42n
     (+11.9%); r62h57 passed at +1.5%.
   - Re-pin (`./check.sh perf --pin`) only for an intended speedup, or a
@@ -473,7 +476,8 @@ Say which in the commit.
   `--pin` re-pins exactly what the tier compares. The one exception is t2's
   `forward60`, which compares with the r60s fixture's pin (`fixtures.sh
   pin r60s` writes it);
-- `./check.sh perf --pin`: the instruction budget.
+- `./check.sh perf --pin`: the instruction budget; `perf --pin-baseline`:
+  its frozen baseline, only to start a new period.
 - `./check.sh kernels --pin`: the kernels' digests.
 
 `git diff gates/` shows what moved. A file-format change rebuilds every
