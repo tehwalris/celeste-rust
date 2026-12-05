@@ -12,6 +12,7 @@ pub mod par;
 pub mod prune;
 pub mod search;
 pub mod settings;
+pub mod site;
 pub mod starts;
 pub mod storage;
 pub mod tools;

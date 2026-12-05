@@ -173,10 +173,8 @@ fn non_test_lines(text: &str) -> Vec<(usize, &str)> {
 }
 
 /// THE CORE NAMES NO TOOL (plans/architecture.md "Code layout"): no file
-/// outside `src/check/`, `src/estimate/`, `src/ui_export.rs` and `src/bin/`
-/// names `crate::check`, `crate::estimate` or `crate::ui_export` in code that
-/// is not a test (a test
-/// may hold the core against a tool: `trace::oracle`), nor does a test-only
+/// outside `src/check/`, `src/estimate/`, `src/site/`, `src/ui_export.rs` and
+/// `src/bin/` names one of them in code that is not a test (a test may hold the core against a tool: `trace::oracle`), nor does a test-only
 /// module file count; the tools are the core's users, never the reverse.
 #[test]
 fn the_core_names_no_tool() {
@@ -196,13 +194,13 @@ fn the_core_names_no_tool() {
             }
         }
     }
-    let tools = ["src/check/", "src/estimate/", "src/ui_export.rs", "src/bin/"];
+    let tools = ["src/check/", "src/estimate/", "src/site/", "src/ui_export.rs", "src/bin/"];
     let (mut bad, mut users) = (Vec::new(), 0);
     for p in &files {
         let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned();
         let text = std::fs::read_to_string(p).expect("read");
         for (n, code) in non_test_lines(&text) {
-            let names = ["crate::check", "crate::estimate", "crate::ui_export", "celeste_rust::check", "celeste_rust::estimate", "celeste_rust::ui_export"].iter().any(|t| code.contains(t));
+            let names = ["check", "estimate", "site", "ui_export"].iter().any(|t| code.contains(&format!("crate::{t}")) || code.contains(&format!("celeste_rust::{t}")));
             if !names {
                 continue;
             }

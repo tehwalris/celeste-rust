@@ -233,6 +233,10 @@ enum Command {
     /// gates/TOOL (`local`: /var/tmp/float-goldens/TOOL) and its manifest.
     /// READ THE DIFF: a golden that moved means the tool's run did.
     Golden(validate::GoldenArgs),
+    /// THE PUBLIC SITE'S DATA (`site`, `ui/v2/`): runs replayed on a real
+    /// PICO-8 as draw calls, and what their searches tried.
+    #[command(subcommand)]
+    Site(SiteCommand),
     /// THE CATEGORY RUNNER (`tools::category`): a queue of (category, room)
     /// searches against the community tasdatabase, each result verified end
     /// to end (the reference, the search, the witness in the original cart,
@@ -244,7 +248,7 @@ enum Command {
 impl Command {
     /// A command that reads finished trees: their records give the settings.
     fn reads_trees(&self) -> bool {
-        matches!(self, Command::Ckhash(_) | Command::Check(_) | Command::Bench(bench::Command::Frame(_) | bench::Command::Backward(_)) | Command::Estimate(_) | Command::Gate(_) | Command::Explain(_) | Command::Census(_) | Command::ExportUi(_) | Command::L1(l1::Command::Probe(_)))
+        matches!(self, Command::Ckhash(_) | Command::Check(_) | Command::Bench(bench::Command::Frame(_) | bench::Command::Backward(_)) | Command::Estimate(_) | Command::Gate(_) | Command::Explain(_) | Command::Census(_) | Command::ExportUi(_) | Command::Site(_) | Command::L1(l1::Command::Probe(_)))
     }
 }
 
@@ -336,6 +340,30 @@ pub struct ExportUiArgs {
     /// byte (the tasdatabase upload the category runner verified).
     #[arg(long)]
     download: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum SiteCommand {
+    /// Runs (`CAT/TASn.tas`, as the tasdatabase takes them) in real play on
+    /// PICO-8, each against the database's published one.
+    Replay {
+        #[arg(required = true)]
+        files: Vec<std::path::PathBuf>,
+        /// The site's data (private: never in the repository).
+        #[arg(long)]
+        out: std::path::PathBuf,
+        /// PICO-8s at a time.
+        #[arg(long, default_value_t = 8)]
+        jobs: usize,
+    },
+    /// The positions a finished search met, and those on record pace, per
+    /// frame. Its horizon must be its optimum.
+    Heat {
+        #[arg(long)]
+        search_dir: std::path::PathBuf,
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
 }
 
 #[derive(clap::Args)]
@@ -564,6 +592,8 @@ fn main() -> Result<()> {
                 download: a.download.as_deref().map(std::path::Path::new),
             },
         ),
+        Command::Site(SiteCommand::Replay { files, out, jobs }) => celeste_rust::site::replays(&files, &out, jobs),
+        Command::Site(SiteCommand::Heat { search_dir, out }) => celeste_rust::site::heat(&search_dir, &out, &cfg),
         Command::Room => {
             let mut room = serde_json::to_value(celeste_rust::starts::starts(&cfg)?)?;
             let c = cfg.category;
