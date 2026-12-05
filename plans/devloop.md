@@ -2,7 +2,8 @@
 
 One entry point: `./check.sh TIER...` (several tiers run in order: `./check.sh t0 t1 t2 big`). Each step runs under `safe-run.sh` with
 a 10G cap (the nextest runs 20G) and prints `ok`/`FAIL` with its wall time.
-The run exits non-zero on any failure. `--pin` writes the outputs as the new
+The run exits non-zero on any failure, and a build that fails ends it (the
+steps after it would test the last build's binary). `--pin` writes the outputs as the new
 pins (see Re-pinning). The times below are from the quick profile at 16
 threads, on the shared 32-thread machine at load 15-40, prebuilt. Walls move
 up to 2x with the load; instruction counts do not.

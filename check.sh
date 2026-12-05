@@ -76,7 +76,14 @@ step() {
         printf '[%s] %-26s FAIL  %5.1f s   (%s)\n' "$TIER" "$name" "$(awk "BEGIN{print $EPOCHREALTIME - $t0}")" "$C/$name.err"
         tail -15 "$C/$name.err" | sed 's/^/    /'
         echo "$name" >> "$C/failed"
+        return 1
     fi
+}
+
+# must NAME CMD...: a step whose failure ENDS THE RUN: a build (a missing cargo
+# too), without which the steps after it would test the binary of an earlier one.
+must() {
+    step "$@" || { echo "[$TIER] $1 FAILED: the run stops, nothing after it was checked"; exit 1; }
 }
 
 # lane NAME FUNC: run FUNC's steps in the background, in order; `lanes`
@@ -122,7 +129,7 @@ ignoredtests() {
 }
 
 build() {
-    step build ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --profile quick --bins
+    must build ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --profile quick --bins
     # The fixtures' store: one directory per file-format set, as the binary
     # states the formats (`tools/fixtures.sh root`).
     F=${CELESTE_FIXTURES:-$(tools/fixtures.sh root)}
@@ -266,7 +273,7 @@ t1_f42() {
 
 t2() {
     build
-    step build-tests ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo nextest run --cargo-profile quick --no-run
+    must build-tests ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo nextest run --cargo-profile quick --no-run
     step fixtures-r60s tools/fixtures.sh ensure r60s
     rm -rf "$C/t2"
     mkdir -p "$C/t2"
@@ -428,7 +435,7 @@ big() {
 PERF_PINS=gates/perf.txt
 perftier() {
     build
-    step build-release ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --release --bins
+    must build-release ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --release --bins
     step fixtures-perf tools/fixtures.sh ensure r62h r62h57 f42n
     step perf-r62h perfcount r62h 50
     step perf-r62h57 perfcount r62h57 56
@@ -480,6 +487,7 @@ localgoldens() {
 # The fixtures rebuilt from scratch by this checkout, each against its
 # pinned fingerprint (the existing fixtures stay).
 fixtures() {
+    build
     step fixtures-verify tools/fixtures.sh verify all big
     grep -h '^\[fixtures\]' "$C/fixtures-verify.err" | sed 's/^/    /'
 }
@@ -493,7 +501,7 @@ fixtures() {
 # samples' fixtures where missing (`rewrite estimate fixtures`) and read the
 # profile store (/var/tmp/celeste-profiles).
 estimate() {
-    step build-release ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --release --bins
+    must build-release ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --release --bins
     step estimate-fixtures ./safe-run.sh --memory 40G -- "$RB" estimate fixtures
     step estimate-run ./safe-run.sh --memory 40G -- "$RB" estimate run
     cat "$C/estimate-run.out" | sed 's/^/    /'
