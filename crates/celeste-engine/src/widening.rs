@@ -36,19 +36,22 @@ pub struct Level {
     /// `collideable` unknown except where the player overlaps it at the
     /// frame's end, the objects' phases their ranges.
     pub floors_near: bool,
+    /// `o`: the strawberry's bob EXACT (every other level widens it,
+    /// `Flag::Bob`): the last level of a ladder, where its band is loose.
+    pub bob_exact: bool,
 }
 
 impl Level {
     /// Every object exact (`r0sx`).
-    pub const EXACT: Level = Level { fruit: false, floors_near: false };
+    pub const EXACT: Level = Level { fruit: false, floors_near: false, bob_exact: false };
 
-    /// A level from `r0sx[f][n]`: the fixed prefix, then the flags in
+    /// A level from `r0sx[f][n][o]`: the fixed prefix, then the flags in
     /// that order (each absent = exact).
     pub fn parse(spec: &str) -> Result<Level, String> {
         let s = spec.trim();
         let mut rest = s
             .strip_prefix("r0sx")
-            .ok_or_else(|| format!("level {spec:?}: expected r0sx[f][n] (the remainder is the arcs', the speed exact)"))?;
+            .ok_or_else(|| format!("level {spec:?}: expected r0sx[f][n][o] (the remainder is the arcs', the speed exact)"))?;
         if rest.contains('h') {
             return Err(format!("level {spec:?}: `h` was removed: held buttons are widened at every level (plans/correctness.md C7)"));
         }
@@ -61,12 +64,12 @@ impl Level {
                 None => false,
             }
         };
-        let level = Level { fruit: flag('f'), floors_near: flag('n') };
+        let level = Level { fruit: flag('f'), floors_near: flag('n'), bob_exact: flag('o') };
         if rest.contains('p') {
             return Err(format!("level {spec:?}: `p` (widened platforms) was removed: platforms are exact (plans/correctness.md C13)"));
         }
         if !rest.is_empty() {
-            return Err(format!("level {spec:?}: unexpected {rest:?} (flags are f, n in that order)"));
+            return Err(format!("level {spec:?}: unexpected {rest:?} (flags are f, n, o in that order)"));
         }
         Ok(level)
     }
@@ -76,6 +79,7 @@ impl Level {
             Flag::Always => true,
             Flag::Fruit => self.fruit,
             Flag::Near => self.floors_near,
+            Flag::Bob => !self.bob_exact,
         }
     }
 
@@ -89,7 +93,7 @@ impl std::fmt::Display for Level {
     /// The spec `parse` reads.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "r0sx")?;
-        for (on, c) in [(self.fruit, 'f'), (self.floors_near, 'n')] {
+        for (on, c) in [(self.fruit, 'f'), (self.floors_near, 'n'), (self.bob_exact, 'o')] {
             if on {
                 write!(f, "{c}")?;
             }
@@ -107,6 +111,8 @@ pub enum Flag {
     Fruit,
     /// `n`.
     Near,
+    /// Every level but `o`.
+    Bob,
 }
 
 /// Where an entry's slots live.
@@ -328,7 +334,7 @@ pub static TABLE: &[Entry] = &[
     },
     Entry {
         name: "strawberry bob",
-        flag: Flag::Always,
+        flag: Flag::Bob,
         target: Target::Objects("fruit"),
         slots: &[
             slot(&["y"], Stored::Band { around: "start", radius: FRUIT_BOB_RAW }, Input::Stored),
@@ -342,7 +348,8 @@ pub static TABLE: &[Entry] = &[
               so one period [0, 39] covers every phase (in doubles `sin` is not bit-periodic, but \
               `off` feeds only `y`, and [0, 39] makes every `y` of the band); `y` is the band \
               `start +- 2.5` the bob stays in, owed. The fruit's collision reads `y`, so a collect \
-              becomes possible at any phase: refuted by the CONCRETE SEARCH.",
+              becomes possible at any phase: refuted by the ladder's `r0sxo`, which keeps it exact, or \
+              the CONCRETE SEARCH.",
     },
     Entry {
         name: "timers",
@@ -731,6 +738,7 @@ pub fn render_markdown() -> String {
             Flag::Always => "every",
             Flag::Fruit => "`f`",
             Flag::Near => "`n`",
+            Flag::Bob => "all but `o`",
         };
         let target = match e.target {
             Target::Objects(t) => format!("`{t}`"),
@@ -1136,11 +1144,14 @@ mod tests {
     #[test]
     fn levels_parse_and_print() {
         assert_eq!(Level::parse("r0sx").unwrap(), Level::EXACT);
-        for spec in ["r0sx", "r0sxf", "r0sxn", "r0sxfn"] {
+        for spec in ["r0sx", "r0sxf", "r0sxn", "r0sxfn", "r0sxo", "r0sxfno"] {
             assert_eq!(Level::parse(spec).unwrap().to_string(), spec);
         }
         let n = Level::parse("r0sxn").unwrap();
         assert!(n.floors_near && !n.fruit);
+        // `o`: the bob alone exact, every other widening as in `r0sx`.
+        let (exact, o) = (Level::EXACT, Level::parse("r0sxo").unwrap());
+        assert_eq!(exact.entries().filter(|e| !o.has(e.flag)).map(|e| e.name).collect::<Vec<_>>(), ["strawberry bob"]);
         // `h` is gone: the buttons are widened at every level.
         for spec in ["r0sxh", "r0sxhn", "r0sxnh", "r0sxfhn"] {
             let e = Level::parse(spec).expect_err("`h`");

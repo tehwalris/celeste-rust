@@ -126,13 +126,16 @@ diagonal dash, the summit ones on the flag).
 | (6,0) | nodiag | split `r0sxf` | 73 | DFS, 73 steps | 73 | 8:37 | 12.8 GB |
 | (6,1) | nodiag | split `r0sxn`, (93,5) | 90 | DFS at 90: none (7,849 steps); BFS 1.95M steps | 92 | 6:46 | 4.3 GB |
 | (1,2) | nodiag | `r0sxn,r0sx` | 109, 113 | DFS, 115 steps | 113 | 1:28 | 5.6 GB |
-| (6,1) | 100% | split `r0sxn,r0sx`, (114,5), seeds 0,1,0 | 112, 113 | DFS at 113 out of budget; BFS 14.1M steps | 114 | 48:28 | 14.2 GB |
-| (4,3) | 100% | `r0sxn,r0sx`, (109,5), seeds 0,0,0 | 106, 107 | DFS at 107 out of budget; BFS 31.2M steps | 109 | 39:53 | 25.9 GB |
+| (6,1) | 100% | split `r0sxn,r0sxo`, (114,5), seeds 0,1,0 | 112, 114 | DFS, 115 steps | 114 | 2:05 | 4.1 GB |
+| (4,3) | 100% | `r0sxn,r0sxo`, (109,5), seeds 0,0,0 | 106, 109 | DFS, 109 steps | 109 | 1:21 | 2.9 GB |
 
 Where the bound is under the optimum the breadth-first search carries the
 proof, and it grows with the buffer, the real game's own state: (4,3) 100%
-31.2M steps and 26 GB against 8.1M and 4 GB without the buffer, (1,2) any%
-20.3M and 18 GB against 4.62M and 6.7 GB. (1,2) any% ran `r0sxn` alone
+took 31.2M steps and 26 GB against 8.1M and 4 GB without the buffer, (1,2)
+any% 20.3M and 18 GB against 4.62M and 6.7 GB. Since 2026-12-05 the two 100%
+rooms run `r0sxn,r0sxo` (the strawberry's bob exact, plans/abstractions.md):
+their bound is the optimum and no breadth-first search runs (before: (4,3)
+39:53 and (6,1) 48:28, 1857 s and 1647 s at the profile's commit). (1,2) any% ran `r0sxn` alone
 until 2026-11-29 (on 62bc83e3: bound 99, DFS at 99 none in 86,897 steps,
 BFS 15.75M steps, 1,214 s, 6.5 GB); the ladder's `r0sx` forward, filtered
 by `r0sxn`'s 28,322 reached nodes, takes 1.1 s and its bound is the
@@ -317,6 +320,7 @@ room alone and misses it; Celia models it.
   flag: they are exact (room (6,0) split `r0sxhf`; (2,1), (1,2) `r0sxhn`).
   `--split-frame` where the kernels are
   too big ((6,0), (6,1)): `--frames` and level -1's H stay in frames.
+- **A 100% room with a strawberry**: `r0sxn,r0sxo` (the bob exact).
 - **The ladder** where the level-0 bound is below the reference; down
   to `r0sxh` (and `r0sx`) the arc bound is the answer, so a lower horizon
   is refuted by the arcs and a higher one finds the witness at the bound.

@@ -1,7 +1,7 @@
 # The level flags: what each widens, why it is sound, what refutes it
 
-A level is `celeste_engine::widening::Level { fruit, floors_near }`,
-written `r0sx[f][n]` (`Level::parse`). The `r0sx`
+A level is `celeste_engine::widening::Level { fruit, floors_near, bob_exact }`,
+written `r0sx[f][n][o]` (`Level::parse`). The `r0sx`
 prefix is what every level shares: the remainder widened at the boundary
 and tracked exactly by the arcs, the speed exact, and the buttons' memory
 widened (the held buttons and the jump buffer: plans/correctness.md C7; the
@@ -15,6 +15,7 @@ coarser one's reached nodes; plans/architecture.md "The search").
 | `r0sxn` | the object default: springs, fall floors, balloons, key, chest |
 | `r0sxf`, `r0sxfn` | a fly fruit |
 | `r0sxn,r0sx` | the ladder, where level 0's bound is loose |
+| `r0sxn,r0sxo` | a 100% room with a strawberry: the last level keeps its bob exact ("The strawberry's bob" below) |
 
 Moving platforms have no flag: they are EXACT at every level, keyed by the
 first platform's fields where a room has several ("Moving platforms"
@@ -71,7 +72,7 @@ checks that they agree. The table below is GENERATED
 | player remainder | every | `player` | `rem.x` | [-0.5, 0.49998]; owed: inside | as stored | over |
 |  |  |  | `rem.y` | [-0.5, 0.49998]; owed: inside | as stored |  |
 | dash effect | every | `player` | `dash_effect_time` | max(v, 0) | as stored | exact |
-| strawberry bob | every | `fruit` | `y` | `start` +- 2.5; owed: inside | as stored | over |
+| strawberry bob | all but `o` | `fruit` | `y` | `start` +- 2.5; owed: inside | as stored | over |
 |  |  |  | `off` | one period [0, 39] | as stored |  |
 | timers | every | globals | `frames` | 0 (dead) | as stored | exact |
 |  |  |  | `seconds` | 0 (dead) | as stored |  |
@@ -106,7 +107,7 @@ checks that they agree. The table below is GENERATED
 - **held buttons** (over-approximation). THE BUTTONS' MEMORY, at every level (plans/correctness.md C7): the previous frame's buttons (read only to detect a press) unknown, each read both ways, and the jump buffer (`jbuffer`, a press kept for 4 updates) the unknown countdown: a jump may fire on any update its grace or a wall allows, which covers every buffered and re-triggered jump (a ground jump then a wall jump on consecutive updates). Refuted by the CONCRETE SEARCH, which runs the cart's buttons exactly.
 - **player remainder** (over-approximation). The sub-pixel remainder, to the whole [-0.5, 0.5) at the boundary (the region's `Restrict` bounds the input too). Refuted by the ARCS: every recorded edge carries the frame's exact transfer of the remainder, and the backward over them is exact in it.
 - **dash effect** (EXACT). `dash_effect_time` decrements every frame; the traced cart reads it only to decrement it (and the original cart only as `dash_effect_time > 0`), so every value <= 0 behaves alike and `max(v, 0)` keeps every read.
-- **strawberry bob** (over-approximation). A live strawberry's bob forgotten, `off` and `y` TOGETHER (one without the other is a row no level has). `off` is a nonnegative integer read only as `sin(off / 40)`, periodic in it with period 40 bit-exactly (`pico8_num::test_pico8_sin_period_40_bit_exact`), so one period [0, 39] covers every phase (in doubles `sin` is not bit-periodic, but `off` feeds only `y`, and [0, 39] makes every `y` of the band); `y` is the band `start +- 2.5` the bob stays in, owed. The fruit's collision reads `y`, so a collect becomes possible at any phase: refuted by the CONCRETE SEARCH.
+- **strawberry bob** (over-approximation). A live strawberry's bob forgotten, `off` and `y` TOGETHER (one without the other is a row no level has). `off` is a nonnegative integer read only as `sin(off / 40)`, periodic in it with period 40 bit-exactly (`pico8_num::test_pico8_sin_period_40_bit_exact`), so one period [0, 39] covers every phase (in doubles `sin` is not bit-periodic, but `off` feeds only `y`, and [0, 39] makes every `y` of the band); `y` is the band `start +- 2.5` the bob stays in, owed. The fruit's collision reads `y`, so a collect becomes possible at any phase: refuted by the ladder's `r0sxo`, which keeps it exact, or the CONCRETE SEARCH.
 - **timers** (EXACT). DEAD fields: the cart reads `frames`, `seconds`, `minutes` and `deaths` only to update each other and the key's sprite (below), never in anything a state's successors or the search's tests depend on, so every value of them behaves alike. Checked: traced as free input cells along room (4,0)'s and (6,2)'s 100% routes and room (5,2)'s (the orb), no other stored field, guard, error or raise reads them, but for an error's overflow check of their own arithmetic (`minutes + 1`), which holds at the stored 0 (`trace::widen::tests::dead_fields_are_unread`).
 - **key sprite** (EXACT). DEAD fields: the key's `spr` (from `frames`) and `flip.x` (from `spr`) are read only by each other and the draw, so every value behaves alike. Checked with the timers.
 - **sound timers** (EXACT). DEAD fields: each read only to count itself down and to decide a call of the no-op `sfx`/`music`, so every value behaves alike. Checked with the timers.
@@ -180,6 +181,23 @@ input, never a stored value); the concrete search's seeded-balloon view
   dropped at the kernel build (`asm_kernel::dup_refs`, alike outcomes
   from the same slots): the release budget +0.9..+1.5% against the cart
   without the buffer.
+
+## The strawberry's bob (`o`: exact)
+
+- **Widens**: every level but `o` holds a live strawberry's `off` and `y` as
+  the whole bob ([-2.5, 2.5] around `start`), so a berry is caught at any
+  phase (the table's "strawberry bob"). `o` is the same level without that
+  one widening, each other entry as before.
+- **Why a level of its own**: with the bob exact no strawberry state recurs
+  across frames, so an unfiltered forward never merges them; filtered by the
+  coarser level's reached nodes (the ladder) it is a small forward.
+- **Refuted by**: nothing needs to; `o` widens less than `r0sx`, so its bound
+  is at least as high.
+- **Measured** (2026-12-05, 100%, level -1 at the horizon): (4,3) bound 107
+  -> 109 and (6,1) 113 -> 114, both the optimum, so the depth-first try finds
+  the witness and the breadth-first search (31.2M and 14.1M steps before) does
+  not run. The buttons' memory exact instead (the same ladder, a prototype)
+  moved neither bound: it is not what is loose.
 
 ## f: the fly fruit unknown (fruit rooms)
 
