@@ -184,8 +184,8 @@ pub struct KeysArgs {
     /// The step F to run F -> F+1 from (default: the tree's last).
     #[arg(long)]
     step: Option<u32>,
-    /// The printed lines must be this pinned file's lines of their kinds
-    /// (`bench frame --expect`'s pins).
+    /// The printed lines must be this pinned file's (`bench frame
+    /// --expect`'s) but its `b` line.
     #[arg(long)]
     expect: Option<PathBuf>,
 }
@@ -247,7 +247,7 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
             let (lines, rows) = celeste_rust::with_arith!(t.run.settings.arith, N => celeste_rust::check::keys::check::<N>(&t, frame)?);
             print!("{lines}");
             if let Some(path) = &a.expect {
-                crate::bench::pinned(path, &lines, false)?;
+                crate::bench::pinned(path, &lines, "b", false)?;
             }
             eprintln!("[check keys] {}: step {frame} -> {}: {rows} rows' keys as the boundary keys them ({:.1} s)", t.dir.display(), frame + 1, tm.elapsed().as_secs_f64());
             Ok(())

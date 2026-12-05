@@ -318,7 +318,7 @@ pub fn check(profiles: &Path, fixtures: &Path, pins: &Path, threads: Option<usiz
         runs.push((format!("concrete-{}", s.profile.replace('/', "-")), run.lines));
     }
     for (name, got) in &runs {
-        let moved = crate::check::pin(&pins.join(format!("{name}.lines")), got, pin)?;
+        let moved = crate::check::pin(&pins.join(format!("{name}.lines")), got, "", pin)?;
         match (pin, moved.is_empty()) {
             (true, _) => println!("[estimate check] {name}: PINNED ({} lines)", got.lines().count()),
             (false, true) => println!("[estimate check] {name}: ok ({} lines)", got.lines().count()),
