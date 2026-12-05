@@ -64,22 +64,27 @@ export class Picture {
     const all = this.layers.all.draw(this.heat ? [sky, ...room] : [sky, ...clouds(f, sky?.[5] === 2), ...room, ...snow(f)]).px;
     const player = this.layers.player.draw(gone ? [] : our.player).px;
     const ghost = this.layers.ghost.draw(this.theirs[f] ?? []).px;
-    // The search counts the room's first frame 1.
+    // The search counts the room's first frame 1. Past frames' places on pace
+    // stay, as the trail that leads here.
     const now = f + 1;
     if (this.heat) {
       this.onPace.fill(0);
       const p = this.heat.pace;
-      for (let i = 0; i < p.length; i += 4) if (p[i + 2] <= now && now <= p[i + 3]) this.onPace[p[i + 1] * SIDE + p[i]] = 1;
+      for (let i = 0; i < p.length; i += 4) {
+        const at = p[i + 1] * SIDE + p[i];
+        if (p[i + 2] <= now) this.onPace[at] = Math.max(this.onPace[at], now <= p[i + 3] ? 2 : 1);
+      }
     }
     for (let i = 0; i < all.length; i++) {
       let [r, g, b] = COLOURS[all[i] & 15];
       const mix = ([x, y, z]: number[], a: number) => ([r, g, b] = [r + (x - r) * a, g + (y - g) * a, b + (z - b) * a]);
       if (this.heat && player[i] === CLEAR) {
-        mix(COLOURS[0], 0.5);
+        const dim = 0.4 * (0.3 * r + 0.59 * g + 0.11 * b);
+        [r, g, b] = [dim, dim, dim];
         const first = this.heat.reached[i];
         // The newest the brightest.
-        if (first && first <= now) mix(BLUE, 0.3 + 0.5 * 0.8 ** (now - first));
-        if (this.onPace[i]) mix(ORANGE, 0.9);
+        if (first && first <= now) mix(BLUE, 0.35 + 0.5 * 0.85 ** (now - first));
+        if (this.onPace[i]) mix(ORANGE, this.onPace[i] === 2 ? 1 : 0.75);
       }
       if (ghost[i] !== CLEAR && player[i] === CLEAR) {
         const c = COLOURS[ghost[i]];

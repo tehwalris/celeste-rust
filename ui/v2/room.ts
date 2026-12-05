@@ -1,6 +1,6 @@
 // A room's page: the run plays at once, the database's as its ghost.
 
-import { CATEGORIES, FPS, LEVELS, loadHeat, loadReplay, nameOf, seconds, type Category, type Entry, type Heat, type Replay, type Site } from "./data.ts";
+import { CATEGORIES, FPS, LEVELS, loadHeat, nameOf, seconds, type Category, type Entry, type Heat, type Replay, type Site } from "./data.ts";
 import { h, icon } from "./dom.ts";
 import { Picture } from "./picture.ts";
 import { SIDE } from "./screen.ts";
@@ -28,22 +28,23 @@ function story(c: Category, level: number, replay: Replay, entry: Entry): string
   ];
 }
 
-/** The page into `root`; what it returns stops it. */
-export async function roomPage(root: HTMLElement, site: Site, c: Category, level: number): Promise<() => void> {
+/** The page into `root` (`found`: null where the room has no run yet); what it returns
+ *  stops it. */
+export function roomPage(root: HTMLElement, site: Site, c: Category, level: number, found: Replay | null): () => void {
   const entry = site.runs[c]?.[level];
   const cat = CATEGORIES.find((x) => x.id === c)!;
   const step = (d: number) => {
-    const list = LEVELS.filter((l) => site.runs[c]?.[l]);
-    const to = list[list.indexOf(level) + d];
+    const there = LEVELS.filter((l) => site.runs[c]?.[l] && (l - level) * d > 0);
+    const to = there.at(d < 0 ? -1 : 0);
     const what = d < 0 ? "Previous" : "Next";
     return to ? h("a.icon", { href: `#${c}/${to}`, "aria-label": `${what} room: ${nameOf(to)}` }, icon(d < 0 ? "back" : "next")) : h("span.icon");
   };
   const header = h("header.bar", {}, h("a.home", { href: `#${c}` }, icon("back"), "All rooms"), h("h1", {}, nameOf(level), h("small", {}, cat.label)), h("nav", { "aria-label": "Rooms" }, step(-1), step(1)));
-  if (!entry) {
+  if (!entry || !found) {
     root.replaceChildren(header, h("p.empty", {}, "There is no run for this room yet."));
     return () => {};
   }
-  const replay = await loadReplay(c, level);
+  const replay: Replay = found;
   const picture = new Picture(site, level, replay);
   const first = Math.max(0, replay.start - LEAD);
   const image = new ImageData(SIDE, SIDE);
@@ -97,17 +98,16 @@ export async function roomPage(root: HTMLElement, site: Site, c: Category, level
   }
 
   // What the search tried.
-  const [met, left] = [h("b"), h("b")];
-  const legend = h("dl.legend", { hidden: true }, h("div.met", {}, h("dt", {}, "Reached so far"), h("dd", {}, met, " situations")), h("div.left", {}, h("dt", {}, "Still on record pace"), h("dd", {}, left, " situations")));
-  const tell = (x: Heat, f: number) => {
-    met.textContent = count.format(x.met[Math.min(f, x.met.length - 1)]);
-    left.textContent = count.format(x.left[f] ?? 0);
-  };
-  const every = h("button.every", { "aria-pressed": false, click: () => void toggle() }, "Show every possibility");
+  const [met, left] = [h("span"), h("span")];
+  const legend = h("dl.legend", { hidden: true }, h("div.met", {}, h("dt", {}, "Reached so far"), h("dd", {}, met)), h("div.left", {}, h("dt", {}, "Still on record pace"), h("dd", {}, left)));
+  const tell = (x: Heat, f: number) =>
+    [x.met[Math.min(f, x.met.length - 1)], x.left[f] ?? 0].forEach((n, i) => [met, left][i].replaceChildren(h("b", {}, count.format(n)), n === 1 ? "situation" : "situations"));
+  const every = h("button.every", { click: () => void toggle() }, "Show every possibility");
   let loaded: Promise<Heat> | null = null;
   async function toggle() {
     const on = !heat;
-    every.setAttribute("aria-pressed", String(on));
+    every.textContent = on ? "Show just the run" : "Show every possibility";
+    every.classList.toggle("on", on);
     heat = on ? await (loaded ??= loadHeat(c, level)) : null;
     picture.tried = heat;
     legend.hidden = !on;

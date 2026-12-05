@@ -59,23 +59,24 @@ a.card:hover canvas { transform: scale(1.03); }
 .stage { --game: calc(100vw - 16px); width: var(--game); margin: auto; }
 .stage > canvas { width: 100%; height: auto; border-radius: 4px; }
 .controls { display: flex; align-items: center; gap: 14px; margin: 12px 0; }
-.play { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 50%; background: var(--text); color: var(--bg); }
+.play { flex: none; display: grid; place-items: center; width: 52px; height: 52px; border-radius: 50%; background: var(--text); color: var(--bg); }
 .clock { flex: 1; color: var(--dim); }
 .clock b { font-size: 1.9rem; line-height: 1; color: var(--text); }
 .clock.done b { color: var(--orange); }
-.pill { padding: 10px 16px; border-radius: 99px; background: var(--panel); font-size: 0.9rem; }
+.pill { white-space: nowrap; padding: 10px 16px; border-radius: 99px; background: var(--panel); font-size: 0.9rem; }
 [aria-pressed="true"].pill { background: var(--blue); color: #000; }
 .timeline { display: grid; grid-template-columns: 38px 1fr; }
 .keys { display: grid; align-content: start; font-size: 10px; line-height: 12px; color: var(--dim); }
 .keys .on { color: var(--orange); font-weight: 700; }
 .lanes { position: relative; }
 .lanes canvas { width: 100%; }
-.lanes input { position: absolute; inset: -6px 0; width: 100%; height: calc(100% + 12px); margin: 0; appearance: none; background: none; cursor: pointer; touch-action: none; }
+.lanes input { position: absolute; inset: -6px 0; width: 100%; height: calc(100% + 12px); margin: 0; appearance: none; background: none; cursor: pointer; touch-action: pan-y; }
 .lanes input::-webkit-slider-runnable-track { height: 100%; }
 .lanes input::-webkit-slider-thumb { appearance: none; width: 2px; height: 100%; background: var(--blue); }
 .lanes input::-moz-range-thumb { width: 2px; height: 100%; background: var(--blue); border: 0; border-radius: 0; }
 .about { padding: 0 var(--side); display: grid; gap: 14px; align-content: start; max-width: 60ch; }
 .every { padding: 14px; border-radius: 12px; font-weight: 650; background: linear-gradient(90deg, var(--blue), var(--orange)); color: #000; }
+.every.on { background: var(--panel); color: inherit; }
 .legend { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: 0.85rem; }
 .legend div { border-left: 4px solid var(--blue); padding-left: 10px; }
 .legend .left { border-color: var(--orange); }
@@ -90,6 +91,6 @@ a.card:hover canvas { transform: scale(1.03); }
 @media (min-width: 860px) {
   .rooms { grid-template-columns: repeat(8, 1fr); gap: 22px 16px; }
   .room { grid-template-columns: auto minmax(260px, 1fr); gap: 32px; padding: 8px var(--side); }
-  .stage { --game: min(640px, calc(100vh - 230px)); margin: 0; }
+  .stage { --game: clamp(330px, calc(100vh - 230px), 640px); margin: 0; }
   .about { padding: 0; }
 }
