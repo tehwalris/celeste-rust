@@ -318,7 +318,9 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
         let mem = job.opt_str("mem").unwrap_or("60G");
         let mut cmd = std::process::Command::new(safe_run());
         cmd.args(["--memory", mem, "--"]).arg(cx.binary).args(["search", "--room", &room_s, "--frames", &horizon.to_string()]);
-        if to.is_none() {
+        // (A reference UniversalClassicTas gave, the file not exiting on a
+        // PICO-8, is no known solution: its route is tried, not expected.)
+        if to.is_none() && reference.is_some() {
             cmd.arg("--ceiling");
         }
         cmd.args(["--level", job.str("levels")?]).arg("--prefer").arg(&prefer).arg("--search-dir").arg(&tree).args(&flags);

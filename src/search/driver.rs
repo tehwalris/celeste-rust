@@ -230,6 +230,12 @@ fn run_levels<N: KernelLanes>(
     prefer: Option<&[u8]>,
     res: &mut SearchResult,
 ) -> Result<Option<Solved<N>>> {
+    // A ceiling is a KNOWN solution's: its route exits by it, or the checks
+    // of it below would have nothing to check and pass.
+    if let Some(inputs) = prefer.filter(|_| res.ceiling) {
+        let exit = super::replay::Replay::<N>::of(inputs, Some(steps), cfg)?.exit;
+        anyhow::ensure!(exit.is_some(), "--ceiling {}: the known route (--prefer, {} inputs) does not exit by it ({})", res.horizon, inputs.len(), cfg.arith);
+    }
     let mut solved = None;
     let clocked: Vec<(Level, crate::settings::Clock, u32)> = levels.iter().map(|&l| (l, cfg.clock(), steps)).collect();
     for_levels::<N>(&clocked, |li, last, filter| {

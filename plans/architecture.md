@@ -594,6 +594,9 @@ forward's row observer (`frame::RowCheck`, `check keys`).
   the hull forward's claim (`check known`), the node's W at the exact
   remainder, the reach marks. Pruning errors produce a wrong optimum or a
   false tie, never a fake improvement, so nothing else notices them.
+  Under `--ceiling` (H is a known solution's) a `--prefer` route that does
+  not exit by H is an error: without it the check would have nothing to
+  check and pass.
 - **Kernels against the reference**: `check ref` (row by row),
   `check keys` (keys against the boundary), `check widen` (the widening
   table's two sides agree), `check arcs` (every edge has a transfer;
