@@ -313,6 +313,25 @@ impl<N: KernelLanes> KeyRead<N> {
         }
     }
 
+    /// The lanes of `of` whose field (a joint one's every member) holds lane
+    /// `r`'s value.
+    #[inline]
+    fn same_as(&self, buf: &[u8], half: usize, r: usize, of: u16) -> u16 {
+        match self {
+            KeyRead::One(f) => f.same_as::<N>(buf, half, r, of),
+            KeyRead::Joint { members, .. } => Self::same_tuple(members, buf, half, r, of),
+        }
+    }
+
+    /// The lanes of `of` whose tuple of `members` is lane `r`'s.
+    #[inline]
+    fn same_tuple(members: &[Member<N>], buf: &[u8], half: usize, r: usize, of: u16) -> u16 {
+        members.iter().fold(of, |of, m| match m {
+            Member::Slot(f) => f.same_as::<N>(buf, half, r, of),
+            Member::Konst(_) => of,
+        })
+    }
+
     /// A JOINT field's key read: the lanes of one tuple (equal in every
     /// per-row member) looked up once, each tuple by content; a tuple the
     /// field lacks kept in `tuples` with its lanes (`miss_key` copies it).
@@ -324,12 +343,7 @@ impl<N: KernelLanes> KeyRead<N> {
         let mut left = need;
         while left != 0 {
             let r = left.trailing_zeros() as usize;
-            let mut same = left;
-            for m in members.iter() {
-                if let Member::Slot(f) = m {
-                    same = f.same_as::<N>(buf, half, r, same);
-                }
-            }
+            let same = Self::same_tuple(members, buf, half, r, left);
             left &= !same;
             let at = tuples.codes.len();
             tuples.codes.extend(members.iter().map(|m| m.code(buf, half, r)));
@@ -974,9 +988,18 @@ impl<N: KernelLanes> AsmKernel<N> {
             let reads = &plan.body_reads[b.reads.start as usize..b.reads.end as usize];
             let (mut keys, miss) = Placed::of_reads(part.key, reads, &c.reads);
             let provisional = if part.missing.is_empty() { miss & take } else { take };
-            for i in lanes_of(provisional) {
+            // The lanes of one content (the same codes hit, the same missed)
+            // one key.
+            let mut left = provisional;
+            while left != 0 {
+                let i = left.trailing_zeros() as usize;
+                let alike = reads.iter().fold(left & keys.same(keys.key(i)), |of, &r| match c.reads[r as usize].miss {
+                    miss if miss >> i & 1 == 0 => of & !miss,
+                    miss => plan.reads[r as usize].1.same_as(buf, half, i, of & miss),
+                });
                 let k = sink.provisional_key(|m| self.miss_key(m, bi, buf, half, i, &c.reads, tuples, shape, keys.get(i), part));
-                (keys.0[1][i], keys.0[0][i]) = k;
+                keys.fill(alike, (k.0 as u128) << 64 | k.1 as u128);
+                left &= !alike;
             }
             let (arc, column) = (c.arc_of.of[b.arc as usize], c.col_of.of[b.column as usize]);
             let targets = &c.targets[column as usize];
