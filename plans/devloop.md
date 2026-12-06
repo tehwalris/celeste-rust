@@ -50,16 +50,16 @@ byte-identical, or re-pins them on evidence.
 
 | tier | runs | wall |
 |---|---|---|
-| inner loop | `./safe-run.sh -- ./one-cargo.sh cargo check --all-targets`; `... cargo nextest run <filter>` (debug) | 1 s; 7 s after an edit |
-| `t0` | the unit tests (nextest, quick; the `#[ignore]`d aside): the pre-commit run | 2-3 s (+15-40 s test build after an edit) |
-| `t1` | single frames from the fixtures, fixed and float, in 5 lanes: THE REFACTOR GATE | 35 s |
-| `t2` | end to end and the slow tests, in 4 lanes | 55 s |
+| inner loop | `./safe-run.sh -- ./one-cargo.sh cargo check --all-targets`; `... cargo nextest run <filter>` (debug); `./check.sh --content t1:frame-r62h` (storage) | 1 s; 2-3 s + the tests after an edit; 3-12 s after an edit ("The build") |
+| `t0` | the unit tests (nextest, quick; the `#[ignore]`d aside): the pre-commit run | 2-3 s (+ the incremental test build after an edit) |
+| `t1` | single frames from the fixtures, fixed and float, in 5 lanes: THE REFACTOR GATE | 35-50 s |
+| `t2` | end to end and the slow tests, in 4 lanes | 55-130 s (load) |
 | `big` | the reference frame (6,2) f56 -> f57, the platform frame | 38 s |
 | `real` | seven rooms searched to their real exits (any% and 100%; level -1, the objects ladder): bounds, optimum, witness | 3 min (+ their kernels) |
 | `perf` | the instruction budget: the RELEASE build, measured; milestones and `all`, not every change | ~4 min after an edit (the release build ~3.5 min, the frames 33 s) |
 | `local` | the local goldens, the PICO-8 probe goldens | ~2 min (the probe build) |
 | `fixtures` | every fixture rebuilt from scratch against its pin | 3-4 min |
-| `all` | the pre-merge run: every tier above and the pre-merge tests (53 s) | ~18 min after an edit (the release build and every kernel set in it) |
+| `all` | the pre-merge run: every tier above and the pre-merge tests (53 s), the kernel cache keyed on every source (`full-kernel-key`) | ~18 min after an edit (the release build and every kernel set in it) |
 | `kernels` | every profiled room's generated code by digest: after a tracer or emitter refactor, and nightly; not in `all` | ~16 min |
 | `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; `all` runs `estimate-check`, not `estimate` (a timing). Both read the machine-local profile store and FAIL where it is absent | ~40 s warm (+ the release build; a commit's first run builds its samples' kernels, ~3.5 min), ~4 min |
 
@@ -138,9 +138,11 @@ files):
   in the commit that changed the format. It is refused with any other tier and
   with `--pin`, and the last line of the run says what was not compared.
 - Time (2026-12-05, idle machine): 0.8 s a frame, 2.8 s the five above, with
-  their kernels cached. The first run after an edit to the sources takes
-  36-40 s for one frame: the quick build 32 s, then the frame's kernels (3 s
-  r10, 7 s r62h, 5 s r42n, 22 s r60s; the cache's key covers all of `src/`).
+  their kernels cached. After an edit to `src/` the kernels stay cached (their
+  key is the tracer's crate: "The build" below): 3 s for one frame after an
+  edit that moves no line, 10-12 s after one that moves lines in a storage
+  module. After an edit to the tracer, ~40 s: its crate's build (~30 s), then
+  the frame's kernels (3 s r10, 5-7 s r62h, 5 s r42n, 22 s r60s).
 - A frame loads the visited set from the fixture's frames, through the code
   that absorbs each frame, then steps once: what the last step stores is
   checked by the next step alone (`t2`'s forwards).
@@ -154,6 +156,72 @@ files):
 | `t1:frame-r10` | (1,0) f55 | no objects: 85k in, 795k visited |
 | `t1:frame-f10`, `t1:frame-f42n` | the same in doubles | the float hulls (another point type) |
 
+### The build: what an edit costs
+
+THE KERNELS' KEY. The workspace is cut where the kernels end:
+`crates/celeste-tracer` holds the tracer, the graph IR and its emitter, the
+run's settings and a kernel's recipe (`recipe::Traced`, built there for both
+arithmetics). A kernel is a function of that crate, the crates below it, the
+Lua and the cart, so the kernel cache keys on those alone (build.rs), and an
+edit to `src/` loads every kernel set as it was. Two things hold the key:
+
+- the compiler: `src/` is above the tracer's crate, so nothing in it can
+  reach a recipe;
+- `conventions::the_kernel_key_covers_what_the_compiler_read`: every file
+  the compiler read for the crates below (their dep-info: modules,
+  `include_str!`'s Lua, `#[path]`) must be in a tree the key hashes, and no
+  environment variable may be read but cargo's. A file the key misses
+  fails it.
+
+`./check.sh all` builds with the feature `full-kernel-key` (every source
+file in the key, as before this cut), so the pre-merge run builds every
+kernel set fresh. Proven on 2026-12-05 (room (1,0)'s fresh IR, fixed and
+float, by digest): edits to seven files outside the key (storage, search,
+frame, compiled, engines, tools) left the key and the IR as they were; an
+edit to each of core, names, engine, the tracer (trace, transpile,
+settings), the Lua, the cart, Cargo.toml and Cargo.lock moved the key.
+
+THE QUICK PROFILE is incremental, a codegen unit a module, no LTO between
+units, and the tracer's crate in one unit. `./check.sh --content
+t1:frame-r62h` after one edit, each from a warm build (2026-12-05, load
+~15-20; before: the one quick build, 16 units with thin LTO, the key over all
+of `src/`):
+
+| edit | before | after |
+|---|---|---|
+| storage, moving lines (a line into `storage/set.rs`) | 40.8 s | 11.8 s |
+| storage, in place (no line moves) | 42.6 s | 2.6 s |
+| a tool (`tools/uploads.rs`) | 40.7 s | 3.1 s |
+| a comment in `src/` (moves lines: `storage/visited.rs`) | ~41 s | 9.6 s |
+| a doc (`plans/`) | 0.8 s | 0.9 s |
+| the tracer (`trace/interp.rs`): its crate, the frame's kernels | 43.0 s | 39.6 s |
+
+- The limit now: an edit that MOVES LINES recompiles every function below
+  it in its file (their panic locations name lines), with their generic
+  instances in both arithmetics, in the library and again in the binary: a
+  storage module's ~7 s of LLVM, then ~3 s. An edit in place compiles one
+  function. A tracer edit is the tracer's crate in one unit (~30 s), then the
+  kernels.
+- What it costs: the quick binary's forward step takes ~28% more
+  instructions (r62h f50 19.1 G against 15.0 G) and the reference engine
+  runs ~1.2x slower; warm, t1 41 -> 51 s and t2 104 -> 126 s (load ~20). The
+  release build is the perf tier's and is not this profile: the crate cut
+  moved its three frames by 0.01-0.02%.
+- Unit tests: `cargo nextest run <filter>` (debug, incremental) after a
+  storage edit builds its test binary in ~2.5 s (`-p celeste-rust --lib`:
+  2 s; `-p celeste-tracer` for the tracer's own tests: 4.6 s after a tracer
+  edit). The run is the cost then: `absorbing_frames_at_once` takes 15 s
+  unoptimized; such a test belongs under `--cargo-profile quick`.
+- Tried and dropped (2026-12-05): the command line moved into the library
+  (the binary a thin `main`; a storage edit 8.3 s against 11.0) moved the
+  RELEASE step by +0.55% (r62h, r62h57) and +1.9% (f42n), over the perf
+  budget; opt-level 1 or 2 (6.4 and 8.5 s against 8.3 s, a slower step); the
+  tracer in 16 units (traces as slowly as in 256: without LTO only one unit
+  recovers the inlining, 0.70 T against 1.0 T instructions for room (6,2)'s
+  set; 256 units would build a tracer edit in ~14 s, and trace every kernel
+  set 1.6x slower); thin LTO across 256 units (18 s a storage edit);
+  line tables or no debug info for the debug tests (~0.5 s of ~2.5). The
+  linker is rust-lld already (rustc 1.92's default).
 ### t2: end to end
 
 The steps run in four lanes:
@@ -209,9 +277,9 @@ The steps run in four lanes:
     a 3-rep run less a 1-rep run, over 2, which counted each rep's
     fingerprint and copy too: 11-17% of the count (r62h57 43.70 G against
     the step's 37.37 G).
-  - Not the quick binary: its 16 codegen units re-partition on unrelated
-    edits (the wave's generics are instantiated in the binary crate), and
-    a diagnostic's edit in `rewrite.rs` moved all three frames by +2.2-3.1%
+  - Not the quick binary: its codegen units re-partition on unrelated
+    edits (the wave's generics are instantiated in the binary crate): a
+    diagnostic's edit in `rewrite.rs` moved all three frames by +2.2-3.1%
     (2026-10-16). Release, and quick at one codegen unit, are stable
     across such edits.
   - A frame more than 0.5% over its pin FAILS, and so does one more than 1%
@@ -227,12 +295,12 @@ The steps run in four lanes:
   - Re-pin (`./check.sh perf --pin`) only for an intended speedup, or a
     change that has to cost, and say which in the commit.
 - **local**: what needs the machine, not the checkout, so t0 does not run
-  it. `trace::oracle::tests::the_local_goldens` replays the local store
+  it. `engines::oracle::tests::the_local_goldens` replays the local store
   `/var/tmp/float-goldens`: our unsubmitted witnesses' goldens, and each
   witness replayed in the fixed engine from the start it was found at (its
   listing line's `jank=J|-`), its first input on the frame the player is
   created (plans/correctness.md C16).
-  `trace::probe::tests::the_golden_files_are_current` runs every probe
+  `engines::probe::tests::the_golden_files_are_current` runs every probe
   corpus on a real PICO-8 (`rewrite pico8 probe-goldens`) and fails where
   its golden moved (rewritten in `lua/probe/`: read the diff). Where the
   store or PICO-8 is absent, its test passes and prints SKIPPED, the run's
@@ -526,9 +594,9 @@ then the tiers' `--pin`.
   `r0sxn` fork the widened objects into thousands of paths a row. t1
   checks the object room at `r0sx`, and the n kernels end to end
   (search42) and by `check keys`.
-- **Every build of the sources builds its kernels once** (the kernel
-  cache, `compiled::cache`: a set is keyed on the sources, so a commit's
-  first check builds every set; a hit loads in 0.1-2 s against room
+- **Every edit to the tracer or below builds its kernels once** (the kernel
+  cache, `compiled::cache`: a set is keyed on the tracer's crate and those
+  below it, so such an edit's first check builds every set; a hit loads in 0.1-2 s against room
   (1,0)'s ~5 s, (6,2)'s ~20-30 s and (6,0) split's ~70 s).
 - **A frame check meets no new transfer** (`ForwardState::at` loads the
   whole table). The numbering of a frame's new transfers is checked by

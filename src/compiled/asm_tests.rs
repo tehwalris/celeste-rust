@@ -447,9 +447,9 @@ fn build<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, 
 /// buffer, in its own type.
 fn build_cut<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, Loaded) {
     let sym = format!("kernel_{tag}_cut");
-    let (compiled, ll) = super::llvm::compile_cut(g, roots, &sym, PartSize { part: 1, above: 0 }).expect("compile");
+    let (compiled, ll) = crate::transpile::asm::compile_cut(g, roots, &sym, PartSize { part: 1, above: 0 }).expect("compile");
     assert!(ll.contains(&format!("@{sym}.p1(")), "{tag}: the body is cut into parts");
-    let (compiled, loaded, _) = super::load(compiled, &ll, &sym).expect("build and load");
+    let (compiled, loaded, _) = crate::transpile::asm::load(compiled, &ll, &sym).expect("build and load");
     (compiled, loaded)
 }
 
@@ -1268,27 +1268,4 @@ fn float_literals_and_rounding_are_the_carts() {
     let third = LuaF64::new(1.0 / 3.0).expect("finite");
     let rows: Vec<Vec<In<Float>>> = Float::specials().into_iter().filter(|v| v.value().abs() < 1e100).map(|v| vec![In::N(v), In::N(third)]).collect();
     check(&g, &roots, &rows, None, "flit");
-}
-
-/// A kernel text holding a fused multiply-add or an MXCSR write is refused
-/// before it is assembled (`llc`'s tab-separated text included).
-#[test]
-fn a_fused_multiply_add_is_refused() {
-    for text in ["\tvfmadd231pd\t%zmm1, %zmm2, %zmm3\n", "    vfnmsub213sd %xmm1, %xmm2, %xmm3\n", "\tldmxcsr\t(%rsp)\n"] {
-        let asm = format!("\t.text\n\t.globl\tk\nk:\n{text}\tretq\n");
-        let e = super::jit::refuse_forbidden(&asm).expect_err("refused");
-        assert!(format!("{e}").contains("forbidden"), "{e}");
-    }
-    super::jit::refuse_forbidden("\tvmulpd\t%zmm1, %zmm2, %zmm3\n\tvaddpd\t%zmm3, %zmm4, %zmm5\n").expect("a multiply and an add are no fused multiply-add");
-}
-
-/// `llc`'s stack frame, read off its text for the call's stack check: the
-/// prologue's `subq` (a large immediate annotated, `# imm = 0x...`), the
-/// kernel's own and, cut into parts, its largest part's on top.
-#[test]
-fn the_stack_frame_is_read_off_llcs_text() {
-    let whole = "\t.type\tk,@function\nk:\n\tpushq\t%rbp\n\tsubq\t$44104, %rsp                    # imm = 0xAC48\n";
-    assert_eq!(super::jit::frame_of(whole), 44104 + 128);
-    let cut = format!("{whole}\t.type\tk.p0,@function\nk.p0:\n\tsubq\t$72, %rsp\n\t.type\tk.p1,@function\nk.p1:\n\tsubq\t$4096, %rsp                    # imm = 0x1000\n");
-    assert_eq!(super::jit::frame_of(&cut), 44104 + 128 + 8 + 4096 + 128);
 }

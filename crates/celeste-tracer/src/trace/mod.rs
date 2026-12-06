@@ -13,8 +13,6 @@
 //! the arms disagree.
 
 pub mod refdomain;
-#[cfg(test)]
-mod oracle;
 pub mod bind;
 pub mod block;
 pub mod cart;
@@ -27,8 +25,6 @@ pub mod split;
 pub mod walk;
 pub mod interp;
 pub mod shapes;
-#[cfg(test)]
-mod probe;
 pub mod state;
 pub mod frame;
 pub mod game;

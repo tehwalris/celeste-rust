@@ -639,7 +639,7 @@ impl<A: GraphArith> Graph<A> {
     }
 
     /// Is `y` the negation of `x` (`Not(x)` or the opposite comparison)?
-    pub(crate) fn complements(&self, x: NodeId, y: NodeId) -> bool {
+    pub fn complements(&self, x: NodeId, y: NodeId) -> bool {
         let (nx, ny) = (&self.nodes[x as usize], &self.nodes[y as usize]);
         if (nx.op == Op::Not && nx.args[0] == y) || (ny.op == Op::Not && ny.args[0] == x) {
             return true;

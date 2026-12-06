@@ -45,6 +45,8 @@ usage() {
 }
 TIERS=()
 PIN= BASELINE= CONTENT=
+# The kernel cache keyed on every source file (build.rs): the pre-merge run.
+FULL=
 for a in "$@"; do
     case $a in
         --pin) PIN=--pin ;;
@@ -52,7 +54,7 @@ for a in "$@"; do
         --content) CONTENT=--content ;;
         t1:?* | big:?*) TIERS+=("$a") ;;
         t0 | t1 | t2 | big | real | perf | local | fixtures | premerge | estimate | estimate-check | kernels) TIERS+=("$a") ;;
-        all) TIERS+=(t0 t1 t2 big real perf local fixtures premerge estimate-check) ;;
+        all) TIERS+=(t0 t1 t2 big real perf local fixtures premerge estimate-check); FULL="--features full-kernel-key" ;;
         *) usage ;;
     esac
 done
@@ -155,18 +157,18 @@ ignoredtests() {
     local tier=$1 filter; shift
     filter=$(ignored "$tier")
     [[ -n $filter ]] || { echo "no #[ignore = \"$tier, ...\"] test found" >&2; return 1; }
-    ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo nextest run --cargo-profile quick --run-ignored only "$@" -E "$filter"
+    ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo nextest run --cargo-profile quick $FULL --run-ignored only "$@" -E "$filter"
 }
 
 build() {
-    must build ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --profile quick --bins
+    must build ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --profile quick --bins $FULL
     # The fixtures' store: one directory per file-format set, as the binary
     # states the formats (`tools/fixtures.sh root`).
     F=${CELESTE_FIXTURES:-$(tools/fixtures.sh root)}
 }
 
 t0() {
-    step nextest ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo nextest run --cargo-profile quick
+    step nextest ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo nextest run --cargo-profile quick $FULL
     grep -E 'Summary|SLOW|FAIL' "$C/nextest.err" | tail -3
     echo "    (the skipped are #[ignore]d: t2 runs the slow ones, all the pre-merge ones, local the local goldens)"
 }
@@ -303,7 +305,7 @@ t1_f42() {
 
 t2() {
     build
-    must build-tests ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo nextest run --cargo-profile quick --no-run
+    must build-tests ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo nextest run --cargo-profile quick $FULL --no-run
     step fixtures-r60s tools/fixtures.sh ensure r60s
     rm -rf "$C/t2"
     mkdir -p "$C/t2"
@@ -494,7 +496,7 @@ realsearch() {
 # the machine's load as walls do. 16 threads always (the pin's).
 perftier() {
     build
-    must build-release ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --release --bins
+    must build-release ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --release --bins $FULL
     step fixtures-perf tools/fixtures.sh ensure r62h r62h57 f42n
     step perf-r62h perfcount r62h 50
     step perf-r62h57 perfcount r62h57 56
@@ -537,8 +539,8 @@ perfcount() {
     }' | tee "$C/perf-$name.line" >&2
 }
 
-# The local tier: the local goldens (trace::oracle), from the machine-local
-# store, and the PICO-8 probe goldens (trace::probe), from a real PICO-8;
+# The local tier: the local goldens (engines::oracle), from the machine-local
+# store, and the PICO-8 probe goldens (engines::probe), from a real PICO-8;
 # where either is absent its test passes and says SKIPPED: the run's last
 # line repeats it, and the run FAILS (a check that compared nothing is no
 # pass).
@@ -568,7 +570,7 @@ fixtures() {
 # samples' fixtures where missing (`rewrite estimate fixtures`) and read the
 # profile store (/var/tmp/celeste-profiles).
 estimate() {
-    must build-release ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --release --bins
+    must build-release ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --release --bins $FULL
     step estimate-fixtures ./safe-run.sh --memory 40G -- "$RB" estimate fixtures
     step estimate-run ./safe-run.sh --memory 40G -- "$RB" estimate run
     cat "$C/estimate-run.out" | sed 's/^/    /'

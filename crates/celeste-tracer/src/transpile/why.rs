@@ -11,19 +11,19 @@ use super::eval::Val;
 use super::graph::{Graph, NodeId, Op};
 
 /// A graph, and its nodes' values from one evaluation where there is one.
-pub(crate) struct Explain<'a, A: GraphArith> {
-    pub(crate) g: &'a Graph<A>,
-    pub(crate) vals: Option<&'a [Val<A>]>,
+pub struct Explain<'a, A: GraphArith> {
+    pub g: &'a Graph<A>,
+    pub vals: Option<&'a [Val<A>]>,
 }
 
 impl<'a, A: GraphArith> Explain<'a, A> {
     /// The bare graph: nodes rendered with their types.
-    pub(crate) fn of(g: &'a Graph<A>) -> Self {
+    pub fn of(g: &'a Graph<A>) -> Self {
         Explain { g, vals: None }
     }
 
     /// Node `n` as `n=Op<value>` (`n=Op/type` without values).
-    pub(crate) fn node(&self, n: NodeId) -> String {
+    pub fn node(&self, n: NodeId) -> String {
         let op = &self.g.get(n).op;
         match self.vals {
             Some(v) => format!("{n}={op:?}<{:?}>", v[n as usize]),
@@ -32,13 +32,13 @@ impl<'a, A: GraphArith> Explain<'a, A> {
     }
 
     /// `n` and its operands: `n=Op<value>; args a=..., b=...`.
-    pub(crate) fn with_args(&self, n: NodeId) -> String {
+    pub fn with_args(&self, n: NodeId) -> String {
         let args: Vec<String> = self.g.get(n).args.iter().map(|&a| self.node(a)).collect();
         format!("{}; args {}", self.node(n), args.join(", "))
     }
 
     /// `n`'s subtree to `depth`, each node as `node`.
-    pub(crate) fn tree(&self, n: NodeId, depth: usize) -> String {
+    pub fn tree(&self, n: NodeId, depth: usize) -> String {
         let args = &self.g.get(n).args;
         if depth == 0 || args.is_empty() {
             return self.node(n);
@@ -48,7 +48,7 @@ impl<'a, A: GraphArith> Explain<'a, A> {
     }
 
     /// The disjuncts of `root`'s `Or`-tree, each once, depth first.
-    pub(crate) fn disjuncts(&self, root: NodeId) -> Vec<NodeId> {
+    pub fn disjuncts(&self, root: NodeId) -> Vec<NodeId> {
         let (mut stack, mut seen, mut out) = (vec![root], HashSet::new(), Vec::new());
         while let Some(n) = stack.pop() {
             if !seen.insert(n) {
@@ -66,7 +66,7 @@ impl<'a, A: GraphArith> Explain<'a, A> {
 
     /// From `from`, `step` taken while it gives a node, at most `limit`
     /// steps: every node visited, `from` first.
-    pub(crate) fn chain(&self, from: NodeId, limit: usize, mut step: impl FnMut(NodeId) -> Option<NodeId>) -> Vec<NodeId> {
+    pub fn chain(&self, from: NodeId, limit: usize, mut step: impl FnMut(NodeId) -> Option<NodeId>) -> Vec<NodeId> {
         let mut out = vec![from];
         while out.len() <= limit {
             match step(out[out.len() - 1]) {
@@ -78,13 +78,13 @@ impl<'a, A: GraphArith> Explain<'a, A> {
     }
 
     /// The nodes of `chain` as text, `<-` between.
-    pub(crate) fn show_chain(&self, chain: &[NodeId]) -> String {
+    pub fn show_chain(&self, chain: &[NodeId]) -> String {
         chain.iter().map(|&n| self.node(n)).collect::<Vec<_>>().join(" <- ")
     }
 
     /// How the first of `roots` that reaches `target` does so:
     /// `root #k: op -> op -> ...`.
-    pub(crate) fn path(&self, roots: &[NodeId], target: NodeId) -> String {
+    pub fn path(&self, roots: &[NodeId], target: NodeId) -> String {
         for (k, r) in roots.iter().enumerate() {
             let mut parent: std::collections::HashMap<NodeId, NodeId> = Default::default();
             let mut seen: HashSet<NodeId> = HashSet::from([*r]);

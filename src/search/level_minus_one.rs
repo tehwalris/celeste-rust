@@ -2356,7 +2356,7 @@ mod room_tests {
     #[test]
     #[ignore = "pre-merge, ./check.sh all runs it: a float lattice walk and its passes, ~110 CPU-s"]
     fn room_10_float_table_builds() {
-        let s = crate::settings::Settings { room: (1, 0), arith: crate::settings::Arith::Float(crate::settings::FloatTool::Celia), loading_jank: crate::starts::celia_jank((1, 0)).expect("Celia's J"), ..Default::default() };
+        let s = crate::settings::Settings { room: (1, 0), arith: crate::settings::Arith::Float(crate::settings::FloatTool::Celia), loading_jank: crate::trace::cart::celia_jank((1, 0)).expect("Celia's J"), ..Default::default() };
         let t = super::table(5, &s).unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(t.start_d, 44);
     }

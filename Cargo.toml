@@ -3,6 +3,7 @@ members = [
     "crates/celeste-core",
     "crates/celeste-names",
     "crates/celeste-engine",
+    "crates/celeste-tracer",
 ]
 # Build every member by default: the root is itself a package, so a bare
 # `cargo build` would otherwise build only it.
@@ -11,6 +12,7 @@ default-members = [
     "crates/celeste-core",
     "crates/celeste-names",
     "crates/celeste-engine",
+    "crates/celeste-tracer",
 ]
 
 [package]
@@ -23,6 +25,7 @@ libc = "0.2"
 celeste-core = { path = "crates/celeste-core" }
 celeste-engine = { path = "crates/celeste-engine" }
 celeste-names = { path = "crates/celeste-names" }
+celeste-tracer = { path = "crates/celeste-tracer" }
 mimalloc = { version = "0.1", default-features = false }
 # `mi_option_set`: the kernel build's purge delay (`compiled::asm_kernel`).
 libmimalloc-sys = { version = "0.1.44", features = ["extended"] }
@@ -41,19 +44,32 @@ memmap2 = "0.9"
 # The edge blocks at rest (`storage::bundle`), zstd -1 each.
 zstd = "0.13"
 
+[features]
+# The kernel cache keyed on every source file (build.rs): `./check.sh all`.
+full-kernel-key = []
+
 [[bin]]
 name = "rewrite"
 path = "src/bin/rewrite/main.rs"
 
-# The edit-loop profile: optimized enough for compute-bound tests, without
-# release's fat-LTO full-workspace relink on every edit. Never make the
-# release profile cheaper to speed the loop up (every number in
+# The edit-loop profile: INCREMENTAL, with a codegen unit a module and no LTO
+# between them, so an edit compiles the modules it touches (a storage edit
+# 2-11 s; non-incremental, in 16 units with thin LTO, 33), for a forward
+# step of ~28% more instructions (plans/devloop.md "The build"). Never make
+# the release profile cheaper to speed the loop up (every number in
 # BENCHMARK_DATA.md was measured under it); add to this one.
 [profile.quick]
 inherits = "release"
-lto = false
-codegen-units = 16
+incremental = true
+lto = "off"
+codegen-units = 256
 debug = false
+
+# The tracer in one unit: without LTO across 256, it traces a kernel set in
+# 1.6x the instructions (room (6,2): 1.0 T against 0.70 T); an edit to it
+# builds in ~30 s instead of ~14.
+[profile.quick.package.celeste-tracer]
+codegen-units = 1
 
 [profile.release]
 lto = "fat"

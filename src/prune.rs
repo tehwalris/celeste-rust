@@ -377,6 +377,12 @@ pub struct MinusOne {
 }
 
 impl MinusOne {
+    /// The run's level -1 filter (`--level-minus-one H,S`), if given: H in
+    /// search steps (`Clock`).
+    pub fn of(s: &Settings) -> Option<MinusOne> {
+        s.level_minus_one.map(|(h, speed)| MinusOne { h: s.clock().steps(h), speed })
+    }
+
     /// Its table as this binary builds it under `s` (a new tree's; a tree's
     /// own is `TreeL1::read`): an error where the table cannot be built
     /// (the search records the refusal before anything else needs it).
@@ -535,7 +541,7 @@ impl<'a, N: Arithmetic> MarkFilter<'a, N> {
     /// and the marks (their count and `Visited::filter_fingerprint`). A
     /// ladder level's tree is kept only for the same (`search::driver`).
     pub(crate) fn record_line(&self, s: &Settings) -> String {
-        format!("steps {} level-1 {} marks {} {:016x}", self.horizon, MinusOne::text(s.minus_one().as_ref()), self.marked.len(), self.marked.filter_fingerprint())
+        format!("steps {} level-1 {} marks {} {:016x}", self.horizon, MinusOne::text(crate::prune::MinusOne::of(s).as_ref()), self.marked.len(), self.marked.filter_fingerprint())
     }
 
     /// The horizon (steps) a `record_line` value names.
