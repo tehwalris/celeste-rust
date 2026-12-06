@@ -253,8 +253,8 @@ The checks and diagnostics are TOOLS, not core: `src/check/` (the
 differential harness, check arcs, check replay, check reference, check keys through the one
 observer seam `frame::RowCheck`, the gate's fingerprints,
 explain), `src/estimate/` (the estimate: profiles, samples, cost model,
-report) and `src/ui_export.rs` (the UI export); the core names none of
-them (a conventions test).
+report), `src/site/` (the new UI's data) and `src/ui_export.rs` (the old
+UI's); the core names none of them (a conventions test).
 Details: plans/architecture.md.
 
 There is NO checked-in kernel artifact: the registry retraces the start
@@ -324,7 +324,13 @@ flock /var/tmp/celeste-heavy.lock ./safe-run.sh --memory 40G -- ./target/release
 
 ### The UI (`ui/`)
 
-A phone-first web view of one finished `search` or `dual` (its `result.json`
+`ui/v2/` is the new one, for the public later: every room's run replayed from
+a real PICO-8's draw calls, and what its search tried. Its data (`rewrite site
+replay|heat`, the category runner after every job) holds private runs and the
+game's sprites: `/var/tmp/celeste-ui/staging`, never the repo. What of it is
+public is what `rewrite site publish` lets through, nothing else (ui/README.md).
+
+`ui/src/` is the old one, kept until Philippe has seen the new: a phone-first web view of one finished `search` or `dual` (its `result.json`
 and the marks record every search writes, the float half's for a dual:
 `rewrite export-ui --search-dir DIR --out OUT`, each tree in its recorded
 arithmetic); building and serving: `ui/README.md` and
