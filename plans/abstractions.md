@@ -17,8 +17,8 @@ coarser one's reached nodes; plans/architecture.md "The search").
 | `r0sxn,r0sx` | the ladder, where level 0's bound is loose |
 | `r0sxn,r0sxo` | a 100% room with a strawberry: the last level keeps its bob exact ("The strawberry's bob" below) |
 
-Moving platforms have no flag: they are EXACT at every level, keyed by the
-first platform's fields where a room has several ("Moving platforms"
+Moving platforms have no flag: they are EXACT at every level, keyed as one
+joint field ("Moving platforms"
 below). The `p` flag that widened them was removed on 2026-10-25
 (plans/correctness.md C13); a spec holding `p` is refused.
 
@@ -246,32 +246,26 @@ input, never a stored value); the concrete search's seeded-balloon view
   is too loose for the concrete search alone (room (7,0): bound 80, the
   optimum 84), the ladder `r0sxn,r0sx` (bound 84).
 
-## Moving platforms: exact, keyed by the first (no flag)
+## Moving platforms: exact, one joint field (no flag)
 
 - **Exact at every level.** A platform is a CLOCK: `move` steps `rem.x` by
   `dir * 0.65` an update and nothing but its own update writes it, so every
   platform is a function of the updates since the room loaded, and no state
   merges across frames. Affordable in every platform room (below); `p`,
   which widened them, is gone (plans/lessons.md).
-- **Keyed by the first platform** (`widening::CLOCKS`, `widening::key_deps`,
-  `exact::Deps`): where a shape holds two or more platforms, the first
-  one's `spd.x` LEADS the other `spd.x`s and its `rem.x` every other
-  platform value cell (`x`, `last`, `rem`, `hitbox`, ...) - per UPDATE
-  CLASS (`widening::ClockLag`): real play's loading frame updates the
-  objects from J on, so the platforms before J trail the rest by one
-  update and are keyed by their own first (room (6,0) at J 2: the first
-  platform's `rem.x` leads its own cells, the second's `spd.x` and `rem.x`
-  the other eight; plans/correctness.md C15). The IL load is one class. Followers carry no
-  key bits: their codes are recorded with each leader code and every row is
-  CHECKED against that record wherever a key is formed (the boundary, a
-  provisional key made final, the kernels' emission), a difference FATAL.
-  Not a widening: two states differing in a follower can never share a key
-  unnoticed. `rem.x` alone repeats once, across the room's first update
-  (`move` reads `spd.x` before that update sets it, so the update changes
-  only `spd.x`): the kernel check caught it at step 2. Without the
-  dependencies room (6,0)'s ten platforms need more than 127 key bits by
-  step 17; with them its keys take 42. A room with one platform ((2,1),
-  (1,2)) declares nothing.
+- **Keyed as one field** (`shape::JOINT`, plans/architecture.md "Keys"):
+  the platforms' `x`, `last`, `spd.x` and `rem.x` are ONE key field whose
+  codes are the whole tuples of their values; their other cells (`y`,
+  `dir`, `hitbox`, ...) hold one value each. A room's platforms take one
+  tuple an update count - per class of update counts, where real play's
+  loading frame updated some of them once more (plans/correctness.md C15),
+  and anew after a restart - so the tuple's dictionary grows by about a
+  code a frame, where field by field room (6,0)'s ten platforms need more
+  than 127 key bits by step 17. Not a widening and no premise: two tuples
+  that differ anywhere are two codes. A room with one platform ((2,1),
+  (1,2)) keys its four cells jointly too. (Until 2026-12-05 the first
+  platform's `spd.x` and `rem.x` LED the other cells as key dependencies,
+  checked on every row: plans/lessons.md.)
 - **The arcs**: the carry is `move_x` (whole pixels, no split); a carry
   blocked by a wall sets `rem.x = 0` before the player's move, decoded as
   a constant. There is no second player split.

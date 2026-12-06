@@ -282,7 +282,7 @@ pointer holds exactly one code (`exact::check_pointer`), and every block
 process-wide. `shape::sig::kinds` is the signature's one reader. A shape's
 key LAYOUT (`shape::Layout`, recorded as an `exact::ShapeRecord`) gives
 every cell its `KeyRole` - structure, a keyed value, a position coordinate
-(keyed by its fraction), a dependency's leader or follower - and
+(keyed by its fraction), a member of the joint field - and
 `KeyRole::code` is the code rule's one site; the position object's, the
 `room`'s and the first player's cells are `shape::Anchors::of`'s one rule. A block of no rows is a TEMPLATE (`runtime2::Template`: its shape,
 strings and room, per cell its `ColRepr` - one value in every row, or per
@@ -291,38 +291,38 @@ their union, a reference row's, a stored shape's skeleton
 (`layer::SkelRecord`, which decodes numbers by `ColRepr::decoded`).
 The concrete search compares whole states, never keys.
 
-**Key dependencies** (`exact::Deps`): a shape may declare FOLLOWER cells
-whose codes are a function of one LEADER cell's, several such disjoint
-groups a shape (`widening::CLOCKS`, `widening::key_deps`, from the shape
-and the start's update classes, `widening::ClockLag`, which the settings
-decide; the shape's record carries them, so two producers under different
-layouts are fatal).
-Followers carry NO key bits: their codes are recorded per leader index when
-the leader's code is added (`KeySpace::add_misses`, replayed from
-`KeyAdditions` as `(shape, cell, leader index, code)`), decoded from the
-leader's index, and CHECKED on every row wherever a key is formed - the
-boundary (`row_keys`), a provisional key made final (`complete`, and new
-leader codes against each other in `add_misses`), the kernels' emission
-(`emit::check_follows`, per distinct leader index of a body's lanes). A
-difference is FATAL: two states differing only in a follower would share a
-key. A row whose leader misses carries its followers' codes in its
-provisional content. The one declaration: two or more moving platforms
-(room (6,0)'s ten) - per UPDATE CLASS, its first platform's `spd.x` leads
-the class's other `spd.x`s, its `rem.x` every other platform cell of the
-class (`rem.x` alone cannot tell the room's first update from the load:
-`move` reads `spd.x` before that update sets it). Under the IL load the
-platforms are one class; real play's loading frame (below) updates the
-objects from J on, so the platforms before J trail the others by one
-update until a restart, and are a class of their own
-(`trace::cart::clock_lag`, from the room's objects and J; room (6,0) at J
-2: the first platform alone, then the other nine; plans/correctness.md
-C15). The content hash is the layout's free (a leader's code hashes with its
-followers'). The kernels lay their templates out in `AsmKernel::of`, which
-a fresh build and a kernel cache hit share, and split each body's per-row
-fields into keyed ones and followers; a dependency cell neither per-row nor
-uniform in an outcome is a build error. The emission's dependency work is
-out of line (`emit::follow_lanes`): a shape without dependencies only tests
-for them.
+**The joint field** (`shape::JOINT`): a key FIELD is one value cell, or
+the JOINT field's several, whose codes are the whole TUPLES of its
+members' codes - one dictionary, named (its bits, records and missing
+codes) by its first member (`Layout::keyed`, `Layout::fields`). Its members
+are the moving platforms' `x`, `last`, `spd.x` and `rem.x`: a platform is a
+function of the updates it has had since the room loaded, so a room's
+platforms take one tuple an update count (per class of update counts where
+real play's loading frame updated some of them once more, plans/
+correctness.md C15; anew after a restart), and their tuple's dictionary
+grows by about one code a frame where field by field room (6,0)'s ten would
+pass 127 key bits by step 17. The platforms' other cells hold one value
+each: ordinary fields without bits. EXACT BY CONSTRUCTION: two tuples that
+differ anywhere are two codes, so nothing about the platforms is a premise
+(what if they were not a function of time: more codes, more bits, never a
+wrong key). A NEW TUPLE is added as any new code is: the rows that hold it
+get provisional keys in the wave (in room (6,0) the states whose
+platforms have had the most updates, a dash's freeze never among them:
+7.5% of step 116's edge bundles), and the frame's end appends the wave's
+new tuples sorted. A
+missing tuple is listed in a `MissKey` as its members' codes in slot order
+under the field's cell, so a provisional key's content is as exact as any
+other; `KeyAdditions` records a joint field's tuples flat under that cell
+(`(shape, cell, n-th code, code)`). The content hash is the
+layout's free (a tuple hashes as its members keyed alone would). At
+emission the joint field is ONE READ (`emit::KeyRead::Joint`): each member
+a slot or the outcome's constant; over a slice's lanes, those equal in
+every per-row member are looked up once, by content (`FieldDict::find_row`),
+a tuple the field lacks kept for the slice and copied into its lanes'
+contents (`emit::Tuples`); an outcome whose members are all constant keys
+it in its uniform part (`emit::PartKey`). Decode reads a member's code from its tuple
+(`ShapeKeys::field_of`). It replaced key dependencies (leader and follower
+cells, checked on every row: plans/lessons.md).
 
 ## The room's start
 

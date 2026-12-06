@@ -3,27 +3,26 @@
 //!
 //!   * `Code`       - a value's exact code (a number and `[n, n]` alike; a
 //!                    position coordinate less its low end's whole pixels)
-//!   * `FieldDict`  - per (shape, cell): code <-> index, append-only, and the
-//!                    field's BIT RUNS in the shape's 127-bit key
+//!   * `FieldDict`  - per (shape, field): code <-> index, append-only, and the
+//!                    field's BIT RUNS in the shape's 127-bit key. A field is
+//!                    one value cell, or the JOINT field's several
+//!                    (`shape::JOINT`: the moving platforms), whose codes are
+//!                    the TUPLES of its members' codes
 //!   * `KeySpace`   - a tree's dictionaries, grown only through recorded
 //!                    `KeyAdditions` (sorted per frame: canonical)
 //!   * `Provisional`- a wave's interned keys of states holding a code no
 //!                    dictionary has yet (new by construction)
 //!   * `ExactRow`   - a whole state's canonical bytes (the concrete search's
 //!                    dedup, independent of any tree)
-//!   * `Deps`       - a FUNCTIONAL DEPENDENCY a shape declares:
-//!                    FOLLOWER cells whose codes are a function of a LEADER
-//!                    cell's; they carry no key bits (`Follow`)
 //!
 //! Bits once given to a field never move and an old index is zero in a
 //! field's later bits, so a key never changes as the dictionaries grow.
 //!
-//! A follower is EXACT, not widened: its code is recorded per leader index
-//! (`Follow`) when the leader's code is added, and every row whose leader
-//! hits has its followers CHECKED against that record wherever a key is
-//! formed (`KeySpace::row_keys`, `complete`, `add_misses`; the kernels'
-//! emission). A row that differs from the record is FATAL: two states that
-//! differ only in a follower would share a key, a merge nothing refutes.
+//! A field is NAMED by its first cell (`Layout::keyed`): the dictionary, the
+//! bit runs and the records (`KeyAdditions`) go by it, and a missing joint
+//! field's codes are listed under it, its members' in slot order
+//! (`MissKey`). A joint field is exact as any other: two tuples that differ
+//! anywhere are two codes.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -144,12 +143,6 @@ impl<N: Arithmetic> Code<N> {
         Code::num(lo.less_whole(whole), hi.less_whole(whole))
     }
 
-    /// A number (or interval) code?
-    #[inline]
-    pub fn is_num(self) -> bool {
-        self.kind == K_NUM
-    }
-
     /// A number's word for `FieldDict::find_num` (`kind == 0` only).
     #[inline]
     pub fn word(self) -> N::Word {
@@ -183,10 +176,15 @@ fn bits_for(n: usize) -> u32 {
     }
 }
 
-/// One field's dictionary and its bits in the shape's key.
+/// One field's dictionary and its bits in the shape's key: its codes, each a
+/// tuple of `width` cells' codes (one: a value cell; the joint field's
+/// members), flat.
 #[derive(Clone, Debug)]
 pub struct FieldDict<N: Arithmetic> {
+    width: usize,
     codes: Vec<Code<N>>,
+    /// A joint field's tuples by content (`width > 1`).
+    rows: FxHashMap<Box<[Code<N>]>, u32>,
     /// Numbers: an open-addressing table, each slot holding its index's
     /// PLACED bits (`place`, kept current as runs are added).
     num_slots: Vec<NumSlot<N>>,
@@ -233,9 +231,11 @@ impl<N: Arithmetic> Default for NumSlot<N> {
 }
 
 impl<N: Arithmetic> FieldDict<N> {
-    fn new() -> Self {
+    fn new(width: usize) -> Self {
         FieldDict {
+            width,
             codes: Vec::new(),
+            rows: FxHashMap::default(),
             num_slots: Vec::new(),
             nums: 0,
             small: [Default::default(); SMALL],
@@ -249,16 +249,31 @@ impl<N: Arithmetic> FieldDict<N> {
         }
     }
 
+    /// Its codes (tuples, for the joint field).
     pub fn len(&self) -> usize {
-        self.codes.len()
+        self.codes.len() / self.width
     }
 
     pub fn is_empty(&self) -> bool {
         self.codes.is_empty()
     }
 
+    /// Its cells: 1, or the joint field's members.
+    #[inline]
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// A one-cell field's code at `idx`.
     pub fn code(&self, idx: u32) -> Code<N> {
+        debug_assert_eq!(self.width, 1, "a joint field's code is a tuple");
         self.codes[idx as usize]
+    }
+
+    /// The tuple at `idx` (a one-cell field's: its code).
+    #[inline]
+    pub fn row(&self, idx: u32) -> &[Code<N>] {
+        &self.codes[idx as usize * self.width..(idx as usize + 1) * self.width]
     }
 
     #[inline]
@@ -307,12 +322,22 @@ impl<N: Arithmetic> FieldDict<N> {
         (self.bools[tri] != NONE).then_some(self.bool_placed[tri])
     }
 
+    /// A one-cell field's index of `c` (`NONE`: absent).
     pub fn find(&self, c: Code<N>) -> u32 {
         match c.kind {
             K_NUM => self.find_num(c.word()),
             K_BOOL => self.bools[small::<N>(c.a) as usize],
             K_UBOOL => self.bools[2],
             _ => self.others.iter().find(|o| o.0 == c).map_or(NONE, |o| o.1),
+        }
+    }
+
+    /// The index of the tuple `row` (`NONE`: absent).
+    #[inline]
+    pub fn find_row(&self, row: &[Code<N>]) -> u32 {
+        match self.width {
+            1 => self.find(row[0]),
+            _ => self.rows.get(row).copied().unwrap_or(NONE),
         }
     }
 
@@ -331,12 +356,6 @@ impl<N: Arithmetic> FieldDict<N> {
         unsafe { (_pext_u64(k.1, lo) | _pext_u64(k.0, hi) << self.low_bits) as u32 }
     }
 
-    /// The key bits the field's runs cover.
-    #[inline]
-    pub fn mask(&self) -> u128 {
-        (self.masks[1] as u128) << 64 | self.masks[0] as u128
-    }
-
     /// Index `idx`'s bits placed under the runs (`index_in`'s inverse, PDEP).
     #[inline]
     pub fn place(&self, idx: u32) -> u128 {
@@ -346,6 +365,17 @@ impl<N: Arithmetic> FieldDict<N> {
         // SAFETY: as `index_in`'s. A shift by the low word's 64 bits would
         // leave no index bit for the high word: none then.
         unsafe { (_pdep_u64(idx.checked_shr(self.low_bits).unwrap_or(0), hi) as u128) << 64 | _pdep_u64(idx, lo) as u128 }
+    }
+
+    /// Append the tuple `row` (absent).
+    fn push_row(&mut self, row: &[Code<N>]) {
+        debug_assert_eq!(row.len(), self.width);
+        if self.width == 1 {
+            return self.push(row[0]);
+        }
+        let idx = self.len() as u32;
+        self.codes.extend_from_slice(row);
+        self.rows.insert(row.into(), idx);
     }
 
     fn push(&mut self, c: Code<N>) {
@@ -424,73 +454,14 @@ impl<N: Arithmetic> FieldDict<N> {
     }
 }
 
-/// A FUNCTIONAL DEPENDENCY within a shape (its declaration,
-/// `widening::key_deps`): every FOLLOWER cell's code is a function of
-/// the LEADER cell's. Followers carry no key bits; their codes are recorded
-/// per leader index (`Follow`) and checked on every row (module doc). A
-/// shape may hold several, their cells disjoint.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Deps {
-    pub leader: u32,
-    /// Sorted, distinct, the leader not among them.
-    pub followers: Vec<u32>,
-}
-
 /// A shape as the key space records it (its `shape::Layout`, written):
-/// its name (hash), signature, position cells and its key's dependencies.
+/// its name (hash), signature, position cells and joint field's cells.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShapeRecord {
     pub hash: u64,
     pub sig: Vec<u32>,
     pub pos: Option<(u32, u32)>,
-    pub deps: Vec<Deps>,
-}
-
-/// One dependency's FOLLOWERS (`Deps`): per follower, its code at each
-/// index of the leader's dictionary (as long as the leader's dictionary,
-/// always).
-#[derive(Clone, Debug)]
-pub struct Follow<N: Arithmetic> {
-    leader: u32,
-    cells: Vec<u32>,
-    cols: Vec<Vec<Code<N>>>,
-}
-
-impl<N: Arithmetic> Follow<N> {
-    #[inline]
-    pub fn leader(&self) -> u32 {
-        self.leader
-    }
-
-    /// The follower cells, sorted; a follower's SLOT is its place here.
-    #[inline]
-    pub fn cells(&self) -> &[u32] {
-        &self.cells
-    }
-
-    /// The code follower `slot` holds wherever the leader's index is `idx`.
-    #[inline]
-    pub fn code(&self, slot: usize, idx: u32) -> Code<N> {
-        self.cols[slot][idx as usize]
-    }
-
-    /// Leader indices recorded.
-    fn len(&self) -> usize {
-        self.cols.first().map_or(0, |c| c.len())
-    }
-}
-
-/// THE VIOLATION of a declared dependency: FATAL (module doc).
-#[cold]
-#[allow(clippy::too_many_arguments)]
-pub fn follower_violation<N: Arithmetic>(shape: u64, leader: u32, lcode: Code<N>, idx: u32, cell: u32, got: Code<N>, want: Code<N>, at: &str) -> ! {
-    panic!(
-        "exact keys: shape {shape:#x}: follower cell {cell} holds {:?} where the leader cell {leader} holds {:?} (index {idx}), \
-         recorded with {:?} ({at}): the declared key dependency is VIOLATED (`widening::CLOCKS`), and the two states would share a key",
-        got.value(),
-        lcode.value(),
-        want.value()
-    );
+    pub joint: Vec<u32>,
 }
 
 /// THE POINTER TOPOLOGY IS THE SHAPE'S: a field holding a pointer holds
@@ -510,8 +481,8 @@ fn pointer_violation<N: Arithmetic>(shape: u64, cell: u32, had: Code<N>, got: Co
     );
 }
 
-/// `code` joins a field (or a follower's column) whose first code is
-/// `first`: fatal where either is a pointer and they differ
+/// `code` joins a cell's codes (a field's, or a joint member's) whose first
+/// is `first`: fatal where either is a pointer and they differ
 /// (`pointer_violation`).
 #[inline]
 fn check_pointer<N: Arithmetic>(shape: u64, cell: u32, first: Option<Code<N>>, code: Code<N>, at: &str) {
@@ -522,22 +493,26 @@ fn check_pointer<N: Arithmetic>(shape: u64, cell: u32, first: Option<Code<N>>, c
     }
 }
 
-/// One shape's dictionaries (by cell; `None` for a cell that is not keyed,
-/// its `KeyRole`'s: a structure cell, or a follower: `Follow`).
+/// One shape's dictionaries (by the cell a field goes by, `Layout::keyed`;
+/// `None` for any other cell: a structure cell, a joint member but the
+/// first).
 #[derive(Clone, Debug)]
 pub struct ShapeKeys<N: Arithmetic> {
     layout: std::sync::Arc<Layout>,
     fields: Vec<Option<FieldDict<N>>>,
     next_bit: u32,
-    follows: Vec<Follow<N>>,
 }
 
 impl<N: Arithmetic> ShapeKeys<N> {
     /// A layout's empty dictionaries.
     fn new(layout: std::sync::Arc<Layout>) -> ShapeKeys<N> {
-        let fields = (0..layout.cells() as u32).map(|c| layout.role(c).keyed().then(FieldDict::new)).collect();
-        let follows = layout.deps().iter().map(|d| Follow { leader: d.leader, cells: d.followers.clone(), cols: vec![Vec::new(); d.followers.len()] }).collect();
-        ShapeKeys { layout, fields, next_bit: 0, follows }
+        let fields = (0..layout.cells() as u32)
+            .map(|c| match layout.role(c) {
+                KeyRole::Joint(0) => Some(FieldDict::new(layout.joint().len())),
+                r => r.keyed().then(|| FieldDict::new(1)),
+            })
+            .collect();
+        ShapeKeys { layout, fields, next_bit: 0 }
     }
 
     /// The shape's key layout.
@@ -546,33 +521,32 @@ impl<N: Arithmetic> ShapeKeys<N> {
         &self.layout
     }
 
-    /// A KEYED field's dictionary (`None`: not a value cell, or a follower).
+    /// The dictionary of the field cell `cell` names (`Layout::keyed`;
+    /// `None`: no field goes by it).
     #[inline]
     pub fn field(&self, cell: usize) -> Option<&FieldDict<N>> {
         self.fields.get(cell).and_then(|f| f.as_ref())
     }
 
-    /// The dependencies (empty: none), in the record's order.
+    /// The joint field's dictionary (`None`: the shape has none).
     #[inline]
-    pub fn follows(&self) -> &[Follow<N>] {
-        &self.follows
+    pub fn joint(&self) -> Option<&FieldDict<N>> {
+        self.field(*self.layout.joint().first()? as usize)
     }
 
-    /// A follower's dependency and slot (`KeyRole::Follower`).
-    #[inline]
-    pub fn follower(&self, cell: u32) -> Option<(usize, usize)> {
-        match self.layout.get(cell)? {
-            KeyRole::Follower { dep, slot } => Some((dep as usize, slot as usize)),
-            _ => None,
-        }
+    /// The fields: the cell each goes by, its cells (the joint field's
+    /// members in slot order) and its dictionary, in order.
+    pub fn fields(&self) -> impl Iterator<Item = (u32, &[u32], &FieldDict<N>)> + '_ {
+        self.layout.fields().map(|(c, cells)| (c, cells, self.field(c as usize).expect("a field goes by its cell")))
     }
 
-    /// The dependency `cell` leads (`KeyRole::Leader`).
+    /// Value cell `c`'s field and its slot there (`None`: not a value cell).
     #[inline]
-    fn leads(&self, cell: u32) -> Option<usize> {
-        match self.layout.get(cell)? {
-            KeyRole::Leader(g) => Some(g as usize),
-            _ => None,
+    pub fn field_of(&self, c: u32) -> Option<(&FieldDict<N>, usize)> {
+        match self.layout.get(c)? {
+            KeyRole::Structure => None,
+            KeyRole::Joint(slot) => Some((self.joint()?, slot as usize)),
+            KeyRole::Value | KeyRole::Position => Some((self.field(c as usize)?, 0)),
         }
     }
 
@@ -580,7 +554,7 @@ impl<N: Arithmetic> ShapeKeys<N> {
         self.next_bit
     }
 
-    /// Every value cell, keyed or follower, in order.
+    /// Every value cell, in order.
     pub fn value_cells(&self) -> impl Iterator<Item = u32> + '_ {
         self.layout.value_cells()
     }
@@ -590,48 +564,32 @@ impl<N: Arithmetic> ShapeKeys<N> {
         self.layout.code(cell, rt2.cols[cell as usize].at(lane))
     }
 
-    /// The key of `codes` (by value cell, in order), all present (a
-    /// follower's code the one recorded for its leader's among them).
+    /// The key of `codes` (every value cell's, by cell), all present.
     pub fn key_of_codes(&self, codes: &[(u32, Code<N>)]) -> Option<Key> {
-        let mut k = 0u128;
-        let mut lead = vec![NONE; self.follows.len()];
-        for &(c, code) in codes {
-            let Some(f) = self.field(c as usize) else { continue };
-            let i = f.find(code);
-            if i == NONE {
-                return None;
+        let code = |c: u32| codes.iter().find(|x| x.0 == c).map(|x| x.1);
+        let (mut k, mut row) = (0u128, Vec::new());
+        for (_, cells, f) in self.fields() {
+            row.clear();
+            for &m in cells {
+                row.push(code(m)?);
             }
-            if let Some(g) = self.leads(c) {
-                lead[g] = i;
-            }
-            k |= f.place(i);
-        }
-        for &(c, code) in codes {
-            if self.field(c as usize).is_some() {
-                continue;
-            }
-            let (g, slot) = self.follower(c)?;
-            if lead[g] == NONE || self.follows[g].code(slot, lead[g]) != code {
-                return None;
+            match f.find_row(&row) {
+                NONE => return None,
+                i => k |= f.place(i),
             }
         }
         Some(to_key(k))
     }
 
-    /// Value cell `c`'s code in key `k` (a follower's by its leader's
-    /// index; `None`: an index past a dictionary).
+    /// Value cell `c`'s code in key `k` (`None`: an index past its
+    /// dictionary).
     pub fn code_in(&self, c: u32, k: Key) -> Option<Code<N>> {
-        if let Some(f) = self.field(c as usize) {
-            return f.codes.get(f.index_in(k) as usize).copied();
-        }
-        let (g, slot) = self.follower(c)?;
-        let fl = &self.follows[g];
-        let d = self.field(fl.leader as usize).expect("a leader is keyed");
-        let i = d.index_in(k);
-        ((i as usize) < fl.len()).then(|| fl.code(slot, i))
+        let (f, slot) = self.field_of(c)?;
+        let i = f.index_in(k);
+        ((i as usize) < f.len()).then(|| f.row(i)[slot])
     }
 
-    /// The fields' codes of a key (the packing inverted), followers too.
+    /// The value cells' codes of a key (the packing inverted).
     pub fn decode(&self, k: Key) -> Vec<(u32, Code<N>)> {
         self.value_cells().map(|c| (c, self.code_in(c, k).unwrap_or(Code::other(u8::MAX, 0)))).collect()
     }
@@ -680,7 +638,9 @@ pub enum RowKey<N: Arithmetic> {
 }
 
 /// The exact content of a state some dictionary lacks a code of: the packed
-/// fields that hit and the (cell, code) of those that missed, by cell.
+/// fields that hit, and the fields that missed by the cell each goes by,
+/// as `(cell, code)` - a joint field's every member's code, in slot order,
+/// under that cell.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct MissKey<N: Arithmetic> {
@@ -690,6 +650,21 @@ pub struct MissKey<N: Arithmetic> {
 }
 
 impl<N: Arithmetic> MissKey<N> {
+    /// Its missing fields in `s`, its shape: the cell each goes by, and its
+    /// codes (a joint field's tuple, its members in slot order). A field cut
+    /// short, or under a cell no field goes by: FATAL.
+    fn fields<'s>(&'s self, s: &'s ShapeKeys<N>) -> impl Iterator<Item = (u32, &'s [(u32, Code<N>)])> + 's {
+        let mut rest = &self.missing[..];
+        std::iter::from_fn(move || {
+            let &(c, _) = rest.first()?;
+            let f = s.field(c as usize).unwrap_or_else(|| panic!("exact keys: shape {:#x}: a missing code under cell {c}, which no field goes by", self.shape));
+            assert!(rest.len() >= f.width && rest[..f.width].iter().all(|x| x.0 == c), "exact keys: shape {:#x}: field {c}'s tuple of {} cut short", self.shape, f.width);
+            let (run, more) = rest.split_at(f.width);
+            rest = more;
+            Some((c, run))
+        })
+    }
+
     /// A missing code's TERM of the content hash (`content_hash`).
     #[inline]
     pub fn term(cell: u32, code: Code<N>) -> u64 {
@@ -716,7 +691,8 @@ impl<N: Arithmetic> MissKey<N> {
 #[serde(bound = "")]
 pub struct KeyAdditions<N: Arithmetic> {
     pub shapes: Vec<ShapeRecord>,
-    /// `(shape, cell, index, code)`; a follower's index is its leader's.
+    /// `(shape, cell, index, code)`, by the cell a field goes by; a joint
+    /// field's tuples flat (the member is the index modulo its width).
     pub codes: Vec<(u64, u32, u32, Code<N>)>,
     /// `(shape, cell, run number of the field, first bit, bits)`.
     pub runs: Vec<(u64, u32, u32, u8, u8)>,
@@ -769,9 +745,15 @@ impl<N: Arithmetic> KeySpace<N> {
 
     /// Bytes its dictionaries hold (approximately: their vectors' room).
     pub fn alloc_bytes(&self) -> usize {
-        let field = |f: &FieldDict<N>| std::mem::size_of::<FieldDict<N>>() + f.codes.capacity() * std::mem::size_of::<Code<N>>() + f.num_slots.capacity() * std::mem::size_of::<NumSlot<N>>() + f.others.capacity() * std::mem::size_of::<(Code<N>, u32)>() + f.runs.capacity() * 2;
-        let follow = |s: &ShapeKeys<N>| s.follows.iter().flat_map(|fl| &fl.cols).map(|c| c.capacity() * std::mem::size_of::<Code<N>>()).sum::<usize>();
-        self.shapes.values().map(|s| s.fields.iter().flatten().map(field).sum::<usize>() + s.fields.capacity() * std::mem::size_of::<Option<FieldDict<N>>>() + follow(s)).sum::<usize>() + self.run_counts.capacity() * 20
+        let field = |f: &FieldDict<N>| {
+            std::mem::size_of::<FieldDict<N>>()
+                + f.codes.capacity() * std::mem::size_of::<Code<N>>()
+                + f.rows.capacity() * (std::mem::size_of::<(Box<[Code<N>]>, u32)>() + f.width * std::mem::size_of::<Code<N>>())
+                + f.num_slots.capacity() * std::mem::size_of::<NumSlot<N>>()
+                + f.others.capacity() * std::mem::size_of::<(Code<N>, u32)>()
+                + f.runs.capacity() * 2
+        };
+        self.shapes.values().map(|s| s.fields.iter().flatten().map(field).sum::<usize>() + s.fields.capacity() * std::mem::size_of::<Option<FieldDict<N>>>()).sum::<usize>() + self.run_counts.capacity() * 20
     }
 
     fn bump(&mut self) {
@@ -791,8 +773,9 @@ impl<N: Arithmetic> KeySpace<N> {
         self.shapes.values().map(|s| s.next_bit).max().unwrap_or(0)
     }
 
+    /// The cells' codes held (a joint field's tuple counts its members').
     pub fn codes(&self) -> usize {
-        self.shapes.values().flat_map(|s| s.fields.iter().flatten()).map(|f| f.len()).sum()
+        self.shapes.values().flat_map(|s| s.fields.iter().flatten()).map(|f| f.codes.len()).sum()
     }
 
     /// Register a shape (or check a known one's layout: two structures
@@ -800,7 +783,7 @@ impl<N: Arithmetic> KeySpace<N> {
     pub fn add_shape(&mut self, layout: &std::sync::Arc<Layout>, adds: &mut KeyAdditions<N>) -> bool {
         let hash = layout.hash();
         if let Some(s) = self.shapes.get(&hash) {
-            assert!(s.layout.deps() == layout.deps() || s.layout.sig() != layout.sig(), "exact keys: shape {hash:#x} under two key layouts ({:?} and {:?})", s.layout.deps(), layout.deps());
+            assert!(s.layout.joint() == layout.joint() || s.layout.sig() != layout.sig(), "exact keys: shape {hash:#x} under two key layouts (joint cells {:?} and {:?})", s.layout.joint(), layout.joint());
             assert!(*s.layout == **layout, "exact keys: two shapes under the hash {hash:#x} (a shape-hash collision)");
             return false;
         }
@@ -810,102 +793,31 @@ impl<N: Arithmetic> KeySpace<N> {
         true
     }
 
-    /// Append `codes` (sorted, distinct, none present) to `shape`'s field
-    /// `cell`, giving it bits if it needs more: a new run at the shape's
-    /// next free bit. Recorded in `adds`. Past `KEY_BITS`: FATAL. Not a
-    /// leader's (its codes come with their followers': `add_misses`).
+    /// Append `codes` to `shape`'s field `cell` (the cell it goes by): whole
+    /// tuples, flat, sorted and distinct, none present. A field gets bits
+    /// as it needs them: a new run at the shape's next free bit. Recorded
+    /// in `adds`. Past `KEY_BITS`: FATAL.
     pub fn add_codes(&mut self, shape: u64, cell: u32, codes: &[Code<N>], adds: &mut KeyAdditions<N>) {
-        let s = self.shapes.get(&shape).unwrap_or_else(|| panic!("exact keys: codes for the unknown shape {shape:#x}"));
-        assert!(s.leads(cell).is_none(), "exact keys: shape {shape:#x}: the leader cell {cell}'s codes added without their followers'");
-        self.push_codes(shape, cell, codes, adds);
-    }
-
-    /// `rows`' leader codes (sorted, distinct, none present) appended to
-    /// the leader of `shape`'s dependency `g`, each with its followers'
-    /// codes (in `Follow::cells` order) recorded at its index.
-    fn add_leader_codes(&mut self, shape: u64, g: usize, rows: &[(Code<N>, Vec<Code<N>>)], adds: &mut KeyAdditions<N>) {
-        let s = self.shapes.get(&shape).unwrap_or_else(|| panic!("exact keys: codes for the unknown shape {shape:#x}"));
-        let fl = &s.follows[g];
-        let (leader, first) = (fl.leader, fl.len() as u32);
-        let codes: Vec<Code<N>> = rows.iter().map(|r| r.0).collect();
-        self.push_codes(shape, leader, &codes, adds);
-        let fl = &mut self.shapes.get_mut(&shape).expect("the shape").follows[g];
-        for (i, (_, fol)) in rows.iter().enumerate() {
-            assert_eq!(fol.len(), fl.cells.len(), "exact keys: shape {shape:#x}: a leader code with {} of its {} followers' codes", fol.len(), fl.cells.len());
-            for (slot, &code) in fol.iter().enumerate() {
-                check_pointer(shape, fl.cells[slot], fl.cols[slot].first().copied(), code, "a follower's code added");
-                adds.codes.push((shape, fl.cells[slot], first + i as u32, code));
-                fl.cols[slot].push(code);
-            }
-        }
-    }
-
-    /// Every code of `misses` the dictionaries lack, per field SORTED and
-    /// appended (fields in (shape, cell) order: the dictionaries are a
-    /// function of the set of misses). A new leader code comes with its
-    /// followers' codes, which every miss holding it must agree on (else
-    /// FATAL: the dependency is violated); a miss holds its followers'
-    /// codes exactly when its leader's is new (`row_keys`). Their shapes
-    /// must be in.
-    pub fn add_misses<'a>(&mut self, misses: impl IntoIterator<Item = &'a MissKey<N>>, adds: &mut KeyAdditions<N>)
-    where
-        N: 'a,
-    {
-        use std::collections::btree_map::Entry;
-        enum New<N: Arithmetic> {
-            Codes(std::collections::BTreeSet<Code<N>>),
-            Leader(usize, std::collections::BTreeMap<Code<N>, Vec<Code<N>>>),
-        }
-        let mut new: std::collections::BTreeMap<(u64, u32), New<N>> = Default::default();
-        for m in misses {
-            let s = self.shapes.get(&m.shape).unwrap_or_else(|| panic!("exact keys: codes for the unknown shape {:#x}", m.shape));
-            let code_of = |fc: u32| m.missing.iter().find(|x| x.0 == fc).map(|x| x.1);
-            for &(c, code) in &m.missing {
-                if let Some(g) = s.leads(c) {
-                    let fl = &s.follows[g];
-                    let fol: Vec<Code<N>> = fl.cells.iter().map(|&fc| code_of(fc).unwrap_or_else(|| panic!("exact keys: shape {:#x}: a new leader code without follower cell {fc}'s", m.shape))).collect();
-                    let New::Leader(_, rows) = new.entry((m.shape, c)).or_insert_with(|| New::Leader(g, Default::default())) else { unreachable!("the leader's entry") };
-                    match rows.entry(code) {
-                        Entry::Vacant(e) => {
-                            e.insert(fol);
-                        }
-                        Entry::Occupied(e) => {
-                            if let Some(slot) = (0..fol.len()).find(|&k| e.get()[k] != fol[k]) {
-                                follower_violation(m.shape, c, code, NONE, fl.cells[slot], fol[slot], e.get()[slot], "two new states, one new leader code");
-                            }
-                        }
-                    }
-                } else if let Some((g, _)) = s.follower(c) {
-                    assert!(code_of(s.follows[g].leader).is_some(), "exact keys: shape {:#x}: follower cell {c} missing while its leader hit", m.shape);
-                } else {
-                    let New::Codes(set) = new.entry((m.shape, c)).or_insert_with(|| New::Codes(Default::default())) else { unreachable!("a field's entry") };
-                    set.insert(code);
-                }
-            }
-        }
-        for ((shape, cell), n) in new {
-            match n {
-                New::Codes(set) => self.add_codes(shape, cell, &set.into_iter().collect::<Vec<_>>(), adds),
-                New::Leader(g, rows) => self.add_leader_codes(shape, g, &rows.into_iter().collect::<Vec<_>>(), adds),
-            }
-        }
-    }
-
-    fn push_codes(&mut self, shape: u64, cell: u32, codes: &[Code<N>], adds: &mut KeyAdditions<N>) {
         if codes.is_empty() {
             return;
         }
         let s = self.shapes.get_mut(&shape).unwrap_or_else(|| panic!("exact keys: codes for the unknown shape {shape:#x}"));
         let next_bit = s.next_bit;
-        let f = s.fields.get_mut(cell as usize).and_then(|f| f.as_mut()).unwrap_or_else(|| panic!("exact keys: shape {shape:#x} cell {cell} is not a keyed value"));
-        for w in codes.windows(2) {
-            assert!(w[0] < w[1], "exact keys: codes added unsorted");
+        let joint = s.layout.joint();
+        let f = s.fields.get_mut(cell as usize).and_then(|f| f.as_mut()).unwrap_or_else(|| panic!("exact keys: shape {shape:#x}: no field goes by cell {cell}"));
+        let w = f.width;
+        assert!(codes.len() % w == 0, "exact keys: shape {shape:#x} cell {cell}: {} codes for tuples of {w}", codes.len());
+        let member = |slot: usize| if w == 1 { cell } else { joint[slot] };
+        for (a, b) in codes.chunks(w).zip(codes.chunks(w).skip(1)) {
+            assert!(a < b, "exact keys: codes added unsorted");
         }
-        for &c in codes {
-            assert!(f.find(c) == NONE, "exact keys: shape {shape:#x} cell {cell}: code {c:?} added twice");
-            check_pointer(shape, cell, f.codes.first().copied(), c, "added");
-            adds.codes.push((shape, cell, f.codes.len() as u32, c));
-            f.push(c);
+        for row in codes.chunks(w) {
+            assert!(f.find_row(row) == NONE, "exact keys: shape {shape:#x} cell {cell}: code {row:?} added twice");
+            for (slot, &c) in row.iter().enumerate() {
+                check_pointer(shape, member(slot), f.codes.get(slot).copied(), c, "added");
+                adds.codes.push((shape, cell, (f.codes.len() + slot) as u32, c));
+            }
+            f.push_row(row);
         }
         let need = bits_for(f.len());
         if need > f.bits {
@@ -925,6 +837,31 @@ impl<N: Arithmetic> KeySpace<N> {
         self.bump();
     }
 
+    /// Every code of `misses` the dictionaries lack, per field SORTED and
+    /// appended (fields in (shape, cell) order: the dictionaries are a
+    /// function of the set of misses). Their shapes must be in.
+    pub fn add_misses<'a>(&mut self, misses: impl IntoIterator<Item = &'a MissKey<N>>, adds: &mut KeyAdditions<N>)
+    where
+        N: 'a,
+    {
+        let mut new: std::collections::BTreeMap<(u64, u32), std::collections::BTreeSet<Vec<Code<N>>>> = Default::default();
+        let mut row: Vec<Code<N>> = Vec::new();
+        for m in misses {
+            let s = self.shapes.get(&m.shape).unwrap_or_else(|| panic!("exact keys: codes for the unknown shape {:#x}", m.shape));
+            for (c, run) in m.fields(s) {
+                row.clear();
+                row.extend(run.iter().map(|x| x.1));
+                let set = new.entry((m.shape, c)).or_default();
+                if !set.contains(&row) {
+                    set.insert(row.clone());
+                }
+            }
+        }
+        for ((shape, cell), set) in new {
+            self.add_codes(shape, cell, &set.into_iter().flatten().collect::<Vec<_>>(), adds);
+        }
+    }
+
     /// Replay recorded additions (in any order; from several frames at
     /// once): indices dense per field, runs disjoint per shape.
     pub fn apply(&mut self, mut adds: KeyAdditions<N>) -> anyhow::Result<()> {
@@ -934,26 +871,28 @@ impl<N: Arithmetic> KeySpace<N> {
             self.add_shape(&std::sync::Arc::new(layout), &mut scratch);
         }
         adds.codes.sort_unstable_by_key(|&(s, c, i, _)| (s, c, i));
-        for &(shape, cell, idx, code) in &adds.codes {
+        for run in adds.codes.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (shape, cell) = (run[0].0, run[0].1);
             let s = self.shapes.get_mut(&shape).ok_or_else(|| anyhow::anyhow!("exact keys: a code of the unknown shape {shape:#x}"))?;
-            if let Some((g, slot)) = s.follower(cell) {
-                let col = &mut s.follows[g].cols[slot];
-                anyhow::ensure!(idx as usize == col.len(), "exact keys: shape {shape:#x} follower cell {cell}: leader index {idx} recorded after {}", col.len());
-                check_pointer(shape, cell, col.first().copied(), code, "a follower's code replayed");
-                col.push(code);
-                continue;
+            let joint = s.layout.joint();
+            let f = s.fields.get_mut(cell as usize).and_then(|f| f.as_mut()).ok_or_else(|| anyhow::anyhow!("exact keys: shape {shape:#x}: no field goes by cell {cell}"))?;
+            let w = f.width;
+            anyhow::ensure!(run.len() % w == 0, "exact keys: shape {shape:#x} cell {cell}: {} codes for tuples of {w}", run.len());
+            for row in run.chunks(w) {
+                let codes: Vec<Code<N>> = row.iter().map(|x| x.3).collect();
+                for (slot, &(_, _, idx, code)) in row.iter().enumerate() {
+                    anyhow::ensure!(idx as usize == f.codes.len() + slot, "exact keys: shape {shape:#x} cell {cell}: code {idx} recorded after {}", f.codes.len() + slot);
+                    check_pointer(shape, if w == 1 { cell } else { joint[slot] }, f.codes.get(slot).copied(), code, "replayed");
+                }
+                anyhow::ensure!(f.find_row(&codes) == NONE, "exact keys: shape {shape:#x} cell {cell}: code {codes:?} recorded twice");
+                f.push_row(&codes);
             }
-            let f = s.fields.get_mut(cell as usize).and_then(|f| f.as_mut()).ok_or_else(|| anyhow::anyhow!("exact keys: shape {shape:#x} cell {cell} is not a value"))?;
-            anyhow::ensure!(idx as usize == f.len(), "exact keys: shape {shape:#x} cell {cell}: index {idx} recorded after {} codes", f.len());
-            anyhow::ensure!(f.find(code) == NONE, "exact keys: shape {shape:#x} cell {cell}: code {code:?} recorded twice");
-            check_pointer(shape, cell, f.codes.first().copied(), code, "replayed");
-            f.push(code);
         }
         adds.runs.sort_unstable_by_key(|&(s, c, n, _, _)| (s, c, n));
         let mut used: FxHashMap<u64, u128> = FxHashMap::default();
         for &(shape, cell, n, pos, len) in &adds.runs {
             let s = self.shapes.get_mut(&shape).ok_or_else(|| anyhow::anyhow!("exact keys: a run of the unknown shape {shape:#x}"))?;
-            let f = s.fields.get_mut(cell as usize).and_then(|f| f.as_mut()).ok_or_else(|| anyhow::anyhow!("exact keys: shape {shape:#x} cell {cell} is not a value"))?;
+            let f = s.fields.get_mut(cell as usize).and_then(|f| f.as_mut()).ok_or_else(|| anyhow::anyhow!("exact keys: shape {shape:#x}: no field goes by cell {cell}"))?;
             let count = self.run_counts.entry((shape, cell)).or_default();
             anyhow::ensure!(n == *count, "exact keys: shape {shape:#x} cell {cell}: run {n} recorded after {count}");
             *count += 1;
@@ -971,12 +910,6 @@ impl<N: Arithmetic> KeySpace<N> {
                     anyhow::ensure!(f.bits >= bits_for(f.len()), "exact keys: shape {:#x} cell {c}: {} codes in {} bits", s.layout.hash(), f.len(), f.bits);
                 }
             }
-            for fl in &s.follows {
-                let n = s.field(fl.leader as usize).expect("the leader is keyed").len();
-                for (slot, col) in fl.cols.iter().enumerate() {
-                    anyhow::ensure!(col.len() == n, "exact keys: shape {:#x} follower cell {}: {} codes for the leader's {n}", s.layout.hash(), fl.cells[slot], col.len());
-                }
-            }
         }
         self.bump();
         Ok(())
@@ -989,18 +922,10 @@ impl<N: Arithmetic> KeySpace<N> {
             .map(|(&h, s)| {
                 let mut fixed = 0u64;
                 let mut fields = Vec::new();
-                for (c, f) in s.fields.iter().enumerate() {
-                    let Some(f) = f else { continue };
-                    let mut hashes: Vec<u64> = f.codes.iter().map(|&code| ContentHash::code_hash(c as u32, code)).collect();
-                    // The leader's index stands for its followers' codes
-                    // too: a state hashes as it would keyed field by field.
-                    if let Some(fl) = s.leads(c as u32).map(|g| &s.follows[g]) {
-                        for (i, h) in hashes.iter_mut().enumerate() {
-                            for (slot, &fc) in fl.cells.iter().enumerate() {
-                                *h = h.wrapping_add(ContentHash::code_hash(fc, fl.code(slot, i as u32)));
-                            }
-                        }
-                    }
+                for (_, cells, f) in s.fields() {
+                    // A tuple hashes as its members' codes would, each keyed
+                    // alone: the content is the layout's free.
+                    let hashes: Vec<u64> = (0..f.len() as u32).map(|i| cells.iter().zip(f.row(i)).fold(0u64, |a, (&c, &code)| a.wrapping_add(ContentHash::code_hash(c, code)))).collect();
                     if f.runs.is_empty() {
                         // No bits: index 0 (a field never stored holds no code).
                         fixed = fixed.wrapping_add(hashes.first().copied().unwrap_or(0));
@@ -1032,14 +957,6 @@ impl<N: Arithmetic> KeySpace<N> {
                     out.runs.push((h, c as u32, n as u32, pos, len));
                 }
             }
-            // A follower's codes by the leader's index.
-            for fl in &s.follows {
-                for (slot, &c) in fl.cells.iter().enumerate() {
-                    for (i, &code) in fl.cols[slot].iter().enumerate() {
-                        out.codes.push((h, c, i as u32, code));
-                    }
-                }
-            }
         }
         out
     }
@@ -1052,50 +969,43 @@ impl<N: Arithmetic> KeySpace<N> {
 
     /// Every row's key of a CANONICAL block: packed where every code is in the
     /// dictionaries, else its exact content. A block whose shape is known must
-    /// have its signature. A row whose leader hits has its followers CHECKED
-    /// (a difference is FATAL); a row whose leader misses holds its
-    /// followers' codes in its content (`add_misses` records them).
+    /// have its signature.
     pub fn row_keys(&self, rt2: &Rt2<N>) -> Vec<RowKey<N>> {
-        let Some(s) = self.shapes.get(&rt2.shape_hash()) else {
-            // An unknown shape: every field is missing (its followers too,
-            // whatever its layout).
-            let s = ShapeKeys::<N>::new(std::sync::Arc::new(Layout::of_deps(rt2, Vec::new())));
-            return (0..rt2.width)
-                .map(|lane| RowKey::Miss(MissKey { shape: rt2.shape_hash(), partial: (0, 0), missing: s.value_cells().map(|c| (c, s.code_at(rt2, c, lane))).collect() }))
-                .collect();
+        let unknown;
+        let s = match self.shapes.get(&rt2.shape_hash()) {
+            Some(s) => {
+                assert!(s.layout.sig() == rt2.shape.sig(), "exact keys: two shapes under the hash {:#x} (a shape-hash collision)", rt2.shape_hash());
+                s
+            }
+            // An unknown shape: every field is missing.
+            None => {
+                unknown = ShapeKeys::<N>::new(std::sync::Arc::new(Layout::of(rt2)));
+                &unknown
+            }
         };
-        assert!(s.layout.sig() == rt2.shape.sig(), "exact keys: two shapes under the hash {:#x} (a shape-hash collision)", rt2.shape_hash());
-        let cells = s.layout.keyed();
+        let mut row = Vec::new();
         (0..rt2.width)
             .map(|lane| {
                 let (mut k, mut missing) = (0u128, Vec::new());
-                for &c in cells {
-                    let code = s.code_at(rt2, c, lane);
-                    let f = s.field(c as usize).expect("a value cell");
-                    match f.find(code) {
-                        NONE => missing.push((c, code)),
-                        i => k |= f.place(i),
-                    }
-                }
-                for fl in &s.follows {
-                    let lead = s.field(fl.leader as usize).expect("the leader is keyed").find(s.code_at(rt2, fl.leader, lane));
-                    if lead == NONE {
-                        missing.extend(fl.cells.iter().map(|&c| (c, s.code_at(rt2, c, lane))));
-                    } else {
-                        for (slot, &c) in fl.cells.iter().enumerate() {
-                            let (got, want) = (s.code_at(rt2, c, lane), fl.code(slot, lead));
-                            if got != want {
-                                follower_violation(rt2.shape_hash(), fl.leader, s.code_at(rt2, fl.leader, lane), lead, c, got, want, &format!("the boundary, lane {lane}"));
-                            }
+                for (c, cells, f) in s.fields() {
+                    if cells.len() == 1 {
+                        let code = s.code_at(rt2, c, lane);
+                        match f.find(code) {
+                            NONE => missing.push((c, code)),
+                            i => k |= f.place(i),
                         }
+                        continue;
+                    }
+                    row.clear();
+                    row.extend(cells.iter().map(|&m| s.code_at(rt2, m, lane)));
+                    match f.find_row(&row) {
+                        NONE => missing.extend(row.iter().map(|&code| (c, code))),
+                        i => k |= f.place(i),
                     }
                 }
                 if missing.is_empty() {
                     RowKey::Hit(to_key(k))
                 } else {
-                    if !s.follows.is_empty() {
-                        missing.sort_unstable_by_key(|m| m.0);
-                    }
                     RowKey::Miss(MissKey { shape: rt2.shape_hash(), partial: to_key(k), missing })
                 }
             })
@@ -1115,14 +1025,13 @@ impl<N: Arithmetic> KeySpace<N> {
     }
 
     /// Add every code of the rows of `blocks` (CANONICAL) the dictionaries
-    /// lack - per field SORTED - and their shapes, laid out under the
-    /// update classes `lag` (`widening::key_deps`): frame 0's seeding.
-    pub fn absorb(&mut self, blocks: &[&Rt2<N>], lag: &crate::widening::ClockLag) -> KeyAdditions<N> {
+    /// lack - per field SORTED - and their shapes: frame 0's seeding.
+    pub fn absorb(&mut self, blocks: &[&Rt2<N>]) -> KeyAdditions<N> {
         let mut adds = KeyAdditions::default();
         let mut shapes: Vec<&Rt2<N>> = blocks.to_vec();
         shapes.sort_by_key(|b| b.shape_hash());
         for b in &shapes {
-            self.add_shape(&std::sync::Arc::new(Layout::of(b, lag)), &mut adds);
+            self.add_shape(&std::sync::Arc::new(Layout::of(b)), &mut adds);
         }
         let misses: Vec<MissKey<N>> = blocks
             .iter()
@@ -1136,31 +1045,18 @@ impl<N: Arithmetic> KeySpace<N> {
         adds
     }
 
-    /// A miss's final key, its codes all in (`add_misses`); its followers,
-    /// present exactly where their leader is, CHECKED against the record.
+    /// A miss's final key, its codes all in (`add_misses`).
     pub fn complete(&self, m: &MissKey<N>) -> Key {
         let s = self.shapes.get(&m.shape).unwrap_or_else(|| panic!("exact keys: completing a key of the unknown shape {:#x}", m.shape));
         let mut k = of_key(m.partial);
-        let mut lead: Vec<Option<(u32, Code<N>)>> = vec![None; s.follows.len()];
-        for &(c, code) in &m.missing {
-            let Some(f) = s.field(c as usize) else { continue };
-            let i = f.find(code);
+        let mut row = Vec::new();
+        for (c, run) in m.fields(s) {
+            row.clear();
+            row.extend(run.iter().map(|x| x.1));
+            let f = s.field(c as usize).expect("a field");
+            let i = f.find_row(&row);
             assert!(i != NONE, "exact keys: completing a key whose codes are not all in (shape {:#x} cell {c})", m.shape);
-            if let Some(g) = s.leads(c) {
-                lead[g] = Some((i, code));
-            }
             k |= f.place(i);
-        }
-        for &(c, code) in &m.missing {
-            if s.field(c as usize).is_some() {
-                continue;
-            }
-            let (g, slot) = s.follower(c).unwrap_or_else(|| panic!("exact keys: shape {:#x} cell {c} is not a value", m.shape));
-            let fl = &s.follows[g];
-            let (i, lcode) = lead[g].unwrap_or_else(|| panic!("exact keys: shape {:#x}: follower cell {c} missing while its leader hit", m.shape));
-            if fl.code(slot, i) != code {
-                follower_violation(m.shape, fl.leader, lcode, i, c, code, fl.code(slot, i), "a provisional key made final");
-            }
         }
         to_key(k)
     }
@@ -1301,7 +1197,7 @@ mod tests {
             v
         };
         for _ in 0..2000 {
-            let mut f = FieldDict::<P8>::new();
+            let mut f = FieldDict::<P8>::new(1);
             let (mut pos, mut total) = ((next() % 40) as u32, 0u32);
             for _ in 0..1 + next() % 8 {
                 let len = 1 + (next() % 8) as u32;
@@ -1356,7 +1252,7 @@ mod tests {
     /// the records (in any order) rebuilds the same keys.
     #[test]
     fn keys_are_stable_exact_and_replayable() {
-        let rec = ShapeRecord { hash: 7, sig: vec![1, 1, 4, 1, u32::MAX], pos: None, deps: Vec::new() };
+        let rec = ShapeRecord { hash: 7, sig: vec![1, 1, 4, 1, u32::MAX], pos: None, joint: Vec::new() };
         let mut ks = KeySpace::new();
         let mut adds = KeyAdditions::default();
         assert!(ks.add_shape(&lay(&rec), &mut adds));
@@ -1444,81 +1340,65 @@ mod tests {
         assert_ne!(Code::of_pos(AV::Ival(px(0), px(1 << 16))), Code::of_pos(AV::Ival(px(0), px(2 << 16))), "an interval's width is the key's");
     }
 
-    /// A three-value-cell shape (cells 0, 1, 2): cell 0 the leader of 1 and 2.
-    fn dep_space() -> (KeySpace<P8>, KeyAdditions<P8>) {
-        let rec = ShapeRecord { hash: 5, sig: vec![1, 1, 1, u32::MAX], pos: None, deps: vec![Deps { leader: 0, followers: vec![1, 2] }] };
+    /// A three-value-cell shape (cells 0, 1, 2): cells 1 and 2 its joint
+    /// field.
+    fn joint_space() -> (KeySpace<P8>, KeyAdditions<P8>) {
+        let rec = ShapeRecord { hash: 5, sig: vec![1, 1, 1, u32::MAX], pos: None, joint: vec![1, 2] };
         let mut ks = KeySpace::new();
         let mut adds = KeyAdditions::default();
         ks.add_shape(&lay(&rec), &mut adds);
         (ks, adds)
     }
 
-    /// A miss of the dependent shape: the leader's code and its followers'.
-    fn dep_miss(l: i32, a: i32, b: i32) -> MissKey<P8> {
-        MissKey { shape: 5, partial: (0, 0), missing: vec![(0, n(l)), (1, n(a)), (2, n(b))] }
+    /// A miss of the joint shape: cell 0's code and the tuple's, under its
+    /// first member.
+    fn joint_miss(l: i32, a: i32, b: i32) -> MissKey<P8> {
+        MissKey { shape: 5, partial: (0, 0), missing: vec![(0, n(l)), (1, n(a)), (1, n(b))] }
     }
 
-    /// FOLLOWERS carry no key bits, decode from the leader's index, hash as
-    /// keyed fields would, and round-trip through the records.
+    /// THE JOINT FIELD keys its tuples: bits for its distinct tuples alone,
+    /// any two that differ anywhere told apart, decoded member by member,
+    /// replayed from its records, and hashed as its members keyed alone
+    /// would be.
     #[test]
-    fn followers_have_no_bits_and_round_trip() {
-        let (mut ks, mut adds) = dep_space();
-        // Two misses share a new leader code with the same followers: one row.
-        ks.add_misses(&[dep_miss(7, 1, 1), dep_miss(3, 1, 2), dep_miss(7, 1, 1), dep_miss(9, 4, 2)], &mut adds);
+    fn a_joint_field_keys_its_tuples_and_round_trips() {
+        let (mut ks, mut adds) = joint_space();
+        // Two misses share a tuple: one code; (1, 2) and (2, 1) are two.
+        ks.add_misses(&[joint_miss(7, 1, 1), joint_miss(3, 1, 2), joint_miss(7, 1, 1), joint_miss(9, 2, 1)], &mut adds);
         let s = ks.shape(5).unwrap();
-        assert_eq!(s.bits(), 2, "three leader codes, no follower bits");
-        assert!(s.field(1).is_none() && s.field(2).is_none(), "followers have no dictionary");
-        let k = ks.complete(&dep_miss(9, 4, 2));
-        assert_eq!(s.decode(k), vec![(0, n(9)), (1, n(4)), (2, n(2))]);
-        assert_eq!(s.key_of_codes(&[(0, n(3)), (1, n(1)), (2, n(2))]), Some(ks.complete(&dep_miss(3, 1, 2))));
-        assert_eq!(s.key_of_codes(&[(0, n(3)), (1, n(1)), (2, n(1))]), None, "a follower other than the record's is no key");
+        assert_eq!(s.joint().unwrap().len(), 3, "three tuples");
+        assert_eq!(s.bits(), 4, "cell 0's three codes and the tuples' three: two bits each");
+        assert!(s.field(2).is_none(), "the joint field goes by its first member");
+        let k = ks.complete(&joint_miss(9, 2, 1));
+        assert_eq!(s.decode(k), vec![(0, n(9)), (1, n(2)), (2, n(1))]);
+        assert_eq!(s.key_of_codes(&[(0, n(3)), (1, n(1)), (2, n(2))]), Some(ks.complete(&joint_miss(3, 1, 2))));
+        assert_eq!(s.key_of_codes(&[(0, n(3)), (1, n(2)), (2, n(2))]), None, "a tuple the field lacks is no key, its members' codes held or not");
         let r = KeySpace::from_additions(adds.clone()).unwrap();
-        assert_eq!(r.shape(5).unwrap().decode(k), s.decode(k), "the records replay the followers");
+        assert_eq!(r.shape(5).unwrap().decode(k), s.decode(k), "the records replay the tuples");
         let again = KeySpace::from_additions(ks.to_additions()).unwrap();
         assert_eq!(again.shape(5).unwrap().decode(k), s.decode(k));
         // The content hash is the layout's free: as if every cell were keyed.
-        let flat_rec = ShapeRecord { hash: 5, sig: vec![1, 1, 1, u32::MAX], pos: None, deps: Vec::new() };
+        let flat_rec = ShapeRecord { hash: 5, sig: vec![1, 1, 1, u32::MAX], pos: None, joint: Vec::new() };
         let mut flat = KeySpace::new();
         let mut fa = KeyAdditions::default();
         flat.add_shape(&lay(&flat_rec), &mut fa);
-        flat.add_misses(&[dep_miss(7, 1, 1), dep_miss(3, 1, 2), dep_miss(9, 4, 2)], &mut fa);
-        let fk = flat.complete(&dep_miss(9, 4, 2));
+        let flat_miss = |l: i32, a: i32, b: i32| MissKey { shape: 5, partial: (0, 0), missing: vec![(0, n(l)), (1, n(a)), (2, n(b))] };
+        flat.add_misses(&[flat_miss(7, 1, 1), flat_miss(3, 1, 2), flat_miss(9, 2, 1)], &mut fa);
+        let fk = flat.complete(&flat_miss(9, 2, 1));
         assert_eq!(ks.content_hash().key(5, k), flat.content_hash().key(5, fk), "a state hashes alike in both layouts");
-        // A replay missing a follower's record is refused.
+        // A replay with a tuple cut short is refused.
         let mut cut = adds;
-        cut.codes.retain(|&(_, c, i, _)| !(c == 2 && i == 2));
-        assert!(KeySpace::from_additions(cut).is_err(), "a leader index without its follower's code");
+        cut.codes.retain(|&(_, c, i, _)| !(c == 1 && i == 5));
+        assert!(KeySpace::from_additions(cut).is_err(), "a tuple without its last member's code");
     }
 
-    /// Two new states holding one new leader code with different followers:
-    /// the dependency is violated, FATAL.
+    /// A missing joint field cut short is FATAL (its content would be
+    /// another field's).
     #[test]
-    #[should_panic(expected = "declared key dependency is VIOLATED")]
-    fn a_new_leader_with_two_followers_is_fatal() {
-        let (mut ks, _) = dep_space();
-        ks.add_misses(&[dep_miss(7, 1, 1), dep_miss(7, 1, 2)], &mut KeyAdditions::default());
-    }
-
-    /// A row whose leader hits but whose follower differs from the record:
-    /// FATAL at the boundary (a block keyed against the space).
-    #[test]
-    #[should_panic(expected = "declared key dependency is VIOLATED")]
-    fn a_follower_other_than_the_record_is_fatal_at_the_boundary() {
-        use crate::runtime2::{Col, NONE};
-        let room = celeste_core::room::Room::of((1, 0));
-        let shape = crate::shape::Shape::intern(vec![Cell::Val, Cell::Val, Cell::Val], vec![NONE; celeste_names::GLOBAL_NAMES.len()]);
-        let num = |x: i16| AV::Num(P8::from_i16(x));
-        let b = Rt2::<P8>::new(2, shape, vec![Col::U(num(7)), Col::U(num(1)), Col::V(vec![num(1), num(2)])], crate::runtime2::static_strings(), room);
-        let deps = Deps { leader: 0, followers: vec![1, 2] };
-        let rec = ShapeRecord { hash: b.shape_hash(), sig: b.shape.sig().to_vec(), pos: None, deps: vec![deps] };
-        let mut ks = KeySpace::new();
-        let mut adds = KeyAdditions::default();
-        ks.add_shape(&lay(&rec), &mut adds);
-        let raw = |x: i32| Code::num((x << 16) as u32, (x << 16) as u32);
-        let first = MissKey { shape: rec.hash, partial: (0, 0), missing: vec![(0, raw(7)), (1, raw(1)), (2, raw(1))] };
-        ks.add_misses(&[first], &mut adds);
-        // Lane 0 is the record's; lane 1's cell 2 is not.
-        ks.row_keys(&b);
+    #[should_panic(expected = "cut short")]
+    fn a_missing_tuple_cut_short_is_fatal() {
+        let (mut ks, mut adds) = joint_space();
+        ks.add_misses(&[MissKey { shape: 5, partial: (0, 0), missing: vec![(0, n(1)), (1, n(1))] }], &mut adds);
     }
 
     fn ptr(t: u32) -> Code<P8> {
@@ -1537,7 +1417,7 @@ mod tests {
     /// first; replayed from records too.
     #[test]
     fn a_pointer_field_holds_exactly_one_code() {
-        let rec = ShapeRecord { hash: 9, sig: vec![1, 1, u32::MAX], pos: None, deps: Vec::new() };
+        let rec = ShapeRecord { hash: 9, sig: vec![1, 1, u32::MAX], pos: None, joint: Vec::new() };
         let mut ks = KeySpace::new();
         let mut adds = KeyAdditions::default();
         ks.add_shape(&lay(&rec), &mut adds);
@@ -1554,18 +1434,18 @@ mod tests {
         breaks_the_topology("a replay gave a pointer field two codes", || drop(KeySpace::<P8>::from_additions(replay)));
     }
 
-    /// A follower holding one pointer at every leader index is fine; two
-    /// are FATAL.
+    /// A joint member holding one pointer in every tuple is fine; two are
+    /// FATAL.
     #[test]
-    fn a_followers_pointer_is_one_code() {
-        let (mut ks, mut adds) = dep_space();
-        let miss = |l: i32, p: u32| MissKey { shape: 5, partial: (0, 0), missing: vec![(0, n(l)), (1, ptr(p)), (2, n(0))] };
+    fn a_joint_members_pointer_is_one_code() {
+        let (mut ks, mut adds) = joint_space();
+        let miss = |l: i32, p: u32| MissKey { shape: 5, partial: (0, 0), missing: vec![(1, ptr(p)), (1, n(l))] };
         ks.add_misses(&[miss(1, 7), miss(2, 7)], &mut adds);
         let replay = adds.clone();
-        breaks_the_topology("a follower's pointer differed between leader codes", || ks.add_misses(&[miss(3, 8)], &mut adds));
+        breaks_the_topology("a joint member's pointer differed between tuples", || ks.add_misses(&[miss(3, 8)], &mut adds));
         let mut bad = replay;
-        bad.codes.iter_mut().filter(|c| c.1 == 1 && c.2 == 1).for_each(|c| c.3 = ptr(8));
-        breaks_the_topology("a replayed follower's pointer differed", || drop(KeySpace::<P8>::from_additions(bad)));
+        bad.codes.iter_mut().filter(|c| c.1 == 1 && c.2 == 2).for_each(|c| c.3 = ptr(8));
+        breaks_the_topology("a replayed joint member's pointer differed", || drop(KeySpace::<P8>::from_additions(bad)));
     }
 
     /// Past 127 bits is fatal, never truncated.
@@ -1575,7 +1455,7 @@ mod tests {
         let sig: Vec<u32> = std::iter::repeat_n(1, 9).chain([u32::MAX]).collect();
         let mut ks = KeySpace::new();
         let mut adds = KeyAdditions::default();
-        ks.add_shape(&lay(&ShapeRecord { hash: 1, sig, pos: None, deps: Vec::new() }), &mut adds);
+        ks.add_shape(&lay(&ShapeRecord { hash: 1, sig, pos: None, joint: Vec::new() }), &mut adds);
         let codes: Vec<Code<P8>> = (0..1 << 15).map(n).collect();
         for c in 0..9 {
             ks.add_codes(1, c, &codes, &mut adds);

@@ -563,8 +563,6 @@ pub struct UnitSink<'a, N: Rem> {
     /// and the content of the next one, its buffer reused (`provisional_key`).
     prov: &'a Provisional<N>,
     miss: MissKey<N>,
-    /// The clocks' update classes a new shape's key is laid out under.
-    lag: celeste_engine::widening::ClockLag,
     frame: u32,
     pub(crate) worker: u32,
     pub(crate) unit: u32,
@@ -604,7 +602,6 @@ impl<'a, N: Rem> UnitSink<'a, N> {
             skeletons,
             prov,
             miss: MissKey { shape: 0, partial: (0, 0), missing: Vec::new() },
-            lag: crate::trace::cart::clock_lag(s),
             frame,
             worker,
             unit: 0,
@@ -872,7 +869,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         w.widen_to(level);
         w.canonical();
         if self.keys.shape(w.shape_hash()).is_none() {
-            self.note_shape(&std::sync::Arc::new(celeste_engine::shape::Layout::of(&w, &self.lag)));
+            self.note_shape(&std::sync::Arc::new(celeste_engine::shape::Layout::of(&w)));
         }
         let key = match self.keys.row_keys(&w).swap_remove(0) {
             RowKey::Hit(k) => k,

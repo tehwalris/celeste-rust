@@ -262,6 +262,31 @@ sounds like one of these. The full write-ups are in git history.
   18.2 GB, (1,2) any% 8 min / 6.7 GB, every result kept (plans/results.md).
   So `p`, the worlds, `split::Points` and the reference engine's refusal
   went (2026-10-25).
+- **Platforms keyed by a leader** (key dependencies, `exact::Deps`,
+  `widening::CLOCKS` and `ClockLag`, 2026-10-25 .. 12-05): the first
+  platform's `spd.x` and `rem.x` LED every other platform cell (in room
+  (6,0) 562 cells a shape), each follower's code recorded per leader code
+  and CHECKED on every row wherever a key was formed, a difference fatal.
+  It rested on a premise - the followers a function of the leaders - that
+  real play broke (C15: the loading frame splits the platforms into two
+  update classes, a declaration per class from the settings), and it made
+  room (6,0) slow: a new leader code's provisional content carried all 562
+  follower codes (interned, compared, cloned at the frame's end, serially),
+  decode rebuilt every follower of every key, the emission checked them.
+  Replaced by the JOINT field (`shape::JOINT`: the platforms' `x`, `last`,
+  `spd.x`, `rem.x` one field whose codes are whole tuples, exact by
+  construction, no premise, no settings): any% (6,0) in real play,
+  release, 16 threads, load 10-15, step 114 -> 115: 547 -> 330 G
+  instructions (5,101 -> 3,081 an emission; the emission's own symbols
+  ~1,520 -> ~570 an emission), 3.60 -> 2.15 s (decode 4.5 -> 1.6
+  worker-s, emit 14.2 -> 5.8, the key finalization 467 -> 10 ms, the
+  wins 274 -> 82 ms); the forward's frames 2-116 51.9 -> 24.9 s (its key
+  finalization 11.1 -> 0.2 s); key bits 48 -> 42; every frame's states,
+  edges and hulls identical (`ckhash --edges --hulls` f0-f116), the
+  kernels' text identical. What a new tuple still costs: its rows'
+  provisional keys (7.5% of step 116's edge bundles), their contents
+  copied from the slice's read (`emit::Tuples`; reading them lane by lane
+  was 7% of the step).
 - **The rem rungs and the precision ladder** (deleted 2026-10-05): a move
   straddling a bucket edge emits a sliver row the boundary widens to the
   whole bucket, so marks grew 2-2.6x a rung; six ladders of room (3,3) ran

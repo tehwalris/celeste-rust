@@ -9,16 +9,18 @@
 //!                 one registry of them (two signatures under a hash: FATAL)
 //!   * `Anchors` - the cells a row's cell is computed from: the POSITION
 //!                 object's `x`/`y`, the `room`'s, the first player's
+//!   * `JOINT`   - the cells a shape keys as ONE field: the moving
+//!                 platforms' (`Layout::joint`)
 //!   * `Layout`  - a shape's key as a key space lays it out: per cell its
-//!                 `KeyRole` (structure, value, position, a dependency's
-//!                 leader or follower), the record it is written as
+//!                 `KeyRole` (structure, value, position, a member of the
+//!                 joint field), the record it is written as
 
 use std::sync::Arc;
 
 use celeste_core::arith::Arithmetic;
 use serde::{Deserialize, Serialize};
 
-use crate::exact::{Code, Deps, ShapeRecord};
+use crate::exact::{Code, ShapeRecord};
 use crate::runtime2::{names, Rt2, AV};
 
 /// A cell's kind, as the signature names it (`Cell::kind`).
@@ -408,12 +410,10 @@ pub enum KeyRole {
     /// A position coordinate, keyed by its value less its low end's whole
     /// pixels (`Code::of_pos`: the row's cell holds those).
     Position,
-    /// A value keyed by its code that its dependency's followers' codes are
-    /// a function of (`exact::Deps`; the dependency's index).
-    Leader(u8),
-    /// A value of dependency `dep` (its `slot`-th follower): no key bits, its
-    /// code recorded per leader index (`exact::Follow`) and checked.
-    Follower { dep: u8, slot: u16 },
+    /// Member `slot` of the shape's JOINT field (`JOINT`): keyed by the
+    /// whole tuple of the members' codes (`Code::of` each), one dictionary
+    /// named by its first member.
+    Joint(u16),
 }
 
 impl KeyRole {
@@ -427,51 +427,85 @@ impl KeyRole {
         }
     }
 
-    /// Has the cell a dictionary and key bits?
+    /// Does a field's dictionary go by this cell (a value, a position, the
+    /// joint field's first member)?
     #[inline]
     pub fn keyed(self) -> bool {
-        matches!(self, KeyRole::Value | KeyRole::Position | KeyRole::Leader(_))
+        matches!(self, KeyRole::Value | KeyRole::Position | KeyRole::Joint(0))
+    }
+}
+
+/// THE JOINT FIELD: the objects whose cells a shape keys as ONE field, and
+/// which of their fields. A MOVING PLATFORM is a function of the updates it
+/// has had since the room loaded (`move` steps `rem.x` by `dir * 0.65`
+/// modulo 1, `x` the pixels wrapping between -16 and 128, `last` is `x`
+/// after its update, `spd.x` 0 until its first update sets it; nothing else
+/// writes them), so a room's platforms take one tuple of values per update
+/// count - per CLASS of update counts, where real play's loading frame
+/// updates some of them once more (plans/correctness.md C15), and anew after
+/// a restart. Keyed field by field, room (6,0)'s ten would need more than
+/// 127 key bits by step 17; keyed as one field, their tuple's dictionary
+/// holds one code an update count. Exact by construction, whatever the
+/// platforms do: two tuples that differ anywhere are two codes, so nothing
+/// here is a premise. Their other cells (`y`, `dir`, `hitbox`, ...) hold one
+/// value each: ordinary fields, without bits.
+pub struct Joint {
+    pub objects: &'static str,
+    pub fields: &'static [&'static [&'static str]],
+}
+
+pub const JOINT: Joint = Joint { objects: "platform", fields: &[&["x"], &["last"], &["spd", "x"], &["rem", "x"]] };
+
+impl Joint {
+    /// Block `b`'s joint cells, sorted (none without an instance). An
+    /// instance without one of the fields is FATAL.
+    pub fn cells<N: Arithmetic>(&self, b: &Rt2<N>) -> Vec<u32> {
+        let path = |field: &[&str]| -> Vec<u32> { field.iter().map(|n| celeste_names::field(n)).collect() };
+        let mut out: Vec<u32> = b
+            .objects_of_type(celeste_names::global(self.objects))
+            .into_iter()
+            .flat_map(|o| self.fields.iter().map(move |f| (o, f)))
+            .map(|(o, f)| b.slot_cell(Some(o), &path(f)).unwrap_or_else(|| panic!("the joint field: a `{}` without `{}`", self.objects, f.join("."))))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 
 /// A SHAPE'S KEY LAYOUT: its name (hash), its signature (interned: `sig`),
-/// its position cells and key dependencies, which it is recorded as
-/// (`record`, a key space's `ShapeRecord`) - and per cell its `KeyRole`.
-/// Two producers of one shape under different layouts are told apart like a
-/// collision (`exact::KeySpace::add_shape`).
+/// its position cells and joint field, which it is recorded as (`record`, a
+/// key space's `ShapeRecord`) - and per cell its `KeyRole`. Two producers
+/// of one shape under different layouts are told apart like a collision
+/// (`exact::KeySpace::add_shape`).
 #[derive(Debug, PartialEq)]
 pub struct Layout {
     hash: u64,
     sig: Arc<[u32]>,
     pos: Option<(u32, u32)>,
-    deps: Vec<Deps>,
+    joint: Vec<u32>,
     roles: Box<[KeyRole]>,
-    /// The keyed cells, in order.
+    /// The cells the fields go by (a field's dictionary each: the value
+    /// cells, the joint field's first member), in order.
     keyed: Box<[u32]>,
 }
 
 impl Layout {
-    /// Block `b`'s shape (its `shape_hash` set), its key laid out as it
-    /// declares under the update classes `lag` (`widening::key_deps`). A
-    /// layout that is none is FATAL.
-    pub fn of<N: Arithmetic>(b: &Rt2<N>, lag: &crate::widening::ClockLag) -> Layout {
-        Layout::of_deps(b, crate::widening::key_deps(b, lag))
-    }
-
-    /// `of`, with the dependencies `deps` (none: every value keyed).
-    pub fn of_deps<N: Arithmetic>(b: &Rt2<N>, deps: Vec<Deps>) -> Layout {
-        Layout::new(b.shape.hash(), b.shape.sig().clone(), Anchors::of(b).pos(), deps).unwrap_or_else(|e| panic!("{e}"))
+    /// Block `b`'s shape (its `shape_hash` set), its key laid out: its
+    /// position (`Anchors`) and joint field (`JOINT`). A layout that is none
+    /// is FATAL.
+    pub fn of<N: Arithmetic>(b: &Rt2<N>) -> Layout {
+        Layout::new(b.shape.hash(), b.shape.sig().clone(), Anchors::of(b).pos(), JOINT.cells(b)).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// A key space's record of a shape, as its layout.
     pub fn from_record(r: &ShapeRecord) -> Result<Layout, String> {
-        Layout::new(r.hash, sig::intern(r.hash, r.sig.clone()), r.pos, r.deps.clone())
+        Layout::new(r.hash, sig::intern(r.hash, r.sig.clone()), r.pos, r.joint.clone())
     }
 
-    /// The layout, if it is one: the position cells value cells, every
-    /// dependency's followers sorted, distinct and nonempty, its leader and
-    /// followers value cells, none a position, none in two places.
-    fn new(hash: u64, sig: Arc<[u32]>, pos: Option<(u32, u32)>, deps: Vec<Deps>) -> Result<Layout, String> {
+    /// The layout, if it is one: the position cells value cells, the joint
+    /// cells sorted, distinct value cells, none a position.
+    fn new(hash: u64, sig: Arc<[u32]>, pos: Option<(u32, u32)>, joint: Vec<u32>) -> Result<Layout, String> {
         let kinds = sig::kinds(&sig).map_err(|e| format!("exact keys: shape {hash:#x}: {e}"))?;
         let mut roles: Vec<KeyRole> = kinds.iter().map(|&k| if k == Kind::Val { KeyRole::Value } else { KeyRole::Structure }).collect();
         let mut set = |c: u32, role: KeyRole, what: &str| -> Result<(), String> {
@@ -487,24 +521,20 @@ impl Layout {
             set(x, KeyRole::Position, "the position")?;
             set(y, KeyRole::Position, "the position")?;
         }
-        for (g, d) in deps.iter().enumerate() {
-            if d.followers.is_empty() || d.followers.windows(2).any(|w| w[0] >= w[1]) {
-                return Err(format!("exact keys: shape {hash:#x}: followers {:?} not sorted, distinct and nonempty", d.followers));
-            }
-            let dep = u8::try_from(g).map_err(|_| format!("exact keys: shape {hash:#x}: {} key dependencies", deps.len()))?;
-            set(d.leader, KeyRole::Leader(dep), "a dependency's")?;
-            for (slot, &c) in d.followers.iter().enumerate() {
-                let slot = u16::try_from(slot).map_err(|_| format!("exact keys: shape {hash:#x}: {} followers", d.followers.len()))?;
-                set(c, KeyRole::Follower { dep, slot }, "a dependency's")?;
-            }
+        if joint.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(format!("exact keys: shape {hash:#x}: joint cells {joint:?} not sorted and distinct"));
+        }
+        for (slot, &c) in joint.iter().enumerate() {
+            let slot = u16::try_from(slot).map_err(|_| format!("exact keys: shape {hash:#x}: {} joint cells", joint.len()))?;
+            set(c, KeyRole::Joint(slot), "a joint")?;
         }
         let keyed = (0..roles.len() as u32).filter(|&c| roles[c as usize].keyed()).collect();
-        Ok(Layout { hash, sig, pos, deps, roles: roles.into_boxed_slice(), keyed })
+        Ok(Layout { hash, sig, pos, joint, roles: roles.into_boxed_slice(), keyed })
     }
 
     /// As a key space records it (byte for byte the record it was made of).
     pub fn record(&self) -> ShapeRecord {
-        ShapeRecord { hash: self.hash, sig: self.sig.to_vec(), pos: self.pos, deps: self.deps.clone() }
+        ShapeRecord { hash: self.hash, sig: self.sig.to_vec(), pos: self.pos, joint: self.joint.clone() }
     }
 
     #[inline]
@@ -523,10 +553,10 @@ impl Layout {
         self.pos
     }
 
-    /// The key dependencies (empty: none), in the record's order.
+    /// The joint field's cells, its members in slot order (empty: none).
     #[inline]
-    pub fn deps(&self) -> &[Deps] {
-        &self.deps
+    pub fn joint(&self) -> &[u32] {
+        &self.joint
     }
 
     #[inline]
@@ -545,13 +575,19 @@ impl Layout {
         self.roles.len()
     }
 
-    /// The keyed cells (a dictionary each), in order.
+    /// The cells the fields go by (a dictionary each), in order.
     #[inline]
     pub fn keyed(&self) -> &[u32] {
         &self.keyed
     }
 
-    /// Every value cell, keyed or follower, in order.
+    /// The fields: the cell each goes by and its cells (the joint field's
+    /// members in slot order), in order.
+    pub fn fields(&self) -> impl Iterator<Item = (u32, &[u32])> + '_ {
+        self.keyed.iter().map(|c| (*c, if self.roles[*c as usize] == KeyRole::Joint(0) { &self.joint[..] } else { std::slice::from_ref(c) }))
+    }
+
+    /// Every value cell, in order.
     pub fn value_cells(&self) -> impl Iterator<Item = u32> + '_ {
         (0..self.roles.len() as u32).filter(move |&c| self.roles[c as usize] != KeyRole::Structure)
     }
@@ -567,7 +603,7 @@ impl Layout {
 mod tests {
     use super::sig::{self, kinds};
     use super::{Cell, KeyRole, Kind, Layout, Shape};
-    use crate::exact::{Deps, ShapeRecord};
+    use crate::exact::ShapeRecord;
     use crate::runtime2::{AV, NONE};
     use celeste_core::pico8_num::Pico8Num as P8;
 
@@ -622,30 +658,31 @@ mod tests {
         sig::intern(0x5eed, vec![sig::UNK, sig::END]);
     }
 
-    /// A layout's roles: the position, a dependency's leader and followers
-    /// (slots in order), the other values keyed, the rest structure; its
-    /// record is the one it was made of; what is no layout is refused.
+    /// A layout's roles: the position, the joint field's members (slots in
+    /// order, the first one keyed), the other values keyed, the rest
+    /// structure; its record is the one it was made of; what is no layout
+    /// is refused.
     #[test]
     fn a_layout_gives_every_cell_its_role() {
         let sig = vec![sig::VAL, sig::UNK, sig::VAL, sig::VAL, sig::VAL, sig::VAL, sig::END];
-        let rec = ShapeRecord { hash: 0x1a, sig: sig.clone(), pos: Some((2, 3)), deps: vec![Deps { leader: 4, followers: vec![0, 5] }] };
+        let rec = ShapeRecord { hash: 0x1a, sig: sig.clone(), pos: Some((2, 3)), joint: vec![0, 5] };
         let l = Layout::from_record(&rec).expect("a layout");
         let roles: Vec<KeyRole> = (0..6).map(|c| l.role(c)).collect();
-        assert_eq!(roles, [KeyRole::Follower { dep: 0, slot: 0 }, KeyRole::Structure, KeyRole::Position, KeyRole::Position, KeyRole::Leader(0), KeyRole::Follower { dep: 0, slot: 1 }]);
-        assert_eq!(l.keyed(), [2, 3, 4]);
+        assert_eq!(roles, [KeyRole::Joint(0), KeyRole::Structure, KeyRole::Position, KeyRole::Position, KeyRole::Value, KeyRole::Joint(1)]);
+        assert_eq!(l.keyed(), [0, 2, 3, 4]);
         assert_eq!(l.value_cells().collect::<Vec<_>>(), [0, 2, 3, 4, 5]);
         assert_eq!(l.record(), rec);
         let x = P8::from_raw(0x0003_8000);
         assert_eq!(l.code(2, AV::Num(x)), crate::exact::Code::of_pos(AV::Num(x)));
-        assert_eq!(l.code(4, AV::Num(x)), crate::exact::Code::of(AV::Num(x)));
-        for (pos, deps, why) in [
+        assert_eq!(l.code(5, AV::Num(x)), crate::exact::Code::of(AV::Num(x)));
+        for (pos, joint, why) in [
             (Some((1, 2)), vec![], "a position that is no value"),
-            (Some((2, 3)), vec![Deps { leader: 2, followers: vec![4] }], "a position leading"),
-            (None, vec![Deps { leader: 0, followers: vec![5, 4] }], "followers unsorted"),
-            (None, vec![Deps { leader: 0, followers: vec![] }], "no followers"),
-            (None, vec![Deps { leader: 0, followers: vec![4] }, Deps { leader: 5, followers: vec![4] }], "a follower in two places"),
+            (Some((2, 3)), vec![2, 4], "a position in the joint field"),
+            (None, vec![5, 4], "joint cells unsorted"),
+            (None, vec![4, 4], "a joint cell twice"),
+            (None, vec![1, 4], "a joint cell that is no value"),
         ] {
-            assert!(Layout::from_record(&ShapeRecord { hash: 0x1a, sig: sig.clone(), pos, deps }).is_err(), "{why}");
+            assert!(Layout::from_record(&ShapeRecord { hash: 0x1a, sig: sig.clone(), pos, joint }).is_err(), "{why}");
         }
     }
 }

@@ -280,10 +280,8 @@ mod tests {
     /// CACHED = FRESH: per case, two fresh builds store the same entry
     /// (recipes and code, byte for byte) and a third build loads it: the
     /// same kernel text and the same KEY LAYOUTS. Room (1,0) r0sx, and room
-    /// (6,0) r0sxf split, whose ten exact platforms are keyed by
-    /// dependencies (`exact::Deps`; the followers' templates are no
-    /// recipe's: `AsmKernel::of` makes them from the level, alike for both).
-    /// A damaged entry is a miss, rebuilt.
+    /// (6,0) r0sxf split, whose ten platforms are one joint field
+    /// (`shape::JOINT`). A damaged entry is a miss, rebuilt.
     #[test]
     #[ignore = "slow, ./check.sh t2 runs it: three builds each of room (1,0)'s and room (6,0)'s kernels, ~60 s"]
     fn a_cached_kernel_set_is_the_fresh_one() {
@@ -310,8 +308,8 @@ mod tests {
             assert_eq!(cached.text_digest(), fresh[0].text_digest(), "room {:?}: the cached kernels are the fresh ones", s.room);
             let layouts = cached.key_layouts();
             assert!(layouts == fresh[0].key_layouts(), "room {:?}: the cached kernels' key layouts are the fresh ones'", s.room);
-            let with_deps = layouts.iter().filter(|l| l.1.iter().any(|(r, _)| !r.deps.is_empty())).count();
-            assert_eq!(with_deps > 0, s.room == (6, 0), "room {:?}: {with_deps} of {} kernels key by dependencies", s.room, layouts.len());
+            let joint = layouts.iter().filter(|l| l.1.iter().any(|(r, _)| !r.joint.is_empty())).count();
+            assert_eq!(joint > 0, s.room == (6, 0), "room {:?}: {joint} of {} kernels key a joint field", s.room, layouts.len());
             if case == 0 {
                 // A damaged entry is a miss: rebuilt and stored again.
                 let so = stores[0].dir.join(&key.name).join("k0.so");

@@ -584,7 +584,7 @@ mod tests {
         w.widen_to(coarse);
         w.canonical();
         let mut space = celeste_engine::exact::KeySpace::new();
-        space.absorb(&[&w], &crate::trace::cart::clock_lag(&s));
+        space.absorb(&[&w]);
         let (shape, keys, cells) = crate::frame::widened_keys(&block, coarse, &space).expect("keys");
         let mut marked = Visited::new(space.clone());
         marked.insert_until(shape, keys[0].expect("keyed"), cells[0], 5);
