@@ -145,8 +145,8 @@ Against the forks' table it replaced (`git show 12d621bc` has the study):
   21.6, (5,2) 43.6 against 40.1, (6,2) 45.9 against 24.7, (5,0) 7.6
   against 5.8, (1,0) 11.6 against 10.0, (4,0) 13.4 against 15.3 (a 4.3 s
   table), (3,0) its forward but the kernel builds 224 s against 62 (173M
-  states kept against 61M) for a 39 s table; a platform room's refusal
-  costs 1.9-12.6 s (the walk) before its search runs without it;
+  states kept against 61M) for a 39 s table (the platform rooms, then
+  refused, below);
 - the kernel cache does not key on level -1: a filtered search's kernels
   are the unfiltered one's ((3,0)'s three sets, the same kernel text either
   way), and keyed on it they were built again (118 s in (3,0));
@@ -157,6 +157,27 @@ Against the forks' table it replaced (`git show 12d621bc` has the study):
   states);
 - the forks' table's code: 2,363 lines and the tracer's level -1 mode
   (uncapped move forks, selects kept, configurations counted).
+
+## The platform rooms (2026-12-06)
+
+Refused before the tuples: rooms (1,2), (2,1) and (6,0) left 3,339, 3,823
+and 29,376 outcomes open, each of them reading a platform cell in every
+disjunct left open. The tuples alone close (1,2) and (2,1). (6,0)'s split
+frames keep 2,136 at frame-start cells past the screen's edge, x -16..-2
+and 122..143: a carry of 144 px, a platform wrapping under a player who is
+there only while `freeze` runs (its `_draw` returns before the clamp). They
+close with `freeze` in the clock, each tuple's player where its states
+hold it, and the clamp's select held (272 without that).
+
+Measured (release, 16 workers; real play, each at its known optimum; the
+same bounds and optima without the filter and with it, its table cold):
+
+| search | without: wall, peak | with: wall, peak | the table (its walk; tuples) |
+|---|---|---|---|
+| any% (1,2) f103, `r0sxn,r0sx` | 62.9 s, 6.1 GB | 35.2 s, 3.4 GB | 3.1 s (1.7 s; 720) |
+| any% (2,1) f81, `r0sxn` | 196.9 s, 8.9 GB | 56.9 s, 4.4 GB | 3.2 s (2.0 s; 567) |
+| any% (6,0) f69, split, `r0sxf` | 135.7 s, 16.7 GB | 53.2 s, 3.4 GB | 15.8 s (11.4 s; 6,888) |
+| 100% (6,0) f98 (optimum 87), split, `r0sx` | 727 s, 41.5 GB (12-05's) | 242.3 s, 21.0 GB | 26.0 s (11.4 s; 40,575) |
 
 ## Limits
 
