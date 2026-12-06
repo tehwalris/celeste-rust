@@ -10,7 +10,7 @@
 //! walls and peaks are the code's that ran it.
 
 use anyhow::{bail, Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::search::backward::A;
 use crate::search::events::Event;
@@ -203,8 +203,7 @@ impl Profile {
     /// `timeline.tsv` where it has them, its route (`prefer.txt`).
     pub fn read_dir(name: &str, dir: &Path) -> Result<Profile> {
         let result = crate::search::result::SearchResult::read(dir)?;
-        let events = if crate::search::events::path(dir).exists() { crate::search::events::read(dir)? } else { log_events(dir)? };
-        let mut p = Profile::of(name, events, &result)?;
+        let mut p = Profile::of(name, crate::search::events::read(dir)?, &result)?;
         if dir.join("prefer.txt").exists() {
             p.route = Some(crate::concrete::read_inputs(&dir.join("prefer.txt").display().to_string())?);
         }
@@ -231,113 +230,6 @@ impl Profile {
     pub fn forward_s(&self) -> f64 {
         self.levels.iter().map(|l| l.frames.iter().map(|f| f.get(S::Total)).sum::<f64>() / 1e3 - l.warm_s).sum()
     }
-}
-
-/// The number after `pre` in `line` (up to a space, `s` or a comma).
-fn num_after(line: &str, pre: &str) -> Option<f64> {
-    let at = line.find(pre)? + pre.len();
-    let tail = &line[at..];
-    let end = tail.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).unwrap_or(tail.len());
-    tail[..end].parse().ok()
-}
-
-/// THE CONVERSION of a profile made before the record (`stats.jsonl`): its
-/// search's log (every `*.log`, `*.err`, `*.out` file in `dir`) read back as
-/// the events it printed, as the estimate always read it (a value a line
-/// lacks: 0).
-pub fn log_events(dir: &Path) -> Result<Vec<Event>> {
-    let mut logs: Vec<PathBuf> = std::fs::read_dir(dir)
-        .with_context(|| dir.display().to_string())?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "log" || x == "err" || x == "out"))
-        .collect();
-    logs.sort();
-    anyhow::ensure!(!logs.is_empty(), "{}: no log (`*.log`, `*.err`, `*.out`)", dir.display());
-    let mut out = Vec::new();
-    let (mut concrete, mut pending): (bool, Option<KernelSet>) = (false, None);
-    for path in &logs {
-        let text = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
-        for line in text.lines() {
-            let e = (|| -> Result<Option<Event>> {
-                Ok(if let Some(rest) = line.strip_prefix("[fwd] f") {
-                    // `[fwd] f012 name value ...` (not `[fwd] first win`).
-                    let Some((f, stats)) = rest.split_once(' ') else { return Ok(None) };
-                    let Ok(frame) = f.parse::<u32>() else { return Ok(None) };
-                    Some(Event::Frame { frame, stats: Stats::parse_line(stats, true)? })
-                } else if let Some(rest) = line.strip_prefix("[arc] f") {
-                    let Some((t, rest)) = rest.split_once(": ") else { return Ok(None) };
-                    let Ok(t) = t.parse::<u32>() else { return Ok(None) };
-                    Some(Event::Arc { t, stats: crate::search::backward::ArcStats::parse_line(rest.split(';').next().unwrap_or(""), false)? })
-                } else if line.starts_with("[warm] f1: engine built in ") {
-                    Some(Event::Warm(num_after(line, "built in ").unwrap_or(0.0)))
-                } else if line.starts_with("[search] level ") {
-                    // `[search] level 0 (r0sxn): forward to f79 in 16.0 s`.
-                    let spec = line.split_once('(').and_then(|x| x.1.split_once(')')).map(|x| x.0.to_string()).unwrap_or_default();
-                    Some(Event::Level { spec, forward_s: num_after(line, " in ").unwrap_or(0.0) })
-                } else if line.starts_with("[arc] backward ") && line.contains("; optimum") {
-                    Some(Event::Backward(num_after(line, "[arc] backward ").unwrap_or(0.0)))
-                } else if line.starts_with("[arc] backward: ") {
-                    // `...; 805 nodes, 831 spans, 590 distinct sets: W ...`.
-                    let tail = line.rsplit_once(" steps each").map_or(line, |x| x.1);
-                    let nodes = tail.split("; ").nth(1).and_then(|x| x.split(' ').next()?.parse().ok()).unwrap_or(0);
-                    Some(Event::W { nodes, spans: num_after(tail, " nodes, ").unwrap_or(0.0) as u64 })
-                } else if line.starts_with("[arc] reach ") && line.contains(" s (") {
-                    Some(Event::Reach(num_after(line, "[arc] reach ").unwrap_or(0.0)))
-                } else if line.starts_with("[known] level ") {
-                    line.rfind("; ").map(|at| Event::Known(num_after(&line[at..], "; ").unwrap_or(0.0)))
-                } else if line.starts_with("[concrete] ") {
-                    if !std::mem::replace(&mut concrete, true) {
-                        out.push(Event::Concrete);
-                    }
-                    if line.starts_with("[concrete] depth-first") {
-                        Some(Event::DepthFirst { steps: num_after(line, " after ").unwrap_or(0.0) as u64, s: num_after(line, "steps, ").unwrap_or(0.0) })
-                    } else if line.starts_with("[concrete] layer") {
-                        let k = num_after(line, "layer").or_else(|| line["[concrete] layer".len()..].trim_start().split(':').next()?.parse().ok()).unwrap_or(0.0) as u32;
-                        Some(Event::Layer {
-                            k,
-                            before: num_after(line, ": ").unwrap_or(0.0) as u64,
-                            steps_so_far: line.split("; ").nth(1).and_then(|x| x.split(' ').next()?.parse::<u64>().ok()).unwrap_or(0),
-                            s: line.split("steps so far, ").nth(1).and_then(|x| x.split(' ').next()?.parse::<f64>().ok()).unwrap_or(0.0),
-                            rss_gb: num_after(line, "rss ").unwrap_or(0.0),
-                        })
-                    } else {
-                        None
-                    }
-                } else if line.starts_with("[asm build] ") && line.contains(" fused nodes over ") {
-                    // Before its set's `N kernels:` line: the fused nodes, the
-                    // largest kernels `(bodies, forks, enumerated, fused nodes, ...)`.
-                    let fused = line.split(" fused nodes over ").next().and_then(|x| x.rsplit(' ').next()?.parse().ok()).unwrap_or(0);
-                    let largest = line.split("): [").nth(1).map_or(Vec::new(), |l| l.split("), (").filter_map(|k| k.trim_start_matches('(').split(", ").nth(3)?.parse().ok()).collect());
-                    pending = Some(KernelSet { fused, largest, ..Default::default() });
-                    None
-                } else if line.starts_with("[asm build] ") && line.contains(" kernels: ") {
-                    let mut k = pending.take().unwrap_or_default();
-                    k.kernels = num_after(line, "[asm build] ").unwrap_or(0.0) as u64;
-                    if line.contains("kernel cache HIT") {
-                        k.hit = true;
-                        k.load_s = line.split("HIT ").nth(1).and_then(|x| x.split(", ").nth(1)?.split('s').next()?.parse().ok()).unwrap_or(0.0);
-                    } else {
-                        k.trace_s = num_after(line, "trace ").unwrap_or(0.0);
-                        k.assemble_s = num_after(line, "assemble ").unwrap_or(0.0);
-                        k.workers = num_after(line, "s (").unwrap_or(0.0) as usize;
-                    }
-                    Some(Event::Kernels(k))
-                } else if line.starts_with("[level -1] table ready in ") {
-                    num_after(line, "ready in ").map(Event::LevelMinusOne)
-                } else if line.starts_with("[level -1] table read from ") {
-                    Some(Event::LevelMinusOneRead)
-                } else if let Some(rest) = line.strip_prefix("[mem] ") {
-                    let Some((tag, nums)) = rest.split_once(": anon ") else { return Ok(None) };
-                    Some(Event::Mem { tag: tag.to_string(), anon_gb: num_after(nums, "").unwrap_or(0.0), phase_peak_gb: num_after(nums, "phase peak ").unwrap_or(0.0), file_gb: num_after(nums, "file ").unwrap_or(0.0) })
-                } else {
-                    line.strip_prefix("[settings] ").map(|flags| Event::Settings(flags.to_string()))
-                })
-            })()
-            .with_context(|| format!("{}: {line}", path.display()))?;
-            out.extend(e);
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

@@ -2,11 +2,12 @@
 //! every room of a set of categories, extrapolated in about 30 s from a few
 //! SAMPLE frames (plans/devloop.md "The estimate").
 //!
-//! - The PROFILES (`profile`): one `rewrite search` per room, read back -
-//!   per forward frame, backward step and concrete layer its counts (states,
-//!   emissions, re-pushes, edges, ...), which are a function of the search
-//!   and stay valid until a deliberate semantic change; and its measured
-//!   walls and peaks, which the estimate is validated against.
+//! - The PROFILES (`profile`): one `rewrite search` per room, its
+//!   statistics record (`search::events`) read back - per forward frame,
+//!   backward step and concrete layer its counts (states, emissions,
+//!   re-pushes, edges, ...), which are a function of the search and stay
+//!   valid until a deliberate semantic change; and its measured walls and
+//!   peaks, which the estimate is validated against.
 //! - The SAMPLES (`sample`): a few frames at chosen places of chosen rooms'
 //!   trees (fixtures), run now and timed per stage.
 //! - The MODEL (`model`): per stage a cost per element measured on the
@@ -64,26 +65,6 @@ pub fn read_profiles(root: &Path) -> Result<Vec<Profile>> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
-}
-
-/// Every finished search under `root` (`superseded` included) without its
-/// statistics record gets one from its log (`profile::log_events`).
-pub fn convert(root: &Path) -> Result<()> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).with_context(|| d.display().to_string())? {
-            let p = e?.path();
-            if p.is_dir() {
-                stack.push(p);
-            }
-        }
-        if crate::search::result::path(&d).exists() && !crate::search::events::path(&d).exists() {
-            let events = profile::log_events(&d)?;
-            crate::search::events::write_events(&d, &events)?;
-            println!("[convert] {}: {} events", d.display(), events.len());
-        }
-    }
-    Ok(())
 }
 
 /// The profiles under `root`, which are exactly the frozen rooms

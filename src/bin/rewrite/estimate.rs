@@ -33,10 +33,6 @@ pub enum Command {
     /// `--pin` freezes the rooms and the samples' places
     /// (`gates/estimate/profiles.txt`).
     Profiles(ProfilesArgs),
-    /// THE PROFILES CONVERTED, once: every finished search under the store
-    /// made before the statistics record (`search::events`) gets its
-    /// `stats.jsonl` from its log.
-    Convert(ProfilesArgs),
     /// THE CONCRETE STEP, PROBED: a concrete sample's route states, each
     /// stepped under every input class (`--reps` times, on `--workers`):
     /// a step's worker time, instructions and cycles, classes and leaves,
@@ -127,7 +123,6 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
         Command::Check(a) => celeste_rust::estimate::check(&a.stores.profiles, &a.stores.fixtures, &a.pins, run.threads, a.pin),
         Command::Kernels(a) => celeste_rust::estimate::kernels(&a.stores.profiles, &a.pins, run.threads, a.pin),
         Command::Profiles(a) => profiles(&a),
-        Command::Convert(a) => celeste_rust::estimate::convert(&a.profiles),
         Command::Probe(a) => {
             let ps = read_profiles(&a.profiles)?;
             let p = ps.iter().find(|p| p.name == a.sample).ok_or_else(|| anyhow::anyhow!("no profile {}", a.sample))?;
