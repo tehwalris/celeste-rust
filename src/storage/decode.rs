@@ -28,6 +28,13 @@ use crate::storage::cells::{cell_xy, room_offset, NO_CELL};
 /// unread). A run of one key's rows differs only in position: codes are
 /// looked up once a run, a column stays uniform until a run differs.
 pub(crate) fn decode_rows<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>, rows: &[(Key, u32)]) -> Result<Rt2<N>> {
+    decode_cells(keys, skel, rows, |_| true)
+}
+
+/// `decode_rows` for a reader of some cells (`want`): the position and the
+/// cells every row of the shape holds alike are decoded, a value cell whose
+/// rows may differ only where wanted (NIL where not).
+pub(crate) fn decode_cells<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>, rows: &[(Key, u32)], want: impl Fn(usize) -> bool) -> Result<Rt2<N>> {
     let s = keys.shape(skel.shape_hash()).ok_or_else(|| anyhow!("decode: shape {:016x} is not in the key space", skel.shape_hash()))?;
     let n = rows.len();
     ensure!(n > 0, "decode: no rows");
@@ -64,10 +71,18 @@ pub(crate) fn decode_rows<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>,
             }
             KeyRole::Value => {
                 let f = s.field(c).ok_or_else(|| anyhow!("decode: shape {shape:016x} cell {c} has no dictionary"))?;
+                if f.bits() > 0 && !want(c) {
+                    out.cols.push(Col::U(AV::Nil));
+                    continue;
+                }
                 fill(col(), f, &runs, n, |i| f.code(i))
             }
             KeyRole::Joint(slot) => {
                 let f = s.joint().ok_or_else(|| anyhow!("decode: shape {shape:016x} has no joint field"))?;
+                if f.bits() > 0 && !want(c) {
+                    out.cols.push(Col::U(AV::Nil));
+                    continue;
+                }
                 fill(col(), f, &runs, n, |i| f.row(i)[slot as usize])
             }
         }

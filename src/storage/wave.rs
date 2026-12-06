@@ -1184,10 +1184,24 @@ fn layer_wins<N: Rem>(visited: &VisitedSet<N>, next: &Layer<N>, frame: u32, s: &
             chunks.push((ti, a..t.len() as u32));
         }
     }
-    let parts = crate::par::map(&chunks, s.threads(), |(ti, rg)| -> Result<Vec<(u32, u64)>> {
+    // Per shape the cells a win reads, and its first chunk (decoded whole
+    // and compared).
+    let mut reads: FxHashMap<u64, Vec<bool>> = FxHashMap::default();
+    let mut firsts: rustc_hash::FxHashSet<usize> = Default::default();
+    for (k, (ti, _)) in chunks.iter().enumerate() {
+        let shape = visited.shape_hash(tables[*ti].0 / crate::storage::cells::SLOTS);
+        if let std::collections::hash_map::Entry::Vacant(v) = reads.entry(shape) {
+            let skel = next.skeletons.get(&shape).ok_or_else(|| anyhow!("no skeleton of shape {shape:016x}"))?;
+            v.insert(crate::frame::win_cells(skel, s));
+            firsts.insert(k);
+        }
+    }
+    let chunks: Vec<(usize, (usize, std::ops::Range<u32>))> = chunks.into_iter().enumerate().collect();
+    let parts = crate::par::map(&chunks, s.threads(), |(k, (ti, rg))| -> Result<Vec<(u32, u64)>> {
         let (region, t) = (tables[*ti].0, &tables[*ti].1);
         let shape = visited.shape_hash(region / crate::storage::cells::SLOTS);
         let skel = next.skeletons.get(&shape).ok_or_else(|| anyhow!("no skeleton of shape {shape:016x}"))?;
+        let want = &reads[&shape];
         let slot = region % crate::storage::cells::SLOTS;
         let mut rows: Vec<(Key, u32)> = Vec::with_capacity(WIN_CHUNK as usize + 64);
         let mut at: Vec<(u32, u32)> = Vec::with_capacity(WIN_CHUNK as usize + 64);
@@ -1198,13 +1212,18 @@ fn layer_wins<N: Rem>(visited: &VisitedSet<N>, next: &Layer<N>, frame: u32, s: &
                 at.push((starts[*ti] as u32 + e, local));
             }
         }
-        let rt2 = super::decode::decode_rows(&visited.keys, skel, &rows)?;
-        if let Some(c) = check {
-            let cells: Vec<u32> = rows.iter().map(|r| r.1).collect();
-            c.stored(&rt2, &cells, &visited.keys).with_context(|| format!("frame {frame}: a piece of r{region}"))?;
+        let won = crate::frame::wins_of(&super::decode::decode_cells(&visited.keys, skel, &rows, |c| want[c])?, s)?;
+        // A shape's first piece, and every one a tool checks, decoded whole.
+        if firsts.contains(k) || check.is_some() {
+            let rt2 = super::decode::decode_rows(&visited.keys, skel, &rows)?;
+            ensure!(crate::frame::wins_of(&rt2, s)? == won, "frame {frame}: shape {shape:016x}: a win reads a cell `frame::win_cells` does not list");
+            if let Some(c) = check {
+                let cells: Vec<u32> = rows.iter().map(|r| r.1).collect();
+                c.stored(&rt2, &cells, &visited.keys).with_context(|| format!("frame {frame}: a piece of r{region}"))?;
+            }
         }
         let mut wins: Vec<(u32, u64)> = Vec::new();
-        for (w, &(e, local)) in crate::frame::wins_of(&rt2, s)?.into_iter().zip(&at) {
+        for (w, &(e, local)) in won.into_iter().zip(&at) {
             if w {
                 match wins.last_mut() {
                     Some(l) if l.0 == e => l.1 |= 1u64 << local,
