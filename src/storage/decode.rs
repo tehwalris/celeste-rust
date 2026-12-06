@@ -48,46 +48,53 @@ pub(crate) fn decode_cells<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>
         }
     }
     let shape = skel.shape_hash();
-    let code_in = |f: &FieldDict<N>, c: usize, k: Key| -> Result<Code<N>> {
+    let index_in = |f: &FieldDict<N>, c: usize, k: Key| -> Result<u32> {
         let i = f.index_in(k);
         ensure!((i as usize) < f.len(), "decode: shape {shape:016x} cell {c}: index {i} past the dictionary's {}", f.len());
-        Ok(f.code(i))
+        Ok(i)
     };
+    let code_in = |f: &FieldDict<N>, c: usize, k: Key| index_in(f, c, k).map(|i| f.code(i));
     let mut out = Rt2::new(n, skel.shape.clone(), Vec::with_capacity(skel.cols.len()), skel.strings.clone(), skel.room);
     out.row_keys = rows.iter().map(|r| r.0).collect();
+    // The runs' tuples of the joint field, looked up once for its members.
+    let mut tuples: Vec<u32> = Vec::new();
+    let end = |r: usize| runs[r].2;
     // Every value cell but the position's, from the key, by its role: its
-    // field's code, a joint member's its slot of the tuple.
+    // field's code, a joint member's its slot of the tuple; a field without
+    // bits holds its one code in every row.
     for c in 0..skel.cols.len() {
-        let col = || Builder::new(skel.cols[c], n);
-        let b = match layout.role(c as u32) {
-            KeyRole::Structure => {
-                out.cols.push(skel.cols[c].empty());
-                continue;
-            }
+        let one = |f: &FieldDict<N>, code: Code<N>| {
+            ensure!(f.len() == 1, "no bits for {} codes", f.len());
+            column(skel.cols[c], 1, |_| n, |_| Ok(code))
+        };
+        let col = match layout.role(c as u32) {
+            KeyRole::Structure => Ok(skel.cols[c].empty()),
             // Below, from the row's cell.
-            KeyRole::Position => {
-                out.cols.push(Col::U(AV::Nil));
-                continue;
-            }
+            KeyRole::Position => Ok(Col::U(AV::Nil)),
             KeyRole::Value => {
                 let f = s.field(c).ok_or_else(|| anyhow!("decode: shape {shape:016x} cell {c} has no dictionary"))?;
-                if f.bits() > 0 && !want(c) {
-                    out.cols.push(Col::U(AV::Nil));
-                    continue;
+                match f.bits() {
+                    0 => one(f, f.code(0)),
+                    _ if !want(c) => Ok(Col::U(AV::Nil)),
+                    _ => column(skel.cols[c], runs.len(), end, |r| code_in(f, c, runs[r].0)),
                 }
-                fill(col(), f, &runs, n, |i| f.code(i))
             }
             KeyRole::Joint(slot) => {
                 let f = s.joint().ok_or_else(|| anyhow!("decode: shape {shape:016x} has no joint field"))?;
-                if f.bits() > 0 && !want(c) {
-                    out.cols.push(Col::U(AV::Nil));
-                    continue;
+                let member = |i: u32| f.row(i)[slot as usize];
+                match f.bits() {
+                    0 => one(f, member(0)),
+                    _ if !want(c) => Ok(Col::U(AV::Nil)),
+                    _ => {
+                        if tuples.is_empty() {
+                            tuples = runs.iter().map(|r| index_in(f, c, r.0)).collect::<Result<_>>()?;
+                        }
+                        column(skel.cols[c], runs.len(), end, |r| Ok(member(tuples[r])))
+                    }
                 }
-                fill(col(), f, &runs, n, |i| f.row(i)[slot as usize])
             }
-        }
-        .with_context(|| format!("decode: shape {shape:016x} cell {c}"))?;
-        out.cols.push(b.finish());
+        };
+        out.cols.push(col.with_context(|| format!("decode: shape {shape:016x} cell {c}"))?);
     }
     let Some((px, py)) = layout.pos() else {
         ensure!(rows.iter().all(|r| r.1 == NO_CELL), "decode: shape {shape:016x} has no position object, a row has a cell");
@@ -109,135 +116,78 @@ pub(crate) fn decode_cells<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>
         s.field(px as usize).ok_or_else(|| anyhow!("decode: shape {shape:016x} position cell {px} is not a key field"))?,
         s.field(py as usize).ok_or_else(|| anyhow!("decode: shape {shape:016x} position cell {py} is not a key field"))?,
     );
-    let (mut bx, mut by) = (Builder::new(skel.cols[px as usize], n), Builder::new(skel.cols[py as usize], n));
+    let (mut xs, mut ys): (Vec<Code<N>>, Vec<Code<N>>) = (Vec::with_capacity(n), Vec::with_capacity(n));
     for &(k, lo, hi) in &runs {
         let (ox, oy) = room_offset(start, whole(code_in(rxf, rxc, k)?)?, whole(code_in(ryf, ryc, k)?)?)?;
         let (cx, cy) = (code_in(fx, px as usize, k)?, code_in(fy, py as usize, k)?);
         for &(_, cell) in &rows[lo..hi] {
             let (x, y) = cell_xy(cell).ok_or_else(|| anyhow!("decode: shape {shape:016x} has a position, a row is NO_CELL"))?;
             let (dx, dy) = (x - ox, y - oy);
-            bx.push(Code::num(N::plus_whole(cx.a, dx), N::plus_whole(cx.b, dx)), 1).with_context(|| format!("decode: shape {shape:016x} position cell {px}"))?;
-            by.push(Code::num(N::plus_whole(cy.a, dy), N::plus_whole(cy.b, dy)), 1).with_context(|| format!("decode: shape {shape:016x} position cell {py}"))?;
+            xs.push(Code::num(N::plus_whole(cx.a, dx), N::plus_whole(cx.b, dx)));
+            ys.push(Code::num(N::plus_whole(cy.a, dy), N::plus_whole(cy.b, dy)));
         }
     }
-    out.cols[px as usize] = bx.finish();
-    out.cols[py as usize] = by.finish();
+    for (c, codes) in [(px as usize, xs), (py as usize, ys)] {
+        out.cols[c] = column(skel.cols[c], n, |i| i + 1, |i| Ok(codes[i])).with_context(|| format!("decode: shape {shape:016x} position cell {c}"))?;
+    }
     Ok(out)
 }
 
-/// `b`, a value cell's column of `n` rows, from its field `f` (`code`: its
-/// code of each index), a code a RUN of one key's rows (`runs`); a field
-/// without bits holds its one code in every row.
-fn fill<N: Arithmetic>(mut b: Builder<N>, f: &FieldDict<N>, runs: &[(Key, usize, usize)], n: usize, code: impl Fn(u32) -> Code<N>) -> Result<Builder<N>> {
-    if f.bits() == 0 {
-        ensure!(f.len() == 1, "no bits for {} codes", f.len());
-        b.push(code(0), n)?;
-        return Ok(b);
-    }
-    for &(k, lo, hi) in runs {
-        let i = f.index_in(k);
-        ensure!((i as usize) < f.len(), "index {i} past the dictionary's {}", f.len());
-        b.push(code(i), hi - lo)?;
-    }
-    Ok(b)
-}
-
-/// A column being built from codes, as its representation holds them:
-/// uniform (one value) until a value differs, then per row.
-struct ColB<T> {
-    first: Option<T>,
-    vals: Option<Vec<T>>,
-    n: usize,
-    cap: usize,
-}
-
-impl<T: Copy + PartialEq> ColB<T> {
-    fn new(cap: usize) -> Self {
-        ColB { first: None, vals: None, n: 0, cap }
-    }
-
-    /// `k` rows of `x`.
-    #[inline]
-    fn push(&mut self, x: T, k: usize) {
-        match (self.first, &mut self.vals) {
-            (None, _) => self.first = Some(x),
-            (Some(f), None) if f != x => {
-                let mut v = Vec::with_capacity(self.cap);
-                v.extend(std::iter::repeat_n(f, self.n));
-                self.vals = Some(v);
-            }
-            _ => {}
-        }
-        if let Some(v) = &mut self.vals {
-            v.extend(std::iter::repeat_n(x, k));
-        }
-        self.n += k;
-    }
-}
-
-/// A value cell's column in the making, by its representation as decoded
-/// (`ColRepr::decoded`; `Other`: `N` if every row holds a number, `I` if an
-/// interval, else `V`).
-enum Builder<N: Arithmetic> {
-    Num(ColB<N>),
-    Ival(ColB<(N, N)>),
-    Other(ColB<AV<N>>),
-}
-
-impl<N: Arithmetic> Builder<N> {
-    fn new(repr: ColRepr<N>, n: usize) -> Builder<N> {
-        match repr.decoded() {
-            ColRepr::Num => Builder::Num(ColB::new(n)),
-            ColRepr::Ival => Builder::Ival(ColB::new(n)),
-            _ => Builder::Other(ColB::new(n)),
-        }
-    }
-
-    /// `k` rows of the code `c`.
-    #[inline]
-    fn push(&mut self, c: Code<N>, k: usize) -> Result<()> {
-        let num = |r: N::Raw| N::from_raw(r).ok_or_else(|| anyhow!("a code's raw {r:?} is no number"));
-        match self {
-            Builder::Num(b) => {
+/// A value cell's COLUMN from the codes of `runs` runs of rows (run `r` ends
+/// at row `end(r)`, its code `code(r)`), as its representation decoded holds
+/// them (`ColRepr::decoded`; `Other`: `N` if every row holds a number, `I` if
+/// an interval, else `V`): uniform if every run holds one value.
+fn column<N: Arithmetic>(repr: ColRepr<N>, runs: usize, end: impl Fn(usize) -> usize, code: impl Fn(usize) -> Result<Code<N>>) -> Result<Col<N>> {
+    let num = |r: N::Raw| N::from_raw(r).ok_or_else(|| anyhow!("a code's raw {r:?} is no number"));
+    Ok(match repr.decoded() {
+        ColRepr::Num => {
+            let value = |r| {
+                let c = code(r)?;
                 ensure!(c.kind == 0 && c.a == c.b, "a number column holds {c:?}");
-                b.push(num(c.a)?, k);
+                num(c.a)
+            };
+            match values(runs, end, value)? {
+                Ok(x) => Col::U(AV::Num(x)),
+                Err(v) => Col::N(v),
             }
-            Builder::Ival(b) => {
+        }
+        ColRepr::Ival => {
+            let value = |r| {
+                let c = code(r)?;
                 ensure!(c.kind == 0, "an interval column holds {c:?}");
-                b.push((num(c.a)?, num(c.b)?), k);
+                Ok((num(c.a)?, num(c.b)?))
+            };
+            match values(runs, end, value)? {
+                Ok((lo, hi)) => Col::U(AV::Ival(lo, hi)),
+                Err(v) => Col::I(v),
             }
-            Builder::Other(b) => b.push(c.value(), k),
         }
-        Ok(())
-    }
+        _ => match values(runs, end, |r| Ok(code(r)?.value()))? {
+            Ok(x) => Col::U(x),
+            Err(v) if v.iter().all(|x| matches!(x, AV::Num(_))) => Col::N(v.iter().map(|x| if let AV::Num(x) = x { *x } else { unreachable!() }).collect()),
+            Err(v) if v.iter().all(|x| matches!(x, AV::Ival(..))) => Col::I(v.iter().map(|x| if let AV::Ival(a, b) = x { (*a, *b) } else { unreachable!() }).collect()),
+            Err(v) => Col::V(v),
+        },
+    })
+}
 
-    fn finish(self) -> Col<N> {
-        match self {
-            Builder::Num(b) => match b.vals {
-                Some(v) => Col::N(v),
-                None => Col::U(AV::Num(b.first.expect("a row"))),
-            },
-            Builder::Ival(b) => match b.vals {
-                Some(v) => Col::I(v),
-                None => {
-                    let (lo, hi) = b.first.expect("a row");
-                    Col::U(AV::Ival(lo, hi))
-                }
-            },
-            Builder::Other(b) => match b.vals {
-                None => Col::U(b.first.expect("a row")),
-                Some(vals) => {
-                    if vals.iter().all(|v| matches!(v, AV::Num(_))) {
-                        Col::N(vals.iter().map(|v| if let AV::Num(x) = v { *x } else { unreachable!() }).collect())
-                    } else if vals.iter().all(|v| matches!(v, AV::Ival(..))) {
-                        Col::I(vals.iter().map(|v| if let AV::Ival(a, b) = v { (*a, *b) } else { unreachable!() }).collect())
-                    } else {
-                        Col::V(vals)
-                    }
-                }
-            },
+/// The rows' values: `Ok` the one every run holds, `Err` each row's.
+#[inline]
+fn values<T: Copy + PartialEq>(runs: usize, end: impl Fn(usize) -> usize, value: impl Fn(usize) -> Result<T>) -> Result<Result<T, Vec<T>>> {
+    let first = value(0)?;
+    for r in 1..runs {
+        let x = value(r)?;
+        if x != first {
+            let mut v = Vec::with_capacity(end(runs - 1));
+            v.resize(end(r - 1), first);
+            v.resize(end(r), x);
+            for r in r + 1..runs {
+                v.resize(end(r), value(r)?);
+            }
+            return Ok(Err(v));
         }
     }
+    Ok(Ok(first))
 }
 
 /// THE SHAPES' SKELETONS: per shape the first registered (a kernel's union
