@@ -186,28 +186,36 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// `live & !error` lanes into the sink with their edges. Any `live &
     /// error` (declined) fails the call: a coverage gap.
     fn run(&self, chunk: &Rt2<N>, lanes: &[usize], sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
-        sink.stats.add(S::KernelCalls, 1);
-        let views = self.input_views(chunk);
-        lanes.chunks(16).all(|part| self.run_slice(chunk, &views, part, sink))
+        if lanes.is_empty() {
+            return true;
+        }
+        let t = sink.stats.tick_start();
+        // Per-thread reused buffers: a fresh allocation faults every page.
+        let mut sc = Scratch::take(self);
+        // The inputs every lane holds alike once, the others slice by slice.
+        let (uniform, views): (Vec<_>, Vec<_>) = self.input_views(chunk).into_iter().partition(|v| v.1.is_uniform());
+        pack_input(&uniform, lanes, &mut sc.inbuf, self.halves().0 .0);
+        sink.stats.tick(S::PhSetup, t);
+        let ok = lanes.chunks(16).all(|part| self.run_slice(chunk, &views, part, &mut sc, sink));
+        sc.put_back();
+        ok
     }
 
     /// Run ONE slice of up to 16 lanes (of any id groups): the kernel, each
     /// body's lanes (`live & !error`, less those an earlier body emits
     /// identically), then their EMISSION (`emit`).
-    fn run_slice(&self, chunk: &Rt2<N>, views: &[InputView<N>], lanes: &[usize], sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
+    fn run_slice(&self, chunk: &Rt2<N>, views: &[(usize, InputView<N>)], lanes: &[usize], sc: &mut Scratch<N>, sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
         let t_setup = sink.stats.tick_start();
         let n = lanes.len();
         debug_assert!((1..=16).contains(&n));
         let env = CollisionEnv { room: chunk.room };
         let ctx = AsmCtx::<N>::new(&env as *const CollisionEnv as *const c_void);
-        // Per-thread reused buffers: a fresh allocation faults every page.
-        let mut sc = Scratch::take(self);
-        let Scratch { inbuf, outbuf, took, takes, parts, dups, tuples, .. } = &mut sc;
+        let Scratch { inbuf, outbuf, took, takes, parts, dups, tuples, .. } = sc;
         // Utilization tallies, into the sink's stats at the end.
         let mut n_lanes = 0u64;
         let t_ph = sink.stats.tick(S::PhSetup, t_setup);
         let ((ihalf, ohalf), _) = self.halves();
-        self.pack_input(views, lanes, inbuf, ihalf);
+        pack_input(views, lanes, inbuf, ihalf);
         let t_ph = sink.stats.tick(S::PhPack, t_ph);
         // The spill frame is on THIS thread's stack: refuse rather than overrun.
         let (frame, stack) = (self.compiled.frame_bytes as usize, thread_stack());
@@ -239,7 +247,6 @@ impl<N: KernelLanes> AsmKernel<N> {
             if live & error & valid != 0 {
                 // Declined: fatal in the caller.
                 self.report_decline(chunk, lanes, body, live, error, live & error & valid, sink);
-                sc.put_back();
                 return false;
             }
             let mut take = live & !error & valid;
@@ -268,7 +275,6 @@ impl<N: KernelLanes> AsmKernel<N> {
         if t_emit.on() {
             sink.stats.tick(S::PhEmit, t_emit);
         }
-        sc.put_back();
         for (k, v) in [(S::KernelRows, n as u64), (S::KernelSlices, 1), (S::KernelBodies, self.bodies.len() as u64), (S::KernelBodiesTaken, n_taken), (S::KernelTakes, n_lanes)] {
             sink.stats.add(k, v);
         }
@@ -304,103 +310,70 @@ impl<N: KernelLanes> AsmKernel<N> {
     }
 
     /// The input columns of `chunk` as slices, resolved once per call.
-    fn input_views<'c>(&self, chunk: &'c Rt2<N>) -> Vec<InputView<'c, N>> {
+    fn input_views<'c>(&self, chunk: &'c Rt2<N>) -> Vec<(usize, InputView<'c, N>)> {
         self.compiled
             .input_cells
             .iter()
             .zip(&self.compiled.input_types)
-            .map(|(&cell, ty)| {
-                InputView::of(&chunk.cols[cell as usize], *ty).unwrap_or_else(|e| {
+            .zip(&self.compiled.input_offsets)
+            .map(|((&cell, ty), &off)| {
+                let view = InputView::of(&chunk.cols[cell as usize], *ty).unwrap_or_else(|e| {
                     let name = crate::search::inspect::cell_names(chunk, crate::compiled::ids()).remove(&(cell as usize)).unwrap_or_else(|| "unnamed".to_string());
                     panic!("{e}: input cell {cell} ({name}) of shape {:#x}", chunk.shape_hash())
-                })
+                });
+                (off as usize, view)
             })
             .collect()
     }
+}
 
-    /// Pack `lanes` into `buf` (`half`: its halves' distance); tail lanes
-    /// repeat the last valid one so call-outs never see garbage (the
-    /// `take` mask discards them).
-    fn pack_input(&self, views: &[InputView<N>], lanes: &[usize], buf: &mut [u8], half: usize) {
-        let n = lanes.len();
-        for (view, &off) in views.iter().zip(&self.compiled.input_offsets) {
-            let off = off as usize;
-            let lane = |l: usize| lanes[l.min(n - 1)];
-            match view {
-                InputView::Num(col) => {
-                    for l in 0..16 {
-                        N::put(buf, half, off, l, col[lane(l)].raw());
-                    }
-                }
-                InputView::NumU(raw) => {
-                    for l in 0..16 {
-                        N::put(buf, half, off, l, *raw);
-                    }
-                }
-                InputView::Ival(col) => {
-                    for l in 0..16 {
-                        let (a, b) = col[lane(l)];
-                        N::put(buf, half, off, l, a.raw());
-                        N::put(buf, half, off + 64, l, b.raw());
-                    }
-                }
-                InputView::IvalOfNum(col) => {
-                    for l in 0..16 {
-                        let raw = col[lane(l)].raw();
-                        N::put(buf, half, off, l, raw);
-                        N::put(buf, half, off + 64, l, raw);
-                    }
-                }
-                InputView::IvalU(a, b) => {
-                    for l in 0..16 {
-                        N::put(buf, half, off, l, *a);
-                        N::put(buf, half, off + 64, l, *b);
-                    }
-                }
-                InputView::BoolU(mask) => N::put_masks(buf, half, off, *mask, None),
-                InputView::Bool(col) => {
-                    let mut mask = 0u16;
-                    for l in 0..16 {
-                        match col[lane(l)] {
-                            AV::Bool(true) => mask |= 1 << l,
-                            AV::Bool(false) => {}
-                            // See `InputView::of`: never pack an unknown as false.
-                            other => panic!("ASM bool input lane holds {other:?}: a kernel reads a boolean the block does not decide"),
-                        }
-                    }
-                    N::put_masks(buf, half, off, mask, None);
-                }
-                InputView::UBool(col) => {
-                    let (mut val, mut known) = (0u16, 0u16);
-                    for l in 0..16 {
-                        match col[lane(l)] {
-                            AV::Bool(b) => {
-                                known |= 1 << l;
-                                val |= (b as u16) << l;
-                            }
-                            AV::UBool => {}
-                            other => panic!("ASM maybe-unknown bool input lane holds {other:?}"),
-                        }
-                    }
-                    N::put_masks(buf, half, off, val, Some(known));
-                }
-                InputView::UBoolU(val, known) => N::put_masks(buf, half, off, *val, Some(*known)),
-                InputView::Any(col, ty) => {
-                    // The general case: a materialized `AV` column, per value.
-                    for l in 0..16 {
-                        let v = col.at(lane(l));
-                        match ty {
-                            Ty::Num => N::put(buf, half, off, l, num_raw(v)),
-                            Ty::Ival => {
-                                let (a, b) = ival_raw(v);
-                                N::put(buf, half, off, l, a);
-                                N::put(buf, half, off + 64, l, b);
-                            }
-                            Ty::Bool | Ty::UBool => unreachable!("bool inputs are Bool/BoolU/UBool/UBoolU views"),
-                        }
-                    }
-                }
+/// Pack `lanes` of the inputs `views` (each at its offset) into `buf`
+/// (`half`: its halves' distance); tail lanes repeat the last valid one so
+/// call-outs never see garbage (the `take` mask discards them).
+fn pack_input<N: KernelLanes>(views: &[(usize, InputView<N>)], lanes: &[usize], buf: &mut [u8], half: usize) {
+    let n = lanes.len().min(16);
+    let idx: [usize; 16] = std::array::from_fn(|l| lanes[l.min(n - 1)]);
+    let raws = |col: &[N]| idx.map(|i| col[i].raw());
+    for &(off, ref view) in views {
+        // A number's lanes; a boolean's `(val, known)` masks.
+        let mut put = |at: usize, c: [N::Raw; 16]| N::put_col(buf, half, at, c);
+        let masks = |col: &[AV<N>], unknown: bool| {
+            idx.iter().enumerate().fold((0u16, 0u16), |(val, known), (l, &i)| match col[i] {
+                AV::Bool(b) => (val | (b as u16) << l, known | 1 << l),
+                AV::UBool if unknown => (val, known),
+                // See `InputView::of`: never pack an unknown as false.
+                other => panic!("ASM bool input lane holds {other:?}: a kernel reads a boolean the block does not decide"),
+            })
+        };
+        match view {
+            InputView::Num(col) => put(off, raws(col)),
+            InputView::NumU(raw) => put(off, [*raw; 16]),
+            InputView::Ival(col) => {
+                put(off, idx.map(|i| col[i].0.raw()));
+                put(off + 64, idx.map(|i| col[i].1.raw()));
             }
+            InputView::IvalOfNum(col) => {
+                put(off, raws(col));
+                put(off + 64, raws(col));
+            }
+            InputView::IvalU(a, b) => {
+                put(off, [*a; 16]);
+                put(off + 64, [*b; 16]);
+            }
+            InputView::BoolU(mask) => N::put_masks(buf, half, off, *mask, None),
+            InputView::Bool(col) => N::put_masks(buf, half, off, masks(col, false).0, None),
+            InputView::UBool(col) => {
+                let (val, known) = masks(col, true);
+                N::put_masks(buf, half, off, val, Some(known));
+            }
+            InputView::UBoolU(val, known) => N::put_masks(buf, half, off, *val, Some(*known)),
+            // The general case: a materialized `AV` column, per value.
+            InputView::Any(col, Ty::Num) => put(off, idx.map(|i| num_raw(col.at(i)))),
+            InputView::Any(col, Ty::Ival) => {
+                put(off, idx.map(|i| ival_raw(col.at(i)).0));
+                put(off + 64, idx.map(|i| ival_raw(col.at(i)).1));
+            }
+            InputView::Any(_, Ty::Bool | Ty::UBool) => unreachable!("bool inputs are Bool/BoolU/UBool/UBoolU views"),
         }
     }
 }
@@ -575,6 +548,11 @@ enum InputView<'c, N: Arithmetic> {
 }
 
 impl<'c, N: Arithmetic> InputView<'c, N> {
+    /// Does every lane hold the same?
+    fn is_uniform(&self) -> bool {
+        matches!(self, InputView::NumU(_) | InputView::IvalU(..) | InputView::BoolU(_) | InputView::UBoolU(..))
+    }
+
     fn of(col: &'c Col<N>, ty: Ty) -> Result<Self, String> {
         Ok(match (ty, col) {
             (Ty::Num, Col::N(v)) => InputView::Num(v),
@@ -676,9 +654,7 @@ impl<N: KernelLanes> Registry<N> {
         lanes: &[usize],
         sink: &mut crate::storage::unit::UnitSink<N>,
     ) -> bool {
-        if self.grid.is_none() {
-            return self.run_key(chunk, None, lanes, sink);
-        }
+        sink.stats.add(S::KernelCalls, 1);
         // Regions only for shapes with a PLAYER (not `player_spawn`).
         let Some(grid) = self.grid.filter(|_| !chunk.player_objects().is_empty()) else {
             return self.run_key(chunk, None, lanes, sink);
@@ -687,29 +663,10 @@ impl<N: KernelLanes> Registry<N> {
         // slices of 16 (a slice may span id groups): a unit's cell order
         // changes region every ~12 rows, so slices in lane order would run
         // once per region they hold.
-        sink.stats.add(S::KernelCalls, 1);
         let mut by_region: Vec<(Option<Region>, usize)> =
             lanes.iter().map(|&l| (crate::storage::cells::region_of(grid, cell_in[l]), l)).collect();
         by_region.sort_unstable();
-        let mut idx: Vec<usize> = Vec::with_capacity(16);
-        for run in by_region.chunk_by(|a, b| a.0 == b.0) {
-            let key = run[0].0;
-            let Some(k) = self.kernels.get(&(chunk.shape_hash(), key)) else {
-                return self.run_key(chunk, key, &[run[0].1], sink);
-            };
-            // The kernel's input columns, once for the chunk.
-            let t = sink.stats.tick_start();
-            let views = k.input_views(chunk);
-            sink.stats.tick(S::PhSetup, t);
-            for part in run.chunks(16) {
-                idx.clear();
-                idx.extend(part.iter().map(|&(_, l)| l));
-                if !k.run_slice(chunk, &views, &idx, sink) {
-                    return false;
-                }
-            }
-        }
-        true
+        by_region.chunk_by(|a, b| a.0 == b.0).all(|run| self.run_key(chunk, run[0].0, &run.iter().map(|&(_, l)| l).collect::<Vec<_>>(), sink))
     }
 
     fn run_key(&self, chunk: &Rt2<N>, key: Option<Region>, lanes: &[usize], sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
