@@ -102,8 +102,16 @@ Against the forks' table it replaced (`git show 12d621bc` has the study):
   still optimal at its reference);
 - the forward: any% (2,0) 20.41M states kept against 20.34M; 100% (5,1)
   106.9M against 105.0M, (4,3) 52.8M against 52.5M;
-- the build: walk 1-5 s on 16 workers (the kernels' own), ranges 0.04-0.4
-  s, reach 0.02-0.6 s; the forks' table took 4-122 s;
+- the build, 16 workers: the walk 2-11 s, the ranges 0.07-1.0 s, the
+  reach 0.03-0.13 s - (2,0) 2.5 s, 100% (4,1) 5.6 s, 100% (5,3) 7.1 s,
+  (6,1) split 13.7 s, against the forks' table's 11, 120, 120 and 28 s;
+  read from its cache (keyed as the kernels are: a kernel set's hit is the
+  table's) 0.1 s;
+- the searches its fixtures come from, the forks' table against this one:
+  100% (6,2) h94 (arc bounds 89, 93; first wins 89, 93; optimum 93), any%
+  (4,2) h71 (bound 71, first win 70, optimum 71) and its float twin
+  unfiltered against the forks' table (bound 71, first win 69, optimum 71):
+  the same bounds, first wins, optima and witnesses;
 - the forks' table's code: 2,363 lines and the tracer's level -1 mode
   (uncapped move forks, selects kept, configurations counted).
 
