@@ -1008,74 +1008,57 @@ impl<N: Rem> Default for RepushScratch<N> {
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &rustc_hash2::FxHashMap<(u32, Key), Vec<(u32, u32)>>, files: &super::edges::EdgeFiles, frame: u32, segs: &[(u32, u32)], visited: &VisitedSet<N>, base: &XferTable<N>, sink: &mut UnitSink<'_, N>, sc: &mut RepushScratch<N>) -> Result<u64> {
+    use crate::storage::cells::{NO_CELL_SLOT, PER_ROW, SLOTS};
     sink.begin(u);
     sc.accs.clear();
     let mut edges = 0u64;
+    let mut cands: Vec<Option<&[(u32, u32)]>> = Vec::new();
     for &(region, k) in segs {
-        let all = files.segments(frame, region);
-        let seg = &all[k as usize];
-        let blk = sc.dec.open(seg)?;
+        let seg = files.segments(frame, region)[k as usize];
+        let blk = sc.dec.open(&seg)?;
         sc.read[0] += 1;
         sc.read[1] += seg.raw as u64;
-        let cands: Vec<Option<&[(u32, u32)]>> = blk.sources.iter().map(|&(sh, k)| index.get(&(sh, k)).map(Vec::as_slice)).collect();
+        cands.clear();
+        cands.extend(blk.sources.iter().map(|&(sh, k)| index.get(&(sh, k)).map(Vec::as_slice)));
         if cands.iter().all(Option::is_none) {
             continue;
         }
-        let (t_shape, t_slot) = (visited.shape_hash(region / crate::storage::cells::SLOTS), region % crate::storage::cells::SLOTS);
-        let none_slot = crate::storage::cells::NO_CELL_SLOT;
+        let (t_shape, t_slot) = (visited.shape_hash(region / SLOTS), region % SLOTS);
         // The route: asked at the first push (a route is one pushed into).
         let mut route = None;
-        let dropped = (0..64u32).filter(|&c| (t_slot != none_slot || c == 0) && sink.minus_one_drop(t_shape, crate::storage::cells::cell(t_slot, c))).fold(0u64, |a, c| a | 1u64 << c);
-        let (accs, cache, t_of, near) = (&mut sc.accs, &mut sc.cache, &mut sc.t_of, &mut sc.near);
-        let used = &mut 0u64;
+        let dropped = (0..64u32).filter(|&c| (t_slot != NO_CELL_SLOT || c == 0) && sink.minus_one_drop(t_shape, crate::storage::cells::cell(t_slot, c))).fold(0u64, |a, c| a | 1u64 << c);
+        let RepushScratch { accs, cache, t_of, near, .. } = sc;
         t_of.clear();
         t_of.resize(blk.t_keys.len(), u32::MAX);
         // Per source rank, its entries in the nine regions around the target
-        // slot, looked up at its first record (`NEAR_UNSET`: not yet; `NO_ENTRY`:
-        // no entry there): an offset under a region's side leaves one of them.
+        // slot, looked up at its first record (`NEAR_UNSET`: not yet;
+        // `NO_ENTRY`: no entry there): an offset under a region's side leaves
+        // one of them.
         near.clear();
         near.resize(blk.sources.len(), [NEAR_UNSET; 9]);
-        let per_row = crate::storage::cells::PER_ROW;
-        let (t_rx, t_ry) = ((t_slot % per_row) as i32, (t_slot / per_row) as i32);
+        let (t_rx, t_ry) = ((t_slot % PER_ROW) as i32, (t_slot / PER_ROW) as i32);
         // Per offset (records come grouped by it) the source slots its edges
         // leave, at most four, each with its shift (`source_slots`) and place
         // among the nine (9: none of them).
         let mut slots: (u32, [(u32, u64, i32, usize); 4], usize) = (u32::MAX, [(0, 0, 0, 9); 4], 0);
+        // The edges of one record, `(entry, target cell, source local)`.
+        let mut pend: [(u32, u32, u32); 64] = [(0, 0, 0); 64];
+        let mut used = 0u64;
         blk.records_of(|s| cands[s as usize].is_some(), |r| {
-            *used += 1;
+            used += 1;
             let cs = cands[r.s as usize].expect("a wanted source");
             let (m, shape) = (r.mask & !dropped, blk.sources[r.s as usize].0);
             // The source's entry in slot `sl` (`cs` is by region).
             let search = |sl: u32| cs.binary_search_by_key(&super::region_of(shape, sl), |x| x.0).map_or(NO_ENTRY, |i| cs[i].1);
-            // The record's edge out of GROWN cell `s_local` of entry `e`.
-            let mut push = |e: OldEntry, c: u32, s_local: u32| {
-                edges += 1;
-                let [hull, was] = &layer.hulls[e.first as usize + (e.cells & ((1u64 << s_local) - 1)).count_ones() as usize];
-                let Some(acc) = cache.get(hull, was, r.x, || {
-                    let xfer = N::xfer(&base.pairs[r.x as usize]);
-                    let mut a = AccOf::<N>::default();
-                    hull.push_grown(was, &xfer, &mut a).then_some(a)
-                }) else {
-                    return;
-                };
-                let t = match t_of[r.t as usize] {
-                    u32::MAX => {
-                        let route = *route.get_or_insert_with(|| sink.route(t_shape, t_slot));
-                        let t = accs.target(route, blk.t_keys[r.t as usize]);
-                        t_of[r.t as usize] = t;
-                        t
-                    }
-                    t => t,
-                };
-                accs.merge(t, c, &acc);
-            };
+            // The record's edges out of GROWN cells, gathered.
+            let mut n = 0usize;
             // Between grid regions, a source slot's edges are one shift of the
             // grid (`bundle::shift_into`); into or out of `NO_CELL`, cell by cell.
-            if r.o < super::bundle::TO_NONE && t_slot != none_slot {
+            if r.o < super::bundle::TO_NONE && t_slot != NO_CELL_SLOT {
                 if slots.0 != r.o {
                     slots = (r.o, [(0, 0, 0, 9); 4], 0);
                     source_slots(t_slot, r.o, |sl, inside, k| {
-                        let (dx, dy) = ((sl % per_row) as i32 - t_rx, (sl / per_row) as i32 - t_ry);
+                        let (dx, dy) = ((sl % PER_ROW) as i32 - t_rx, (sl / PER_ROW) as i32 - t_ry);
                         let at = if dx.abs() <= 1 && dy.abs() <= 1 { (3 * (dy + 1) + dx + 1) as usize } else { 9 };
                         slots.1[slots.2] = (sl, inside, k, at);
                         slots.2 += 1;
@@ -1085,7 +1068,7 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &rustc_hash2::FxHashMa
                 if around[0] == NEAR_UNSET {
                     for (at, e) in around.iter_mut().enumerate() {
                         let (x, y) = (t_rx + at as i32 % 3 - 1, t_ry + at as i32 / 3 - 1);
-                        *e = if (0..per_row as i32).contains(&x) && (0..per_row as i32).contains(&y) { search(y as u32 * per_row + x as u32) } else { NO_ENTRY };
+                        *e = if (0..PER_ROW as i32).contains(&x) && (0..PER_ROW as i32).contains(&y) { search(y as u32 * PER_ROW + x as u32) } else { NO_ENTRY };
                     }
                 }
                 for &(sl, inside, k, at) in &slots.1[..slots.2] {
@@ -1098,9 +1081,9 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &rustc_hash2::FxHashMa
                     if ei == NO_ENTRY {
                         continue;
                     }
-                    let e = layer.entries[ei as usize];
-                    for s_local in bits(super::bundle::shift(part, k) & e.cells) {
-                        push(e, (s_local as i32 - k) as u32, s_local);
+                    for s_local in bits(super::bundle::shift(part, k) & layer.entries[ei as usize].cells) {
+                        pend[n] = (ei, (s_local as i32 - k) as u32, s_local);
+                        n += 1;
                     }
                 }
             } else {
@@ -1108,12 +1091,36 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &rustc_hash2::FxHashMa
                     let (sl, s_local) = crate::storage::cells::slot_local(s_cell);
                     let ei = search(sl);
                     if ei != NO_ENTRY && layer.entries[ei as usize].cells >> s_local & 1 == 1 {
-                        push(layer.entries[ei as usize], c, s_local);
+                        pend[n] = (ei, c, s_local);
+                        n += 1;
                     }
                 });
             }
+            if n == 0 {
+                return;
+            }
+            edges += n as u64;
+            // The record's pushes: each grown cell's hull along its transfer.
+            let mut xfer = None;
+            let mut t = t_of[r.t as usize];
+            for &(ei, c, s_local) in &pend[..n] {
+                let e = layer.entries[ei as usize];
+                let [hull, was] = &layer.hulls[e.first as usize + (e.cells & ((1u64 << s_local) - 1)).count_ones() as usize];
+                let Some(acc) = cache.get(hull, was, r.x, || {
+                    let mut a = AccOf::<N>::default();
+                    hull.push_grown(was, xfer.get_or_insert_with(|| N::xfer(&base.pairs[r.x as usize])), &mut a).then_some(a)
+                }) else {
+                    continue;
+                };
+                if t == u32::MAX {
+                    let route = *route.get_or_insert_with(|| sink.route(t_shape, t_slot));
+                    t = accs.target(route, blk.t_keys[r.t as usize]);
+                    t_of[r.t as usize] = t;
+                }
+                accs.merge(t, c, &acc);
+            }
         })?;
-        let (seen, used) = (blk.records_len() as u64, *used);
+        let seen = blk.records_len() as u64;
         sc.read[2] += seen;
         sc.read[3] += used;
     }
