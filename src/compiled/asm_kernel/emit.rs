@@ -256,14 +256,24 @@ impl<N: KernelLanes> KeyRead<N> {
         }
     }
 
-    /// THE KEY READ of the lanes `need` (`KeyField::eval`'s): a joint
-    /// field's lanes of one tuple looked up once, each tuple by content.
+    /// THE KEY READ `read` of the lanes `need` (`KeyField::eval`'s; a
+    /// joint field's: `eval_joint`, its missed tuples into `tuples`).
     #[inline]
-    fn eval(&self, buf: &[u8], half: usize, d: &FieldDict<N>, need: u16, placed: &mut Placed, row: &mut Vec<Code<N>>) -> u16 {
-        let members = match self {
-            KeyRead::One(f) => return f.eval::<N>(buf, half, d, need, placed),
-            KeyRead::Joint { members, .. } => members,
-        };
+    #[allow(clippy::too_many_arguments)]
+    fn eval(&self, read: u32, buf: &[u8], half: usize, d: &FieldDict<N>, need: u16, placed: &mut Placed, tuples: &mut Tuples<N>) -> u16 {
+        match self {
+            KeyRead::One(f) => f.eval::<N>(buf, half, d, need, placed),
+            KeyRead::Joint { cell, members } => Self::eval_joint(read, *cell, members, buf, half, d, need, placed, tuples),
+        }
+    }
+
+    /// A JOINT field's key read: the lanes of one tuple (equal in every
+    /// per-row member) looked up once, each tuple by content; a tuple the
+    /// field lacks kept in `tuples` with its lanes (`miss_key` copies it).
+    /// Out of line: the reads of a room without platforms only test for it.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_joint(read: u32, cell: u32, members: &[Member<N>], buf: &[u8], half: usize, d: &FieldDict<N>, need: u16, placed: &mut Placed, tuples: &mut Tuples<N>) -> u16 {
         let mut miss = 0u16;
         let mut left = need;
         while left != 0 {
@@ -275,14 +285,19 @@ impl<N: KernelLanes> KeyRead<N> {
                 }
             }
             left &= !same;
-            row.clear();
-            row.extend(members.iter().map(|m| m.code(buf, half, r)));
-            match d.find_row(row) {
+            let at = tuples.codes.len();
+            tuples.codes.extend(members.iter().map(|m| m.code(buf, half, r)));
+            match d.find_row(&tuples.codes[at..]) {
                 NONE => {
                     placed.fill(same, 0);
                     miss |= same;
+                    let terms = tuples.codes[at..].iter().fold(0u64, |h, &code| h.wrapping_add(MissKey::<N>::term(cell, code)));
+                    tuples.missed.push((read, same, at as u32, terms));
                 }
-                i => placed.fill(same, d.place(i)),
+                i => {
+                    placed.fill(same, d.place(i));
+                    tuples.codes.truncate(at);
+                }
             }
         }
         miss
@@ -295,6 +310,30 @@ impl<N: KernelLanes> KeyRead<N> {
             KeyRead::One(f) => push(f.code::<N>(buf, half, i)),
             KeyRead::Joint { members, .. } => members.iter().for_each(|m| push(m.code(buf, half, i))),
         }
+    }
+}
+
+/// A slice's JOINT tuples its key reads missed (`KeyRead::eval_joint`):
+/// per group of lanes its read, lanes, place in `codes` (its members' codes,
+/// flat) and their content-hash terms summed (`MissKey::term`), which a
+/// lane's content copies (`miss_key`) instead of reading the tuple again.
+pub(super) struct Tuples<N: Arithmetic> {
+    codes: Vec<Code<N>>,
+    missed: Vec<(u32, u16, u32, u64)>,
+}
+
+impl<N: Arithmetic> Default for Tuples<N> {
+    fn default() -> Self {
+        Tuples { codes: Vec::new(), missed: Vec::new() }
+    }
+}
+
+impl<N: Arithmetic> Tuples<N> {
+    /// Read `read`'s missed tuple at lane `i`: its codes and their terms.
+    #[inline]
+    fn of(&self, read: u32, i: usize, width: usize) -> Option<(&[Code<N>], u64)> {
+        let &(_, _, at, terms) = self.missed.iter().find(|t| t.0 == read && t.1 >> i & 1 == 1)?;
+        Some((&self.codes[at as usize..at as usize + width], terms))
     }
 }
 
@@ -466,14 +505,22 @@ impl<N: Arithmetic> PartKey<N> {
             assert!(have.joint() == want.joint() || have.sig() != want.sig(), "exact keys: shape {:#x} under two key layouts", t.shape_hash);
             assert!(**have == **want, "exact keys: two shapes under the hash {:#x} (a shape-hash collision)", t.shape_hash);
         }
-        let uniform = |c: u32| t.uniform.binary_search_by_key(&c, |u| u.0).ok().map(|i| t.uniform[i].1);
         let mut p = PartKey::default();
         let mut row = Vec::new();
-        for (c, cells) in t.layout.fields() {
+        // By cell: a field's at the cell it goes by, the joint field's at
+        // its first member, uniform where its every member is.
+        for &(c, code) in &t.uniform {
             row.clear();
-            row.extend(cells.iter().map_while(|&m| uniform(m)));
-            if row.len() < cells.len() {
-                continue;
+            match t.layout.role(c) {
+                KeyRole::Joint(0) => {
+                    let joint = t.layout.joint();
+                    row.extend(joint.iter().map_while(|&m| t.uniform.binary_search_by_key(&m, |u| u.0).ok().map(|i| t.uniform[i].1)));
+                    if row.len() < joint.len() {
+                        continue;
+                    }
+                }
+                KeyRole::Joint(_) => continue,
+                _ => row.push(code),
             }
             let d = sk.map(|sk| sk.field(c as usize).unwrap_or_else(|| panic!("uniform cell {c} is not a field of shape {:#x}", t.shape_hash)));
             match d.map_or(NONE, |d| d.find_row(&row)) {
@@ -632,8 +679,8 @@ pub(super) struct Slice<'a, N: Arithmetic> {
     /// Per outcome, its uniform fields keyed (`PartKey`, by key space
     /// generation).
     pub parts: &'a mut [(u64, PartKey<N>)],
-    /// A joint field's tuple, read (`KeyRead::eval`).
-    pub row: &'a mut Vec<Code<N>>,
+    /// The joint tuples the key reads missed (`Tuples`).
+    pub tuples: &'a mut Tuples<N>,
 }
 
 impl<N: KernelLanes> AsmKernel<N> {
@@ -648,7 +695,9 @@ impl<N: KernelLanes> AsmKernel<N> {
 
     fn emit_with(&self, c: &mut Cols, s: Slice<N>, sink: &mut crate::storage::unit::UnitSink<N>) {
         let plan = &self.plan;
-        let Slice { chunk, lanes, buf, half, takes, parts, row } = s;
+        let Slice { chunk, lanes, buf, half, takes, parts, tuples } = s;
+        tuples.codes.clear();
+        tuples.missed.clear();
         c.reset(plan);
         c.take[..takes.len()].copy_from_slice(takes);
         let bodies = || (0..plan.bodies.len()).filter(|&bi| takes[bi] != 0);
@@ -713,7 +762,7 @@ impl<N: KernelLanes> AsmKernel<N> {
             c.read_miss[r] = match sks[*shape as usize] {
                 Some(sk) => {
                     let d = sk.field(f.cell() as usize).unwrap_or_else(|| panic!("key field cell {} is not a field of shape {:#x}", f.cell(), sk.layout().hash()));
-                    f.eval(buf, half, d, need, &mut c.read_placed[r], row)
+                    f.eval(r as u32, buf, half, d, need, &mut c.read_placed[r], tuples)
                 }
                 // A shape the key space lacks: every lane new, its partial
                 // key empty.
@@ -772,7 +821,7 @@ impl<N: KernelLanes> AsmKernel<N> {
                 out_keys[i] = if provisional >> i & 1 == 0 {
                     (packed.0[1][i], packed.0[0][i])
                 } else {
-                    sink.provisional_key(|m| self.miss_key(m, bi, buf, half, i, &c.read_miss, shape, packed.get(i), part))
+                    sink.provisional_key(|m| self.miss_key(m, bi, buf, half, i, &c.read_miss, tuples, shape, packed.get(i), part))
                 };
             }
             let targets = &c.targets[b.column as usize];
@@ -788,12 +837,14 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// `m`: its fields that hit packed (`partial`), and by cell the codes
     /// missing - the outcome's uniform ones (`part`) and those of the body's
     /// fields whose read missed the lane (`read_miss`; a joint field's tuple
-    /// under its cell) - `exact::KeySpace::row_keys`' content. The few
+    /// under its cell, copied from the slice's `tuples`) -
+    /// `exact::KeySpace::row_keys`' content. The few
     /// per-row fields are put in place among the uniform ones, copied in
     /// runs: no sort. A field twice is FATAL. Returns its content hash (the
     /// uniform part's terms summed once).
     #[allow(clippy::too_many_arguments)]
-    fn miss_key(&self, m: &mut MissKey<N>, bi: usize, buf: &[u8], half: usize, i: usize, read_miss: &[u16], shape: u64, partial: u128, part: &PartKey<N>) -> u64 {
+    #[inline(never)]
+    fn miss_key(&self, m: &mut MissKey<N>, bi: usize, buf: &[u8], half: usize, i: usize, read_miss: &[u16], tuples: &Tuples<N>, shape: u64, partial: u128, part: &PartKey<N>) -> u64 {
         let b = &self.plan.bodies[bi];
         let uniform = &part.missing[..];
         (m.shape, m.partial) = (shape, ((partial >> 64) as u64, partial as u64));
@@ -808,10 +859,21 @@ impl<N: KernelLanes> AsmKernel<N> {
             let j = at + uniform[at..].partition_point(|u| u.0 < c);
             assert!(last.is_none_or(|l| l < c) && uniform.get(j).is_none_or(|u| u.0 != c), "exact keys: shape {shape:#x} body {bi}: field {c} twice, or out of order, in a row's content");
             m.missing.extend_from_slice(&uniform[at..j]);
-            f.codes(buf, half, i, |code| {
-                h = h.wrapping_add(MissKey::<N>::term(c, code));
-                m.missing.push((c, code));
-            });
+            // A joint tuple its read missed is copied; any other field read.
+            let missed = match f {
+                KeyRead::Joint { members, .. } => tuples.of(k, i, members.len()),
+                KeyRead::One(_) => None,
+            };
+            match missed {
+                Some((codes, terms)) => {
+                    h = h.wrapping_add(terms);
+                    m.missing.extend(codes.iter().map(|&code| (c, code)));
+                }
+                None => f.codes(buf, half, i, |code| {
+                    h = h.wrapping_add(MissKey::<N>::term(c, code));
+                    m.missing.push((c, code));
+                }),
+            }
             (at, last) = (j, Some(c));
         }
         m.missing.extend_from_slice(&uniform[at..]);

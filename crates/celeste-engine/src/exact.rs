@@ -988,6 +988,14 @@ impl<N: Arithmetic> KeySpace<N> {
             .map(|lane| {
                 let (mut k, mut missing) = (0u128, Vec::new());
                 for (c, cells, f) in s.fields() {
+                    if cells.len() == 1 {
+                        let code = s.code_at(rt2, c, lane);
+                        match f.find(code) {
+                            NONE => missing.push((c, code)),
+                            i => k |= f.place(i),
+                        }
+                        continue;
+                    }
                     row.clear();
                     row.extend(cells.iter().map(|&m| s.code_at(rt2, m, lane)));
                     match f.find_row(&row) {

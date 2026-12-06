@@ -233,7 +233,7 @@ impl<N: KernelLanes> AsmKernel<N> {
         let ctx = AsmCtx::<N>::new(&env as *const CollisionEnv as *const c_void);
         // Per-thread reused buffers: a fresh allocation faults every page.
         let mut sc = Scratch::take(self);
-        let Scratch { inbuf, outbuf, took, takes, parts, dups, row, .. } = &mut sc;
+        let Scratch { inbuf, outbuf, took, takes, parts, dups, tuples, .. } = &mut sc;
         dups.next(self.dup_pairs.pairs.len());
 
         // Utilization tallies, into the sink's stats at the end.
@@ -295,7 +295,7 @@ impl<N: KernelLanes> AsmKernel<N> {
                 n_lanes += take.count_ones() as u64;
             }
         }
-        self.emit(emit::Slice { chunk, lanes, buf: outbuf, half: ohalf, takes, parts, row }, sink);
+        self.emit(emit::Slice { chunk, lanes, buf: outbuf, half: ohalf, takes, parts, tuples }, sink);
         if t_emit != 0 {
             sink.stats.tick(S::PhEmit, t_emit);
         }
@@ -449,8 +449,8 @@ pub struct Scratch<N: KernelLanes> {
     /// Per outcome, its uniform fields keyed in the key space of generation
     /// `.0` (`PartKey`).
     parts: Vec<(u64, PartKey<N>)>,
-    /// A joint field's tuple (`emit::KeyRead::eval`).
-    row: Vec<Code<N>>,
+    /// The joint tuples a slice's key reads missed (`emit::Tuples`).
+    tuples: emit::Tuples<N>,
 }
 
 impl<N: KernelLanes> Scratch<N> {
@@ -470,7 +470,7 @@ impl<N: KernelLanes> Scratch<N> {
                     takes: vec![0u16; k.bodies.len()],
                     dups: DupMemo::default(),
                     parts: (0..k.acc_templates.len()).map(|_| (0, PartKey::default())).collect(),
-                    row: Vec::new(),
+                    tuples: emit::Tuples::default(),
                 },
             }
         })
@@ -1099,28 +1099,34 @@ impl<N: KernelLanes> AsmKernel<N> {
             // A uniform field is the key's constant prefix, not a per-lane
             // field. A number stored `[v, v]` keys as the number. The JOINT
             // field is one read of its members, each per row or the
-            // outcome's constant; its every member uniform, it is uniform.
-            let per_row = |cell: u32| b.fields.iter().find(|f| f.0 == cell && !matches!(t.own.cols[cell as usize], ColRepr::Uniform(_))).map(|f| f.1);
+            // outcome's constant (its every member uniform, it is uniform).
+            let joint = t.layout.joint();
+            let mut members: Vec<Option<Member<N>>> = vec![None; joint.len()];
             let mut key_fields: Vec<KeyRead<N>> = Vec::new();
-            for (c, cells) in t.layout.fields() {
-                if t.layout.role(c) != KeyRole::Joint(0) {
-                    if let Some(s) = per_row(c) {
-                        key_fields.push(KeyRead::One(KeyField::new(c, off(s), kind(s), t.layout.role(c))?));
-                    }
-                    continue;
-                }
-                let members: Vec<Member<N>> = cells
-                    .iter()
-                    .map(|&m| match (per_row(m), t.uniform.binary_search_by_key(&m, |u| u.0)) {
-                        (Some(s), _) => Ok(Member::Slot(KeyField::new(m, off(s), kind(s), t.layout.role(m))?)),
-                        (None, Ok(i)) => Ok(Member::Konst(t.uniform[i].1)),
-                        (None, Err(_)) => Err(anyhow::anyhow!("shape {recipe_shape:#x} outcome {}: the joint field's cell {m} is neither per-row nor uniform: it would go unkeyed", b.outcome)),
-                    })
-                    .collect::<Result<_>>()?;
-                if members.iter().any(|m| matches!(m, Member::Slot(_))) {
-                    key_fields.push(KeyRead::Joint { cell: c, members: members.into() });
+            for &(cell, s) in b.fields.iter().filter(|(cell, _)| !matches!(t.own.cols[*cell as usize], ColRepr::Uniform(_))) {
+                let role = t.layout.role(cell);
+                let f = KeyField::new(cell, off(s), kind(s), role)?;
+                match role {
+                    KeyRole::Joint(slot) => members[slot as usize] = Some(Member::Slot(f)),
+                    _ => key_fields.push(KeyRead::One(f)),
                 }
             }
+            let per_row = members.iter().any(Option::is_some);
+            let members: Vec<Member<N>> = joint
+                .iter()
+                .zip(members)
+                .map(|(&m, slot)| match (slot, t.uniform.binary_search_by_key(&m, |u| u.0)) {
+                    (Some(slot), _) => Ok(slot),
+                    (None, Ok(i)) => Ok(Member::Konst(t.uniform[i].1)),
+                    (None, Err(_)) => Err(anyhow::anyhow!("shape {recipe_shape:#x} outcome {}: the joint field's cell {m} is neither per-row nor uniform: it would go unkeyed", b.outcome)),
+                })
+                .collect::<Result<_>>()?;
+            if per_row {
+                key_fields.push(KeyRead::Joint { cell: joint[0], members: members.into() });
+            }
+            // By cell: a row's missing codes are merged from them
+            // (`emit::miss_key`).
+            key_fields.sort_unstable_by_key(|f| f.cell());
             let arc = ArcSlots { roots: b.arc.0.map(|s| (off(s), kind(s))), fin: b.arc.1 };
             asm_bodies.push(AsmBody { outcome: b.outcome, splits: b.splits, fields, error_off: off(b.error), live_off: off(b.live), dup_refs: Vec::new() });
             reads.push(emit::BodyReads { outcome: b.outcome, shape: t.shape_hash, key_fields, arc, pos: None });

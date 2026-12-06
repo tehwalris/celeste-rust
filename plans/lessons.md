@@ -276,14 +276,17 @@ sounds like one of these. The full write-ups are in git history.
   Replaced by the JOINT field (`shape::JOINT`: the platforms' `x`, `last`,
   `spd.x`, `rem.x` one field whose codes are whole tuples, exact by
   construction, no premise, no settings): any% (6,0) in real play,
-  release, 16 threads, load 11-15, step 114 -> 115: 547 -> 353 G
-  instructions (5,101 -> 3,292 an emission; the emission's own symbols
-  ~1,520 -> ~770 an emission), 3.60 -> 2.37 s (decode 4.5 -> 1.7
-  worker-s, emit 14.2 -> 7.1, the key finalization 467 -> 10 ms, the
-  wins 274 -> 93 ms); the forward's frames 2-116 51.9 -> 28.3 s (its key
+  release, 16 threads, load 10-15, step 114 -> 115: 547 -> 330 G
+  instructions (5,101 -> 3,081 an emission; the emission's own symbols
+  ~1,520 -> ~570 an emission), 3.60 -> 2.15 s (decode 4.5 -> 1.6
+  worker-s, emit 14.2 -> 5.8, the key finalization 467 -> 10 ms, the
+  wins 274 -> 82 ms); the forward's frames 2-116 51.9 -> 24.9 s (its key
   finalization 11.1 -> 0.2 s); key bits 48 -> 42; every frame's states,
   edges and hulls identical (`ckhash --edges --hulls` f0-f116), the
-  kernels' text identical.
+  kernels' text identical. What a new tuple still costs: its rows'
+  provisional keys (7.5% of step 116's edge bundles), their contents
+  copied from the slice's read (`emit::Tuples`; reading them lane by lane
+  was 7% of the step).
 - **The rem rungs and the precision ladder** (deleted 2026-10-05): a move
   straddling a bucket edge emits a sliver row the boundary widens to the
   whole bucket, so marks grew 2-2.6x a rung; six ladders of room (3,3) ran

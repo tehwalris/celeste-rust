@@ -317,9 +317,10 @@ other; `KeyAdditions` records a joint field's tuples flat under that cell
 layout's free (a tuple hashes as its members keyed alone would). At
 emission the joint field is ONE READ (`emit::KeyRead::Joint`): each member
 a slot or the outcome's constant; over a slice's lanes, those equal in
-every per-row member are looked up once, by content (`FieldDict::find_row`);
-an outcome whose members are all constant keys it in its uniform part
-(`emit::PartKey`). Decode reads a member's code from its tuple
+every per-row member are looked up once, by content (`FieldDict::find_row`),
+a tuple the field lacks kept for the slice and copied into its lanes'
+contents (`emit::Tuples`); an outcome whose members are all constant keys
+it in its uniform part (`emit::PartKey`). Decode reads a member's code from its tuple
 (`ShapeKeys::field_of`). It replaced key dependencies (leader and follower
 cells, checked on every row: plans/lessons.md).
 
