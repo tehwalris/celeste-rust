@@ -5,6 +5,7 @@
 
 pub mod category;
 pub mod chain;
+pub mod draws;
 pub mod golden;
 pub mod love;
 pub mod pico8;

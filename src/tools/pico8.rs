@@ -496,17 +496,19 @@ impl Drop for Carts {
 pub struct Runner {
     pub pico8: PathBuf,
     pub carts: Carts,
+    /// A chain's cart logs what its last room draws (`draws::log`).
+    pub draws: bool,
 }
 
 impl Runner {
     pub fn new(pico8: Option<&Path>, keep: Option<&Path>) -> Result<Runner> {
         ensure!(std::env::var_os("PICO8").is_none(), "PICO8 in the environment: the binary is --pico8");
-        Ok(Runner { pico8: pico8.map_or_else(default_pico8, Path::to_path_buf), carts: Carts::new(keep)? })
+        Ok(Runner { pico8: pico8.map_or_else(default_pico8, Path::to_path_buf), carts: Carts::new(keep)?, draws: false })
     }
 
     /// `spec`'s cart run on PICO-8: its `@P8@` lines (`cart_lines`).
     pub fn run(&self, spec: &Spec) -> Result<Vec<String>> {
-        let text = cart(spec)?;
+        let text = if self.draws { super::draws::log(&cart(spec)?)? } else { cart(spec)? };
         let n = self.carts.n.get() + 1;
         self.carts.n.set(n);
         let path = self.carts.dir.join(if self.carts.keep { format!("replay-{n:03}.p8") } else { "replay.p8".to_string() });
