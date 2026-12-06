@@ -1,0 +1,7 @@
+# THE FROZEN BASELINE of ./check.sh perf: gates/perf.txt's counts when the
+# refactor started. A frame more than 1% over its line here FAILS, however
+# gates/perf.txt was re-pinned since. Written only by ./check.sh perf
+# --pin-baseline.
+r62h 13256995934
+r62h57 33199745826
+f42n 4325406881

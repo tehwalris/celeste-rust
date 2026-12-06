@@ -1,0 +1,204 @@
+//! A KERNEL'S RECIPE: what tracing, lowering and building one (shape,
+//! region) of a start room's set makes (`Traced`), as plain data. The kernel
+//! cache keeps recipes and code; whoever runs a kernel (the search crate)
+//! makes the rest, alike for a fresh build and a cached one.
+//!
+//! This crate and those it depends on are all a recipe is a function of
+//! (with `lua/`, `cart/` and the run): the kernel cache's key
+//! (`celeste-rust`'s build.rs).
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+use celeste_core::arith::{Arithmetic, Fixed, Float};
+use celeste_core::room::Room;
+use celeste_engine::runtime2::{Col, ColRepr, Template, AV};
+
+use crate::settings::Run;
+use crate::trace::lower::LoweredFrame;
+use crate::trace::walk::Region;
+use crate::transpile::asm::{Compiled, Loaded};
+use crate::transpile::garith::GraphArith;
+use crate::transpile::graph::Ty;
+
+/// An arithmetic whose kernels this crate builds: the generic build
+/// compiled here, once for each (a storage edit does not compile it again).
+pub trait Traced: GraphArith {
+    /// `run`'s start room's frames, traced, bound and lowered
+    /// (`trace::lower::lattice_kernel_refs`).
+    fn frames(run: &Run) -> Result<Vec<(Option<Region>, LoweredFrame<Self>)>>;
+    /// Build the set's `si`-th frame (`build_one_shape`).
+    fn build(r: &LoweredFrame<Self>, key: (u64, Option<Region>), si: usize) -> Result<(Recipe<Self>, Loaded, f64)>;
+}
+
+macro_rules! traced {
+    ($($N:ty),*) => {$(
+        impl Traced for $N {
+            fn frames(run: &Run) -> Result<Vec<(Option<Region>, LoweredFrame<Self>)>> {
+                crate::trace::lower::lattice_kernel_refs(run)
+            }
+            fn build(r: &LoweredFrame<Self>, key: (u64, Option<Region>), si: usize) -> Result<(Recipe<Self>, Loaded, f64)> {
+                build_one_shape(r, key, si)
+            }
+        }
+    )*};
+}
+traced!(Fixed, Float);
+
+/// The column a field of type `ty` makes (`ColRepr::{Num, Ival, Bool}`).
+fn typed<N: Arithmetic>(ty: Ty) -> ColRepr<N> {
+    match ty {
+        Ty::Num => ColRepr::Num,
+        Ty::Ival => ColRepr::Ival,
+        Ty::Bool | Ty::UBool => ColRepr::Bool,
+    }
+}
+
+/// A KERNEL AS ITS BUILD LEFT IT: what tracing, lowering and assembling
+/// one (shape, region) made, as plain data; `AsmKernel::of` makes the
+/// rest, alike for a fresh build and a cached one (`compiled::cache`).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(bound = "")]
+pub struct Recipe<N: Arithmetic> {
+    pub shape: u64,
+    pub region: Option<Region>,
+    pub compiled: Compiled,
+    pub forks: u8,
+    pub fused_nodes: usize,
+    /// Per root slot: does it read the canonical output unknown
+    /// (`AsmField::may_unknown`)?
+    pub may_unknown: Vec<bool>,
+    pub bodies: Vec<BodySlots>,
+    /// Per outcome, its rows' template (`AccTemplate::own`).
+    pub outcomes: Vec<Outcome<N>>,
+}
+
+/// A fused body's roots as output slots (`Compiled::root_offsets`'
+/// indices).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct BodySlots {
+    pub outcome: usize,
+    pub splits: Vec<u8>,
+    /// Per stored field, its cell and slot.
+    pub fields: Vec<(u32, u32)>,
+    pub error: u32,
+    pub live: u32,
+    /// The transfer roots' slots (`ArcRoots::nodes`' order), and `fin`.
+    pub arc: ([u32; 2 * crate::transpile::kernel::AxisRoots::N], bool),
+}
+
+/// An outcome's rows' template as a recipe keeps it (`Template` but its
+/// shape as cells and globals, interned when loaded, and its room the
+/// kernel's): per cell a column, a field's typed, or uniform where every row
+/// holds one value (`OutField::uniform`, the buttons' unknown), a non-value
+/// cell's the traced outcome's.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(bound = "")]
+pub struct Outcome<N: Arithmetic> {
+    cells: Vec<celeste_engine::shape::Cell>,
+    globals: Vec<u32>,
+    cols: Vec<ColRepr<N>>,
+}
+
+impl<N: Arithmetic> Outcome<N> {
+    /// Outcome `oi` of a lowered frame's.
+    fn of<A: GraphArith>(r: &LoweredFrame<A>, oi: usize) -> Outcome<A> {
+        // Canonical: `block::skeleton` ends in `Rt2::canonicalize_ids`. A
+        // pointer is the shape's, every other value the fields'.
+        let out = &r.frame.outs[oi].rt2;
+        let mut cols: Vec<ColRepr<A>> = out.cols.iter().map(|c| ColRepr::Uniform(if let Col::U(AV::Ptr(t)) = c { AV::Ptr(*t) } else { AV::Nil })).collect();
+        for f in &r.bound.outcomes[oi].fields {
+            cols[f.cell as usize] = match f.uniform {
+                Some(av) => ColRepr::Uniform(av),
+                None => typed(f.ty),
+            };
+        }
+        for &cell in &r.frame.outs[oi].ubool_cells {
+            cols[cell as usize] = ColRepr::Uniform(AV::UBool);
+        }
+        Outcome { cells: out.cells().to_vec(), globals: out.shape.globals().to_vec(), cols }
+    }
+
+    /// The template, in `room`.
+    pub fn template(&self, room: &'static Room) -> Template<N> {
+        let shape = celeste_engine::shape::Shape::intern(self.cells.clone(), self.globals.clone());
+        Template { shape, strings: celeste_engine::runtime2::static_strings(), room, cols: self.cols.clone().into_boxed_slice() }
+    }
+}
+
+/// A lowered frame's OUTPUT SLOTS: one per DISTINCT root node of its
+/// bodies, numbered by first appearance in their roots in the kernel's
+/// order (`Roots::flat`); and each root's slot.
+pub fn root_slots(bodies: &[crate::transpile::kernel::Body]) -> (Vec<crate::transpile::graph::NodeId>, HashMap<crate::transpile::graph::NodeId, u32>) {
+    let mut flat_roots = Vec::new();
+    let mut slot_of = HashMap::new();
+    for n in bodies.iter().flat_map(|b| b.roots.flat()) {
+        slot_of.entry(n).or_insert_with(|| {
+            flat_roots.push(n);
+            flat_roots.len() as u32 - 1
+        });
+    }
+    (flat_roots, slot_of)
+}
+
+/// The symbol of the kernel of shape `shape` built from the set's `si`-th
+/// lowered frame (a shape's region kernels are several frames).
+pub fn kernel_sym(shape: u64, si: usize) -> String {
+    format!("kernel_k{shape:016x}_{si}")
+}
+
+/// Build ONE lowered frame (the set's `si`-th; `llc` + dlopen) as kernel
+/// `key`'s recipe, its loaded code and `llc`'s seconds.
+fn build_one_shape<N: GraphArith>(
+    r: &LoweredFrame<N>,
+    key: (u64, Option<Region>),
+    si: usize,
+) -> Result<(Recipe<N>, Loaded, f64)> {
+    use crate::transpile::graph::NodeId;
+    let shape = key.0;
+    let (fused, bodies) = (&r.lowered.fused, &r.lowered.bodies);
+    let (flat_roots, slot_of) = root_slots(bodies);
+    let slot = |n: NodeId| slot_of[&n];
+    let (compiled, loaded, llc) = crate::transpile::asm::compile_and_load(fused, &flat_roots, &kernel_sym(shape, si)).with_context(|| format!("assembling shape {si} (hash {shape:#x}, region {:?}: {} fused nodes, {} bodies)", key.1, fused.len(), bodies.len()))?;
+    // Which fused nodes read the canonical output unknown (`may_unknown`).
+    let reads_unknown_output: Vec<bool> = {
+        let mut out = vec![false; fused.len()];
+        for n in 0..fused.len() {
+            let node = fused.get(n as NodeId);
+            out[n] = node.op == crate::transpile::graph::Op::UnknownBool(crate::transpile::graph::Unknown::Output) || node.args.iter().any(|a| out[*a as usize]);
+        }
+        out
+    };
+    let mut slots = Vec::with_capacity(bodies.len());
+    for b in bodies {
+        let outcome = &r.bound.outcomes[b.outcome];
+        anyhow::ensure!(
+            outcome.fields.len() == b.roots.fields.len(),
+            "shape {si} outcome {}: {} outputs vs {} field roots",
+            b.outcome,
+            outcome.fields.len(),
+            b.roots.fields.len()
+        );
+        // Every body computes its transfer (the rotation graph needs it).
+        let a = b.roots.arc.ok_or_else(|| anyhow::anyhow!("shape {si} outcome {}: no transfer roots", b.outcome))?;
+        slots.push(BodySlots {
+            outcome: b.outcome,
+            splits: b.splits.clone(),
+            fields: outcome.fields.iter().zip(&b.roots.fields).map(|(f, &n)| (f.cell, slot(n))).collect(),
+            error: slot(b.roots.error),
+            live: slot(b.roots.live),
+            arc: (a.nodes().map(slot), a.fin),
+        });
+    }
+    let recipe = Recipe {
+        shape,
+        region: key.1,
+        compiled,
+        forks: r.bound.forks,
+        fused_nodes: fused.len(),
+        may_unknown: flat_roots.iter().map(|n| reads_unknown_output[*n as usize]).collect(),
+        bodies: slots,
+        outcomes: (0..r.bound.outcomes.len()).map(|oi| Outcome::<N>::of(r, oi)).collect(),
+    };
+    Ok((recipe, loaded, llc))
+}

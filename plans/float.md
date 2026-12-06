@@ -31,7 +31,7 @@ NaN) has no counterpart we model; the checked operations return `None` and
 the callers raise. Bit-exact is defined on this machine's glibc (2.42);
 other libms are the robustness report's question (below).
 
-**The oracle.** `trace::oracle`'s tests replay the tools' exact traces
+**The oracle.** `engines::oracle`'s tests replay the tools' exact traces
 (every number of every object as a hex float, after `_update` and `_draw`)
 through the float reference engine, BIT for bit, every update:
 `gates/uct/` and `gates/celia/`, 166 goldens each (every tasdatabase file

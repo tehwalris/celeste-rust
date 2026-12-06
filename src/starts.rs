@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use celeste_core::arith::Fixed;
 
 use crate::game_runner::previous_room;
-use crate::trace::cart::{room_objects, RoomObject};
+use crate::trace::cart::{celia_jank, room_objects, RoomObject};
 use crate::engines::reference::ReferenceEngine;
 
 /// Object tiles whose object a play can destroy before the exit: a berry
@@ -47,14 +47,6 @@ pub struct Starts {
     /// The J Celia's IL load uses (cctas.lua `load_level`, offset 0): the
     /// previous room's object count at its load, the title left out.
     pub celia: Option<usize>,
-}
-
-/// The J Celia's IL load into `room` applies (cctas.lua `load_level`, offset
-/// 0): the previous room's object count at its load, the title left out;
-/// `None` for the first room (no previous room, no jank).
-pub fn celia_jank(room: (i16, i16)) -> Result<Option<usize>> {
-    let Some(prev) = previous_room(room) else { return Ok(None) };
-    Ok(Some(room_objects(prev).len()))
 }
 
 /// The starts of `s.room` under settings `s` (the category, the balloon

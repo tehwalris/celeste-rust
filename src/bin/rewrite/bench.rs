@@ -66,10 +66,14 @@ pub struct FrameArgs {
     /// cleared per rep), as the search's forward does.
     #[arg(long)]
     edges: bool,
-    /// The printed lines must be this pinned file's lines of their kinds
-    /// (with `--pin`: written to it).
+    /// The printed lines must be this pinned file's (but its `e` without
+    /// `--edges`, its `b` without `--checkpoint`); with `--pin`: written to it.
     #[arg(long)]
     expect: Option<PathBuf>,
+    /// Compare no `b` line (the files' bytes), only the states, hulls and
+    /// edges: while a storage format is changing, never at a merge.
+    #[arg(long, requires = "expect", conflicts_with = "pin")]
+    content: bool,
     /// Write `--expect` instead of comparing (a re-pin: only on evidence,
     /// said in the commit).
     #[arg(long)]
@@ -230,14 +234,16 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
     }
     celeste_rust::storage::bench::print_cost(frame + 1, &costs);
     if let (Some(path), Some(out)) = (&a.expect, &lines) {
-        pinned(path, out, a.pin)?;
+        let omit = if !edges { "eb" } else if !checkpoint || a.content { "b" } else { "" };
+        pinned(path, out, omit, a.pin)?;
     }
     Ok(())
 }
 
-/// A PIN (`check::pin`): passes as pinned, or written (`pin`).
-pub(crate) fn pinned(path: &std::path::Path, got: &str, pin: bool) -> Result<()> {
-    let moved = celeste_rust::check::pin(path, got, pin)?;
+/// A PIN (`check::pin`) without the kinds in `omit`: passes as pinned, or
+/// written (`pin`).
+pub(crate) fn pinned(path: &std::path::Path, got: &str, omit: &str, pin: bool) -> Result<()> {
+    let moved = celeste_rust::check::pin(path, got, omit, pin)?;
     if pin {
         eprintln!("[bench] re-pinned {}", path.display());
     }

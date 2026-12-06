@@ -92,7 +92,7 @@ pub fn run(spec: &SearchSpec) -> Result<SearchResult> {
 /// is a recorded refusal, not a panic somewhere in the forward.
 fn tables(halves: &[&Settings], res: &mut SearchResult) -> bool {
     for s in halves {
-        if let Some(m) = s.minus_one() {
+        if let Some(m) = crate::prune::MinusOne::of(s) {
             if let Err(e) = m.table(s) {
                 let half = if halves.len() > 1 { format!("{}: ", s.arith) } else { String::new() };
                 res.error = Some(format!("{half}{e:#}"));
@@ -230,6 +230,12 @@ fn run_levels<N: KernelLanes>(
     prefer: Option<&[u8]>,
     res: &mut SearchResult,
 ) -> Result<Option<Solved<N>>> {
+    // A ceiling is a KNOWN solution's: its route exits by it, or the checks
+    // of it below would have nothing to check and pass.
+    if let Some(inputs) = prefer.filter(|_| res.ceiling) {
+        let exit = super::replay::Replay::<N>::of(inputs, Some(steps), cfg)?.exit;
+        anyhow::ensure!(exit.is_some(), "--ceiling {}: the known route (--prefer, {} inputs) does not exit by it ({})", res.horizon, inputs.len(), cfg.arith);
+    }
     let mut solved = None;
     let clocked: Vec<(Level, crate::settings::Clock, u32)> = levels.iter().map(|&l| (l, cfg.clock(), steps)).collect();
     for_levels::<N>(&clocked, |li, last, filter| {
@@ -239,7 +245,7 @@ fn run_levels<N: KernelLanes>(
         // level's is kept only for the same marks, horizon and level -1, else
         // rebuilt (it is the cheap one).
         let t = std::time::Instant::now();
-        let want = cfg.minus_one();
+        let want = crate::prune::MinusOne::of(cfg);
         if let Some(f) = filter {
             // The tree's record says what its forward was filtered for.
             let key = f.record_line(cfg);
@@ -341,7 +347,7 @@ impl<N: Rem> ArcPhase<N> {
     /// `horizon`, its closed spans and W's nodes in files under `scratch`
     /// (mapped, unlinked; the directory replaced).
     pub(crate) fn of(dir: &Path, run: &Run, horizon: u32, scratch: &Path) -> Result<Self> {
-        run.check(dir)?;
+        crate::settings::check(run, dir)?;
         let s = &*run.settings;
         crate::metrics::mem_phase("arc: start");
         let seeds = Seeds::<N>::load(dir, horizon)?;
@@ -459,7 +465,7 @@ pub(crate) fn levels_of(search_dir: &Path, run: &Settings) -> Result<(SearchResu
     let mut trees = Vec::new();
     for l in &res.levels {
         let d = search_dir.join(&l.dir);
-        let tree = Run::of_tree(&d, run)?;
+        let tree = crate::settings::of_tree(&d, run)?;
         anyhow::ensure!(tree.level.to_string() == Level::parse(&l.spec).map_err(|e| anyhow::anyhow!(e))?.to_string(), "{}: level {}, the search's record says {}", d.display(), tree.level, l.spec);
         trees.push((d, tree));
     }

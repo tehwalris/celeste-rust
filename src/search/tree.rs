@@ -20,7 +20,7 @@ pub struct TreeDir {
 impl TreeDir {
     /// The tree in `dir`, the run's own settings from `run`.
     pub fn open(dir: &Path, run: &Settings) -> Result<TreeDir> {
-        let tree = Run::of_tree(dir, run)?;
+        let tree = crate::settings::of_tree(dir, run)?;
         let last = crate::storage::record::done_frame(dir).ok_or_else(|| anyhow::anyhow!("{}: no finished frame", dir.display()))?;
         Ok(TreeDir { dir: dir.to_path_buf(), run: tree, last })
     }

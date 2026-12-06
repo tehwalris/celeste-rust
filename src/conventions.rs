@@ -176,7 +176,7 @@ fn non_test_lines(text: &str) -> Vec<(usize, &str)> {
 /// outside `src/check/`, `src/estimate/`, `src/ui_export.rs` and `src/bin/`
 /// names `crate::check`, `crate::estimate` or `crate::ui_export` in code that
 /// is not a test (a test
-/// may hold the core against a tool: `trace::oracle`), nor does a test-only
+/// may hold the core against a tool: `engines::oracle`), nor does a test-only
 /// module file count; the tools are the core's users, never the reverse.
 #[test]
 fn the_core_names_no_tool() {
@@ -301,4 +301,41 @@ fn no_type_parameter_defaults_to_an_arithmetic() {
         }
     }
     assert!(bad.is_empty(), "a type parameter defaults to an arithmetic (name it at the instantiation: `Tree<Fixed>`):\n{}", bad.join("\n"));
+}
+
+/// THE KERNEL CACHE'S KEY COVERS WHAT A KERNEL IS A FUNCTION OF (build.rs):
+/// every file the COMPILER read of the crates below this one (its dep-info:
+/// the modules, `include_str!`'s Lua, `#[path]`s) is in a tree the key
+/// hashes, and it read no environment variable but the crates' own. This
+/// crate depends on those, never the reverse, so nothing of `src/` can reach
+/// a kernel's recipe (`celeste_tracer::recipe`).
+#[test]
+fn the_kernel_key_covers_what_the_compiler_read() {
+    let exe = std::env::current_exe().expect("the test's binary");
+    let deps = exe.parent().expect("target/PROFILE/deps");
+    let trees: Vec<&str> = env!("KERNEL_TREES").split(' ').collect();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for krate in std::fs::read_dir(root.join("crates")).expect("crates/") {
+        let name = krate.expect("a crate").file_name().to_string_lossy().replace('-', "_");
+        // The last build's (a directory keeps every build's).
+        let last = std::fs::read_dir(deps)
+            .expect("the dep-info's directory")
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|f| f.starts_with(&format!("{name}-")) && f.ends_with(".d")))
+            .max_by_key(|e| e.metadata().and_then(|m| m.modified()).expect("its time"))
+            .unwrap_or_else(|| panic!("no dep-info of {name} in {}", deps.display()));
+        let text = std::fs::read_to_string(last.path()).expect("the dep-info");
+        let read: Vec<&str> = text.lines().filter_map(|l| l.strip_suffix(':')).collect();
+        assert!(read.len() > 1, "{name}: the files it read: {read:?}");
+        for f in read {
+            let mut at: Vec<&str> = Vec::new();
+            for part in f.split('/') {
+                if part == ".." { at.pop(); } else { at.push(part); }
+            }
+            assert!(trees.contains(&at[0]), "{name} reads {f}, no file of the kernel cache's key ({}): add its tree to build.rs", trees.join(", "));
+        }
+        for var in text.lines().filter_map(|l| l.strip_prefix("# env-dep:")) {
+            assert!(var.starts_with("CARGO_"), "{name} reads the variable {var}, no part of the kernel cache's key");
+        }
+    }
 }

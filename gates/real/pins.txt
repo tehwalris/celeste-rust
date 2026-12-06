@@ -1,0 +1,7 @@
+any_6_3 bounds 55 optimum 55 witness 1b31fdc1f59d2646
+any_4_2 bounds 71 optimum 71 witness d9e8c9962d68886a
+any_5_0 bounds 77 optimum 77 witness 63534c1970fa1fc9
+any_7_2 bounds 94 optimum 94 witness 95f74c88cc0dca11
+any_1_0 bounds 99 optimum 99 witness bb9af3697f909121
+any_7_0 bounds 80,84 optimum 84 witness 47aeeb93eca06327
+100_4_3 bounds 106,109 optimum 109 witness 6272b2991491cc96

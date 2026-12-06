@@ -256,8 +256,8 @@ pub struct SearchArgs {
     #[arg(long)]
     frames: u32,
     /// The horizon is a KNOWN solution's frame (a replayed TAS; `dual`: a
-    /// known dual run's): a refutation, or no concrete witness by it, is an
-    /// error.
+    /// known dual run's): a refutation, no concrete witness by it, or a
+    /// `--prefer` route that does not exit by it, is an error.
     #[arg(long)]
     ceiling: bool,
     /// The levels (`Level::parse`), comma-separated, coarsest first:
@@ -274,9 +274,10 @@ pub struct SearchArgs {
     /// A known solution (a `tas/` file or a comma list of input bytes, the
     /// spawn prologue included): the concrete search tries its input first
     /// at every frame, so the witness is the optimum closest to it (every
-    /// input is still tried). When it exits by the horizon it is also
-    /// CHECKED against every pruning step at every level (as `check known`;
-    /// `dual`: each half's): the search fails if one drops it.
+    /// input is still tried). When it exits by the horizon (as it must under
+    /// `--ceiling`) it is also CHECKED against every pruning step at every
+    /// level (as `check known`; `dual`: each half's): the search fails if one
+    /// drops it.
     #[arg(long)]
     prefer: Option<String>,
 }
@@ -466,7 +467,7 @@ fn forward<N: celeste_rust::search::rem::Rem>(dir: &std::path::Path, to: u32, ho
     let t = std::time::Instant::now();
     // Resumed or started (`grow_tree`).
     let run = engine.run().clone();
-    let fwd = celeste_rust::frame::grow_tree(dir, celeste_rust::frame::Grow { horizon, stop: to, snapshots: &[] }, run.settings.minus_one(), None, &run, || Ok(engine), initial)?;
+    let fwd = celeste_rust::frame::grow_tree(dir, celeste_rust::frame::Grow { horizon, stop: to, snapshots: &[] }, celeste_rust::prune::MinusOne::of(&run.settings), None, &run, || Ok(engine), initial)?;
     let wall = t.elapsed().as_secs_f64();
     match fwd.win_frame {
         Some(h) => println!("win at f{h} ({wall:.2} s)"),
