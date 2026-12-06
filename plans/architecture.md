@@ -398,11 +398,11 @@ wave.
   orb's deadline) are decided there;
 - a kernel slice's emissions: level -1's rows (and the ladder's, per
   batch) dropped, the others keyed, MERGED over the slice's bodies (a lane
-  reaches a state by several), then ORed
-  into their BUNDLES (source key, transfer, offset, target key -> target
-  cells) in place, one table over the unit, keyed by the target's ROUTE
-  (shape, region slot) too;
-- a unit ends as per-route CHUNKS with their pushes. Re-push units make
+  reaches a state by several) into BUNDLES (source key, transfer, offset,
+  target key -> target cells), kept by the target's ROUTE (shape, region
+  slot);
+- a unit ends as per-route CHUNKS, each route's bundles ORed together, with
+  their pushes. Re-push units make
   pushes only;
 - a finished slice is GATHERED: the transfers first met in it get their
   final ids (by content, after every earlier slice's: a function of the
