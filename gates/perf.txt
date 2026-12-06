@@ -2,9 +2,9 @@
 # RELEASE binary (`bench frame`'s own count around the step, every thread:
 # no kernel build, load or fingerprint; the least of --reps 3; 16 threads).
 # Pinned 2026-11-29 (fwd-one-pass) when the count left the fingerprints;
-# re-pinned 2026-12-06 (fwd-overhead e82d0f2b, an intended speedup). More
+# re-pinned 2026-12-07 (fwd-overhead 0c9b953a, an intended speedup). More
 # than 2% over its pin FAILS. Re-pin (./check.sh perf --pin) only on evidence
 # - an intended speedup, or a change that has to cost - and say why in the commit.
-r62h 12737573527
-r62h57 31457987016
-f42n 5495816687
+r62h 11007405483
+r62h57 26916830832
+f42n 4656224871
