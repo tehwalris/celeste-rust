@@ -47,91 +47,65 @@ struct AsmBody {
     fields: Vec<AsmField>,
     error_off: usize,
     live_off: usize,
-    /// Earlier bodies of the same outcome one fork away, with the root slots
-    /// whose equality makes a lane's emission theirs, or of an ALIKE outcome
-    /// emitting from the same slots (`dup_refs`, `DupRef`).
-    dup_refs: Vec<DupRef>,
 }
 
-/// An earlier body `body` and the `(its slot, my slot, kind)` pairs, as
-/// `DupPairs` ids, that differ among the roots the emission reads: equal on
-/// a lane in all of them, the two bodies emit the same row, edge and transfer.
-struct DupRef {
-    body: usize,
-    pairs: Vec<u32>,
-}
-
-/// A kernel's distinct dup-ref slot pairs `(a, b, kind)`, each one's
-/// equality mask computed at most once a slice (`DupMemo`).
+/// A kernel's DUP REFS (`dup_refs`), flat: per body its refs (`bodies`),
+/// each an earlier body it may repeat and its slot pairs (`pairs`, by their
+/// ids in `slots`): where both take a lane and every pair is equal, the
+/// earlier one emits it.
 #[derive(Default)]
-struct DupPairs {
-    pairs: Vec<(usize, usize, Ty)>,
-    index: HashMap<(usize, usize, Ty), u32>,
+struct DupRefs {
+    bodies: Vec<std::ops::Range<u32>>,
+    refs: Vec<(u32, std::ops::Range<u32>)>,
+    pairs: Vec<u32>,
+    /// The distinct pairs of root slots `(a, b, kind)`.
+    slots: Vec<(usize, usize, Ty)>,
 }
 
-impl DupPairs {
-    fn id(&mut self, p: (usize, usize, Ty)) -> u32 {
-        let n = self.pairs.len() as u32;
-        *self.index.entry(p).or_insert_with(|| {
-            self.pairs.push(p);
-            n
-        })
-    }
-}
-
-/// A slice's dup-pair equality masks (per thread and kernel): `mask[p]`
-/// holds when `stamp[p]` is the slice's.
+/// A slice's pair equality masks (per thread, any kernel's): pair `p`'s in
+/// `memo[p]`'s low 16 bits when its high 16 are the slice's number.
 #[derive(Default)]
 struct DupMemo {
     slice: u32,
-    stamp: Vec<u32>,
-    mask: Vec<u16>,
+    memo: Vec<u32>,
 }
 
 impl DupMemo {
     /// The next slice (`pairs` many pairs).
     fn next(&mut self, pairs: usize) {
-        if self.stamp.len() < pairs {
-            self.stamp.resize(pairs, 0);
-            self.mask.resize(pairs, 0);
+        if self.memo.len() < pairs {
+            self.memo.resize(pairs, 0);
         }
-        self.slice = self.slice.wrapping_add(1);
-        if self.slice == 0 {
-            self.stamp.fill(0);
+        self.slice += 1;
+        if self.slice > 0xffff {
+            self.memo.fill(0);
             self.slice = 1;
         }
     }
-
-    /// The lanes where pair `p` of `pairs` is equal (`half`: the output
-    /// buffer's halves' distance).
-    #[inline]
-    fn eq<N: KernelLanes>(&mut self, pairs: &DupPairs, p: u32, buf: &[u8], half: usize) -> u16 {
-        let p = p as usize;
-        if self.stamp[p] == self.slice {
-            return self.mask[p];
-        }
-        let (a, b, kind) = pairs.pairs[p];
-        let m = match kind {
-            Ty::Num => N::eq_slots(buf, half, a, b),
-            Ty::Ival => N::eq_slots(buf, half, a, b) & N::eq_slots(buf, half, a + 64, b + 64),
-            Ty::Bool | Ty::UBool => {
-                let ((va, ka), (vb, kb)) = (N::masks(buf, half, a), N::masks(buf, half, b));
-                !((va ^ vb) | (ka ^ kb))
-            }
-        };
-        self.stamp[p] = self.slice;
-        self.mask[p] = m;
-        m
-    }
 }
 
-impl DupRef {
-    /// The lanes of `cand` on which every pair is equal.
+impl DupRefs {
+    /// The lanes of `cand` on which every pair of `r` is equal (`half`: the
+    /// output buffer's halves' distance).
     #[inline]
-    fn eq_mask<N: KernelLanes>(&self, pairs: &DupPairs, memo: &mut DupMemo, buf: &[u8], half: usize, cand: u16) -> u16 {
+    fn eq_mask<N: KernelLanes>(&self, r: &std::ops::Range<u32>, memo: &mut DupMemo, buf: &[u8], half: usize, cand: u16) -> u16 {
         let mut m = cand;
-        for &p in &self.pairs {
-            m &= memo.eq::<N>(pairs, p, buf, half);
+        for &p in &self.pairs[r.start as usize..r.end as usize] {
+            // SAFETY: a pair's id indexes `slots`, which `next` sized `memo` to.
+            let x = unsafe { memo.memo.get_unchecked_mut(p as usize) };
+            if *x >> 16 != memo.slice {
+                let (a, b, kind) = self.slots[p as usize];
+                let eq = match kind {
+                    Ty::Num => N::eq_slots(buf, half, a, b),
+                    Ty::Ival => N::eq_slots(buf, half, a, b) & N::eq_slots(buf, half, a + 64, b + 64),
+                    Ty::Bool | Ty::UBool => {
+                        let ((va, ka), (vb, kb)) = (N::masks(buf, half, a), N::masks(buf, half, b));
+                        !((va ^ vb) | (ka ^ kb))
+                    }
+                };
+                *x = memo.slice << 16 | eq as u32;
+            }
+            m &= *x as u16;
             if m == 0 {
                 break;
             }
@@ -184,7 +158,7 @@ struct AsmKernel<N: KernelLanes> {
     loaded: Loaded,
     compiled: Compiled,
     bodies: Vec<AsmBody>,
-    dup_pairs: DupPairs,
+    dups: DupRefs,
     /// What the bodies read at emission (`emit`).
     plan: emit::Plan<N>,
     acc_templates: Vec<AccTemplate<N>>,
@@ -229,7 +203,7 @@ impl<N: KernelLanes> AsmKernel<N> {
         // Per-thread reused buffers: a fresh allocation faults every page.
         let mut sc = Scratch::take(self);
         let Scratch { inbuf, outbuf, took, takes, parts, dups, tuples, .. } = &mut sc;
-        dups.next(self.dup_pairs.pairs.len());
+        dups.next(self.dups.slots.len());
 
         // Utilization tallies, into the sink's stats at the end.
         let (mut n_bodies, mut n_bodies_taken, mut n_lanes) = (0u64, 0u64, 0u64);
@@ -270,13 +244,14 @@ impl<N: KernelLanes> AsmKernel<N> {
             }
             let mut take = live & !error & valid;
             // A lane whose emission equals an earlier body's is that
-            // body's emission again: skip it (`DupRef`).
+            // body's emission again: skip it (`DupRefs`).
             took[bi] = take;
             if take != 0 {
-                for r in &body.dup_refs {
-                    let cand = take & took[r.body];
+                let refs = &self.dups.bodies[bi];
+                for (earlier, pairs) in &self.dups.refs[refs.start as usize..refs.end as usize] {
+                    let cand = take & took[*earlier as usize];
                     if cand != 0 {
-                        take &= !(cand & r.eq_mask::<N>(&self.dup_pairs, dups, outbuf, ohalf, cand));
+                        take &= !self.dups.eq_mask::<N>(pairs, dups, outbuf, ohalf, cand);
                         if take == 0 {
                             break;
                         }
@@ -1127,7 +1102,7 @@ impl<N: KernelLanes> AsmKernel<N> {
             // (`emit::miss_key`).
             key_fields.sort_unstable_by_key(|f| f.cell());
             let arc = ArcSlots { roots: b.arc.0.map(|s| (off(s), kind(s))), fin: b.arc.1 };
-            asm_bodies.push(AsmBody { outcome: b.outcome, splits: b.splits, fields, error_off: off(b.error), live_off: off(b.live), dup_refs: Vec::new() });
+            asm_bodies.push(AsmBody { outcome: b.outcome, splits: b.splits, fields, error_off: off(b.error), live_off: off(b.live) });
             reads.push(emit::BodyReads { outcome: b.outcome, shape: t.shape_hash, key_fields, arc, pos: None });
         }
         for (b, rd) in asm_bodies.iter().zip(reads.iter_mut()) {
@@ -1136,13 +1111,13 @@ impl<N: KernelLanes> AsmKernel<N> {
         // ALIKE outcomes: one shape and one key prefix (the uniform value
         // cells), so their rows agree where their fields do.
         let alike: Vec<Vec<bool>> = acc_templates.iter().map(|a| acc_templates.iter().map(|b| a.shape_hash == b.shape_hash && a.uniform == b.uniform).collect()).collect();
-        let dup_pairs = dup_refs(&mut asm_bodies, &reads, &alike);
+        let dups = dup_refs(&asm_bodies, &reads, &alike);
         let plan = emit::Plan::of(&reads);
         Ok(AsmKernel {
             loaded,
             compiled,
             bodies: asm_bodies,
-            dup_pairs,
+            dups,
             plan,
             acc_templates,
             forks,
@@ -1169,8 +1144,9 @@ impl<N: KernelLanes> AsmKernel<N> {
 /// (all pairs was quadratic: three quarters of room (3,0)'s cache hit):
 /// per place, the bodies of one outcome whose splits agree everywhere else,
 /// and the bodies of alike outcomes with the same fields and transfer slots.
-fn dup_refs<N: Arithmetic>(bodies: &mut [AsmBody], reads: &[emit::BodyReads<N>], alike: &[Vec<bool>]) -> DupPairs {
-    let mut ids = DupPairs::default();
+fn dup_refs<N: Arithmetic>(bodies: &[AsmBody], reads: &[emit::BodyReads<N>], alike: &[Vec<bool>]) -> DupRefs {
+    let mut d = DupRefs::default();
+    let mut ids: HashMap<(usize, usize, Ty), u32> = HashMap::new();
     // `alike` is equality of (shape, key prefix): an outcome's class is its
     // first alike outcome.
     let class: Vec<usize> = alike.iter().map(|row| row.iter().position(|&x| x).unwrap_or(usize::MAX)).collect();
@@ -1193,14 +1169,28 @@ fn dup_refs<N: Arithmetic>(bodies: &mut [AsmBody], reads: &[emit::BodyReads<N>],
         at.push(j);
         cands.sort_unstable();
         cands.dedup();
-        let refs = cands.into_iter().filter_map(|i| dup_ref(i, &bodies[i], b, &reads[i].arc, &reads[j].arc, alike, &mut ids)).collect();
-        bodies[j].dup_refs = refs;
+        let first = d.refs.len() as u32;
+        for i in cands {
+            let Some(pairs) = dup_ref(&bodies[i], b, &reads[i].arc, &reads[j].arc, alike) else { continue };
+            let at = d.pairs.len() as u32;
+            for p in pairs {
+                let n = d.slots.len() as u32;
+                let id = *ids.entry(p).or_insert(n);
+                if id == n {
+                    d.slots.push(p);
+                }
+                d.pairs.push(id);
+            }
+            d.refs.push((i as u32, at..d.pairs.len() as u32));
+        }
+        d.bodies.push(first..d.refs.len() as u32);
     }
-    ids
+    d
 }
 
-/// Earlier body `i` (`a`) as body `b`'s dup ref (`dup_refs`), if it is one.
-fn dup_ref(i: usize, a: &AsmBody, b: &AsmBody, aa: &ArcSlots, ab: &ArcSlots, alike: &[Vec<bool>], ids: &mut DupPairs) -> Option<DupRef> {
+/// Earlier body `a` as body `b`'s dup ref (`dup_refs`), if it is one: the
+/// pairs of root slots that differ.
+fn dup_ref(a: &AsmBody, b: &AsmBody, aa: &ArcSlots, ab: &ArcSlots, alike: &[Vec<bool>]) -> Option<Vec<(usize, usize, Ty)>> {
     if !alike[a.outcome][b.outcome] || a.splits.len() != b.splits.len() || aa.fin != ab.fin {
         return None;
     }
@@ -1236,7 +1226,7 @@ fn dup_ref(i: usize, a: &AsmBody, b: &AsmBody, aa: &ArcSlots, ab: &ArcSlots, ali
     }
     pairs.sort_unstable_by_key(|p| (p.0, p.1));
     pairs.dedup_by_key(|p| (p.0, p.1));
-    Some(DupRef { body: i, pairs: pairs.into_iter().map(|p| ids.id(p)).collect() })
+    Some(pairs)
 }
 
 /// Where a body's rows get player and room `x`/`y`; `None` (`NO_CELL`)
