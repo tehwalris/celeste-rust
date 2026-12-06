@@ -130,10 +130,10 @@ fn ours(v: &Value<RefDomain<Float>>) -> Option<Scalar> {
 fn fields(st: &FState, table: crate::trace::heap::TableId, prefix: &str, out: &mut BTreeMap<String, Scalar>) {
     let tab = &st.heap.tables[&table];
     for (k, v) in &tab.hash {
-        if k == "type" {
+        if k.text() == "type" {
             continue;
         }
-        let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        let path = if prefix.is_empty() { k.to_string() } else { format!("{prefix}.{k}") };
         match v {
             Value::Table(t) => fields(st, *t, &path, out),
             v => {
@@ -146,7 +146,7 @@ fn fields(st: &FState, table: crate::trace::heap::TableId, prefix: &str, out: &m
 }
 
 fn type_name(st: &FState, t: crate::trace::heap::TableId) -> Option<String> {
-    st.heap.tables[&st.globals].hash.iter().find_map(|(k, v)| (*v == Value::Table(t) && k != "objects").then(|| k.clone()))
+    st.heap.tables[&st.globals].hash.iter().find_map(|(k, v)| (*v == Value::Table(t) && k.text() != "objects").then(|| k.to_string()))
 }
 
 /// Our objects, in order: type and fields.
@@ -155,8 +155,8 @@ pub fn our_objects(st: &FState) -> Result<Vec<(String, BTreeMap<String, Scalar>)
     let mut out = Vec::new();
     for (i, o) in st.heap.tables[&objects].arr.iter().enumerate() {
         let Value::Table(t) = o else { continue };
-        let Some(Value::Table(ty)) = st.heap.tables[t].hash.get("type") else { bail!("objects[{i}]: no type") };
-        let name = type_name(st, *ty).ok_or_else(|| anyhow!("objects[{i}]: a type no global names"))?;
+        let Some(Value::Table(ty)) = iface::get(st, &[iface::key("objects"), Step::Idx(i), iface::key("type")]) else { bail!("objects[{i}]: no type") };
+        let name = type_name(st, ty).ok_or_else(|| anyhow!("objects[{i}]: a type no global names"))?;
         let mut f = BTreeMap::new();
         fields(st, *t, "", &mut f);
         out.push((name, f));

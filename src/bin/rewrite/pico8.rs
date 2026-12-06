@@ -144,7 +144,7 @@ pub fn run(cfg: &Settings, c: Command) -> Result<()> {
     match c {
         Command::Replay(a) => {
             let inputs = celeste_rust::concrete::read_inputs(&a.inputs)?;
-            let seeds = cfg.balloon_seeds.as_deref().map(|s| s.split(',').filter(|t| !t.is_empty()).map(celeste_rust::tools::pico8::py_float).collect::<Result<Vec<_>>>()).transpose()?;
+            let seeds = cfg.balloon_seeds.as_deref().map(|s| s.split(',').filter(|t| !t.is_empty()).map(str::to_string).collect());
             let cart = if a.original { Cart::Original(a.original_lua.unwrap_or_else(original_cart)) } else { Cart::Minimal };
             let frames = a.frames.unwrap_or(inputs.len());
             let play = Play::Room { room: cfg.room, inputs, seeds };

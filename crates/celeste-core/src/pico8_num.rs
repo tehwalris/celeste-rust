@@ -69,11 +69,6 @@ impl Pico8Num {
         (self.0 & 0xffff) as u16
     }
 
-    pub fn as_i16_or_err(&self) -> Result<i16> {
-        self.as_i16()
-            .ok_or_else(|| anyhow!("got {:?}, expected integer", self))
-    }
-
     pub fn from_parts(whole_n: i16, fraction_n: u16) -> Self {
         let pico_n = Self(((whole_n as i32) << 16) | (fraction_n as i32));
         assert_eq!(pico_n.whole_part_as_i16(), whole_n);

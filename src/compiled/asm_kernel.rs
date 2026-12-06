@@ -743,7 +743,7 @@ impl<N: KernelLanes> Registry<N> {
         let room = run.room();
         if let (Some(store), Some(key)) = (store, &key) {
             let t_key = t0.elapsed().as_secs_f64();
-            if let Some(entry) = store.load::<N>(key)? {
+            if let Some(entry) = store.load::<N>(key, run.settings.threads())? {
                 let t_read = t0.elapsed().as_secs_f64();
                 // Each kernel's code loaded and its kernel made on the run's
                 // workers, as a build makes them, the largest first; then put
@@ -774,6 +774,7 @@ impl<N: KernelLanes> Registry<N> {
                     text_digest(&kernels)
                 );
                 let set = KernelSet { hit: true, load_s: t0.elapsed().as_secs_f64(), kernels: kernels.len() as u64, fused, ..Default::default() };
+                crate::search::events::record(crate::search::events::Event::Kernels(set.clone()));
                 return Ok(Registry { kernels, grid: run.settings.region_grid(), set });
             }
         }
@@ -852,6 +853,7 @@ impl<N: KernelLanes> Registry<N> {
             walls,
             ..Default::default()
         };
+        crate::search::events::record(crate::search::events::Event::Kernels(set.clone()));
         Ok(Registry { kernels, grid: run.settings.region_grid(), set })
     }
 }

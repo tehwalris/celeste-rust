@@ -37,8 +37,6 @@ pub fn set_purge_delay(ms: std::os::raw::c_long) {
 /// The position object's are the engine's own (`runtime2::names`), shared.
 pub struct BoundaryIds {
     pub g_objects: u32,
-    /// `room` (`x`/`y`): positions are start-room-relative; wins test `room.x`.
-    pub g_room: u32,
     /// `max_djump`: 2 once the orb is taken (`frame::wins_of`).
     pub g_max_djump: u32,
     pub f_type: u32,
@@ -69,7 +67,6 @@ fn boundary_ids() -> BoundaryIds {
     let engine = runtime2::names();
     BoundaryIds {
         g_objects: engine.objects,
-        g_room: g("room"),
         g_max_djump: g("max_djump"),
         f_type: engine.type_,
         f_rem: f("rem"),

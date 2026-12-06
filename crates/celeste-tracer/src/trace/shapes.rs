@@ -54,7 +54,7 @@ fn under_frozen<A: GraphArith>(
     frozen: &std::collections::BTreeSet<u32>,
 ) -> bool {
     if let Some(Step::Key(k)) = p.first() {
-        if FROZEN_GLOBALS.contains(&k.as_str()) {
+        if FROZEN_GLOBALS.contains(&k.text()) {
             return true;
         }
     }

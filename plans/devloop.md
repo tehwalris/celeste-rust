@@ -394,11 +394,15 @@ builds the release binary and runs it; `./check.sh estimate-check` is its
 correctness pass.
 
 - **The profiles** (`/var/tmp/celeste-profiles/<category>/<room>/`: one
-  `rewrite search` per room: its log, `result.json`, `profile.json`,
-  `timeline.tsv`): per forward frame the `[fwd]` line's counts and walls,
-  per backward step the `[arc] f` line's, the concrete search's depth-first
-  try and layers, each kernel set's build (`[asm build]`), level -1's
-  table. The COUNTS are a function of the search, byte-identical across
+  `rewrite search` per room: its statistics record `stats.jsonl`
+  (`search::events`), `result.json`, `profile.json`, `timeline.tsv`, its
+  log for reading): per forward frame its counts and walls, per backward
+  step the arc phase's, the concrete search's depth-first try and layers,
+  each kernel set's build, level -1's table, the memory at the phase
+  boundaries. Nothing parses the log: a record line the binary does not
+  know fails the read. The profiles made before the record (2026-12-06)
+  were converted once from their logs (`rewrite estimate convert` at
+  3f47ba2e). The COUNTS are a function of the search, byte-identical across
   performance work: a profile stays valid until a deliberate semantic
   change. Its walls and peaks are the baseline the estimate is validated
   against; a room whose truth ran beside other work (its own verdict,

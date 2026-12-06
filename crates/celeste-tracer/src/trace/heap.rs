@@ -10,13 +10,13 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+use super::ast::{Body, Local, Locals};
 use super::domain::Domain;
+use super::name::Name;
 
 pub type TableId = u32;
 pub type ScopeId = u32;
 pub type ClosureId = u32;
-/// Index into the interpreter's list of function bodies.
-pub type BodyId = u32;
 
 #[derive(Clone)]
 pub enum Value<D: Domain> {
@@ -71,7 +71,7 @@ impl<D: Domain> std::fmt::Debug for Value<D> {
 /// and `t[1]="a" t[2]="b"` then gives 3 once the array part absorbs the gap.
 #[derive(Clone, Default)]
 pub struct Table<D: Domain> {
-    pub hash: BTreeMap<String, Value<D>>,
+    pub hash: BTreeMap<Name, Value<D>>,
     /// The array part. May contain explicit `Nil`s (Lua does not shrink it).
     pub arr: Vec<Value<D>>,
     /// Integer keys OUTSIDE the array part, absorbed into `arr` when an append
@@ -111,7 +111,7 @@ impl<D: Domain> Table<D> {
     /// different SHAPE from a never-set one). Globals only: an object FIELD
     /// assigned nil keeps its slot (the cart does it to every object of a type
     /// alike); removing it would move every key for no merge.
-    pub fn set_global(&mut self, name: String, v: Value<D>) {
+    pub fn set_global(&mut self, name: Name, v: Value<D>) {
         if matches!(v, Value::Nil) {
             self.hash.remove(&name);
         } else {
@@ -154,8 +154,17 @@ impl<D: Domain> Table<D> {
 
 #[derive(Clone)]
 pub struct Scope<D: Domain> {
-    pub vars: BTreeMap<String, Value<D>>,
+    pub locals: Locals,
+    /// Per local its value, once declared.
+    pub vars: Vec<Option<Value<D>>>,
     pub parent: Option<ScopeId>,
+}
+
+impl<D: Domain> Scope<D> {
+    /// The locals declared so far, by slot.
+    pub fn declared(&self) -> impl Iterator<Item = (usize, &Value<D>)> {
+        self.vars.iter().enumerate().filter_map(|(i, v)| Some((i, v.as_ref()?)))
+    }
 }
 
 impl<D: Domain> PartialEq for Table<D> {
@@ -166,7 +175,7 @@ impl<D: Domain> PartialEq for Table<D> {
 
 impl<D: Domain> PartialEq for Scope<D> {
     fn eq(&self, o: &Self) -> bool {
-        self.parent == o.parent && self.vars == o.vars
+        self.parent == o.parent && self.locals == o.locals && self.vars == o.vars
     }
 }
 
@@ -179,26 +188,23 @@ impl<D: Domain> Heap<D> {
 }
 
 /// A closure object: its function body and captured scope, both immutable.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Closure {
-    pub body: BodyId,
+#[derive(Clone)]
+pub struct Closure<D: Domain> {
+    pub body: &'static Body<D::A>,
     pub env: ScopeId,
-    /// This function's index in `celeste_names::gen::FN_NAMES` (what
-    /// `shape::Cell::Clo` carries), resolved AT CREATION, where the naming declaration
-    /// is in hand. `None`: an anonymous function (the cart's `foreach`
-    /// callbacks), refused in a block.
-    pub fn_id: Option<u32>,
-    /// The names this closure CAPTURES: the free variables of its body that
-    /// resolve to a local of the defining scope (names, not values: the state
-    /// holds what a capture holds).
-    pub captures: Vec<String>,
+}
+
+impl<D: Domain> PartialEq for Closure<D> {
+    fn eq(&self, o: &Self) -> bool {
+        std::ptr::eq(self.body, o.body) && self.env == o.env
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct Heap<D: Domain> {
     pub tables: BTreeMap<TableId, Table<D>>,
     pub scopes: BTreeMap<ScopeId, Scope<D>>,
-    pub closures: BTreeMap<ClosureId, Closure>,
+    pub closures: BTreeMap<ClosureId, Closure<D>>,
     next: u32,
 }
 
@@ -215,56 +221,38 @@ impl<D: Domain> Heap<D> {
         id
     }
 
-    pub fn new_closure(
-        &mut self,
-        body: BodyId,
-        env: ScopeId,
-        fn_id: Option<u32>,
-        captures: Vec<String>,
-    ) -> ClosureId {
+    pub fn new_closure(&mut self, body: &'static Body<D::A>, env: ScopeId) -> ClosureId {
         let id = self.fresh();
-        self.closures.insert(id, Closure { body, env, fn_id, captures });
+        self.closures.insert(id, Closure { body, env });
         id
     }
 
-    pub fn new_scope(&mut self, parent: Option<ScopeId>) -> ScopeId {
+    /// A scope of `locals`, none declared yet.
+    pub fn new_scope(&mut self, parent: Option<ScopeId>, locals: Locals) -> ScopeId {
         let id = self.fresh();
-        self.scopes.insert(id, Scope { vars: BTreeMap::new(), parent });
+        self.scopes.insert(id, Scope { locals, vars: vec![None; locals.len()], parent });
         id
     }
 
-    pub fn lookup(&self, scope: ScopeId, name: &str) -> Option<&Value<D>> {
-        let mut cur = Some(scope);
-        while let Some(s) = cur {
-            let sc = self.scopes.get(&s)?;
-            if let Some(v) = sc.vars.get(name) {
-                return Some(v);
-            }
-            cur = sc.parent;
+    /// The scope the local `l` is in, as seen from `scope`.
+    fn scope_of(&self, mut scope: ScopeId, l: Local) -> ScopeId {
+        for _ in 0..l.hops {
+            scope = self.scopes[&scope].parent.expect("a local's scope is around its reader's");
         }
-        None
+        scope
     }
 
-    /// Assign to an existing binding wherever the chain holds it; returns
-    /// false if there is none, which the caller turns into a global.
-    pub fn assign(&mut self, scope: ScopeId, name: &str, v: Value<D>) -> bool {
-        let mut cur = Some(scope);
-        while let Some(s) = cur {
-            let Some(sc) = self.scopes.get_mut(&s) else { return false };
-            // In place, as `insert` would (the key stays): no String made.
-            if let Some(slot) = sc.vars.get_mut(name) {
-                *slot = v;
-                return true;
-            }
-            cur = sc.parent;
-        }
-        false
+    pub fn local(&self, scope: ScopeId, l: Local) -> &Value<D> {
+        self.scopes[&self.scope_of(scope, l)].vars[l.slot].as_ref().expect("a local is declared before it is read")
     }
 
-    pub fn declare(&mut self, scope: ScopeId, name: &str, v: Value<D>) {
-        if let Some(sc) = self.scopes.get_mut(&scope) {
-            sc.vars.insert(name.to_string(), v);
-        }
+    pub fn set_local(&mut self, scope: ScopeId, l: Local, v: Value<D>) {
+        let scope = self.scope_of(scope, l);
+        self.declare(scope, l.slot, v);
+    }
+
+    pub fn declare(&mut self, scope: ScopeId, slot: usize, v: Value<D>) {
+        self.scopes.get_mut(&scope).expect("a live scope").vars[slot] = Some(v);
     }
 
     /// Drop everything unreachable from `roots`: two states that did the same
@@ -309,7 +297,7 @@ impl<D: Domain> Heap<D> {
                 }
                 Root::Scope(s) => {
                     if let Some(sc) = self.scopes.get(&s) {
-                        for v in sc.vars.values() {
+                        for v in sc.vars.iter().flatten() {
                             push_value(v, &mut queue);
                         }
                         queue.extend(sc.parent.map(Root::Scope));
@@ -356,11 +344,11 @@ pub enum Slot {
 pub struct Shape {
     /// Canonical (BFS-numbered) tables: keys and slot kinds of all THREE
     /// parts (string, array, integer).
-    pub tables: Vec<(Vec<(String, Slot)>, Vec<Slot>, Vec<(i16, Slot)>)>,
-    pub scopes: Vec<(Vec<(String, Slot)>, Option<u32>)>,
-    /// Canonical (BFS-numbered) closures: their body, and the canonical
-    /// number of the scope they captured.
-    pub closures: Vec<(BodyId, u32)>,
+    pub tables: Vec<(Vec<(Name, Slot)>, Vec<Slot>, Vec<(i16, Slot)>)>,
+    pub scopes: Vec<(Vec<(Name, Slot)>, Option<u32>)>,
+    /// Canonical (BFS-numbered) closures: their body (by address: an AST
+    /// never moves), and the canonical number of the scope they captured.
+    pub closures: Vec<(usize, u32)>,
 }
 
 impl<D: Domain> Heap<D> {
@@ -416,7 +404,7 @@ impl<D: Domain> Heap<D> {
                 Root::Table(t) => {
                     let tab = &self.tables[t];
                     shape.tables.push((
-                        tab.hash.iter().map(|(k, v)| (k.clone(), slot(v))).collect(),
+                        tab.hash.iter().map(|(k, v)| (*k, slot(v))).collect(),
                         tab.arr.iter().map(slot).collect(),
                         tab.ints.iter().map(|(k, v)| (*k, slot(v))).collect(),
                     ));
@@ -424,13 +412,13 @@ impl<D: Domain> Heap<D> {
                 Root::Scope(s) => {
                     let sc = &self.scopes[s];
                     shape.scopes.push((
-                        sc.vars.iter().map(|(k, v)| (k.clone(), slot(v))).collect(),
+                        sc.declared().map(|(i, v)| (sc.locals[i], slot(v))).collect(),
                         sc.parent.map(|p| s_num[&p]),
                     ));
                 }
                 Root::Closure(c) => {
                     let cl = &self.closures[c];
-                    shape.closures.push((cl.body, s_num[&cl.env]));
+                    shape.closures.push((cl.body as *const _ as usize, s_num[&cl.env]));
                 }
             }
         }

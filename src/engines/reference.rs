@@ -9,10 +9,10 @@
 use anyhow::{bail, ensure, Result};
 use celeste_core::arith::Arithmetic;
 use celeste_engine::runtime2::{Rt2, AV};
-use full_moon::ast;
 
 use crate::abstraction::Level;
 use crate::search::rem::{Capture, Pair, Rem};
+use crate::trace::ast::{self, Block};
 use crate::trace::block::{self, fn_info_of, FnInfo};
 use crate::trace::game::{BUTTONS, PLAYER, PLAYER_SPAWN};
 use crate::trace::heap::{TableId, Value};
@@ -27,14 +27,14 @@ use crate::trace::widen::{field, objects_of_type};
 /// the float tools' (UniversalClassicTas, Celia), the float oracle
 /// (plans/float.md).
 pub struct ReferenceEngine<A: Arithmetic> {
-    it: Interp<'static, RefDomain<A>>,
+    it: Interp<RefDomain<A>>,
     /// `__reset_button_states();_update();_draw()`: the buttons are forks.
-    body: &'static ast::Ast,
+    body: &'static Block<A>,
     /// `_update();_draw()` with no reset: the caller has set the buttons.
-    body_concrete: &'static ast::Ast,
+    body_concrete: &'static Block<A>,
     /// The post-`_init` state: the room's start, and what a block does not carry.
     base: State<RefDomain<A>>,
-    fn_info: FnInfo,
+    fn_info: FnInfo<A>,
     path_cap: usize,
     /// The level `run_lane` (the engine as a `FrameStep`) reads a row at
     /// (`widen::read_inputs`): `Level::EXACT` unless `at_level`.
@@ -46,12 +46,12 @@ impl<A: Arithmetic> ReferenceEngine<A> {
     /// Parse the cart, run its toplevel and `_init` for the start room of
     /// settings `s`.
     pub fn new(s: &crate::settings::Settings) -> Result<Self> {
-        let chunks = crate::trace::cart::Chunks::parse(s)?.leak();
-        let body: &'static ast::Ast = Box::leak(Box::new(full_moon::parse(&format!("__reset_button_states()\n{}", crate::trace::cart::FRAME_CODE))?));
+        let chunks = crate::trace::cart::Chunks::parse(s)?;
+        let body = ast::parse(&format!("__reset_button_states()\n{}", crate::trace::cart::FRAME_CODE))?;
         let mut it = Interp::new(RefDomain::new());
-        let base = crate::trace::cart::boot(&mut it, chunks, s.room)?;
+        let base = crate::trace::cart::boot(&mut it, &chunks, s.room)?;
         let fn_info = fn_info_of(&base)?;
-        Ok(ReferenceEngine { it, body, body_concrete: &chunks.frame, base, fn_info, path_cap: 1_000_000, level: Level::EXACT, settings: std::sync::Arc::new(s.clone()) })
+        Ok(ReferenceEngine { it, body, body_concrete: chunks.frame, base, fn_info, path_cap: 1_000_000, level: Level::EXACT, settings: std::sync::Arc::new(s.clone()) })
     }
 
     pub fn at_level(mut self, level: Level) -> Self {
@@ -534,9 +534,9 @@ pub type Reading<'r, A> = dyn Fn(&mut State<RefDomain<A>>, &mut RefDomain<A>) ->
 /// path's first. A path that REFUSES (a fork premise a lane cannot satisfy)
 /// is an error; a path that RAISES has no successor. More than `cap` paths
 /// is `TooManyPaths` (every path's output is held: the cap bounds the memory).
-pub fn run_frame_all<'a, A: Arithmetic>(
-    it: &mut Interp<'a, RefDomain<A>>,
-    body: &'a ast::Ast,
+pub fn run_frame_all<A: Arithmetic>(
+    it: &mut Interp<RefDomain<A>>,
+    body: &Block<A>,
     input: &State<RefDomain<A>>,
     read: &Reading<'_, A>,
     cap: usize,
@@ -553,7 +553,7 @@ pub fn run_frame_all<'a, A: Arithmetic>(
         // A path that RAISES (`Interp::poison`) ends in no state, and only then.
         it.raised.clear();
         count(St::n_paths, 1);
-        let ended = time(St::exec, || it.exec_block(body.nodes(), st)).map_err(|e| e.context(format!("fork path {}", paths + 1)))?;
+        let ended = time(St::exec, || it.exec_block(body, st)).map_err(|e| e.context(format!("fork path {}", paths + 1)))?;
         match ended.len() {
             0 => {
                 count(St::n_raised_paths, 1);
@@ -593,14 +593,14 @@ impl std::error::Error for TooManyPaths {}
 
 /// Lane `lane` of a block as a reference state of the block's arithmetic
 /// (plus the base state's builtins: `block::from_block`).
-pub fn from_block<N: Arithmetic>(rt2: &Rt2<N>, lane: usize, fn_info: &FnInfo, base: &State<RefDomain<N>>) -> Result<State<RefDomain<N>>> {
+pub fn from_block<N: Arithmetic>(rt2: &Rt2<N>, lane: usize, fn_info: &FnInfo<N>, base: &State<RefDomain<N>>) -> Result<State<RefDomain<N>>> {
     block::from_block(&mut RefDomain::<N>::new(), rt2, lane, fn_info, base)
 }
 
 /// Set the six buttons of a reference state from an input byte (bit 0 left,
 /// 1 right, 2 up, 3 down, 4 jump, 5 dash). Returns the button table.
 pub fn set_buttons<A: celeste_core::arith::Arithmetic>(st: &mut State<RefDomain<A>>, byte: u8) -> Result<TableId> {
-    let Some(Value::Table(t)) = st.heap.tables[&st.globals].hash.get(BUTTONS).cloned() else {
+    let Some(&Value::Table(t)) = st.global(BUTTONS) else {
         bail!("no {BUTTONS} table")
     };
     let arr = &mut st.heap.tables.get_mut(&t).expect("a live table").arr;
@@ -640,7 +640,7 @@ pub fn to_block<N: Arithmetic>(st: &State<RefDomain<N>>, room: &'static celeste_
 /// reference's domain and into the tracer's, converts back to ONE block -
 /// the same structure, shape, values and exact key - and the tracer's
 /// skeleton of it (what its kernels bind) has that shape.
-fn check_agreement<A: crate::transpile::garith::GraphArith>(rt2: &Rt2<A>, fn_info: &FnInfo, base: &State<RefDomain<A>>) -> Result<()> {
+fn check_agreement<A: crate::transpile::garith::GraphArith>(rt2: &Rt2<A>, fn_info: &FnInfo<A>, base: &State<RefDomain<A>>) -> Result<()> {
     use crate::trace::block::{skeleton, to_rt2};
     use crate::trace::domain::Symbolic;
     use crate::transpile::graph::{NodeId, Op};
@@ -717,12 +717,9 @@ mod tests {
         use celeste_engine::shape::Cell;
         let eng = ReferenceEngine::<Fixed>::new(&Default::default()).expect("ref engine");
         let mut st = eng.base.clone();
-        let g = st.globals;
         // `abs` also in the global `flr` and in `room.x`.
-        let globals = &mut st.heap.tables.get_mut(&g).expect("globals").hash;
-        globals.insert("flr".to_string(), Value::Builtin("abs"));
-        let Some(Value::Table(room)) = globals.get("room").cloned() else { panic!("no room table") };
-        st.heap.tables.get_mut(&room).expect("room").hash.insert("x".to_string(), Value::Builtin("abs"));
+        st.set_global("flr", Value::Builtin("abs"));
+        iface::set(&mut st, &[iface::key("room"), iface::key("x")], Value::Builtin("abs")).expect("the room");
         let row = to_block(&st, eng.room()).expect("block");
         let abs = crate::builtins::BUILTIN_NAMES.iter().position(|n| *n == "abs").expect("abs") as u32;
         assert_eq!(row.cells().iter().filter(|c| **c == Cell::Bi(abs)).count(), 3, "a Bi cell at each of the three slots");

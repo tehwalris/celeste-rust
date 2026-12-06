@@ -641,6 +641,7 @@ fn ensure_disk_space(dir: &std::path::Path, last_free: &mut Option<u64>) -> Resu
 /// The per-frame `[fwd]` line and its record in the tree (`FORWARD_STATS`).
 fn log_frame(dir: &std::path::Path, frame: u32, st: &Stats) -> Result<()> {
     eprintln!("[fwd] f{frame:03} {}", st.line());
+    crate::search::events::record(crate::search::events::Event::Frame { frame, stats: *st });
     append_forward_stats(dir, &forward_stats_row(frame, st))
 }
 

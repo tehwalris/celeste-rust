@@ -17,9 +17,9 @@
 //! (Celia's J: its IL load's loading jank, `cart::celia_jank`.) A file
 //! the tool errors on is skipped. The jobs: a category's levels (`CAT
 //! LEVEL...`, `CAT all`); `random N LEVEL...|all`, N random files a level
-//! (`random_inputs`: they reach states no community file does - deaths,
-//! walls and spikes at odd remainders - as category `randomI`); `witness
-//! all`, our validated runs (gates/witnesses/witnesses.txt: `KEY CATEGORY
+//! (gates/random-inputs.txt: they reach states no community file does -
+//! deaths, walls and spikes at odd remainders - as category `randomI`);
+//! `witness all`, our validated runs (gates/witnesses/witnesses.txt: `KEY CATEGORY
 //! LEVEL FILE`; a run valid in fixed point only dies in the tool, and the
 //! golden holds that death); `local all`, our UNSUBMITTED runs, never in
 //! the repository (`/var/tmp/float-goldens`, replayed by
@@ -102,19 +102,13 @@ fn cut(text: &str, n: usize) -> String {
     out
 }
 
-/// Random file `i` of `level`: a direction held 2-10 frames (biased right
-/// and up, where most exits are), jump pressed on 12% of frames, dash on 6%.
-pub fn random_inputs(i: usize, level: i16) -> Vec<u8> {
-    let mut r = super::pyrandom::Random::new(&format!("uct-random-{i}-{level}"));
-    let mut out = Vec::new();
-    while out.len() < 90 {
-        let d = r.choice(&[0u8, 1, 2, 2, 2, 4, 5, 6, 6, 8, 9, 10]);
-        for _ in 0..r.randint(2, 10) {
-            out.push(d | if r.random() < 0.12 { 16 } else { 0 } | if r.random() < 0.06 { 32 } else { 0 });
-        }
-    }
-    out.truncate(90);
-    out
+/// Random file `i` of `level`: its line of gates/random-inputs.txt.
+fn random_inputs(i: usize, level: i16) -> Result<Vec<u8>> {
+    let path = repo().join("gates/random-inputs.txt");
+    let key = format!("random{i} {level} ");
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let line = text.lines().find_map(|l| l.strip_prefix(&key)).with_context(|| format!("{}: no random file {i} of level {level}", path.display()))?;
+    line.split(',').map(|b| b.parse().with_context(|| format!("{}: random{i} {level}: an input {b:?}", path.display()))).collect()
 }
 
 /// A file no golden is made of, and why.
@@ -151,7 +145,7 @@ pub fn played(tool: Tool, cat: &str, level: i16, tmp: &Path, path: Option<&Path>
         (Some(p), _) => p.to_path_buf(),
         (None, Some(i)) => {
             let p = tmp.join("random.tas");
-            std::fs::write(&p, tasdb::text(&[], &random_inputs(i.parse()?, level)))?;
+            std::fs::write(&p, tasdb::text(&[], &random_inputs(i.parse()?, level)?))?;
             p
         }
         (None, None) => match tasdb::entries(cat)?.into_iter().find(|e| e.file.as_deref() == Some(tasdb::file_of_level(level).as_str())) {
@@ -327,9 +321,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hex_floats_read_as_python_reads_them() {
+    fn hex_floats_read_exactly() {
         for (s, v) in [("0x0p+0", 0.0), ("0x1p+2", 4.0), ("0x1.8p+1", 3.0), ("-0x1p-1", -0.5), ("0x1.999999999999ap-4", 0.1)] {
             assert_eq!(hexfloat(s).expect("hex"), v, "{s}");
+        }
+    }
+
+    /// Every random golden of both tools can be made again: its 90 inputs
+    /// are in gates/random-inputs.txt.
+    #[test]
+    fn every_random_golden_has_its_inputs() {
+        for tool in ["uct", "celia"] {
+            let manifest = std::fs::read_to_string(repo().join("gates").join(tool).join("manifest.txt")).expect("the manifest");
+            for l in manifest.lines().filter(|l| l.starts_with("random")) {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                let (i, level) = (w[0]["random".len()..].parse().expect("random<I>"), w[1].parse().expect("a level"));
+                assert_eq!(random_inputs(i, level).expect("its inputs").len(), 90, "{tool}: {l}");
+            }
         }
     }
 }

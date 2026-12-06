@@ -110,9 +110,10 @@ impl Store {
         Store { dir: root.join(format!("k{KERNEL_CACHE_FORMAT}")) }
     }
 
-    /// The kernel set of `key`, if one is stored and whole (`get`).
-    pub(crate) fn load<N: KernelLanes>(&self, key: &Key) -> Result<Option<Entry<N>>> {
-        let Some(mut files) = self.get(&key.name, key)? else { return Ok(None) };
+    /// The kernel set of `key`, if one is stored and whole (`get`, on
+    /// `threads` workers).
+    pub(crate) fn load<N: KernelLanes>(&self, key: &Key, threads: usize) -> Result<Option<Entry<N>>> {
+        let Some(mut files) = self.get(&key.name, key, threads)? else { return Ok(None) };
         let parsed = (|| -> Result<Entry<N>> {
             let recipes: Vec<Recipe<N>> = bincode::deserialize(&files.remove("recipes.bin").context("no recipes.bin")?).context("the recipes")?;
             let entry = recipes.into_iter().enumerate().map(|(i, r)| Ok((r, files.remove(&format!("k{i}.so")).with_context(|| format!("no k{i}.so"))?))).collect::<Result<Entry<N>>>()?;
@@ -139,12 +140,12 @@ impl Store {
     /// The files of the entry named `name`, stored under `key`, by name:
     /// `None` unless it is stored and whole. A damaged entry (a file missing or not its
     /// manifest's, another key) is said, removed, and a miss.
-    fn get(&self, name: &str, key: &Key) -> Result<Option<std::collections::BTreeMap<String, Vec<u8>>>> {
+    fn get(&self, name: &str, key: &Key, threads: usize) -> Result<Option<std::collections::BTreeMap<String, Vec<u8>>>> {
         let dir = self.dir.join(name);
         if !dir.exists() {
             return Ok(None);
         }
-        match read_entry(&dir, key) {
+        match read_entry(&dir, key, threads) {
             Ok(files) => {
                 // Recently used (the eviction's order).
                 let _ = std::fs::File::options().write(true).open(dir.join("used")).and_then(|f| f.set_modified(std::time::SystemTime::now()));
@@ -216,12 +217,11 @@ impl Store {
 
 /// An entry's files but its key, by name: every file its manifest lists,
 /// each checked against its line, the key against `key`'s. The files read
-/// and hashed on the machine's threads (a big set's entry holds ~1000
-/// kernels, 1.3 GB).
-fn read_entry(dir: &Path, key: &Key) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
+/// and hashed on `threads` workers (a big set's entry holds ~1000 kernels,
+/// 1.3 GB).
+fn read_entry(dir: &Path, key: &Key, threads: usize) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
     let manifest = std::fs::read_to_string(dir.join("manifest.txt")).context("the manifest")?;
     let lines: Vec<&str> = manifest.lines().collect();
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let read = crate::par::Pool::new(threads).map(lines.len(), |k| {
         let l = lines[k];
         let name = l.split(' ').next().unwrap_or_default();
@@ -316,7 +316,7 @@ mod tests {
                 let mut bytes = std::fs::read(&so).expect("k0.so");
                 bytes[100] ^= 1;
                 std::fs::write(&so, bytes).expect("write");
-                assert!(stores[0].load::<Pico8Num>(&key).expect("load").is_none(), "a damaged entry is not used");
+                assert!(stores[0].load::<Pico8Num>(&key, 4).expect("load").is_none(), "a damaged entry is not used");
                 assert!(!stores[0].dir.join(&key.name).exists(), "a damaged entry is removed");
             }
             for r in &roots {

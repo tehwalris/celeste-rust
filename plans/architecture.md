@@ -41,8 +41,9 @@ crates/celeste-names    FROZEN name tables (GLOBAL_NAMES order = canonical      
 crates/celeste-engine   Rt2 blocks, exact keys, the widening table          deps: core, names
 crates/celeste-tracer   the tracer, from the Lua to a kernel set's recipes   deps: core, names,
                         (all a kernel is a function of: the cache's key)       engine
-  trace/                interp, state, heap, domain (Symbolic) and refdomain
-                        (RefDomain), frame (one frame traced), split (the
+  trace/                ast (the Lua parsed once, every name resolved), interp
+                        (which runs it), state, heap, domain (Symbolic) and
+                        refdomain (RefDomain), frame (one frame traced), split (the
                         split pass), widen, error, walk (the lattice walk),
                         lower, bind, block (states <-> blocks), cart
   transpile/            graph IR, eval (the one abstract evaluation), garith,
@@ -68,8 +69,7 @@ celeste-rust (src/)
                         hull, rem (the decode, the transfer records),
                         tree (a finished tree opened), result, ui_export,
                         inspect, level_minus_one
-                        (the cost-to-go table, its one builder), robust (a
-                        float witness against the libm)
+                        (the cost-to-go table, its one builder)
   engines/              the reference engine (`reference`: the interpreter
                         over RefDomain as a frame step); the tracer's tests
                         that run an engine (oracle, probe)
@@ -615,7 +615,7 @@ forward's row observer (`frame::RowCheck`, `check keys`).
 ## Open issues
 
 - **Absent-as-zero** fields (a fall floor's or spring's missing `delay`):
-  exact modulo raises, guarded syntactically (`cart::check_absent_fields`);
+  exact modulo raises, guarded syntactically (`ast::refuse_absent`);
   the clean form, a nil-or-number column, would re-pin everything.
 - **`check reference` at `n` under the split frame** is refused: the
   block side's near floors are not the kernels' mid-frame ones
