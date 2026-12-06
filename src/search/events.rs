@@ -1,6 +1,6 @@
 //! THE SEARCH'S STATISTICS AS A RECORD (`<search-dir>/stats.jsonl`, an
-//! event a line): what the estimate's profiles count
-//! (`estimate::profile`), so nothing parses the log. Each event is
+//! event a line): what the estimate's truth reads
+//! (`estimate::truth`), so nothing parses the log. Each event is
 //! recorded where its log line is printed, kept for the process, and
 //! written by the search before its `result.json` (a result implies its
 //! statistics). A reader refuses a line it does not know.

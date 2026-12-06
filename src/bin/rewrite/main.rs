@@ -132,8 +132,8 @@ enum Command {
     /// start room's kernel build.
     #[command(subcommand)]
     Bench(bench::Command),
-    /// THE ESTIMATE: peak memory and total runtime across the profiled
-    /// rooms from a few sample frames (`estimate`, plans/devloop.md "The estimate").
+    /// THE ESTIMATE: total runtime and peak memory across every room, from
+    /// a few sample frames (`estimate`, plans/devloop.md "The estimate").
     #[command(subcommand)]
     Estimate(estimate::Command),
     /// THE ARC GATE'S FINGERPRINTS of a finished search (`check::gate`;
