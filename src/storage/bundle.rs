@@ -9,7 +9,8 @@
 //! distinct target keys and source (shape, key)s sorted and delta-coded
 //! (its dictionaries; ranks, not ids), its GROUPS (mask, offset, transfer:
 //! few), then the records BY SOURCE - a count a source, then two columns,
-//! each record's group and its target - zstd -1 at rest. Made for the
+//! each record's group (its source's in order: deltas) and its target - zstd
+//! -1 at rest. Made for the
 //! forward to write (no sort of the whole block) and to skip sources in;
 //! small because a source's groups are its neighbours' (~1 B a bundle).
 
@@ -179,15 +180,14 @@ pub(crate) struct Group {
     pub(crate) x: u32,
 }
 
-/// A column, the 32 bits of each of `v` from `bit` on, all below `n`: 2
-/// bytes each where they fit, else 4.
-fn put_column(out: &mut Vec<u8>, v: &[u64], bit: u32, n: usize) {
+/// The low 32 bits of `v`, all below `n`, as a column: 2 bytes each where
+/// they fit, else 4.
+fn put_column(out: &mut Vec<u8>, v: &[u64], n: usize) {
     let (at, w) = (out.len(), if n <= 1 << 16 { 2 } else { 4 });
     out.resize(at + w * v.len(), 0);
-    let values = v.iter().map(|x| (x >> bit) as u32);
     match w {
-        2 => out[at..].chunks_exact_mut(2).zip(values).for_each(|(b, x)| b.copy_from_slice(&(x as u16).to_le_bytes())),
-        _ => out[at..].chunks_exact_mut(4).zip(values).for_each(|(b, x)| b.copy_from_slice(&x.to_le_bytes())),
+        2 => out[at..].chunks_exact_mut(2).zip(v).for_each(|(b, &x)| b.copy_from_slice(&(x as u16).to_le_bytes())),
+        _ => out[at..].chunks_exact_mut(4).zip(v).for_each(|(b, &x)| b.copy_from_slice(&(x as u32).to_le_bytes())),
     }
 }
 
@@ -252,6 +252,10 @@ pub(crate) struct Encoder {
     /// Per group its number, as the sources meet them; and back.
     number: Vec<u32>,
     order: Vec<u32>,
+    /// The records' groups: a byte each, a delta in its source's run; those
+    /// past a byte (it is 255) as varints.
+    g: Vec<u8>,
+    g_wide: Vec<u8>,
 }
 
 /// `Encoder::cache`'s slots.
@@ -359,6 +363,8 @@ impl Encoder {
         self.order.clear();
         self.number.clear();
         self.number.resize(self.groups.len(), NONE);
+        self.g.clear();
+        self.g_wide.clear();
         let mut first = 0usize;
         for &(_, s) in &self.sources {
             let end = self.at[s as usize] as usize;
@@ -372,6 +378,15 @@ impl Encoder {
                 *r = (*number as u64) << 32 | *r & 0xffff_ffff;
             }
             run.sort_unstable();
+            let mut prev = 0u64;
+            self.g.extend(run.iter().map(|r| {
+                let d = (r >> 32) - prev;
+                prev = r >> 32;
+                if d >= 255 {
+                    put_varint(&mut self.g_wide, d);
+                }
+                d.min(255) as u8
+            }));
             first = end;
         }
         let groups = || self.order.iter().map(|&g| self.groups[g as usize]);
@@ -379,8 +394,9 @@ impl Encoder {
         groups().for_each(|g| out.extend_from_slice(&g.mask.to_le_bytes()));
         groups().for_each(|g| put_off(out, g.o));
         groups().for_each(|g| put_varint(out, g.x as u64));
-        put_column(out, &self.recs, 32, self.groups.len());
-        put_column(out, &self.recs, 0, self.t_keys.len());
+        out.extend_from_slice(&self.g);
+        put_column(out, &self.recs, self.t_keys.len());
+        out.extend_from_slice(&self.g_wide);
         Ok((n, edges))
     }
 }
@@ -447,8 +463,19 @@ impl Block {
         pos += 8 * ng;
         groups.iter_mut().for_each(|g| g.o = get_off(raw, &mut pos));
         groups.iter_mut().for_each(|g| g.x = get_varint(raw, &mut pos) as u32);
-        let g = get_column(raw, &mut pos, n as usize, ng)?;
+        ensure!(raw.len() - pos >= n as usize, "an edge block ends in its records");
+        let deltas = &raw[pos..pos + n as usize];
+        pos += n as usize;
         let t = get_column(raw, &mut pos, n as usize, nt)?;
+        let mut g = Vec::with_capacity(n as usize);
+        for run in starts.windows(2) {
+            let mut at = 0u32;
+            g.extend(deltas[run[0] as usize..run[1] as usize].iter().map(|&d| {
+                at += if d < 255 { d as u32 } else { get_varint(raw, &mut pos) as u32 };
+                at
+            }));
+            ensure!((at as usize) < ng, "an edge block's record of group {at}, not below {ng}");
+        }
         ensure!(pos == raw.len(), "an edge block did not decode to its end ({pos} of {} bytes)", raw.len());
         Ok(Block { t_keys, sources, groups, starts, g, t })
     }

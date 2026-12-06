@@ -198,7 +198,7 @@ impl Flush {
 
 const MAGIC: &[u8; 4] = b"CSE2";
 /// The edge files' own format version (older trees are rebuilt).
-pub(crate) const VERSION: u32 = 7;
+pub(crate) const VERSION: u32 = 8;
 
 /// One segment's place in an edge file.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
