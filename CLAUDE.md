@@ -188,7 +188,7 @@ budget): a change keeps them byte-identical, or re-pins them on evidence.
 | `t1` | after any change to the forward, kernels, tracer or storage: single frames, fixed and float | ~35 s |
 | `t2` | before handing a change over: end to end, and the slow tests | ~55 s |
 | `big` | the reference and platform frames | ~40 s |
-| `real` | what a change does to whole searches: seven rooms to their real exits | ~3 min |
+| `real` | what a change does to whole searches: eight rooms to their real exits | ~3 min |
 | `perf` | milestones and pre-merge: the instruction budget of the RELEASE build (0.5% over a pin, or 1% over the frozen baseline, fails) | ~4 min after an edit (the release build ~3.5 min, the frames 33 s) |
 | `estimate` | what a change does to total runtime and peak memory over every any%/100% room (release `rewrite estimate run`) | ~40 s warm; a commit's first run builds its samples' kernels, ~3.5 min |
 | `estimate-check` | the estimate's samples by content against `gates/estimate/` (outside every timer) | ~4 min |
