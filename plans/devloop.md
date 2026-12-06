@@ -429,6 +429,9 @@ night.
   counts in both, the samples' ratios read off the same two searches: the
   forward estimated 915.6 s, measured 904.6 (+1.2%; 1320.6 before); the 40
   rooms without a sample of their own off by -7% to +8% (3.5% rms).
+- *A change that slows every stage unevenly* (8 threads for 16): the samples
+  x1.30 to x1.62, the median x1.46; (1,2), without a sample, x1.58 (-7%), its
+  peak x0.82 against x0.78 (-5%).
 - The cost model this replaced (18 stages as curves of their counts, 2,525
   lines): 4370.9 s for a night that took 3314, its profiles a week old (+32%);
   fed the night's own, +1.6%, rooms' forwards off by -29% to +79% (13% on
