@@ -3,7 +3,7 @@
 //! in symbolic values and become one state with a `Sel` at every slot that
 //! differs. States whose shapes differ are different successors.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 
 use super::domain::Domain;
 use super::heap::{Heap, Root, ScopeId, Shape, TableId, Value};
@@ -173,25 +173,25 @@ impl<D: Domain> State<D> {
 /// is the OR, which needs the guards disjoint (`State::guard`).
 pub fn merge<D: Domain>(d: &mut D, t: &State<D>, f: &State<D>) -> Result<Option<Merged<D>>> {
     if same_heap(t, f) {
-        return merge_inner(d, t, f, Sides::Same, None);
+        return merge_inner(d, t, f, Sides::Same, None, &[]);
     }
-    merge_inner(d, t, f, Sides::Canon(&Canon::of(t)?, &Canon::of(f)?), None)
+    merge_inner(d, t, f, Sides::Canon(&Canon::of(t)?, &Canon::of(f)?), None, &[])
 }
 
 /// `merge` on a GIVEN condition instead of the separating decision: what a
 /// literal split's fragments rejoin on (`Interp::rejoin_fragments`), whose
 /// paths do not diverge at a decision.
-pub fn merge_on<D: Domain>(d: &mut D, t: &State<D>, f: &State<D>, cond: D::Bool) -> Result<Option<Merged<D>>> {
+pub fn merge_on<D: Domain>(d: &mut D, t: &State<D>, f: &State<D>, cond: D::Bool, held: &[Root]) -> Result<Option<Merged<D>>> {
     if same_heap(t, f) {
-        return merge_inner(d, t, f, Sides::Same, Some(cond));
+        return merge_inner(d, t, f, Sides::Same, Some(cond), held);
     }
-    merge_inner(d, t, f, Sides::Canon(&Canon::of(t)?, &Canon::of(f)?), Some(cond))
+    merge_inner(d, t, f, Sides::Canon(&Canon::of(t)?, &Canon::of(f)?), Some(cond), held)
 }
 
 /// `merge` with the sides already paired: `Interp::collapse` tries many pairs
 /// of the same outcomes, so it computes each `Canon` once.
-pub fn merge_canon<D: Domain>(d: &mut D, t: &State<D>, f: &State<D>, sides: Sides<'_>) -> Result<Option<Merged<D>>> {
-    merge_inner(d, t, f, sides, None)
+pub fn merge_canon<D: Domain>(d: &mut D, t: &State<D>, f: &State<D>, sides: Sides<'_>, held: &[Root]) -> Result<Option<Merged<D>>> {
+    merge_inner(d, t, f, sides, None, held)
 }
 
 /// Do both states hold the same `room`? A PROGRAM CONSTANT that everything
@@ -242,12 +242,20 @@ impl Canon {
 
 /// Both sides are only READ until the merge is known to happen: `collapse`
 /// tries every pair and most refuse.
+///
+/// `held`: the objects both paths refer to BY ID outside their states (the
+/// value they return, the operands of an expression not yet evaluated). Each
+/// must pair with ITSELF: the merged state keeps `t`'s numbering, so an id
+/// that is another object on `f`'s side (one path swapped two of a shape, or
+/// made one under the same number) would name the wrong one on `f`'s lanes.
+/// That is an ERROR, never a merge.
 fn merge_inner<D: Domain>(
     d: &mut D,
     t: &State<D>,
     f: &State<D>,
     sides: Sides<'_>,
     over: Option<D::Bool>,
+    held: &[Root],
 ) -> Result<Option<Merged<D>>> {
     // Two fragments of one literal split are different successors until the
     // call that split them returns.
@@ -368,6 +376,13 @@ fn merge_inner<D: Domain>(
         }
         _ => bail!("merge: one side captures the player's remainder split and the other does not"),
     };
+    for r in held {
+        let at = |order: &[Root]| order.iter().position(|o| o == r);
+        ensure!(
+            at(t_order) == at(f_order),
+            "merge: {r:?}, which both paths hold outside their states, is two objects: the merge would pair each with another (one path reordered or replaced objects of one shape)"
+        );
+    }
     let state = State {
         heap,
         globals: t.globals,

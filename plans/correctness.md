@@ -617,3 +617,21 @@ settled here. Evidence is file:line at develop 19869c5d.
   searches, their witnesses and the verdicts (`rewrite validate uploads`:
   PICO-8, UCT, Celia; the category runner's prologue, found on PICO-8) never
   called it, and our IL start is PICO-8's IL load (above).
+
+## C17. An expression's operands are no roots of the state (OPEN; loud)
+- The interpreter holds an unfinished expression's operands on its own
+  stack (`Interp::eval_forking`), not in the state, so a merge while a later
+  operand runs does not see them (found reading, branch `lua-ast`):
+  - one nothing else reaches is COLLECTED (`state::merge_inner`'s gc):
+    `f({n=1}, g())` where `g` forks and merges then panics (`no entry found
+    for key`), or errs (`calling a collected closure`);
+  - one the two paths hold as different objects of one shape was silently
+    the WRONG one on one path's lanes, as was a table both return under one
+    id (reproduced: `f(list[1], g())`, `g` swapping `list`'s two on one
+    path). Now an ERROR (`merge_inner`'s `held`;
+    `a_merge_refuses_an_id_that_is_two_objects`).
+- Not reached: the cart holds functions, objects and their tables across
+  calls, all reachable and paired with themselves (every profiled room's
+  kernels trace, their code as before the guard: `./check.sh kernels`).
+- The fix, if a cart needs it: `Interp::held` among `State::roots`, with
+  their numbers in `Shape`: collected never, mispaired two successors.

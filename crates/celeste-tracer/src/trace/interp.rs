@@ -11,7 +11,7 @@ use celeste_core::arith::Arithmetic;
 use super::ast::{Block, Expr, For, Op, Split, Stmt, Var};
 use super::domain::{refuse_unknown, Arith, Cmp, Domain, Fun1, Fun2};
 use super::game::{AXES, MOVE_STEP, PLAYER, ROOM};
-use super::heap::{TableId, Value};
+use super::heap::{push_value, Root, TableId, Value};
 use super::iface;
 use super::name::Name;
 use super::state::{merge_canon, split, Canon, Sides, State};
@@ -69,6 +69,9 @@ pub struct Interp<D: Domain> {
     room_flags: std::collections::HashMap<(i16, i16, i16), bool>,
     /// Literal splits handed out: the ids in `State::frag`.
     next_split: usize,
+    /// What the operands of the expressions being evaluated refer to: ids held
+    /// outside the state (`state::merge_canon`'s `held`).
+    held: Vec<Root>,
     /// THE ARC CAPTURE (`search::rem::decode`), set per level-0 trace: every
     /// split of a remainder (`__split_by_round`, `__split_by_flr`) must name
     /// its site and the player's record what they did (`State::arc`).
@@ -92,6 +95,7 @@ impl<D: Domain> Interp<D> {
             prints: Vec::new(),
             room_flags: std::collections::HashMap::new(),
             next_split: 0,
+            held: Vec::new(),
             arc_capture: false,
             button_reads: None,
         }
@@ -203,26 +207,23 @@ impl<D: Domain> Interp<D> {
     /// (an `elseif` ladder in a loop leaves one `return` per rung). Run after
     /// every statement.
     pub fn collapse(&mut self, outs: Outcome<D>) -> Result<Outcome<D>> {
-        let independent = |it: &mut Self, c: &D::Bool, a: &Flow<D>, b: &Flow<D>| match (a, b) {
-            (Flow::Return(x), Flow::Return(y)) => it.joins_independent(c, x, y),
-            _ => true,
-        };
-        self.collapse_by(outs, Self::can_join, independent, Self::join_flow)
+        let value = |f: &Flow<D>| if let Flow::Return(v) = f { Some(v.clone()) } else { None };
+        self.collapse_by(outs, Self::can_join, value, Self::join_flow)
     }
 
     /// The same fixpoint for a fanned-out EXPRESSION's value outcomes.
     pub fn collapse_values(&mut self, outs: Multi<D, Value<D>>) -> Result<Multi<D, Value<D>>> {
-        self.collapse_by(outs, |_, a, b| joinable(a, b), Self::joins_independent, Self::join_value)
+        self.collapse_by(outs, |_, a, b| joinable(a, b), |v| Some(v.clone()), Self::join_value)
     }
 
     /// `collapse` of outcomes carrying a `T` (a flow, a value): pairs whose
-    /// `T`s are `joinable` merge, siblings first, `independent` allowing a join
-    /// on the merge's condition; `join` joins them.
+    /// `T`s are `joinable` merge, siblings first, where their values (`value`)
+    /// may join on the merge's condition; `join` joins them.
     fn collapse_by<T>(
         &mut self,
         mut outs: Multi<D, T>,
         joinable: fn(&Self, &T, &T) -> bool,
-        independent: fn(&mut Self, &D::Bool, &T, &T) -> bool,
+        value: fn(&T) -> Option<Value<D>>,
         join: fn(&mut Self, &D::Bool, &T, &T) -> T,
     ) -> Result<Multi<D, T>> {
         self.drop_raised(&mut outs);
@@ -235,11 +236,15 @@ impl<D: Domain> Interp<D> {
             pairing.prepare(&states)?;
             let pairs = super::state::merge_order(&states, |i, j| pairing.may_merge(i, j) && joinable(self, &outs[i].1, &outs[j].1));
             for (i, j) in pairs {
-                let Some(m) = merge_canon(&mut self.d, &outs[i].0, &outs[j].0, pairing.sides(i, j))? else {
+                // Joinable values that refer to an object are one id.
+                let values = value(&outs[i].1).zip(value(&outs[j].1));
+                let mut held = self.held.clone();
+                values.iter().for_each(|(v, _)| push_value(v, &mut held));
+                let Some(m) = merge_canon(&mut self.d, &outs[i].0, &outs[j].0, pairing.sides(i, j), &held)? else {
                     pairing.refuse(i, j);
                     continue;
                 };
-                if !independent(self, &m.cond, &outs[i].1, &outs[j].1) {
+                if values.is_some_and(|(a, b)| !self.joins_independent(&m.cond, &a, &b)) {
                     pairing.refuse(i, j);
                     continue;
                 }
@@ -471,7 +476,11 @@ impl<D: Domain> Interp<D> {
             }
             let mut next = Vec::new();
             for (st, vs) in cur {
-                for (st, v) in self.eval(a, st)? {
+                let held = self.held.len();
+                vs.iter().for_each(|v| push_value(v, &mut self.held));
+                let outs = self.eval(a, st);
+                self.held.truncate(held);
+                for (st, v) in outs? {
                     next.push((st, [&vs[..], &[v]].concat()));
                 }
             }
@@ -772,7 +781,9 @@ impl<D: Domain> Interp<D> {
             let mut acc = states.next().expect("a split has a fragment");
             for (s, v) in states {
                 let cond = self.d.undecided_atom()?;
-                let m = super::state::merge_on(&mut self.d, &acc.0, &s, cond.clone())?
+                let mut held = self.held.clone();
+                push_value(&v, &mut held);
+                let m = super::state::merge_on(&mut self.d, &acc.0, &s, cond.clone(), &held)?
                     .ok_or_else(|| anyhow!("literal split {id}: its fragments end in different shapes"))?;
                 anyhow::ensure!(
                     !m.selects,
@@ -1323,6 +1334,38 @@ mod tests {
         let e = super::super::error::of(&mut it.d, &[r]);
         let known = it.d.graph.fold(Op::Known, vec![cond]);
         assert_eq!(e, it.d.graph.fold(Op::Not, vec![known]), "and its error is the condition undecided");
+    }
+
+    /// AN ID OUTSIDE THE STATE IS ONE OBJECT on both sides of a merge, or the
+    /// merge is refused: one path swaps two objects of one shape, so the
+    /// merge pairs each with the other, and the id both paths return (or an
+    /// unfinished expression holds) is each path's own object no more.
+    #[test]
+    fn a_merge_refuses_an_id_that_is_two_objects() {
+        let traced = |arms: &str, call: &str| {
+            let ast = parse(&format!(
+                "list = {{{{n = 1}}, {{n = 2}}}}
+                 function swap() local t = list[1] list[1] = list[2] list[2] = t end
+                 function add(o, k) return o.n + k end
+                 function f() if input > 0 then {arms} end end
+                 result = {call}"
+            ));
+            let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
+            let input = d.graph.leaf(Op::Cell(1));
+            let mut it = Interp::new(d);
+            let mut st = State::new(&mut it.d);
+            st.set_global("input", Value::Num(input));
+            it.exec_block(ast, st).map(|out| out.len())
+        };
+        // Returned; held for a call whose next argument forks.
+        for (arms, swapped, call) in [
+            ("return list[1] else return list[1]", "return list[1] else swap() return list[2]", "f()"),
+            ("list[1].n = 3 return 0 else return 0", "return 0 else swap() return 0", "add(list[1], f())"),
+        ] {
+            assert_eq!(traced(arms, call).expect("the paths' objects pair"), 1, "{call}: merged");
+            let e = traced(swapped, call).err().unwrap_or_else(|| panic!("{call}: the swapped objects merged"));
+            assert!(format!("{e:#}").contains("is two objects"), "{call}: {e:#}");
+        }
     }
 
     /// Two states of one shape in DIFFERENT rooms stay two successors.
