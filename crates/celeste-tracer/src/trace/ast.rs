@@ -241,7 +241,10 @@ impl Lower {
             lua::Expression::Number(t) | lua::Expression::String(t) | lua::Expression::Symbol(t) => {
                 let op = match t.token_type() {
                     TokenType::Number { text } => Op::Num(A::parse_literal(text)?),
-                    TokenType::StringLiteral { literal, .. } => Op::Str(literal.as_str().into()),
+                    TokenType::StringLiteral { literal, multi_line, .. } => {
+                        ensure!(!literal.contains('\\') && multi_line.is_none(), "unsupported: `{t}` (a string's escape sequences and long brackets are not decoded)");
+                        Op::Str(literal.as_str().into())
+                    }
                     TokenType::Symbol { symbol: Symbol::True } => Op::Bool(true),
                     TokenType::Symbol { symbol: Symbol::False } => Op::Bool(false),
                     TokenType::Symbol { symbol: Symbol::Nil } => Op::Nil,
@@ -438,6 +441,17 @@ mod tests {
         for src in ["x = o.delay", "o.x = o.delay", "x = o.delay == 0", "x = o.delay.y", "f(o.delay)", "if o.delay then x = 1 end", "return o.delay"] {
             let e = parse::<Fixed>(src).err().unwrap_or_else(|| panic!("{src}: refused")).to_string();
             assert!(e.contains("absent-as-zero"), "{src}: {e}");
+        }
+    }
+
+    /// A string is its source's characters: an escape sequence or a long
+    /// bracket (which skips a first newline), undecoded, is refused.
+    #[test]
+    fn a_string_to_decode_is_refused() {
+        assert!(parse::<Fixed>("x = \"a b\" y = 'c'").is_ok());
+        for src in [r#"x = "a\nb""#, r"x = 'a\'b'", r#"x = "\\""#, "x = [[a]]", "x = [=[\na]=]"] {
+            let e = parse::<Fixed>(src).err().unwrap_or_else(|| panic!("{src}: refused")).to_string();
+            assert!(e.contains("not decoded"), "{src}: {e}");
         }
     }
 
