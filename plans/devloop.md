@@ -38,7 +38,7 @@ byte-identical, or re-pins them on evidence.
     (`check replay`): t1's `replay-r42n` (level -1) and `-f42n`, t2's
     `hull10[f]` (room (1,0)).
 - **A platform room** (t2): its forward to step 71. Big has its frame.
-- **Real searches** (real): seven rooms to their real exits at their known
+- **Real searches** (real): eight rooms to their real exits at their known
   optimum.
 - **The instruction budget** (perf).
 - **The generated code** (kernels, NIGHTLY): the kernels' IR of every profiled
@@ -55,7 +55,7 @@ byte-identical, or re-pins them on evidence.
 | `t1` | single frames from the fixtures, fixed and float, in 5 lanes: THE REFACTOR GATE | 35-50 s |
 | `t2` | end to end and the slow tests, in 4 lanes | 55-130 s (load) |
 | `big` | the reference frame (6,2) f56 -> f57, the platform frame | 38 s |
-| `real` | seven rooms searched to their real exits (any% and 100%; level -1, the objects ladder): bounds, optimum, witness | 3 min (+ their kernels) |
+| `real` | eight rooms searched to their real exits (any% and 100%; level -1, the objects ladder, a platform room): bounds, optimum, witness | 3 min (+ their kernels) |
 | `perf` | the instruction budget: the RELEASE build, measured; milestones and `all`, not every change | ~4 min after an edit (the release build ~3.5 min, the frames 33 s) |
 | `local` | the local goldens, the PICO-8 probe goldens | ~2 min (the probe build) |
 | `fixtures` | every fixture rebuilt from scratch against its pin | 3-4 min |
@@ -259,9 +259,10 @@ The steps run in four lanes:
 - **big**: frame-r62h57 (the reference frame (6,2) 100% f56 -> f57: 800,821
   new states, 27M edges re-pushed) and frame-r60s (the platform frame step
   70 -> 71), with their b lines.
-- **real** (`gates/real/`): `rewrite search --ceiling` of seven rooms as
+- **real** (`gates/real/`): `rewrite search --ceiling` of eight rooms as
   their profiles ran, the public community TAS the known route: any% (6,3),
-  (4,2), (5,0), (7,2), (1,0), (7,0) and 100% (4,3). Every other search of the
+  (4,2), (5,0), (7,2), (1,0), (7,0), (1,2) (a platform room: level -1's
+  tuples) and 100% (4,3). Every other search of the
   ladder has a synthetic win (`--win-at`), which level -1 refuses. Its pins
   are the arc bounds, the optimum and a digest of the witness's inputs, never
   our inputs: the repo is public, and only rooms that tie the public database
