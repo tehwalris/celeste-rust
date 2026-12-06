@@ -25,7 +25,7 @@
 //!    the room's prologue (the earliest offset around `offset` that exits);
 //! 2. `rewrite search --frames REF --ceiling --prefer <the community TAS>`
 //!    with the category and the level -1 filter (retried without it where
-//!    its table refuses: a platform room, doubles); its outcome its
+//!    its table refuses: doubles); its outcome its
 //!    `result.json`;
 //! 3. our witness replayed in the original cart (it must exit at the
 //!    optimum; no diagonal dash in a nodiag category, every dash diagonal in
