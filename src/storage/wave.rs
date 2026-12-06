@@ -164,15 +164,13 @@ pub struct Wave<N: Rem> {
     pub(crate) keys: KeyAdditions<N>,
 }
 
-/// Lanes per unit (one kernel call): a 256th of the frame, in 1024..=4096
-/// (less padding; enough units to balance). A function of the frame, not of
-/// the threads: the units cut the bundles.
-fn unit_lanes(lanes: u64) -> usize {
-    ((lanes / 256) as usize).clamp(1024, 4096) & !63
-}
+/// Lanes per unit (one kernel call): its bundles in the caches (4096: 5% of
+/// a room (3,0) frame), the kernel's last call padded little. The same at
+/// every thread count: the units cut the bundles.
+const UNIT_LANES: usize = 1024;
 
 /// A KERNEL unit: whole entries of one shape of the new layer (at most
-/// `unit_lanes` + 63 states) and its first state's place; a RE-PUSH unit:
+/// `UNIT_LANES` + 63 states) and its first state's place; a RE-PUSH unit:
 /// for the `layer`th list of old states, whole segments `(target region,
 /// segment)` of the edge file of the layer's next frame (`frame`), about
 /// `REPUSH_UNIT` bundles.
@@ -192,8 +190,8 @@ impl UnitSpec {
     }
 }
 
-/// Units of about `unit` lanes, never across a shape (entries set-wide).
-fn units_of<N: Rem>(layer: &Layer<N>, unit: usize) -> Vec<UnitSpec> {
+/// Units of about `UNIT_LANES` lanes, never across a shape (entries set-wide).
+fn units_of<N: Rem>(layer: &Layer<N>) -> Vec<UnitSpec> {
     let slots = crate::storage::cells::SLOTS;
     let mut out = Vec::new();
     let mut cur: Option<(u32, usize, usize, u32)> = None;
@@ -203,7 +201,7 @@ fn units_of<N: Rem>(layer: &Layer<N>, unit: usize) -> Vec<UnitSpec> {
         for m in t.masks() {
             let n = m.count_ones();
             cur = match cur {
-                Some((sh, a, s0, l)) if sh == shape && (l as usize) < unit => Some((sh, a, s0, l + n)),
+                Some((sh, a, s0, l)) if sh == shape && (l as usize) < UNIT_LANES => Some((sh, a, s0, l + n)),
                 Some((_, a, s0, l)) => {
                     out.push(UnitSpec::Kernel { entries: a..e, state: s0, lanes: l });
                     Some((shape, e, st, n))
@@ -417,7 +415,7 @@ struct Plan {
 impl Plan {
     fn of<N: Rem>(front: &Frontier<N>, files: Option<&super::edges::EdgeFiles>) -> Plan {
         let layer = &front.new;
-        let mut units = units_of(layer, unit_lanes(layer.states()));
+        let mut units = units_of(layer);
         if let Some(files) = files {
             units.extend(repush_units_of(&front.old, files));
         }

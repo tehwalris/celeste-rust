@@ -391,8 +391,8 @@ hull: the visited set, ~3 B a state). The visited set is read-only during a
 wave.
 
 **The wave** (`storage::wave::run_wave`), one pipeline a frame:
-- the frontier is cut into UNITS of whole entries of one shape (~1/256 of
-  the frame) and SLICES (256k lanes). A unit is DECODED right before the
+- the frontier is cut into UNITS of whole entries of one shape (~1024
+  lanes) and SLICES (256k lanes). A unit is DECODED right before the
   kernels (`decode::decode_rows`); the CUTS (`Prunes::not_expanded`: an
   exit, a row out of the room under a win rectangle, a lost berry, the
   orb's deadline) are decided there;
