@@ -118,7 +118,7 @@ fn lua_str(s: &str) -> String {
 }
 
 /// `src` copied into `dst` (which must not exist).
-fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
     for e in std::fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
         let e = e?;
