@@ -110,8 +110,28 @@ Against the forks' table it replaced (`git show 12d621bc` has the study):
 - the searches its fixtures come from, the forks' table against this one:
   100% (6,2) h94 (arc bounds 89, 93; first wins 89, 93; optimum 93), any%
   (4,2) h71 (bound 71, first win 70, optimum 71) and its float twin
-  unfiltered against the forks' table (bound 71, first win 69, optimum 71):
-  the same bounds, first wins, optima and witnesses;
+  unfiltered against the forks' table (bound 71, first win 69, optimum 71),
+  and the estimate's 100% (6,1) split h114 (arc bounds 112, 114; first wins
+  f222, f228; optimum 114): the same bounds, first wins, optima and
+  witnesses;
+- the rooms the profiles ran without it (the category jobs' old `l1` key),
+  now filtered: any% without it against with it (the table cold), the
+  same optima - (6,3) 3.6 s against 3.8, (2,3) 17.1 against 15.1, (0,0)
+  21.1 against 17.5, (0,1) 27.6 against 27.4, (1,1) 40.0 against 30.6,
+  (7,1) 32.4 against 20.7, (4,1) 45.9 against 38.6, (3,1) 31.8 against
+  21.6, (5,2) 43.6 against 40.1, (6,2) 45.9 against 24.7, (5,0) 7.6
+  against 5.8, (1,0) 11.6 against 10.0, (4,0) 13.4 against 15.3 (a 4.3 s
+  table), (3,0) its forward but the kernel builds 224 s against 62 (173M
+  states kept against 61M) for a 39 s table; a platform room's refusal
+  costs 1.9-12.6 s (the walk) before its search runs without it;
+- the kernel cache does not key on level -1: a filtered search's kernels
+  are the unfiltered one's ((3,0)'s three sets, the same kernel text either
+  way), and keyed on it they were built again (118 s in (3,0));
+- the estimate: the profiles' level -1 phase, as measured, is 1,061.5 s over
+  31 rooms (the forks' table); this table, cold, 185.5 s. A forward
+  sample's frames are checked against its profile's counts, so the store's
+  100/6_1 is this table's search (its places f137, f138 keep 13% more
+  states);
 - the forks' table's code: 2,363 lines and the tracer's level -1 mode
   (uncapped move forks, selects kept, configurations counted).
 
