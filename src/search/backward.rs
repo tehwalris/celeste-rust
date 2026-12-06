@@ -492,16 +492,6 @@ impl<'a, N: Rem> Backward<'a, N> {
         self.cur.iter().map(|c| (c.id, self.sets.get(c.set)))
     }
 
-    /// The steps' statistics so far, summed (`A::Nodes`: the most).
-    pub(crate) fn stats(&self) -> &ArcStats {
-        &self.stats
-    }
-
-    /// The nodes with a set at the frame done last.
-    pub(crate) fn nodes(&self) -> usize {
-        self.cur.len()
-    }
-
     /// The read, pull and merge walls so far.
     pub fn walls(&self) -> [std::time::Duration; 3] {
         [A::Read, A::Pull, A::Merge].map(|s| self.stats.time(s))
