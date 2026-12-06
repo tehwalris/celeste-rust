@@ -151,16 +151,6 @@ impl Default for Targets {
     }
 }
 
-/// ONE BODY's emissions of a kernel slice: lane `i` of `take` is `(shape,
-/// keys[i], targets.cells[i])`, from unit lane `lanes[i]` by `xfers[i]`.
-pub(crate) struct BodyEmits<'e> {
-    pub(crate) shape: u64,
-    pub(crate) take: u16,
-    pub(crate) keys: &'e [Key; 16],
-    pub(crate) targets: &'e Targets,
-    pub(crate) xfers: &'e [u32; 16],
-}
-
 /// A (route, key, cell) target as the coarser level's verdicts name it.
 type Target = (u32, Key, u8);
 
@@ -717,11 +707,11 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         }
     }
 
-    /// The TARGETS of a slice's lanes `need` (unit lanes `lanes`) at `cells`.
-    pub(crate) fn targets(&mut self, shape: u64, cells: &[u32; 16], need: u16, lanes: &[usize], t: &mut Targets) {
-        t.cells = *cells;
+    /// The TARGETS of a slice's lanes `need` (unit lanes `lanes`) at
+    /// `t.cells`, the rest of `t`.
+    pub(crate) fn targets(&mut self, shape: u64, need: u16, lanes: &[usize], t: &mut Targets) {
         for i in lanes_of(need) {
-            let cell = cells[i];
+            let cell = t.cells[i];
             let (slot, local) = crate::storage::cells::slot_local(cell);
             t.route[i] = self.routes.id(shape, slot);
             t.local[i] = local as u8;
@@ -731,15 +721,12 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         }
     }
 
-    /// A BODY'S EMISSIONS into their routes' bundles. `template`: its rows'
-    /// (`Skeletons`); `push(buf, i)` appends lane `i`'s row to a buffer when
-    /// one is looked at (a verdict, the key check, the guard).
-    pub(crate) fn emit_body(&mut self, e: &BodyEmits, template: &Template<N>, mut push: impl FnMut(&mut RowBuf<N>, usize)) -> Result<()> {
-        let (shape, t) = (e.shape, e.targets);
-        let mut take = e.take;
-        if take == 0 {
-            return Ok(());
-        }
+    /// A BODY'S EMISSIONS, its lanes `take` at `t` with keys `key(i)`, looked
+    /// at; the lanes left, for `bundle`. `template`: its rows' (`Skeletons`);
+    /// `push(buf, i)` appends lane `i`'s row to a buffer when one is looked
+    /// at (a verdict, the key check, the guard).
+    #[inline]
+    pub(crate) fn admit(&mut self, shape: u64, mut take: u16, t: &Targets, key: impl Fn(usize) -> Key, template: &Template<N>, mut push: impl FnMut(&mut RowBuf<N>, usize)) -> Result<u16> {
         self.stats.add(super::stats::S::Emissions, take.count_ones() as u64);
         // A shape's first emission (this worker, this wave): its skeleton
         // registered, and THE DECODE GUARD - its row is what its key and
@@ -753,7 +740,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
             g.last_shape = if g.guarded.contains(&shape) { shape } else { 0 };
         }
         if g.last_shape != shape && !g.reference {
-            if let Some(i) = lanes_of(take).find(|&i| !is_provisional(e.keys[i])) {
+            if let Some(i) = lanes_of(take).find(|&i| !is_provisional(key(i))) {
                 let mut b = RowBuf::new(template);
                 push(&mut b, i);
                 self.skeletons.check_decodes(self.keys, &b.to_rt2(), &[t.cells[i]])?;
@@ -774,7 +761,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         // awaiting its verdict is allowed; if refused, `end` drops its records.
         if self.verdicts.marks.is_some() {
             for i in lanes_of(take) {
-                let at: Target = (t.route[i], e.keys[i], t.local[i]);
+                let at: Target = (t.route[i], key(i), t.local[i]);
                 match self.verdicts.of.get(&at) {
                     Some(&VERDICT_NO) => take &= !(1 << i),
                     Some(_) => {}
@@ -794,26 +781,26 @@ impl<'a, N: Rem> UnitSink<'a, N> {
                 }
             }
         }
-        // THE BUNDLES: lanes into one bundle (one source entry's cells
-        // reaching one target key alike) ORed together first.
-        let xfers = e.xfers;
-        let mut pending: Option<(u32, Key, u32, u32, u32, u64)> = None;
-        for i in lanes_of(take) {
-            let b = (t.route[i], e.keys[i], t.src[i], xfers[i], t.offset[i]);
-            match &mut pending {
-                Some(p) if (p.0, p.1, p.2, p.3, p.4) == b => p.5 |= 1u64 << t.local[i],
-                _ => {
-                    if let Some((r, k, s, x, o, m)) = pending {
-                        self.bundles.insert(r, k, s, x, o, m);
-                    }
-                    pending = Some((b.0, b.1, b.2, b.3, b.4, 1u64 << t.local[i]));
-                }
+        Ok(take)
+    }
+
+    /// THE BUNDLES of the edges from `lanes` at `t` into key `key` by
+    /// `xfers`: lanes into one bundle (one source entry's cells) ORed
+    /// together first.
+    #[inline]
+    pub(crate) fn bundle(&mut self, lanes: u16, key: Key, t: &Targets, xfers: &[u32; 16]) {
+        let mut left = lanes;
+        while left != 0 {
+            let i = left.trailing_zeros() as usize;
+            let of = |i: usize| (t.route[i], t.src[i], xfers[i], t.offset[i]);
+            let b = of(i);
+            let mut cells = 0u64;
+            while left != 0 && of(left.trailing_zeros() as usize) == b {
+                cells |= 1u64 << t.local[left.trailing_zeros() as usize];
+                left &= left - 1;
             }
+            self.bundles.insert(b.0, key, b.1, b.2, b.3, cells);
         }
-        if let Some((r, k, s, x, o, m)) = pending {
-            self.bundles.insert(r, k, s, x, o, m);
-        }
-        Ok(())
     }
 
     /// The rows in `observed[i]` shown to the observer, then dropped.
@@ -861,15 +848,15 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         }
         // Its buffers (verdicts, the key check) hold the row as it is.
         let template = Template::of_row(&w);
-        // One lane's `emit_body`: the state reached from unit lane `lane`.
+        // One lane's: the state reached from unit lane `lane`.
         let xfer = self.xfers.id(self.worker, pair);
-        let mut targets = Targets::default();
-        self.targets(w.shape_hash(), &[cell; 16], 1, &[lane], &mut targets);
-        let e = BodyEmits { shape: w.shape_hash(), take: 1, keys: &[key; 16], targets: &targets, xfers: &[xfer; 16] };
+        let mut targets = Targets { cells: [cell; 16], ..Default::default() };
+        self.targets(w.shape_hash(), 1, &[lane], &mut targets);
         self.guards.reference = true;
-        let r = self.emit_body(&e, &template, |b, _| b.push_row(&w, key, cell));
+        let lanes = self.admit(w.shape_hash(), 1, &targets, |_| key, &template, |b, _| b.push_row(&w, key, cell));
         self.guards.reference = false;
-        r
+        self.bundle(lanes?, key, &targets, &[xfer; 16]);
+        Ok(())
     }
 
     /// The worker's units are over: the shapes it checked are checked again
