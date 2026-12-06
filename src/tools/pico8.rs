@@ -251,7 +251,7 @@ pub fn cart(spec: &Spec) -> Result<String> {
     if let Some(j) = spec.jank {
         ensure!(j >= 1, "a loading frame's J is an object index >= 1, not {j}");
         let j = match spec.cart {
-            Cart::Minimal => minimal_index(room, j),
+            Cart::Minimal => crate::trace::cart::minimal_index(room, j),
             Cart::Original(_) => j,
         };
         // The jank model: the loading frame of a real transition. The rest
@@ -414,12 +414,6 @@ fn seed_table(play: &Play) -> Result<String> {
         "__seeds_at = {{{}}}\nfunction __seed_at(x, y) local q = __seeds_at[room.x % 8 + room.y * 8] return q and q[x..','..y] or 0 end",
         per_room.join(",")
     ))
-}
-
-/// The minimal cart's index of room `room`'s object the ORIGINAL cart
-/// numbers `j`: one past the minimal cart's objects before it.
-fn minimal_index(room: (i16, i16), j: usize) -> usize {
-    1 + crate::trace::cart::room_objects(room).iter().take(j - 1).filter(|o| o.minimal).count()
 }
 
 /// `__gfx__`, `__gff__` and `__map__`: the map's rows 0-31 as 32 lines of

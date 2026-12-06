@@ -110,8 +110,8 @@ One axis, one frame: `r1 = fl(r + ox)`, `k = floor(fl(r1 + 0.5))`,
   exception, exact by argument: `(x + c) - x -> c` where `x` is an integer
   input (a platform's `x`: every world's is whole, checked) and `c` an
   integer or a literal with integer ends (`Symbolic::exact_sum`).
-- The level flags `h f n p` work in float. Their hooks (near floors,
-  platforms and their worlds, literal pins) are generic; the containment
+- The level flags `f` and `n` work in float. Their hooks (the fly fruit,
+  near floors, literal pins) are generic; the containment
   proof (`widen::within`) runs on exact doubles. At `n` a balloon is
   widened whole (timer, sprite, bob and phase: plans/abstractions.md).
 - Level -1 is built in the run's arithmetic: ranges in the total order, a
