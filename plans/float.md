@@ -104,12 +104,11 @@ One axis, one frame: `r1 = fl(r + ox)`, `k = floor(fl(r1 + 0.5))`,
   corners bound the rounded values (`fl` is monotone); `sin` of an
   interval is `[-1, 1]`. Corners are taken in the total order (`-0` below
   `0`). A box `[0, 0]` holds `-0` lanes too, so it never folds to the
-  constant `+0` (`GraphArith::alone_in_its_value`); a pixel or a world's
-  value is pinned as its value box (`garith::value_box`).
+  constant `+0` (`GraphArith::alone_in_its_value`).
 - Folding is bit-identical only (`x+0`, `x*0`, `(x+a)-a` are refused). One
-  exception, exact by argument: `(x + c) - x -> c` where `x` is an integer
-  input (a platform's `x`: every world's is whole, checked) and `c` an
-  integer or a literal with integer ends (`Symbolic::exact_sum`).
+  exception, exact by argument: `(x + c) - x -> c` where `x` is an integer,
+  the sum below 2^53, and `c` an integer or a literal with integer ends
+  (`Symbolic::exact_sum`).
 - The level flags `f` and `n` work in float. Their hooks (the fly fruit,
   near floors, literal pins) are generic; the containment
   proof (`widen::within`) runs on exact doubles. At `n` a balloon is

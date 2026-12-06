@@ -2015,7 +2015,7 @@ mod tests {
                 let Some(Value::Num(x)) = crate::trace::iface::get(s, &[crate::trace::iface::key("room"), crate::trace::iface::key("x")]) else {
                     panic!("room.x is not a number")
                 };
-                it.d.as_const(&x).expect("room.x is a constant in every outcome").as_i16_or_err().expect("a whole room")
+                it.d.as_const(&x).expect("room.x is a constant in every outcome").as_i16().expect("a whole room")
             })
             .collect();
         rooms.sort();
