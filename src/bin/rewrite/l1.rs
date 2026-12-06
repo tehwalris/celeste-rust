@@ -8,9 +8,9 @@ use celeste_rust::settings::Settings;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// The table as the search builds it (`--level-minus-one H`): its
-    /// entries, the start state's d and its fingerprint (the A/B check of a
-    /// change to the build).
+    /// The table as the search builds it (`--level-minus-one H`, which a room
+    /// with moving platforms needs: its table is H's): its entries, the start
+    /// state's d and its fingerprint (the A/B check of a change to the build).
     Table,
     /// The table against a known solution: none of its states may be too late.
     ///
