@@ -88,7 +88,7 @@ celeste-rust (src/)
   metrics.rs, concrete.rs
   bin/rewrite/          the search and its commands (main), the checks of a
                         tree (check), benches (bench), diagnostics (diag),
-                        one concrete run (run), level -1 (l1: table, probe,
+                        one concrete run (run), level -1 (l1: table,
                         check)
 ```
 
@@ -503,8 +503,8 @@ act" distributes over unions, so the union over all paths is exact.
 
 1. **The forward** to H into `<dir>/level{i:02}` (resumed, or reused when
    it reaches H). Won rows are stored and not expanded.
-   - **Level -1** (`--level-minus-one H,S`, plans/level-minus-one.md): a
-     push into a cell that cannot exit by H is dropped.
+   - **Level -1** (`--level-minus-one H`, plans/level-minus-one.md): a
+     push into a cell that cannot win by H is dropped.
    - **A finer level is filtered** (`prune::MarkFilter`): a state at frame
      t is kept only if its projection onto the previous level is REACHED
      there with a deadline >= t. REACHED (`reach::inside_w`): the start's
@@ -633,8 +633,8 @@ forward's row observer (`frame::RowCheck`, `check keys`).
   1-6 segments a node).
 - **The UI** (`ui/`) still models the deleted precision ladder (horizons,
   kernel re-run iterations); parked by Philippe.
-- **Level -1**: the platform rooms' tables do not converge; see
-  plans/level-minus-one.md for its precision limits.
+- **Level -1**: the platform rooms' tables are refused (a carry's `x -
+  last`), and so are doubles; see plans/level-minus-one.md.
 
 **Left by the 2026-10-16 refactor** (its working doc was
 plans/refactor.md: `git show c4dd3241:plans/refactor.md`).

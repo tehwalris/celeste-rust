@@ -167,11 +167,11 @@ pub struct Settings {
     /// at their build.
     #[arg(long, global = true, default_value = "16,6", value_parser = parse_region)]
     pub region: std::option::Option<(i32, i32)>,
-    /// The level -1 filter "H,S": H in game frames (the search's horizon),
-    /// S the table's speed bound (the tree records it, H in steps, as
-    /// `prune::TreeL1`: `minus_one`).
+    /// The level -1 filter's horizon H, in game frames (the search's
+    /// horizon; the tree records it in steps, as `prune::TreeL1`:
+    /// `minus_one`).
     #[arg(long, global = true, value_parser = parse_minus_one)]
-    pub level_minus_one: Option<(u32, i32)>,
+    pub level_minus_one: Option<u32>,
     /// The balloons' phases of the concrete phase only (a tasdatabase file's
     /// seeds): the witness is one real run under them.
     #[arg(long, global = true)]
@@ -246,7 +246,7 @@ impl Settings {
             row("loading_jank", none(self.loading_jank.map(|j| j.to_string())), true),
             row("balloon_seeds", none(self.balloon_seeds.clone()), true),
             row("arith", self.arith.to_string(), true),
-            row("level_minus_one", none(self.level_minus_one.map(|(h, s)| format!("{h},{s}"))), false),
+            row("level_minus_one", none(self.level_minus_one.map(|h| h.to_string())), false),
             row("concrete_balloon_seeds", none(self.concrete_balloon_seeds.clone()), false),
             row("threads", none(self.threads.map(|t| t.to_string())), false),
             switch("phases", self.phases, false),
@@ -445,13 +445,15 @@ fn parse_threads(s: &str) -> std::result::Result<usize, String> {
     }
 }
 
-/// "H,S" (H < 2^32 - 1).
-fn parse_minus_one(s: &str) -> std::result::Result<(u32, i32), String> {
-    let (h, sp) = pair::<u32>(s, "--level-minus-one")?;
-    if h == u32::MAX {
-        return Err(format!("--level-minus-one horizon {h}"));
+/// "H" (H < 2^32 - 1). The forks' table's "H,S" is refused with a hint.
+fn parse_minus_one(s: &str) -> std::result::Result<u32, String> {
+    if s.contains(',') {
+        return Err(format!("--level-minus-one {s}: the table has no speed bound any more: --level-minus-one H"));
     }
-    Ok((h, i32::try_from(sp).map_err(|_| format!("--level-minus-one speed {sp}"))?))
+    match s.parse::<u32>() {
+        Ok(h) if h != u32::MAX => Ok(h),
+        _ => Err(format!("--level-minus-one {s}: not a horizon in frames")),
+    }
 }
 
 /// The settings a `[settings]` line names (`startup`'s log: the flags not
@@ -471,6 +473,8 @@ pub fn from_logged(flags: &str) -> Result<Settings> {
             i += 1;
         } else {
             let value = words.get(i + 1).filter(|v| !v.starts_with("--")).copied();
+            // A log of the forks' table names its speed bound (`H,S`): its H.
+            let value = if w == "--level-minus-one" { value.map(|v| v.split(',').next().unwrap_or(v)) } else { value };
             args.push(format!("{w}={}", value.unwrap_or("")));
             i += if value.is_some() { 2 } else { 1 };
         }
@@ -533,11 +537,12 @@ mod tests {
     /// flag with an empty value, a switch, values.
     #[test]
     fn a_logged_settings_line_reads_back() {
-        let s = Settings { room: (6, 1), split_frame: true, loading_jank: Some(2), concrete_balloon_seeds: Some(String::new()), level_minus_one: Some((93, 5)), ..Settings::default() };
+        let s = Settings { room: (6, 1), split_frame: true, loading_jank: Some(2), concrete_balloon_seeds: Some(String::new()), level_minus_one: Some(93), ..Settings::default() };
         let line: Vec<String> = s.rows().into_iter().zip(Settings::default().rows()).filter(|(a, d)| a.text != d.text).flat_map(|(a, _)| a.flag()).collect();
         let back = from_logged(&line.join(" ")).unwrap();
         assert_eq!(back.rows().iter().map(|r| r.text.clone()).collect::<Vec<_>>(), s.rows().iter().map(|r| r.text.clone()).collect::<Vec<_>>());
         assert_eq!(from_logged("--loading-jank 2 --concrete-balloon-seeds ").unwrap().concrete_balloon_seeds.as_deref(), Some(""));
+        assert_eq!(from_logged("--room 5,3 --level-minus-one 79,5").unwrap().level_minus_one, Some(79), "a log of the forks' table: its H");
         assert!(from_logged("2").is_err());
     }
     fn parse(args: &[&str]) -> Result<Settings> {
@@ -550,8 +555,9 @@ mod tests {
     #[test]
     fn flags_make_the_settings() {
         assert_eq!(parse(&[]).expect("defaults"), Settings::default());
-        let s = parse(&["--room", "6,2", "--category", "100", "--loading-jank", "2", "--level-minus-one", "94,5", "--win-at", "8..10,64"]).expect("flags");
-        assert_eq!((s.room, s.category, s.loading_jank, s.level_minus_one, s.win_at), ((6, 2), Category::Hundred, Some(2), Some((94, 5)), Some((8, 10, 64, 64))));
+        let s = parse(&["--room", "6,2", "--category", "100", "--loading-jank", "2", "--level-minus-one", "94", "--win-at", "8..10,64"]).expect("flags");
+        assert_eq!((s.room, s.category, s.loading_jank, s.level_minus_one, s.win_at), ((6, 2), Category::Hundred, Some(2), Some(94), Some((8, 10, 64, 64))));
+        assert!(parse(&["--level-minus-one", "94,5"]).unwrap_err().to_string().contains("no speed bound"), "the forks' table's flag");
         // Every category by its tasdatabase name, and what it means.
         let rules = |c: &str| {
             let c = parse(&["--category", c]).expect("a category").category;

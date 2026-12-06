@@ -528,9 +528,6 @@ pub fn grow_tree<N: Rem>(
                 }
             }
             Some((m, _)) => {
-                if let Some(w) = want {
-                    anyhow::ensure!(w.speed == m.speed, "{}: the tree's level -1 table has S = {}, the run asks for S = {}", dir.display(), m.speed, w.speed);
-                }
                 anyhow::ensure!(
                     to <= m.h,
                     "{}: the tree was built under level -1 at step {}, below this run's step {to}: a hull tree cannot be RAISED (its frames depend on the horizon through the pushes level -1 dropped: hulls smaller, states later or never reached) - delete it, or run at most to step {}",
@@ -809,13 +806,6 @@ pub(crate) fn save_marks<N: Arithmetic>(path: &std::path::Path, mut rows: Vec<Ma
     crate::storage::file::save_value::<N, _>(path, &(rows, horizon, keys.to_additions()))
 }
 
-/// A marks file's rows, horizon and key space, in arithmetic `N` (a file of
-/// another is refused: its magic is its arithmetic's).
-pub(crate) fn load_marks<N: Arithmetic>(path: &std::path::Path) -> Result<(Vec<MarkRow>, u32, celeste_engine::exact::KeySpace<N>)> {
-    let (rows, horizon, adds): (Vec<MarkRow>, u32, celeste_engine::exact::KeyAdditions<N>) = crate::storage::file::load_value::<N, _>(path)?;
-    Ok((rows, horizon, celeste_engine::exact::KeySpace::from_additions(adds).with_context(|| format!("{}: its key space", path.display()))?))
-}
-
 /// An in-memory set of states `(shape, cell, key)` (a level's MARKED states
 /// or a diagnostic's), saved as a marks file; its keys are in the key space
 /// of the tree it names.
@@ -886,9 +876,6 @@ impl<N: Arithmetic> Visited<N> {
             }
         }
     }
-    pub(crate) fn contains(&self, shape: u64, key: (u64, u64), cell: u32) -> bool {
-        self.shards.get(&(shape, cell)).is_some_and(|s| s.contains_key(&key))
-    }
     /// The key's deadline, `None` if absent.
     pub(crate) fn deadline(&self, shape: u64, key: (u64, u64), cell: u32) -> Option<u16> {
         self.shards.get(&(shape, cell)).and_then(|s| s.get(&key)).copied()
@@ -911,9 +898,12 @@ impl<N: Arithmetic> Visited<N> {
         save_marks(path, rows, horizon, &self.keys)
     }
 
-    /// A marks file (`save`) of arithmetic `N`.
+    /// A marks file (`save`) of arithmetic `N` (the search writes them, the
+    /// UI export reads them: `ui_export::MarksMap`).
+    #[cfg(test)]
     pub(crate) fn load(path: &std::path::Path) -> Result<Self> {
-        let (rows, horizon, keys) = load_marks::<N>(path)?;
+        let (rows, horizon, adds): (Vec<MarkRow>, u32, celeste_engine::exact::KeyAdditions<N>) = crate::storage::file::open_value::<N>(path)?.header()?;
+        let keys = celeste_engine::exact::KeySpace::from_additions(adds).with_context(|| format!("{}: its key space", path.display()))?;
         let mut out = Self::new(keys);
         for (shape, cell, k0, k1, dist) in rows {
             anyhow::ensure!(dist <= horizon, "{}: a mark {dist} frames before h{horizon}", path.display());

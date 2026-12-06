@@ -35,7 +35,7 @@ byte-identical, or re-pins them on evidence.
     kernels', f0-f27 with edges and hulls, fixed and float; `reference60f`,
     the same at the fruit level (the r60s fixture to step 48);
   - the hull replay over the recorded edges under the forward's prunes
-    (`check replay`): t1's `replay-r42n`/`-f42n` (level -1), t2's
+    (`check replay`): t1's `replay-r42n` (level -1) and `-f42n`, t2's
     `hull10[f]` (room (1,0)).
 - **A platform room** (t2): its forward to step 71. Big has its frame.
 - **Real searches** (real): seven rooms to their real exits at their known
@@ -116,7 +116,7 @@ them from its records (and refuse them as flags).
 | arccheck-, arcfault- (r10, f10; arccheck also r42x, f42x) | `check arcs`: 32 recorded transfers against the reference; with `--fault action` it must fail |
 | widen-r10, -r62h, -r42n, -f10, -f42n | `check widen`: the widening table's two sides agree on every stored row and 64 rows' emissions |
 | backward-r10arc, -f10arc | one arc backward step, W f45 of h56 |
-| replay-r42n, -f42n | `check replay`: the tree replayed from its recorded graph under level -1 reaches exactly its states, and its frontiers by content (states, layers, hulls), at every frame |
+| replay-r42n, -f42n | `check replay`: the tree replayed from its recorded graph under its prunes (level -1: r42n) reaches exactly its states, and its frontiers by content (states, layers, hulls), at every frame |
 
 ### The storage loop: single frames, content only
 
@@ -339,7 +339,7 @@ run with `--pin`; a later run that differs FAILS and shows every
 difference.
 
 ```bash
-./safe-run.sh -- target/release/rewrite forward --room X,Y --level LEVEL [--level-minus-one H,S] --steps F --tree DIR
+./safe-run.sh -- target/release/rewrite forward --room X,Y --level LEVEL [--level-minus-one H] --steps F --tree DIR
 ./safe-run.sh -- target/release/rewrite bench frame --tree DIR --step F --edges --checkpoint --reps 3 --threads 16 \
     --expect DIR.lines [--pin]
 ```
@@ -560,8 +560,8 @@ never committed.
 | fixture | what | build |
 |---|---|---|
 | r10, f10 | room (1,0) 200m `r0sx` to f56, 16.16 and float; frame 55 -> 56 | 4 s each |
-| r62h | room (6,2) 100% `r0sxf`, level -1 (94,5), to f51; frame 50 -> 51 | 50-110 s (the table) |
-| r42n, f42n | room (4,2) 2100m `r0sxn`, level -1 (71,5), to f61; frame 60 -> 61 | 15-25 s |
+| r62h | room (6,2) 100% `r0sxf`, level -1 at h94, to f51; frame 50 -> 51 | 20-40 s |
+| r42n, f42n | room (4,2) 2100m `r0sxn` to f61 (r42n under level -1 at h71; level -1 is 16.16's alone); frame 60 -> 61 | 15-25 s |
 | r42x, f42x | room (4,2) `r0sx` (objects exact) to f56: the reference checks' object room | 14-18 s |
 | r10arc, f10arc | `search --level r0sx --frames 56 --win-at 40,64`: the backward's tree | 4-5 s |
 | r60s | room (6,0) 700m `r0sxf` (ten exact platforms keyed by the first), split frame, to step 71 | 18-40 s |

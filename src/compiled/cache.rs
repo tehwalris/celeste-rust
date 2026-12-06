@@ -9,8 +9,9 @@
 //!   tracer's crate and those below it, lua/, cart/, the manifests; every
 //!   source file under the feature `full-kernel-key`);
 //! - the traced program's text (`trace::cart::sources`);
-//! - the run's settings (all of them but the thread count and the
-//!   diagnostics, which change no kernel) and the level;
+//! - the run's settings (all of them but the thread count, the
+//!   diagnostics and level -1's horizon, which change no kernel) and the
+//!   level;
 //! - the toolchain: `llc`'s version and flags, `as`'s and `ld`'s versions
 //!   (`transpile::asm::toolchain`), and the C library's version.
 //!
@@ -40,7 +41,7 @@ pub(crate) const KERNEL_CACHE_FORMAT: u32 = 6;
 const CAP_BYTES: u64 = 64 << 30;
 
 /// The sources' and the profile's fingerprint (`build.rs`).
-const SOURCES: &str = env!("KERNEL_SOURCES");
+pub(crate) const SOURCES: &str = env!("KERNEL_SOURCES");
 
 /// Where the entries live.
 pub(crate) struct Store {
@@ -83,9 +84,10 @@ fn toolchain() -> &'static str {
 /// `run`'s kernel set, in `N`'s arithmetic: its key.
 pub(crate) fn key<N: KernelLanes>(run: &crate::settings::Run) -> Result<Key> {
     let (level, s) = (run.level, &*run.settings);
-    // The settings but those that change no kernel: the threads and the
-    // diagnostics.
-    let settings = crate::settings::Settings { threads: None, phases: false, ..s.clone() };
+    // The settings but those that change no kernel: the threads, the
+    // diagnostics and level -1 (a filter on the forward's rows: a search
+    // with it loads the set one without it stored).
+    let settings = crate::settings::Settings { threads: None, phases: false, level_minus_one: None, ..s.clone() };
     let program = crate::trace::cart::sources(s)?;
     let text = format!(
         "kernel cache format {KERNEL_CACHE_FORMAT}\nsources {SOURCES}, debug assertions {}\n{}\narithmetic {}, level {level}\nsettings {settings:?}\nprogram {:016x} ({} bytes)\n",
@@ -246,7 +248,7 @@ mod tests {
 
     /// A MISS FOR EVERY INPUT CHANGED: the key moves with each setting that
     /// shapes a kernel set (and with the arithmetic and the level), not
-    /// with the thread count or a diagnostic; it names the sources'
+    /// with the thread count, a diagnostic or level -1; it names the sources'
     /// fingerprint and the toolchain.
     #[test]
     fn a_kernel_cache_key_moves_with_every_input() {
@@ -256,6 +258,7 @@ mod tests {
         let at = k(&base, level);
         assert_eq!(at, k(&Settings { threads: Some(3), ..base.clone() }, level), "the threads change no kernel");
         assert_eq!(at, k(&Settings { phases: true, ..base.clone() }, level), "--phases changes no kernel");
+        assert_eq!(at, k(&Settings { level_minus_one: Some(94), ..base.clone() }, level), "level -1 changes no kernel");
         let changed: Vec<(&str, Settings)> = vec![
             ("room", Settings { room: (4, 2), ..base.clone() }),
             ("region", Settings { region: Some((8, 6)), ..base.clone() }),

@@ -459,22 +459,22 @@ big() {
 }
 
 # REAL SEARCHES (gates/real/pins.txt): rooms searched to their real exits at
-# their known optimum, as their profiles ran (level -1, the objects ladder, a
-# 100% room), the public community TAS the known route (gates/real/NAME.txt):
-# per room the arc bounds, the optimum and a digest of the witness's inputs
-# (never our inputs: the repo is public). Every other search of the ladder has
-# a synthetic win (`--win-at`), which level -1 refuses.
+# their known optimum, as their profiles ran (the objects ladder, a 100% room)
+# and every one under level -1 (the summit's win a rectangle), the public
+# community TAS the known route (gates/real/NAME.txt): per room the arc
+# bounds, the optimum and a digest of the witness's inputs (never our
+# inputs: the repo is public).
 real() {
     build
     rm -rf "$C/real" "$C/real.txt"
     mkdir -p "$C/real"
-    realroom any_6_3 --room 6,3 --loading-jank 7 --concrete-balloon-seeds= --level r0sx --frames 55
-    realroom any_4_2 --room 4,2 --loading-jank 6 --concrete-balloon-seeds=0,0,0,0,0,0 --level r0sxn --level-minus-one 71,5 --frames 71
-    realroom any_5_0 --room 5,0 --loading-jank 3 --concrete-balloon-seeds=0.636 --level r0sxn --frames 77
-    realroom any_7_2 --room 7,2 --loading-jank 2 --concrete-balloon-seeds= --level r0sx --level-minus-one 94,5 --frames 94
-    realroom any_1_0 --room 1,0 --loading-jank 2 --concrete-balloon-seeds= --level r0sx --frames 99
-    realroom any_7_0 --room 7,0 --loading-jank 11 --concrete-balloon-seeds=0 --level r0sxn,r0sx --level-minus-one 84,5 --frames 84
-    realroom 100_4_3 --room 4,3 --category 100 --loading-jank 5 --concrete-balloon-seeds=0,0,0 --level r0sxn,r0sxo --level-minus-one 109,5 --frames 109
+    realroom any_6_3 --room 6,3 --loading-jank 7 --concrete-balloon-seeds= --level r0sx --level-minus-one 55 --frames 55
+    realroom any_4_2 --room 4,2 --loading-jank 6 --concrete-balloon-seeds=0,0,0,0,0,0 --level r0sxn --level-minus-one 71 --frames 71
+    realroom any_5_0 --room 5,0 --loading-jank 3 --concrete-balloon-seeds=0.636 --level r0sxn --level-minus-one 77 --frames 77
+    realroom any_7_2 --room 7,2 --loading-jank 2 --concrete-balloon-seeds= --level r0sx --level-minus-one 94 --frames 94
+    realroom any_1_0 --room 1,0 --loading-jank 2 --concrete-balloon-seeds= --level r0sx --level-minus-one 99 --frames 99
+    realroom any_7_0 --room 7,0 --loading-jank 11 --concrete-balloon-seeds=0 --level r0sxn,r0sx --level-minus-one 84 --frames 84
+    realroom 100_4_3 --room 4,3 --category 100 --loading-jank 5 --concrete-balloon-seeds=0,0,0 --level r0sxn,r0sxo --level-minus-one 109 --frames 109
     step real-pins same "$C/real.txt" gates/real/pins.txt
 }
 # realroom NAME FLAGS...: one search, its line into $C/real.txt.

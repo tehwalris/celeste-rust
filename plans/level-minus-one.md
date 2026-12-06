@@ -1,148 +1,144 @@
-# Level -1: a position-only cost-to-go table
+# Level -1: a cost-to-go table from the traced frames as they are
 
-A sound LOWER BOUND `d` on the frames to the exit from every (heap shape,
-player cell), built from the same traced frames the kernels come from, used
-as a FILTER on the forward under a horizon H: a push into a cell at frame
-t is dropped when `t + d > H`. Code: `src/search/level_minus_one.rs` (its
-one builder, `table`), `prune::TreeL1`, `UnitSink`'s level -1 drop.
+A sound LOWER BOUND `d` on the frames to a win from every (heap shape,
+player cell) of the start room, used as a FILTER on the forward under a
+horizon H: a push into a cell at step t is dropped when `t + d > H`. Code:
+`src/search/level_minus_one.rs` (its one builder, `table`), `prune::TreeL1`,
+`UnitSink`'s level -1 drop.
 
 ```bash
-# as a filter inside a search (H the horizon, S the speed bound in px/frame)
-./safe-run.sh -- ./target/release/rewrite search --room 2,0 --frames 95 --ceiling --level-minus-one 95,5
+# as a filter inside a search (H the horizon, frames)
+./safe-run.sh -- ./target/release/rewrite search --room 2,0 --frames 95 --ceiling --level-minus-one 95
 # the table alone, with its fingerprint (cached in /var/tmp/celeste-l1-cache)
-./safe-run.sh -- ./target/quick/rewrite l1 table --room 2,0 --spd 5
-# as a probe: the table against a tree's recorded transitions (the tree's room and
-# settings: its record; a settings flag is refused)
-./safe-run.sh -- ./target/quick/rewrite l1 probe --spd S --tree DIR --steps H --from-step F --to-step T [--marks MARKS]
+./safe-run.sh -- ./target/quick/rewrite l1 table --room 2,0
 # a known solution against the table (fails if a state of it is too late)
 ./safe-run.sh -- ./target/quick/rewrite l1 check --room X,Y --inputs tas/FILE --frames EXIT
 ```
 
-It replaced the time band (`CELESTE_BAND`, 8 px a frame), a measurement,
-not a bound: a spring snaps the player up 8 px and `spd.y = -3` adds 3.
+The category runner (`tools::category`) runs every search with it, and
+again without it where its table refuses (the platform rooms, doubles).
 
 ## What it computes
 
-A node is `(heap shape, player cell)`. Every other input is one RANGE per
-shape (numbers) or unknown (booleans): `rem` the whole [-0.5, 0.5), speed
-[-S, S], the other fields found inductively. Lattice pins stay while they
-hold. One frame from a node:
+The lattice walk traces every (shape, region) frame the kernels are built
+from (`LatticeWalk::frames`, at the exact level). Each frame's graph, before
+the lowering duplicates it into bodies, is evaluated by the one abstract
+evaluator (`transpile::eval`, over the lanes, nothing forked):
 
-1. **Trace** the shape (`frame::trace_frame`, level-0 widenings) with the
-   objects' unpinned `rem`/`spd` as bounded interval inputs (the `move`
-   fork's arity is the hull's width, level -1 only).
-2. **Copy the cone** of every outcome's `live`, error, position and fields:
-   a button fork stands for its whole literal; `Known(..)` is true (this
-   evaluator joins undecided selects, which is sound); `ForkOk` is checked.
-3. **Specialize** per fork configuration: the move amount is one number, so
-   pixel steps and collisions are exact at an exact position.
-4. **Evaluate** over the ranges (`transpile::eval::eval`, one lane): an outcome
-   whose `live` is not definitely false is a successor at the cells its
-   position hull covers; one in another room is the EXIT; the error must be
-   false on every live outcome.
+1. **The ranges**: per shape, per input cell, the hull of what it can hold,
+   from the start state (its constants, its `rnd` draws' literals) up
+   through every frame to a fixpoint; a cell that grows 64 times is any
+   value. This is where the player's speed (at most 5), the dash's target
+   and the strawberry's bob come from: nothing is assumed of them.
+2. **The reach**: per (shape, player cell), that cell exact and every other
+   input at its range: per successor shape the hull of the cells one frame
+   can put the player in; whether it can leave the room (a win, but in
+   100% only where the berry is taken: `got_fruit`'s slot in the outcome's
+   shape) or meet the win rectangle (the summit, `--win-at`); whether it
+   can die.
+3. **The distance**: breadth first from the wins over those hulls, per
+   (shape, cell). A cell that wins is 0 (a row may be judged before its win
+   is seen).
 
-A BFS over reachable nodes, then an INDUCTIVE check: every value flowing
-into a shape must lie in its ranges and agree with its pins, else the range
-widens (the hull twice, then that end to the extreme) or the pin drops, and
-the pass is redone. `d` is a multi-source shortest path backward: an exit
-edge 1, a DEATH 1 + the start's d (the room restarts). The spawn runs as a
-CHAIN from the start state. A shape with a player and a fly fruit is traced
-with the `f` level's fruit (only the player is measured, so a forgotten
-fruit only weakens d).
+A frame moves the player at most 6 px per axis (a dash of 5 and `move`'s
+extra pixel), more near a spring (up to 14 up in (7,0), 9 down); a cell in
+a wall stays (its every placement solid), so walls bound the distance as
+they bound the game, without a rule saying so.
 
-## As a filter: why it is sound
+## Why it is sound
 
-- **The window is checked, not assumed**: no real player is outside x in
-  [-1, 121] plus one move, below y = 128 or above y = -4; `too_late` panics
-  on an in-room row outside it.
-- **Only table nodes are refused**: a row without a player cell, outside
-  the room, or of a shape or cell the table never reached is kept.
-- **A tree remembers its filter** (its record's `level_minus_one` line: H,
-  S and the table's fingerprint) **and holds its table**
-  (`<level>/l1-table.bin`): a search refuses a horizon past H, a tree is
-  extended and checked only under its own filter and table (whatever
-  binary), and a larger horizon builds the tree again (a dropped push
-  leaves hulls smaller and states later, so the frames depend on H
-  throughout).
-- 100% (`--category 100`, `gemskip100`): an exit that certainly leaves
-  the berry behind has no successor in the table.
+Every step over-approximates what the forward's kernels compute on a
+CONCRETE lane (a number, not a set; `cone`):
 
-The table is horizon-independent: one per room and settings.
+- every fork covers the lane, every condition is known (`Known`,
+  `ForkOk`); an overflow is the console's, which the evaluation covers
+  (`NoWrap`);
+- **two facts the evaluation cannot see**, each a rule with its tests:
+  THE REMAINDER, `(x - 1/2) - flr(x)` lies in `[-1/2, 1/2)` in 16.16 where
+  `x - 1/2` cannot wrap (tested over the raw values); THE PHASE'S WIDTH, a
+  full-period phase owes its width (`Stored::FullPeriod`): a fact of the
+  forward's rows, which hold it as a set; a lane's phase is a number the
+  canonical period covers.
 
-## Checks done
+An outcome whose MODEL may end on a lane (a loop past its unrolling, a
+raise: its error, the rules above applied) is a REFUSAL of the table unless
+a case split rules it out (`never`): the condition is evaluated on every
+unit interval of one or two of the values it reads (a tile loop's
+`flr(x/8) + 3 <= (x+5)/8` on the moved `x`). Nothing is assumed of how
+Celeste moves. The one premise, as the forks' table had it: a death costs
+the respawn, the frames and cell of the start's own (`respawn`, the
+reference engine).
 
-- Recorded transitions against the table, 0 violations: room (2,0)
-  (463,567 pairs and 162 exit crossings at S = 5 and 6), (1,0) (383,247),
-  (0,2) (288,366).
-- Marked states too late: 0 (room (2,0) h95, 19.2M; room (1,0) f50-f99).
-- `l1 check` of known solutions, 0 too late: (1,0) 99, (5,0) 77, (2,3) 106,
-  (6,2) 75, (3,0) 89, (6,2) nodiag 80, (6,2) gemskip 120; in float, 94
-  Celia goldens (8,054 states).
+As a filter: only table nodes are refused (a row without a player cell, of
+a shape or cell the table never reached, is kept); a real player stays in
+the window x in [-16, 143], y in [-16, 143] (`too_late` panics on an in-room
+row outside it); a tree records its filter and holds its table
+(`<level>/l1-table.bin`, record line `h H table FP`), is extended and
+checked only under them, and a larger horizon builds it again.
 
-## Measurements
+## Refused
 
-| room | table build | nodes | start's d | optimum | effect |
-|---|---|---|---|---|---|
-| (1,0) | 19.9 s | 17,904 | 44 | 99 | drops 34% of level 0's rows f0-f99, all from f73; memory, not time |
-| (2,0) | 472 s | 154,408 | 45 | 95 | f80 24.0M states against 62.8M; OPTIMAL 95 in 27:28 |
-| (5,1) | 39 s | | 45 | 104 | f90 7.0M kept (unfiltered f89 37.7M) -> 1.1M at f95 |
-| (0,2) | 3:52 | 61,208 | 45 | 81 | f70 1.3M (unfiltered f75 65.8M, killed at 30 GB) |
-| (6,1) | 6:43 | 78,544 | 49 | 89 | |
+- **Doubles** (`--arith float`, `dual`): the remainder's rule is 16.16's;
+  in doubles `flr(r + 1/2)` rounds, and nothing proves the range there
+  (room (1,0) leaves 34,752 outcomes open). Refused before anything is
+  traced.
+- **The platform rooms** (6,0), (2,1), (1,2): a carry, `hit.move_x(this.x -
+  this.last, 1)`, past its loop's unrolling cannot be ruled out: the ranges
+  do not know that `last` is `x`. Tried (2026-12-05) and not enough: equal
+  cells by partition refinement (`last` grouped with `x`), `(x + k) - x =
+  k`, selects refined by their own comparisons and outcomes by their
+  guards, threshold widening - (1,2) still left 3,073 outcomes open (the
+  joined arms of an undecided `on_ground` hide the relation). Measured as
+  if proven, the filter would make (1,2) 2.0x faster, (2,1) 3.6x, (6,0)
+  2.2x (7.1 GB against 17.6).
 
-d is weak by design (start's d ~45 against optima of 80-130: the player
-may move S px a frame in any direction). It bites in the last ~20 frames,
-exactly where a room's level 0 explodes when its frames do not dedupe
-(springs, ice). It does not rescue a room whose every frame is new (room
-(6,0) with platforms exact: d 31 against the real 46; that needed `p`,
-until the exact platforms keyed by the first one's fit, 2026-10-25).
+## Measurements (2026-12-05)
 
-## Build failures and their fixes
+Against the forks' table it replaced (`git show 12d621bc` has the study):
 
-Each a premise the table checks that the evaluator could not decide; none
-weakened:
-
-- the balloon's phase: the walk records the start's own intervals, and a
-  slot every state holds as one literal is read as that literal;
-- a tile loop over a joined `x`: lifting every op through the select is
-  the fallback per node in violation (`Traced::precise`; ~25x the graph);
-- the fake wall's speed: the move arity is the hull's width;
-- the fly fruit's flight grew `spd.y` to the 16.16 extreme: traced with the
-  `f` level's fruit since 2026-10-07;
-- a start slot only a later frame writes an interval to: only slots the
-  start holds as an interval are seeded from its literal.
-
-Still refused or not converging: the summit (it measures the room exit) and
-the platform rooms (6,0), (2,1), (1,2), in fixed and float (measured at
-`p`). With the platforms exact, 100% (6,0) at S = 5 is refused in 21 s:
-shape 4 has 123,904 fork configurations (ten platforms' 2-way forks, the
-player's 11 x 11), past `MAX_CONFIGS` (16,384). The count is kept while
-tracing (`Symbolic::count_configs`), and the trace stops at the fork past
-the cap; it took 988 s before, 965 of them in a tree walk of nested
-selects (`selects_unknown`, now memoized).
-
-## Deferred: the off-screen lane
-
-Room (2,0)'s left pocket stays in the frontier 16 frames too long: the
-table's fastest path leaves the room on the left and flies up outside it.
-`freeze` and `djump` are one full range per shape, so `_update`'s "moved"
-and `_draw`'s clamp join every frame, with a dash every frame. Chosen fix,
-not built: small counters exact per node (shape, cell, `freeze`, `djump`),
-up to 6x the nodes, the filter taking the minimum d over a cell's
-counters. Bigger: speed per node instead of [-S, S] everywhere.
-
-## In doubles (`--arith float`)
-
-The table is built in the run's arithmetic: the doubles' interval ops
-round each corner with the operation's own (monotone) rounding; ranges are
-kept in the total order (`-0` below `0`); a grown range jumps to
-`+-f64::MAX`; the round fork counts the values of `flr(x + 1/2)`. Float
-tables are within ~1-3% of the fixed ones' sizes with the same start d
-(plans/float.md). Fixed is unchanged (the fixtures' tables rebuild to their
-fingerprints).
+- precision: mean loss 0.01-0.99 frames over 15 any% rooms, never larger;
+  100% within -4.6 to +2.3 frames (larger where the berry's ranges are
+  tighter: (1,3), (3,3), (0,3), (4,1), (4,0), (3,0), (2,2), each search
+  still optimal at its reference);
+- the forward: any% (2,0) 20.41M states kept against 20.34M; 100% (5,1)
+  106.9M against 105.0M, (4,3) 52.8M against 52.5M;
+- the build, 16 workers: the walk 2-11 s, the ranges 0.07-1.0 s, the
+  reach 0.03-0.13 s - (2,0) 2.5 s, 100% (4,1) 5.6 s, 100% (5,3) 7.1 s,
+  (6,1) split 13.7 s, against the forks' table's 11, 120, 120 and 28 s;
+  read from its cache (keyed as the kernels are: a kernel set's hit is the
+  table's) 0.1 s;
+- the searches its fixtures come from, the forks' table against this one:
+  100% (6,2) h94 (arc bounds 89, 93; first wins 89, 93; optimum 93), any%
+  (4,2) h71 (bound 71, first win 70, optimum 71) and its float twin
+  unfiltered against the forks' table (bound 71, first win 69, optimum 71),
+  and the estimate's 100% (6,1) split h114 (arc bounds 112, 114; first wins
+  f222, f228; optimum 114): the same bounds, first wins, optima and
+  witnesses;
+- the rooms the profiles ran without it (the category jobs' old `l1` key),
+  now filtered: any% without it against with it (the table cold), the
+  same optima - (6,3) 3.6 s against 3.8, (2,3) 17.1 against 15.1, (0,0)
+  21.1 against 17.5, (0,1) 27.6 against 27.4, (1,1) 40.0 against 30.6,
+  (7,1) 32.4 against 20.7, (4,1) 45.9 against 38.6, (3,1) 31.8 against
+  21.6, (5,2) 43.6 against 40.1, (6,2) 45.9 against 24.7, (5,0) 7.6
+  against 5.8, (1,0) 11.6 against 10.0, (4,0) 13.4 against 15.3 (a 4.3 s
+  table), (3,0) its forward but the kernel builds 224 s against 62 (173M
+  states kept against 61M) for a 39 s table; a platform room's refusal
+  costs 1.9-12.6 s (the walk) before its search runs without it;
+- the kernel cache does not key on level -1: a filtered search's kernels
+  are the unfiltered one's ((3,0)'s three sets, the same kernel text either
+  way), and keyed on it they were built again (118 s in (3,0));
+- the estimate: the profiles' level -1 phase, as measured, is 1,061.5 s over
+  31 rooms (the forks' table); this table, cold, 185.5 s. A forward
+  sample's frames are checked against its profile's counts, so the store's
+  100/6_1 is this table's search (its places f137, f138 keep 13% more
+  states);
+- the forks' table's code: 2,363 lines and the tracer's level -1 mode
+  (uncapped move forks, selects kept, configurations counted).
 
 ## Limits
 
-- `move`'s loops are unrolled 8 times (`--@unroll 8` in the cart), which caps S at 7.
-- Deaths are modelled only through the respawn's d.
-- No condition refinement: counters (`freeze`, `djump`, `dash_time`,
-  `grace`, the springs' `delay`) go to the full range.
+- `move`'s loops are unrolled 8 times (`--@unroll 8` in the cart): a speed
+  past 7 is a refusal, not an assumption.
+- A position hull joins a frame's outcomes per successor shape: a cell's
+  successors are a box, not a set.
+- Deaths cost the start's respawn (the premise above).

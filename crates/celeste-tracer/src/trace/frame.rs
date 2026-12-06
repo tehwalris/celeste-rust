@@ -146,31 +146,24 @@ pub struct TraceSpec<'s, A: GraphArith> {
     pub concrete: bool,
     /// The level traced, where not the tracer's own.
     pub level: Option<crate::abstraction::Level>,
-    /// Level -1's trace: `move`'s fork takes the static range's full width
-    /// (`Symbolic::uncapped_ways`) and undecided selects stay selects
-    /// (`Symbolic::no_known_forks`).
-    pub level_minus_one: bool,
 }
 
 impl<A: GraphArith> Default for TraceSpec<'_, A> {
     fn default() -> Self {
-        TraceSpec { roots: &[], pin: &[], ival: &[], bounds: &[], merge_refused_on: &[], concrete: false, level: None, level_minus_one: false }
+        TraceSpec { roots: &[], pin: &[], ival: &[], bounds: &[], merge_refused_on: &[], concrete: false, level: None }
     }
 }
 
 /// Symbolize `spec.roots`, free the buttons, and trace one frame (`chunks`'
-/// reset, then its frame), the tracer's level and flags as `spec` says and
-/// restored after.
+/// reset, then its frame), the tracer's level as `spec` says and restored
+/// after.
 pub fn trace_frame<'a, A: GraphArith>(it: &mut Interp<'a, Symbolic<A>>, chunks: &'a super::cart::Chunks, st: State<Symbolic<A>>, spec: &TraceSpec<A>) -> Result<Frame<A>> {
-    let saved = (it.d.level, it.d.uncapped_ways, it.d.no_known_forks);
+    let saved = it.d.level;
     if let Some(level) = spec.level {
         it.d.level = level;
     }
-    if spec.level_minus_one {
-        (it.d.uncapped_ways, it.d.no_known_forks) = (true, true);
-    }
     let f = trace(it, chunks, st, spec);
-    (it.d.level, it.d.uncapped_ways, it.d.no_known_forks) = saved;
+    it.d.level = saved;
     f
 }
 
@@ -255,12 +248,10 @@ fn trace<'a, A: GraphArith>(it: &mut Interp<'a, Symbolic<A>>, chunks: &'a super:
         outs.push(finish_outcome(it, s, widen, global, room)?);
     }
     // Split selects on conditions a lane can hold undecided, until none is.
-    if !it.d.no_known_forks {
-        outs = super::split::split_undecided_selects(&mut it.d, outs)?;
-        // The conditions operators were EVALUATED under are read by the error
-        // derivation: three-valued, like the guards (unknown reads as error).
-        super::split::three_valued_evaluated(&mut it.d, &outs);
-    }
+    outs = super::split::split_undecided_selects(&mut it.d, outs)?;
+    // The conditions operators were EVALUATED under are read by the error
+    // derivation: three-valued, like the guards (unknown reads as error).
+    super::split::three_valued_evaluated(&mut it.d, &outs);
     // ERROR, DERIVED once the graph is final (`trace::error`), of everything
     // an outcome computes: its stored fields, guard and transfer roots (the
     // remainder before the widening stores no field, and an overflow there

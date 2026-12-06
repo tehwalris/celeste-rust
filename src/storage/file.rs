@@ -181,11 +181,6 @@ pub(crate) fn save_value<N: celeste_core::arith::Arithmetic, T: Serialize>(path:
     write(path, magic::<N>(VALUE), FORMAT_VERSION, value, |_| Ok(())).map(drop)
 }
 
-/// Load a value `save_value::<N>` saved (another arithmetic's is refused).
-pub(crate) fn load_value<N: celeste_core::arith::Arithmetic, T: DeserializeOwned>(path: &Path) -> Result<T> {
-    open_value::<N>(path)?.header()
-}
-
 /// A value file of arithmetic `N` mapped, for readers that walk a large
 /// value in place (its bincode: `header_bytes`).
 pub(crate) fn open_value<N: celeste_core::arith::Arithmetic>(path: &Path) -> Result<Mapped> {

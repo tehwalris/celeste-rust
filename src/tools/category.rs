@@ -3,7 +3,7 @@
 //! result verified end to end.
 //!
 //! JOBS is a JSON list of `{"cat": "nodiag", "room": "0,0", "name": "100m",
-//! "offset": 27, "levels": "r0sxn,r0sx", "l1": true, "mem": "60G"}`;
+//! "offset": 27, "levels": "r0sxn,r0sx", "mem": "60G"}`;
 //! optional: `flags` (more flags for the search, e.g. `["--split-frame"]`),
 //! `tag`, `timeout` (s), `reuse` (a level-0 tree directory, moved in when it
 //! exists and moved back there when the job ends: jobs can count horizons
@@ -24,8 +24,9 @@
 //! 1. the reference: the community TAS replayed in the ORIGINAL cart behind
 //!    the room's prologue (the earliest offset around `offset` that exits);
 //! 2. `rewrite search --frames REF --ceiling --prefer <the community TAS>`
-//!    with the category and the level -1 filter if `l1` (retried without it
-//!    if its table refuses); its outcome its `result.json`;
+//!    with the category and the level -1 filter (retried without it where
+//!    its table refuses: a platform room, doubles); its outcome its
+//!    `result.json`;
 //! 3. our witness replayed in the original cart (it must exit at the
 //!    optimum; no diagonal dash in a nodiag category, every dash diagonal in
 //!    an onlydiag one, as the cart's own dash branch reports them);
@@ -59,7 +60,7 @@ const UI: &str = "/var/tmp/celeste-ui/data";
 const SITE: &str = "/var/tmp/celeste-ui/staging/data";
 
 /// A job's keys: what a jobs file gives, and what `expand` adds.
-const JOB_KEYS: &[&str] = &["cat", "room", "name", "offset", "levels", "l1", "mem", "flags", "tag", "timeout", "reuse", "to", "keep_tree", "witness", "jank"];
+const JOB_KEYS: &[&str] = &["cat", "room", "name", "offset", "levels", "mem", "flags", "tag", "timeout", "reuse", "to", "keep_tree", "witness", "jank"];
 
 /// A JSON object in the order its keys were first set, written as Python's
 /// `json.dumps` writes one (`, `, `: `, ASCII).
@@ -176,7 +177,8 @@ pub fn check_job(job: Job) -> Result<Job> {
     bad.sort();
     if !bad.is_empty() {
         let s = |k: &str| job.0.get(k).and_then(Value::as_str).map_or("None".to_string(), str::to_string);
-        bail!("job {}/{}: unknown keys {} (the module's doc lists them)", s("cat"), s("name"), chain::py_list(&bad));
+        let l1 = if bad.iter().any(|k| k == "l1") { "; `l1` was removed: every search runs level -1 where its table can be built" } else { "" };
+        bail!("job {}/{}: unknown keys {} (the module's doc lists them){l1}", s("cat"), s("name"), chain::py_list(&bad));
     }
     Ok(job)
 }
@@ -314,7 +316,7 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
         // 0): the witness is then one real run under them.
         flags.push(format!("--concrete-balloon-seeds={file_seeds}"));
         if l1 {
-            flags.extend(["--level-minus-one".into(), format!("{horizon},5")]);
+            flags.extend(["--level-minus-one".into(), horizon.to_string()]);
         }
         if lower.is_none() {
             release_tree();
@@ -351,10 +353,9 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
             (ours.len() as u32, ours)
         }
         None => {
-            let l1 = job.0.get("l1").and_then(Value::as_bool).unwrap_or(true);
-            let mut done = search(l1, None)?;
+            let mut done = search(true, None)?;
             if let Some((rc, Some(rec), _)) = &done {
-                if *rc != 0 && l1 && rec["verdict"] == "level_minus_one_refused" {
+                if *rc != 0 && rec["verdict"] == "level_minus_one_refused" {
                     res.set("l1", "refused");
                     done = search(false, None)?;
                 }
@@ -538,7 +539,7 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
                 return Ok(());
             }
             if horizon.is_some_and(|h| opt < h) {
-                let l1 = job.0.get("l1").and_then(Value::as_bool).unwrap_or(true) && res.get("l1").is_none();
+                let l1 = res.get("l1").is_none();
                 let (rc, ..) = search(l1, Some(opt))?.context("the search at the optimum timed out")?;
                 anyhow::ensure!(rc == 0, "the search at the optimum failed (exit {rc})");
             }
@@ -798,6 +799,8 @@ mod tests {
         let job: serde_json::Map<String, Value> = serde_json::from_str(r#"{"cat": "100", "room": "4,0", "name": "500m", "offset": 25, "levels": "r0sx", "flgs": []}"#).expect("json");
         let e = check_job(Job(job)).expect_err("a typo").to_string();
         assert_eq!(e, "job 100/500m: unknown keys ['flgs'] (the module's doc lists them)");
+        let job: serde_json::Map<String, Value> = serde_json::from_str(r#"{"cat": "100", "room": "4,0", "name": "500m", "l1": false}"#).expect("json");
+        assert!(check_job(Job(job)).expect_err("the removed key").to_string().contains("`l1` was removed"));
     }
 
     /// The rows are written as the runner has always written them.

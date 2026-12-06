@@ -345,13 +345,8 @@ fn fold_compare<A: Arithmetic>(op: Cmp, a: A, b: A) -> bool {
 #[derive(Default, Clone)]
 pub struct Symbolic<A: GraphArith> {
     pub graph: Graph<A>,
-    /// `split_ways` takes a static range's full width (level -1, whose speed
-    /// is a range at every node).
-    pub uncapped_ways: bool,
     /// The level traced (`widening::TABLE`'s entries it applies, in and out).
     pub level: celeste_engine::widening::Level,
-    /// Keep undecided selects as selects (level -1); off, they become forks.
-    pub no_known_forks: bool,
     /// What THIS trace accumulates (`frame::trace` starts each from a fresh
     /// one).
     pub frame: FrameScratch<A>,
@@ -400,15 +395,7 @@ pub struct FrameScratch<A: GraphArith> {
     /// (`frame::trace_frame`'s `merge_refused_on`, `set_merge_refused`).
     merge_refused: Vec<u32>,
     merge_refused_memo: rustc_hash::FxHashMap<NodeId, bool>,
-    /// Level -1's counted forks (`Symbolic::count_configs`), sorted, and
-    /// the configurations and arities that passed `MAX_CONFIGS`.
-    pub configs: Vec<u8>,
-    pub over_configs: Option<(usize, Vec<(u8, u8)>)>,
 }
-
-/// More fork configurations than this in one level -1 shape is refused
-/// (level -1 specializes every one).
-pub const MAX_CONFIGS: usize = 1 << 14;
 
 
 impl<A: GraphArith> Symbolic<A> {
@@ -780,25 +767,6 @@ impl<A: GraphArith> Symbolic<A> {
         Fork { value, valid, id: d }
     }
 
-    /// LEVEL -1 counts the configurations of the forks that partition the
-    /// lanes (`FrameScratch::configs`) as they are minted, and refuses fork
-    /// `d` once their arities multiply past `MAX_CONFIGS`: the trace stops
-    /// there, not after (room (6,0) 100%'s shape traced 16 minutes to be
-    /// refused).
-    fn count_configs(&mut self, d: u8) -> Result<()> {
-        if !self.frame.configs.contains(&d) {
-            self.frame.configs.push(d);
-            self.frame.configs.sort_unstable();
-        }
-        let arities: Vec<(u8, u8)> = self.frame.configs.iter().map(|&k| (k, self.graph.fork_ways(k))).collect();
-        let n = arities.iter().fold(1usize, |p, (_, w)| p.saturating_mul(*w as usize));
-        if n > MAX_CONFIGS {
-            self.frame.over_configs = Some((n, arities));
-            bail!("{n} fork configurations, past {MAX_CONFIGS}");
-        }
-        Ok(())
-    }
-
     /// THE unknown boolean an output widening writes: one hash-consed node,
     /// stored as `AV::UBool`. Nothing in the frame reads an output, so sharing
     /// correlates nothing; inputs and comparisons take fresh atoms.
@@ -1085,9 +1053,6 @@ impl<A: GraphArith> Domain for Symbolic<A> {
             Cut::Ints => bail!("a split cuts at the floors or the rounds, not the whole numbers"),
         };
         let f = self.fork(v, Partition { cut, ways, memo: true }, origin);
-        if self.uncapped_ways && !self.graph.is_literal_fork(f.value) {
-            self.count_configs(f.id)?;
-        }
         Ok((f.value, f.valid))
     }
 
@@ -1097,13 +1062,9 @@ impl<A: GraphArith> Domain for Symbolic<A> {
             return MOVE_WAYS;
         }
         // At most `MOVE_WAYS`: the static range covers ALL lanes, but one lane
-        // spans at most that many cells (too small declines via `ForkOk`). Level
-        // -1 takes the whole range: its lanes are ranges.
+        // spans at most that many cells (too small declines via `ForkOk`).
         match self.range_of(*v) {
-            Some(iv) => {
-                let w = A::spanned(cut.grid(), iv);
-                (if self.uncapped_ways { w } else { w.min(MOVE_WAYS as i64) }) as u8
-            }
+            Some(iv) => A::spanned(cut.grid(), iv).min(MOVE_WAYS as i64) as u8,
             None => MOVE_WAYS,
         }
     }
@@ -1398,38 +1359,6 @@ mod tests {
         }
     }
 
-    /// LEVEL -1 IS REFUSED WHILE TRACING: the `split` whose arity takes the
-    /// counted configurations past `MAX_CONFIGS` fails there, with the count
-    /// and arities so far (level -1's refusal); a second split of one value
-    /// is its fork again, a literal's fork counts nothing, and a trace at
-    /// another level (ways capped) counts none.
-    #[test]
-    fn a_level_minus_one_trace_is_refused_at_the_fork_past_the_cap() {
-        for level_minus_one in [true, false] {
-            let mut d = Symbolic::<P8>::default();
-            d.uncapped_ways = level_minus_one;
-            let cells: Vec<NodeId> = (0..3)
-                .map(|i| {
-                    d.graph.set_cell_kind(i, Ty::Ival);
-                    d.graph.leaf(Op::Cell(i))
-                })
-                .collect();
-            d.forget_intervals();
-            let literal = d.graph.leaf(Op::Const(P8::lit(p(0)), P8::lit(p(3))));
-            for (v, ways) in [(cells[0], 128), (cells[0], 128), (literal, 4), (cells[1], 128)] {
-                d.split(Cut::Floors, &v, ways).expect("at most the cap");
-            }
-            let past = d.split(Cut::Floors, &cells[2], 2);
-            if level_minus_one {
-                assert_eq!(d.frame.configs, [0, 2, 3]);
-                assert!(past.is_err());
-                assert_eq!(d.frame.over_configs, Some((2 * MAX_CONFIGS, vec![(0, 128), (2, 128), (3, 2)])));
-            } else {
-                assert!(past.is_ok() && d.frame.configs.is_empty() && d.frame.over_configs.is_none());
-            }
-        }
-    }
-
     /// THE ROUND FORK (doubles): `rem + ox` of an interval remainder, forked
     /// at `flr(x + 1/2)`, resolves per configuration to the reference engine's
     /// fragment bit for bit, valid exactly where the reference has that many,
@@ -1505,29 +1434,6 @@ mod tests {
         }
         let point = d.graph.leaf(Op::Const(Float::lit(f(0.25)), Float::lit(f(0.25))));
         assert!(d.literal_fragments(&point, true).expect("in range").is_none(), "a point is no split");
-    }
-
-    /// The fake wall's `spd.x = -sign(spd.x)*1.5` before `move`: a range five
-    /// floors wide; a kernel lane spans at most two (2-way), level -1 the
-    /// whole range (five floors).
-    #[test]
-    fn level_minus_one_sizes_a_move_fork_by_the_hull_of_its_pieces() {
-        let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
-        let (rem, spd) = (d.graph.leaf(Op::Cell(0)), d.graph.leaf(Op::Cell(1)));
-        let (rem, spd) = (d.restrict(rem, -0x8000, 0x7fff), d.restrict(spd, -5 << 16, 5 << 16));
-        let zero = d.graph.leaf(Op::Const(0, 0));
-        let k = |d: &mut Symbolic<P8>, v: i32| d.graph.leaf(Op::Const(v, v));
-        let (neg, pos, half) = (k(&mut d, -0x18000), k(&mut d, 0x18000), k(&mut d, 0x8000));
-        let gt = d.graph.fold(Op::Gt, vec![spd, zero]);
-        let lt = d.graph.fold(Op::Lt, vec![spd, zero]);
-        let inner = d.graph.fold(Op::Sel, vec![lt, pos, zero]);
-        let wall = d.graph.fold(Op::Sel, vec![gt, neg, inner]);
-        let moved = d.graph.fold(Op::Add, vec![rem, wall]);
-        let operand = d.graph.fold(Op::Add, vec![half, moved]);
-        assert_eq!(d.split_ways(Cut::Floors, &operand), 2, "a kernel lane takes one piece");
-        d.uncapped_ways = true;
-        d.frame.facts = Default::default();
-        assert_eq!(d.split_ways(Cut::Floors, &operand), 5, "level -1 joins the pieces: floors -2..=2");
     }
 
     /// The FORK TRIGGER's contract on hand-built graphs.

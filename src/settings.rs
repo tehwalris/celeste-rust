@@ -15,8 +15,9 @@ pub use celeste_tracer::settings::*;
 
 /// The tree record's format (`storage::record`): a tree without one, or
 /// with another, is refused where its settings are checked
-/// (tools/fixtures.sh rebuilds its fixtures on a change).
-pub const VERSION: u32 = 6;
+/// (tools/fixtures.sh rebuilds its fixtures on a change). 7: level -1's line
+/// `h H table FP` (the table from the traced frames as they are).
+pub const VERSION: u32 = 7;
 
 /// The order of a tree's transfer table (`storage::edges::XferTable`):
 /// a frame's new transfers are numbered at each slice's GATHER (the pairs
@@ -74,7 +75,7 @@ pub fn of_tree(dir: &Path, run: &Settings) -> Result<Run> {
     let minus_one = match crate::prune::TreeL1::recorded(dir)? {
         Some((m, _)) => {
             anyhow::ensure!(m.h % per_frame == 0, "{}: the level -1 horizon {} steps is no whole frame", dir.display(), m.h);
-            Some((m.h / per_frame, m.speed))
+            Some(m.h / per_frame)
         }
         None => None,
     };
@@ -248,11 +249,11 @@ mod tests {
         }
         // Level -1's H: frames on the command line, steps in the record (two
         // a frame under the split frame).
-        let split = Settings { split_frame: true, level_minus_one: Some((84, 5)), ..run.clone() };
-        assert_eq!(crate::prune::MinusOne::of(&split).map(|m| (m.h, m.speed)), Some((168, 5)));
+        let split = Settings { split_frame: true, level_minus_one: Some(84), ..run.clone() };
+        assert_eq!(crate::prune::MinusOne::of(&split).map(|m| m.h), Some(168));
         let _ = std::fs::remove_dir_all(&dir);
         write(&Run::new(&split, lvl), &dir).expect("write");
-        for (record, back) in [("h 168 speed 5 table 0", Ok(Some((84, 5)))), ("h 167 speed 5 table 0", Err("no whole frame"))] {
+        for (record, back) in [("h 168 table 0", Ok(Some(84))), ("h 167 table 0", Err("no whole frame"))] {
             crate::storage::record::update(&dir, "level_minus_one", record).expect("the filter's record");
             match (of_tree(&dir, &run), back) {
                 (Ok(tree), Ok(want)) => assert_eq!(tree.settings.level_minus_one, want),
@@ -293,7 +294,7 @@ mod tests {
         assert!(e.to_string().contains("has no record"), "{e}");
         write(&Run::new(&sample, lvl("r0sxf")), &dir).expect("write");
         check(&Run::new(&sample, lvl("r0sxf")), &dir).expect("the same settings");
-        let harmless = Settings { threads: Some(3), level_minus_one: Some((94, 5)), phases: true, ..sample.clone() };
+        let harmless = Settings { threads: Some(3), level_minus_one: Some(94), phases: true, ..sample.clone() };
         check(&Run::new(&harmless, lvl("r0sxf")), &dir).expect("threads, level -1 and --phases are not a tree's settings");
         let other = Settings { category: Category::Any, split_frame: true, win_at: Some((8, 8, 64, 64)), ..sample.clone() };
         let e = check(&Run::new(&other, lvl("r0sx")), &dir).expect_err("other settings").to_string();

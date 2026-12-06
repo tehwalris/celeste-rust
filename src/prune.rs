@@ -365,40 +365,37 @@ impl<N: Arithmetic> Prune<N> for OrbCut {
     }
 }
 
-/// THE LEVEL -1 FILTER a run asks for (`--level-minus-one H,S`, `h` in
+/// THE LEVEL -1 FILTER a run asks for (`--level-minus-one H`, `h` in
 /// steps): a row is dropped at emission where the table proves its cell
-/// cannot exit by `h` (sound: inductive ranges, clipped successors and
-/// deaths accounted). A tree records it with its table (`TreeL1`).
+/// cannot win by `h` (`search::level_minus_one`). A tree records it with
+/// its table (`TreeL1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MinusOne {
     pub(crate) h: u32,
-    /// The table's speed bound S, px per frame.
-    pub(crate) speed: i32,
 }
 
 impl MinusOne {
-    /// The run's level -1 filter (`--level-minus-one H,S`), if given: H in
+    /// The run's level -1 filter (`--level-minus-one H`), if given: H in
     /// search steps (`Clock`).
     pub fn of(s: &Settings) -> Option<MinusOne> {
-        s.level_minus_one.map(|(h, speed)| MinusOne { h: s.clock().steps(h), speed })
+        s.level_minus_one.map(|h| MinusOne { h: s.clock().steps(h) })
     }
 
     /// Its table as this binary builds it under `s` (a new tree's; a tree's
     /// own is `TreeL1::read`): an error where the table cannot be built
     /// (the search records the refusal before anything else needs it).
     pub(crate) fn table(&self, s: &Settings) -> Result<&'static crate::search::level_minus_one::CostToGo> {
-        crate::search::level_minus_one::table(self.speed, s)
+        crate::search::level_minus_one::table(s)
     }
 
-    /// As a record names it (the ladder's `filtered_for`): `off`, or `h H
-    /// speed S`.
+    /// As a record names it (the ladder's `filtered_for`): `off`, or `h H`.
     pub(crate) fn text(this: Option<&MinusOne>) -> String {
-        this.map_or("off".to_string(), |m| format!("h {} speed {}", m.h, m.speed))
+        this.map_or("off".to_string(), |m| format!("h {}", m.h))
     }
 }
 
 /// A TREE'S LEVEL -1 FILTER: its record's `level_minus_one` line (`off`, or
-/// `h H speed S table FP`) and its table (beside the record,
+/// `h H table FP`) and its table (beside the record,
 /// `level_minus_one::TABLE_FILE`, its fingerprint FP). A forward extends a
 /// tree under ITS filter and table, and a check of the tree applies them,
 /// never the environment's: every frame of a tree is filtered alike,
@@ -407,7 +404,6 @@ impl MinusOne {
 #[derive(Clone, Copy)]
 pub(crate) struct TreeL1 {
     pub(crate) h: u32,
-    pub(crate) speed: i32,
     pub(crate) table: &'static crate::search::level_minus_one::CostToGo,
 }
 
@@ -423,7 +419,7 @@ impl TreeL1 {
             Some(m) => {
                 let table = m.table(s)?;
                 table.save_in(dir)?;
-                Some(TreeL1 { h: m.h, speed: m.speed, table })
+                Some(TreeL1 { h: m.h, table })
             }
         };
         crate::storage::record::update(dir, Self::KEY, Self::text(l1.as_ref()))?;
@@ -432,7 +428,8 @@ impl TreeL1 {
 
     /// The filter the tree `dir` records and its table's fingerprint
     /// (`None`: off); an error without the record's line (the filter is
-    /// unknown) or with a garbled one.
+    /// unknown) or with a garbled one, or one of the table this binary no
+    /// longer builds (`speed S`: a tree to build again).
     pub(crate) fn recorded(dir: &std::path::Path) -> Result<Option<(MinusOne, u64)>> {
         let rec = crate::storage::record::Record::read(dir)?;
         let s = rec.as_ref().and_then(|r| r.get(Self::KEY)).ok_or_else(|| anyhow::anyhow!("{}: no level -1 record: its filter is unknown", dir.display()))?;
@@ -441,17 +438,17 @@ impl TreeL1 {
         }
         let w: Vec<&str> = s.split_whitespace().collect();
         let parsed = match w[..] {
-            ["h", h, "speed", sp, "table", fp] => (|| Some((h.parse().ok()?, sp.parse().ok()?, u64::from_str_radix(fp, 16).ok()?)))(),
+            ["h", h, "table", fp] => (|| Some((h.parse().ok()?, u64::from_str_radix(fp, 16).ok()?)))(),
             _ => None,
         };
-        let (h, speed, table) = parsed.ok_or_else(|| anyhow::anyhow!("{}: not a level -1 line: {s:?}", crate::storage::record::path(dir).display()))?;
-        Ok(Some((MinusOne { h, speed }, table)))
+        let (h, table) = parsed.ok_or_else(|| anyhow::anyhow!("{}: not a level -1 line: {s:?} (`speed S`: a table this binary no longer builds; build the tree again)", crate::storage::record::path(dir).display()))?;
+        Ok(Some((MinusOne { h }, table)))
     }
 
     /// The tree `dir`'s filter (`recorded`) with the TREE's table, checked
     /// against the record's fingerprint.
     pub(crate) fn read(dir: &std::path::Path) -> Result<Option<TreeL1>> {
-        Self::recorded(dir)?.map(|(m, fp)| Ok(TreeL1 { h: m.h, speed: m.speed, table: crate::search::level_minus_one::tree_table(dir, fp)? })).transpose()
+        Self::recorded(dir)?.map(|(m, fp)| Ok(TreeL1 { h: m.h, table: crate::search::level_minus_one::tree_table(dir, fp)? })).transpose()
     }
 
     /// The record line of a filter (`None`: off) with its table's fingerprint.
@@ -464,7 +461,7 @@ impl TreeL1 {
 
     /// The record line's value (`None`: off).
     pub(crate) fn text(this: Option<&TreeL1>) -> String {
-        Self::line(this.map(|l| (MinusOne { h: l.h, speed: l.speed }, l.table.fingerprint())))
+        Self::line(this.map(|l| (MinusOne { h: l.h }, l.table.fingerprint())))
     }
 
     /// Does it drop every row of `shape` at `cell` at step `step` (the
@@ -611,17 +608,19 @@ mod tests {
         assert!(TreeL1::read(&dir).is_err(), "a check refuses an unknown filter");
         set(&TreeL1::text(None));
         assert!(TreeL1::read(&dir).expect("off").is_none(), "a check of an unfiltered tree applies no level -1");
-        let filtered = Some((MinusOne { h: 186, speed: 5 }, 0x0123_4567_89ab_cdef));
+        let filtered = Some((MinusOne { h: 186 }, 0x0123_4567_89ab_cdef));
         for f in [None, filtered] {
             set(&TreeL1::line(f));
             assert_eq!(TreeL1::recorded(&dir).expect("read"), f);
         }
-        assert_eq!(TreeL1::line(filtered), "h 186 speed 5 table 0123456789abcdef");
+        assert_eq!(TreeL1::line(filtered), "h 186 table 0123456789abcdef");
         assert!(TreeL1::read(&dir).is_err(), "a filtered tree without its table is refused");
         set("116");
         assert!(TreeL1::recorded(&dir).is_err(), "a bare horizon is an error");
         set("h 3 speed");
         assert!(TreeL1::recorded(&dir).is_err(), "a garbled line is an error");
+        set("h 186 speed 5 table 0123456789abcdef");
+        assert!(TreeL1::recorded(&dir).unwrap_err().to_string().contains("no longer builds"), "the forks' table's line is refused");
     }
 
     /// THE ORB DEADLINE AGAINST THE CART (plans/correctness.md C2), in

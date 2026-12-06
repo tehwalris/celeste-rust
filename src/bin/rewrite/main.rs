@@ -64,10 +64,10 @@ const EXAMPLES: &str = "Examples:
   # A room with objects, level -1 filtered at the horizon, a category, the real-play entry
   # (plans/results.md \"How to run a room\"); --prefer FILE checks a known route too:
   ./safe-run.sh -- target/release/rewrite search --room X,Y --level r0sxn --frames C --ceiling \\
-      --level-minus-one C,5 [--category CAT] [--loading-jank J] --search-dir DIR
+      --level-minus-one C [--category CAT] [--loading-jank J] --search-dir DIR
   # The objects ladder where r0sxn's bound is loose (room (7,0): 80 against 84):
   ./safe-run.sh -- target/release/rewrite search --room 7,0 --level r0sxn,r0sx \\
-      --level-minus-one 84,5 --frames 84 --ceiling --search-dir DIR
+      --level-minus-one 84 --frames 84 --ceiling --search-dir DIR
   # One forward and its fingerprint (the room (1,0) gate):
   ./safe-run.sh -- target/quick/rewrite forward --room 1,0 --steps 44 --tree D
   target/quick/rewrite ckhash --tree D --steps 44 --edges
@@ -185,8 +185,8 @@ enum Command {
     /// that differs from glibc's is reported FRAGILE (flagged, not
     /// rejected); the exit code is 0 either way.
     Robust(diag::RobustArgs),
-    /// THE LEVEL -1 TABLE (`--level-minus-one`): built alone, probed against
-    /// a tree, checked against a known solution.
+    /// THE LEVEL -1 TABLE (`--level-minus-one`): built alone, checked
+    /// against a known solution.
     #[command(subcommand)]
     L1(l1::Command),
     /// Export a finished search for the web UI (`ui/`, `ui_export`).
@@ -248,7 +248,7 @@ enum Command {
 impl Command {
     /// A command that reads finished trees: their records give the settings.
     fn reads_trees(&self) -> bool {
-        matches!(self, Command::Ckhash(_) | Command::Check(_) | Command::Bench(bench::Command::Frame(_) | bench::Command::Backward(_)) | Command::Estimate(_) | Command::Gate(_) | Command::Explain(_) | Command::Census(_) | Command::ExportUi(_) | Command::Site(_) | Command::L1(l1::Command::Probe(_)))
+        matches!(self, Command::Ckhash(_) | Command::Check(_) | Command::Bench(bench::Command::Frame(_) | bench::Command::Backward(_)) | Command::Estimate(_) | Command::Gate(_) | Command::Explain(_) | Command::Census(_) | Command::ExportUi(_) | Command::Site(_))
     }
 }
 
@@ -631,17 +631,5 @@ mod tests {
         let cmd = super::Cli::command();
         assert_eq!(celeste_rust::settings::duplicate_flags(&cmd), Vec::<String>::new(), "flags defined twice");
         cmd.debug_assert();
-    }
-
-    /// `l1 probe` reads a finished tree: its settings are the tree's
-    /// record, and one given on its command line (a wrong `--room` would
-    /// probe another room's table against the tree) is refused.
-    #[test]
-    fn the_level_minus_one_probe_takes_the_trees_settings() {
-        use clap::{CommandFactory, FromArgMatches};
-        let m = super::Cli::command().try_get_matches_from(["rewrite", "l1", "probe", "--room", "2,0", "--tree", "T", "--steps", "9", "--from-step", "1", "--to-step", "2"]).expect("the line parses");
-        let cli = super::Cli::from_arg_matches(&m).expect("the line parses");
-        assert!(cli.command.reads_trees());
-        assert_eq!(super::tree_flags_given(&m), ["--room"]);
     }
 }
