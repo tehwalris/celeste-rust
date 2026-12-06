@@ -1,6 +1,6 @@
 //! THE FLOAT ORACLE'S GOLDENS (plans/float.md): UniversalClassicTas's and
 //! Celia's exact traces of the tasdatabase's files (`rewrite golden uct|
-//! celia`), which `trace::oracle`'s tests replay through the float
+//! celia`), which `engines::oracle`'s tests replay through the float
 //! reference engine.
 //!
 //! Per file: played in the tool with the exact trace (`love::Opts::exact`),
@@ -14,7 +14,7 @@
 //! KEY LEVEL room=X,Y seeds=S1,S2|- gemskip=0|1 jank=J|- updates=N celia=STATUS
 //! ```
 //!
-//! (Celia's J: its IL load's loading jank, `starts::celia_jank`.) A file
+//! (Celia's J: its IL load's loading jank, `cart::celia_jank`.) A file
 //! the tool errors on is skipped. The jobs: a category's levels (`CAT
 //! LEVEL...`, `CAT all`); `random N LEVEL...|all`, N random files a level
 //! (`random_inputs`: they reach states no community file does - deaths,
@@ -23,7 +23,7 @@
 //! LEVEL FILE`; a run valid in fixed point only dies in the tool, and the
 //! golden holds that death); `local all`, our UNSUBMITTED runs, never in
 //! the repository (`/var/tmp/float-goldens`, replayed by
-//! `trace::oracle::tests::the_local_goldens`; its lines also name the start
+//! `engines::oracle::tests::the_local_goldens`; its lines also name the start
 //! each run was found at, `jank=J|-`, which only that test's fixed-point
 //! replay reads: each tool plays its own start). READ THE DIFF before
 //! committing: a golden that moved means the tool's run did.
@@ -45,7 +45,7 @@ fn repo() -> &'static Path {
 /// The original cart's objects the traced program does not have: they only
 /// draw (smoke, the title, the lifeup's "1000"), or only the summit's flag
 /// and room (3,1)'s memorial (`trace::cart::room_objects`). The goldens
-/// leave them out, and their reader (`trace::oracle`) drops them.
+/// leave them out, and their reader (`engines::oracle`) drops them.
 pub const DRAW_ONLY: &[&str] = &["smoke", "room_title", "lifeup", "message", "flag"];
 
 /// A C99 hex float as LuaJIT's `string.format("%a")` writes it
@@ -231,7 +231,7 @@ fn one(tool: Tool, job: &Job, tmp: &Path, out: &Path) -> Result<std::result::Res
     Ok(Ok(match tool {
         Tool::Uct => format!("{key} {level} room={},{} seeds={seeds} gemskip={gemskip} updates={updates} uct={status}", room.0, room.1),
         Tool::Celia => {
-            let j = crate::starts::celia_jank(room)?.map_or("-".to_string(), |j| j.to_string());
+            let j = crate::trace::cart::celia_jank(room)?.map_or("-".to_string(), |j| j.to_string());
             format!("{key} {level} room={},{} seeds={seeds} gemskip={gemskip} jank={j} updates={updates} celia={status}", room.0, room.1)
         }
     }))

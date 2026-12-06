@@ -9,9 +9,9 @@ mod jit;
 mod llvm;
 
 pub use callout::{AsmCtx, CallLanes, CollisionEnv};
-pub(crate) use jit::toolchain;
+pub use jit::toolchain;
 pub use jit::{check_mxcsr, KernelFn, Loaded};
-pub(crate) use llvm::{compile_fixed, compile_float};
+pub use llvm::{compile_fixed, compile_float};
 pub use llvm::{compile, compile_cut, Compiled, OverBudget, PartSize};
 
 use anyhow::Result;
@@ -30,7 +30,7 @@ pub fn compile_and_load<A: crate::transpile::garith::GraphArith>(
 }
 
 /// The kernel `compiled` from its IR `ll`, built and loaded (`compile_and_load`).
-fn load(mut compiled: Compiled, ll: &str, sym: &str) -> Result<(Compiled, Loaded, f64)> {
+pub fn load(mut compiled: Compiled, ll: &str, sym: &str) -> Result<(Compiled, Loaded, f64)> {
     let built = jit::build(ll, sym)?;
     compiled.text_digest = built.text_digest;
     compiled.frame_bytes = built.frame_bytes;
@@ -44,6 +44,3 @@ pub fn llc_secs(ll: &str, sym: &str) -> Result<f64> {
     let _ = std::fs::remove_file(&built.so);
     Ok(built.llc_secs)
 }
-
-#[cfg(test)]
-mod tests;

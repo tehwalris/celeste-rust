@@ -937,12 +937,12 @@ impl Emit<'_, Fixed> {
 }
 
 /// 16.16's kernel: its layouts and its IR (`GraphArith::compile_kernel`).
-pub(crate) fn compile_fixed(g: &Graph<Fixed>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
+pub fn compile_fixed(g: &Graph<Fixed>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
     compile_with(g, roots, sym, false, cut, |e, id| e.lower_node(id))
 }
 
 /// The doubles' kernel, its body over two halves of eight lanes.
-pub(crate) fn compile_float(g: &Graph<Float>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
+pub fn compile_float(g: &Graph<Float>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
     compile_with(g, roots, sym, true, cut, |e, id| e.lower_node_f64(id))
 }
 

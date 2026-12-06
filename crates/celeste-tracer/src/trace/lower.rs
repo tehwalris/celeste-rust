@@ -19,8 +19,8 @@ use super::walk::{room_constant_lattice, Region, Walk};
 /// THE specialization of a bound frame (`lower::specialize_frame`): the
 /// fused graph and its bodies, computed once.
 pub struct Lowered<A: GraphArith> {
-    pub(crate) fused: Graph<A>,
-    pub(crate) bodies: Vec<Body>,
+    pub fused: Graph<A>,
+    pub bodies: Vec<Body>,
 }
 
 /// One output shape of a traced frame: its stored fields, and what it
@@ -121,7 +121,7 @@ pub struct LoweredFrame<A: GraphArith> {
 
 /// The constant-lattice walk's frames for the start room, lowered, in walk
 /// order. A frame that fails to bind or lower is FATAL.
-pub(crate) fn lattice_kernel_refs<A: GraphArith>(run: &crate::settings::Run) -> Result<Vec<(Option<Region>, LoweredFrame<A>)>> {
+pub fn lattice_kernel_refs<A: GraphArith>(run: &crate::settings::Run) -> Result<Vec<(Option<Region>, LoweredFrame<A>)>> {
     let mut lw = room_constant_lattice(&Walk { run, only: None })?;
     let room = lw.room;
     // Each frame was bound by the walk in the worker arena it was traced in.

@@ -29,7 +29,7 @@ pub fn stride(len: usize, n: usize) -> Vec<usize> {
 }
 
 /// A worker's stack: the reference engine's interpreter recurses deeply
-/// (a whole golden's replay: `trace::oracle`).
+/// (a whole golden's replay: `engines::oracle`).
 const ORACLE_STACK: usize = 64 << 20;
 
 /// Items `0..n` through `f` in parallel (`threads` workers, each with its

@@ -10,8 +10,8 @@ pub mod eval;
 pub mod garith;
 pub mod graph;
 pub mod kernel;
-pub(crate) mod lower;
-pub(crate) mod why;
+pub mod lower;
+pub mod why;
 
 /// The AVX-512 backend: graph -> LLVM IR -> llc + as + ld -> dlopen.
 pub mod asm;

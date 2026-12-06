@@ -24,23 +24,23 @@ impl Pool {
     }
 
     /// Workers with a `bytes` stack (the tracer recurses deeply).
-    pub(crate) fn stack(mut self, bytes: usize) -> Self {
+    pub fn stack(mut self, bytes: usize) -> Self {
         self.stack = Some(bytes);
         self
     }
 
     /// The workers a map over `n` items runs.
-    pub(crate) fn workers(&self, n: usize) -> usize {
+    pub fn workers(&self, n: usize) -> usize {
         self.threads.min(n.max(1))
     }
 
     /// `f(i)` for every `i < n`, results by index.
-    pub(crate) fn map<T: Send>(&self, n: usize, f: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+    pub fn map<T: Send>(&self, n: usize, f: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
         self.map_with(n, || Ok(()), |_, i| f(i))
     }
 
     /// `f(lo, hi)` over `0..n` in chunks of `chunk`, results in chunk order.
-    pub(crate) fn chunks<T: Send>(&self, n: usize, chunk: usize, f: impl Fn(usize, usize) -> T + Sync) -> Vec<T> {
+    pub fn chunks<T: Send>(&self, n: usize, chunk: usize, f: impl Fn(usize, usize) -> T + Sync) -> Vec<T> {
         let chunk = chunk.max(1);
         self.map(n.div_ceil(chunk), |c| Ok(f(c * chunk, ((c + 1) * chunk).min(n)))).expect("an infallible map")
     }
@@ -57,7 +57,7 @@ impl Pool {
     /// `f(&mut states[w], i)` for every `i < n` on `min(states.len(), n)`
     /// workers (at most this pool's), worker `w` holding `states[w]`
     /// throughout (an engine each, built by the caller); results by index.
-    pub(crate) fn map_on<S: Send, T: Send>(&self, states: &mut [S], n: usize, f: impl Fn(&mut S, usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+    pub fn map_on<S: Send, T: Send>(&self, states: &mut [S], n: usize, f: impl Fn(&mut S, usize) -> Result<T> + Sync) -> Result<Vec<T>> {
         assert!(n == 0 || !states.is_empty(), "a map over {n} items on no state");
         let next = AtomicUsize::new(0);
         let slots = slots(n);
@@ -69,7 +69,7 @@ impl Pool {
     /// `f(i, &mut items[i])` for every item, PULLED heaviest first by
     /// `weight` (ties by index: the longest-first schedule a caller would
     /// sort its items into); results by index, whatever the schedule.
-    pub(crate) fn map_mut<I: Send, T: Send>(&self, items: &mut [I], weight: impl Fn(&I) -> u64, f: impl Fn(usize, &mut I) -> Result<T> + Sync) -> Result<Vec<T>> {
+    pub fn map_mut<I: Send, T: Send>(&self, items: &mut [I], weight: impl Fn(&I) -> u64, f: impl Fn(usize, &mut I) -> Result<T> + Sync) -> Result<Vec<T>> {
         let n = items.len();
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_cached_key(|&i| (std::cmp::Reverse(weight(&items[i])), i));
@@ -88,7 +88,7 @@ impl Pool {
     /// (every one before it was). WHICH accumulator holds an item depends on
     /// the scheduling, and so does where `more()` stops: callers join the
     /// accumulators commutatively and associatively only.
-    pub(crate) fn drain<S, T: Send>(
+    pub fn drain<S, T: Send>(
         &self,
         from: usize,
         n: usize,
@@ -148,13 +148,13 @@ impl Pool {
 }
 
 /// `f` over `items` on `threads` workers, results in `items`' order.
-pub(crate) fn map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub fn map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     Pool::new(threads).map(items.len(), |i| Ok(f(&items[i]))).expect("an infallible map")
 }
 
 /// The pages exited workers freed, back to the OS now: mimalloc reclaims
 /// an exited thread's segments lazily otherwise.
-pub(crate) fn collect_freed() {
+pub fn collect_freed() {
     // SAFETY: mimalloc's documented API, callable from any thread.
     unsafe { libmimalloc_sys::mi_collect(true) };
 }

@@ -183,7 +183,7 @@ budget): a change keeps them byte-identical, or re-pins them on evidence.
 
 | tier | when | wall |
 |---|---|---|
-| inner loop | while editing: `./safe-run.sh -- ./one-cargo.sh cargo check --all-targets`, `... cargo nextest run <filter>` | 1 s, ~7 s |
+| inner loop | while editing: `cargo nextest run <filter>` (debug; `-p celeste-tracer` for the tracer's own tests), and one frame by content: `./check.sh --content t1:frame-r62h` (plans/devloop.md "The build") | ~2.5 s; 2.6-12 s after a storage edit, ~40 s after a tracer edit |
 | `t0` | before every commit: the unit tests | ~3 s (+ the test build) |
 | `t1` | after any change to the forward, kernels, tracer or storage: single frames, fixed and float | ~35 s |
 | `t2` | before handing a change over: end to end, and the slow tests | ~55 s |
@@ -241,12 +241,14 @@ A cargo workspace; the dependency order is load-bearing: `celeste-core`
 (numbers, the arithmetic trait, cart, the room's tiles `room::Room`) and
 `celeste-names` (frozen tables) <- `celeste-engine` (`Rt2` blocks and
 `Template`s, exact keys, the shape `shape`: interned structure, signature,
-`Anchors`, key `Layout`; the widening table) <- `celeste-rust` (`src/frame.rs` the
+`Anchors`, key `Layout`; the widening table) <- `celeste-tracer` (everything
+a kernel is a function of: `trace/` the tracer, `transpile/` graph IR, its
+one abstract evaluation (`eval`) and the kernels' LLVM IR emitter, the run's
+`settings`, a kernel's `recipe`) <- `celeste-rust` (`src/frame.rs` the
 forward, `src/prune.rs` its pruning (filters and cuts, one `Prune`
 interface), `src/storage/`, `src/search/` the backward, the concrete search
-and level -1, `src/trace/` the tracer, `src/engines/` the reference
-engine, `src/transpile/` graph IR, its one abstract evaluation (`eval`) and the kernels' LLVM IR emitter, `src/compiled/` the kernel
-registry, `src/settings.rs`, the `rewrite` binary in `src/bin/rewrite/`).
+and level -1, `src/engines/` the reference engine, `src/compiled/` the
+kernel registry, the `rewrite` binary in `src/bin/rewrite/`).
 The checks and diagnostics are TOOLS, not core: `src/check/` (the
 differential harness, check arcs, check replay, check reference, check keys through the one
 observer seam `frame::RowCheck`, the gate's fingerprints,
@@ -259,7 +261,8 @@ There is NO checked-in kernel artifact: the registry retraces the start
 room's shapes at startup, specializes them for the level, emits them as
 LLVM IR and builds them with `llc -O2` (exactly `transpile::asm::jit::LLC_FLAGS`;
 no opt passes), `as` and `ld -shared`, loaded with dlopen. What runs is what the tracer makes of this
-checkout's Lua. A set built before from the same sources (the whole tree),
+checkout's Lua. A set built before from the same kernel sources (`crates/`, `lua/`, `cart/`
+and the manifests; `./check.sh all` keys on every source file),
 profile, toolchain (llc's version and flags, as, ld), cart and settings loads from `/var/tmp/celeste-kernels`
 instead (`compiled::cache`; files hash-checked); the `[asm build]` line says
 HIT or MISS.

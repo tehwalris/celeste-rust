@@ -591,7 +591,7 @@ pub fn exit_frame(fs: &[Frame], room: (i16, i16)) -> Option<u32> {
     fs.iter().find(|fr| fr.room != room).map(|fr| fr.f)
 }
 
-/// THE PROBE CORPORA'S GOLDENS (`trace::probe`): each `lua/probe/NAME.lua`
+/// THE PROBE CORPORA'S GOLDENS (`engines::probe`): each `lua/probe/NAME.lua`
 /// of the checkout `root` run on a real PICO-8 (with `__hex`, the exact
 /// print the tracer has natively), its output (the `RUNNING:` banner
 /// dropped) written to `NAME.expected` where it changed: beside it first,

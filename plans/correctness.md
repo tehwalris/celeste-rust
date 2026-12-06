@@ -525,7 +525,7 @@ settled here. Evidence is file:line at develop 19869c5d.
 
 ## C16. The witnesses' fixed-point check played a tool file a frame late, from the IL load (FIXED, branch `c16-il-start`)
 - Found by `./check.sh local` (2026-11-29, develop da753b8a): after the
-  real-play regeneration of our witnesses, `trace::oracle`'s
+  real-play regeneration of our witnesses, `engines::oracle`'s
   `exits_in_fixed_point` refused the any% 700m (6,0), 2000m (3,2) and 100%
   1300m (4,1) witnesses, which exit on a real PICO-8 (IL and real play), in
   UCT and in Celia; the community files TAS7, TAS20 and 100% TAS13 failed
