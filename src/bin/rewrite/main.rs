@@ -176,15 +176,6 @@ enum Command {
     /// exactly, to its first win. Prints the input bytes for `rewrite run -i`
     /// / `rewrite pico8 replay`, or the first frame it could not follow.
     Trajectory(diag::TrajectoryArgs),
-    /// A float witness's ROBUSTNESS to the host libm (plans/float.md, `search::robust`).
-    ///
-    /// `--inputs` replayed in float (the run's float tool, its seeds) under
-    /// glibc's `sin`, a correctly rounded `sin` (MPFR), every `sin` call one
-    /// ulp up, every call one ulp down, and `--random` runs moving each call
-    /// by -1, 0 or +1 ulp at random: the frame each first wins on. A variant
-    /// that differs from glibc's is reported FRAGILE (flagged, not
-    /// rejected); the exit code is 0 either way.
-    Robust(diag::RobustArgs),
     /// THE LEVEL -1 TABLE (`--level-minus-one`): built alone, checked
     /// against a known solution.
     #[command(subcommand)]
@@ -546,7 +537,7 @@ fn main() -> Result<()> {
         anyhow::ensure!(given.is_empty(), "{}: this command reads a finished tree and takes its settings from the tree's record (tree.txt); give only the run's own (--threads, --phases)", given.join(" "));
     }
     // The commands that run in float (a tree's arithmetic is its record's).
-    let float = cli.command.reads_trees() || matches!(cli.command, Command::Search(_) | Command::Forward(_) | Command::Robust(_) | Command::L1(_) | Command::Bench(bench::Command::Kernels(_)));
+    let float = cli.command.reads_trees() || matches!(cli.command, Command::Search(_) | Command::Forward(_) | Command::L1(_) | Command::Bench(bench::Command::Kernels(_)));
     let cfg = celeste_rust::settings::startup(&cli.settings, float, |s| {
         // `bench frame` times the workers' phases.
         if let Command::Bench(bench::Command::Frame(_)) | Command::Estimate(_) = &cli.command {
@@ -594,7 +585,6 @@ fn main() -> Result<()> {
         }
         Command::Census(a) => diag::census(&cfg, a),
         Command::Trajectory(a) => diag::trajectory(&cfg, a),
-        Command::Robust(a) => diag::robust(&cfg, a),
         Command::L1(c) => l1::run(&cfg, c),
         Command::ExportUi(a) => celeste_rust::ui_export::export(
             std::path::Path::new(&a.search_dir),

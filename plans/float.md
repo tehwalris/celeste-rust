@@ -28,8 +28,11 @@ the original cart in LÖVE 11.5's LuaJIT on x86-64, and compute the same:
 
 MATCH EXACTLY OR RAISE: a non-finite result (overflow, division by zero,
 NaN) has no counterpart we model; the checked operations return `None` and
-the callers raise. Bit-exact is defined on this machine's glibc (2.42);
-other libms are the robustness report's question (below).
+the callers raise. Bit-exact is defined on this machine's glibc (2.42).
+The robustness report against other libms (`rewrite robust`: the witness
+under MPFR's correctly rounded `sin` and ulp nudges; all four validation
+witnesses were ROBUST) was deleted on 2026-12-06: `git show
+f3be99b7:src/search/robust.rs`.
 
 **The oracle.** `engines::oracle`'s tests replay the tools' exact traces
 (every number of every object as a hex float, after `_update` and `_draw`)
@@ -170,16 +173,6 @@ arithmetics. Philippe's rule (b): the file's length is the FLOAT exit
   the dual witness's path (the float half's); `export-ui` reads every tree
   in the arithmetic its record names, a dual record's levels named by half.
 
-## The robustness report
-
-`rewrite robust --arith float --inputs FILE` (`search::robust`): the
-witness replayed under the run's float tool and seeds with glibc's `sin`,
-MPFR's correctly rounded `sin` (`libmpfr.so.6`, loaded at run time), every
-`sin` call one ulp up, every call one ulp down, and 8 runs moving each call
-by -1, 0 or +1 ulp at random (`lua_f64::with_sin_nudge`). A variant whose
-first win differs from glibc's is FRAGILE: flagged, not rejected. Run so far
-on the four validation witnesses only; all four are ROBUST.
-
 ## Validation
 
 Every witness is checked in every tool: `rewrite validate uploads`
@@ -202,10 +195,9 @@ tool file starts on the player's first frame.
 
 ## Checks
 
-- t0: `lua_f64`'s tests (cut points, ties, `-0`, the `sin` call, the nudged
-  `sin`), the goldens (both tools, and the local ones), the kernels'
-  bit-exact op tests and FMA refusal, the float table of room (1,0) (an
-  ignored test).
+- t0: `lua_f64`'s tests (cut points, ties, `-0`, the `sin` call), the
+  goldens (both tools, and the local ones), the kernels' bit-exact op tests
+  and FMA refusal, the float table of room (1,0) (an ignored test).
 - t1: the float twins of the fixtures (`f10`, `f42n`, `f42x`, `f10arc`):
   one frame each of f10 and f42n exact, f42n's keys, a backward frame,
   check ref, check arcs and check widen.
@@ -221,7 +213,6 @@ tool file starts on the player's first frame.
 - At `n`, `check ref` and `check arcs` skip most rows over the path cap (the
   reference forks a widened object per path), in both arithmetics; object
   rooms are checked at `r0sx`.
-- The robustness report has not been run on the earlier float witnesses.
 - `-0`/`+0` are different codes (exact); a canonicalization is deferred
   until a proof that no read tells them apart.
 - The diagnostics `census` and `trajectory` are fixed-only.
