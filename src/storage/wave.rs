@@ -21,7 +21,6 @@ use super::visited::{Key, VisitedSet};
 use super::Sk;
 use super::stats::{Lap, Stats, S};
 use crate::frame::FrameStep;
-use crate::par::collect_freed;
 use crate::prune::Prunes;
 use crate::search::rem::{Pair, Rem};
 use celeste_engine::exact::{KeyAdditions, MissKey, Provisional};
@@ -544,6 +543,14 @@ struct Piped<N: Rem> {
     stats: Stats,
 }
 
+/// What the workers freed back to the OS (`par::collect_freed`), where the
+/// peak matters: it costs a small frame a fifth of its wall.
+fn collect() {
+    if crate::metrics::current_rss_gb() > 4.0 {
+        crate::par::collect_freed();
+    }
+}
+
 /// THE PIPELINE of a wave: its units and region jobs on `workers` threads,
 /// one sink each (`UnitSink`), no barrier but its end; then the workers'
 /// transfers and stats collected.
@@ -597,7 +604,7 @@ fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier
             None => Ok(()),
         }
     })?;
-    collect_freed();
+    collect();
     if s.phases {
         // The wave's anonymous peak (sampled) apart from the frame end's.
         crate::metrics::mem_phase(&format!("f{} units and region jobs", cx.frame));
@@ -770,7 +777,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     }
     // What the last frame's end and checkpoint freed back to the OS before
     // the wave's threads (new heaps) allocate: kept, it adds to the peak.
-    collect_freed();
+    collect();
     let mut st = Stats::new(s.phases);
     let workers = s.threads();
     st.set(S::EntriesIn, front.new.entries() as u64);
@@ -804,7 +811,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     st.set_gb(S::RssWave, crate::metrics::current_rss_gb());
     xfers.append(fresh);
     // The exited workers' buffers back before the frame's end allocates.
-    collect_freed();
+    collect();
 
     let t = Instant::now();
     let tl = st.tick_start();
@@ -822,7 +829,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     st.set(S::Touched, states.iter().map(|r| r.touched.len() as u64).sum());
     let mut new = seal(&mut states, &regions, &finals, visited, frame, workers)?;
     // The routes' touched tables, freed off their (exited) threads: back now.
-    collect_freed();
+    collect();
     if s.phases {
         crate::metrics::mem_phase(&format!("f{frame} the routes sealed (keys final, new and grown states)"));
     }
@@ -864,7 +871,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     for (k, n) in [(S::AbsorbAdded, up.added), (S::AbsorbKept, up.kept), (S::AbsorbDecoded, up.decoded), (S::AbsorbMade, up.made)] {
         st.set(k, n as u64);
     }
-    collect_freed();
+    collect();
     st.lap(S::EndAbsorb, &mut lap);
     let mut next = next_layer(new, frame, s.threads())?;
     let mut shapes_in: Vec<u32> = next.new.set.tables().iter().map(|(r, _)| r / crate::storage::cells::SLOTS).collect();
@@ -888,7 +895,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
         st.lap(S::EndEdgeFile, &mut lap);
     }
     st.tick(S::PhEnd, tl);
-    collect_freed();
+    collect();
     if s.phases {
         crate::metrics::mem_phase(&format!("f{frame} the frame's end"));
     }

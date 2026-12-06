@@ -149,6 +149,7 @@ impl Counters {
     /// (`perf_event_paranoid` 3). The kernel-mode counts (cycles, page faults)
     /// need `perf_event_paranoid` <= 1: refused, they count 0.
     pub fn open() -> Option<Counters> {
+        crate::par::end_idle();
         let mut fds = [-1i32; 4];
         for (k, (fd, (kind, config, excl))) in fds.iter_mut().zip([(HW, INSTRUCTIONS, EXCL_KERNEL | EXCL_HV), (HW, CYCLES, EXCL_KERNEL | EXCL_HV), (HW, CYCLES, EXCL_USER | EXCL_HV), (SW, PAGE_FAULTS, 0)]).enumerate() {
             match open_event(kind, config, DISABLED | INHERIT | excl) {
