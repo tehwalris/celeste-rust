@@ -468,7 +468,7 @@ state first reached later, or never (its push was empty or dropped).
   dictionaries of target and source keys, then the records by source, each
   a group (mask, offset, transfer) and a target (`storage::bundle`). Made
   for the forward, which writes it once and reads it every frame a source
-  grows; 0.31 B an edge (room (6,2) 100%, f57).
+  grows; 0.28 B an edge (room (6,2) 100%, f57).
 - **Transfers**: one table per tree, `edges/xfer.bin`.
 - **The source index**: per target region the source regions its edges
   leave (the edge file's header), inverted for the out-edge lookups: the
