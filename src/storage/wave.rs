@@ -813,7 +813,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
         None => None,
     };
     if let Some(f) = prunes.ladder {
-        mark_filter(&mut new, f, visited, skeletons, frame)?;
+        mark_filter(&mut new, f, visited, skeletons, frame, s.threads())?;
     }
     st.lap(S::EndFilter, &mut lap);
     // Into the visited set: the new states (new: none held) with their
@@ -864,27 +864,36 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
 
 /// THE OBJECTS LADDER's filter (`prune::MarkFilter`) on the new and grown
 /// states: a re-push reaches a state along an edge recorded earlier, whose
-/// verdict does not hold now; every state kept is checked at this frame.
-fn mark_filter<N: Rem>(sealed: &mut [super::route::Sealed<N>], f: &crate::prune::MarkFilter<N>, visited: &VisitedSet<N>, skeletons: &Skeletons<N>, frame: u32) -> Result<()> {
-    for sl in sealed.iter_mut() {
-        let shape = visited.shape_hash(sl.region / crate::storage::cells::SLOTS);
-        let slot = sl.region % crate::storage::cells::SLOTS;
-        let skel = skeletons.get(shape)?;
-        // The region's kept states, new then grown.
-        let mut rows: Vec<(Key, u32)> = Vec::new();
-        for (key, mask) in sl.table.iter() {
-            rows.extend(bits(mask).map(|c| (key, crate::storage::cells::cell(slot, c))));
-        }
-        rows.extend(sl.grown.iter().map(|g| (g.sk.key, crate::storage::cells::cell(slot, g.sk.local as u32))));
-        if rows.is_empty() {
-            continue;
-        }
-        let rt2 = super::decode::decode_rows(&visited.keys, &skel, &rows)?;
-        let ok = f.allowed(&rt2, frame)?;
-        let n_new = sl.table.states() as usize;
+/// verdict does not hold now; every state kept is checked at this frame, in
+/// pieces of a route's states (`WIN_CHUNK`) on every thread.
+fn mark_filter<N: Rem>(sealed: &mut [super::route::Sealed<N>], f: &crate::prune::MarkFilter<N>, visited: &VisitedSet<N>, skeletons: &Skeletons<N>, frame: u32, threads: usize) -> Result<()> {
+    // Each route's kept states: the new, then the grown.
+    let rows: Vec<Vec<(Key, u32)>> = sealed
+        .iter()
+        .map(|sl| {
+            let slot = sl.region % crate::storage::cells::SLOTS;
+            let new = sl.table.iter().flat_map(|(key, mask)| bits(mask).map(move |c| (key, crate::storage::cells::cell(slot, c))));
+            new.chain(sl.grown.iter().map(|g| (g.sk.key, crate::storage::cells::cell(slot, g.sk.local as u32)))).collect()
+        })
+        .collect();
+    let pieces: Vec<(usize, std::ops::Range<usize>)> = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(i, r)| (0..r.len()).step_by(WIN_CHUNK as usize).map(move |a| (i, a..(a + WIN_CHUNK as usize).min(r.len()))))
+        .collect();
+    let verdicts = crate::par::map(&pieces, threads, |(i, rg)| -> Result<Vec<bool>> {
+        let skel = skeletons.get(visited.shape_hash(sealed[*i].region / crate::storage::cells::SLOTS))?;
+        f.allowed(&super::decode::decode_rows(&visited.keys, &skel, &rows[*i][rg.clone()])?, frame)
+    });
+    let mut ok: Vec<Vec<bool>> = rows.iter().map(|r| Vec::with_capacity(r.len())).collect();
+    for ((i, _), v) in pieces.iter().zip(verdicts) {
+        ok[*i].extend(v?);
+    }
+    for (sl, ok) in sealed.iter_mut().zip(ok) {
         if ok.iter().all(|&x| x) {
             continue;
         }
+        let n_new = sl.table.states() as usize;
         let (mut keys, mut masks, mut hulls) = (Vec::new(), Vec::new(), Vec::new());
         let mut i = 0usize;
         for (key, mask) in sl.table.iter() {
