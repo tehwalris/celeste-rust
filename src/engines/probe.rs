@@ -44,11 +44,11 @@ fn read(p: &str) -> Result<String> {
 /// `run_probe` of a corpus's source text.
 fn run_corpus_source(corpus: &str) -> Result<Vec<String>> {
     let src = format!("{}\n{}\n{corpus}", crate::trace::cart::BUILTIN_LEVEL_3, crate::trace::cart::BUILTIN_LEVEL_4);
-    let ast = full_moon::parse(&src).map_err(|e| anyhow::anyhow!("parse: {}", e))?;
+    let chunk = crate::trace::ast::parse(&src)?;
     let mut it: Interp<Symbolic<Fixed>> = Interp::new(Symbolic::default());
     let mut st = fresh_state::<Symbolic<Fixed>>(&mut it.d);
-    st.heap.tables.get_mut(&st.globals).expect("the globals table").hash.insert("__hex".to_string(), Value::Builtin("__hex"));
-    run_one(&mut it, &ast, st)?;
+    st.set_global("__hex", Value::Builtin("__hex"));
+    run_one(&mut it, chunk, st)?;
     Ok(std::mem::take(&mut it.prints))
 }
 

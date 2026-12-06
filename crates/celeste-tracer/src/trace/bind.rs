@@ -64,17 +64,17 @@ mod tests {
         use crate::trace::{cart, domain::Symbolic, interp::Interp};
         let s = crate::settings::Settings::default();
         let chunks = cart::Chunks::parse(&s).expect("chunks");
-        let mut it: Interp<Symbolic<Fixed>> = Interp::new(Symbolic::default());
+        let mut it = Interp::new(Symbolic::<Fixed>::default());
         let mut st = cart::boot(&mut it, &chunks, s.room).expect("boot");
         for _ in 0..12 {
-            st = cart::run_one(&mut it, &chunks.frame, st).expect("warm-up");
+            st = cart::run_one(&mut it, chunks.frame, st).expect("warm-up");
         }
         let room = it.room.expect("the room");
         // A slot the boundary cannot name was dropped on purpose.
         let nameable = |p: &Path| {
             p.iter().enumerate().all(|(i, s)| match s {
-                Step::Key(k) if i == 0 => gen::GLOBAL_NAMES.contains(&k.as_str()),
-                Step::Key(k) => gen::field_id(k).is_some(),
+                Step::Key(k) if i == 0 => gen::GLOBAL_NAMES.contains(&k.text()),
+                Step::Key(k) => gen::field_id(k.text()).is_some(),
                 _ => true,
             })
         };

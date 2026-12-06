@@ -14,6 +14,7 @@ use celeste_engine::widening::{floor_player_window, Entry, Hook, Input, Level, S
 use super::domain::{Domain, Symbolic};
 use super::heap::Value;
 use super::iface::{self, Path, Step};
+use super::name::Name;
 use super::state::State;
 use crate::transpile::eval::within;
 use crate::transpile::garith::GraphArith;
@@ -25,10 +26,11 @@ pub fn materialize_absent_fields<D: Domain>(st: &mut State<D>, d: &mut D) -> Res
     for (ty, f) in celeste_engine::widening::absent_as_zero() {
         for obj in objects_of_type(st, ty) {
             let Some(Value::Table(t)) = iface::get(st, &obj) else { bail!("{}: not a table", iface::show(&obj)) };
-            match st.heap.tables[&t].hash.get(f) {
+            let f = Name::of(f);
+            match st.heap.tables[&t].hash.get(&f) {
                 None | Some(Value::Nil) => {
                     let zero = Value::Num(d.int(0));
-                    st.heap.tables.get_mut(&t).unwrap().hash.insert(f.to_string(), zero);
+                    st.heap.tables.get_mut(&t).unwrap().hash.insert(f, zero);
                 }
                 Some(Value::Num(_)) => {}
                 Some(other) => bail!("{}.{f} holds {other:?}, not a number", iface::show(&obj)),
@@ -125,7 +127,7 @@ fn owe<A: GraphArith>(errs: &mut SlotErrors, d: &mut Symbolic<A>, p: &Path, hold
 
 /// A state between the two steps of a split frame (`__phase` holds a table).
 pub fn mid_frame<D: Domain>(st: &State<D>) -> bool {
-    st.heap.tables[&st.globals].hash.contains_key("__phase")
+    st.global("__phase").is_some()
 }
 
 /// Apply the tracer's level's entries (`TABLE`, in order) to `st` at the
