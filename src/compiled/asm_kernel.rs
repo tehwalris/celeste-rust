@@ -213,22 +213,17 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// error` (declined) fails the call: a coverage gap.
     fn run(&self, chunk: &Rt2<N>, lanes: &[usize], sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
         sink.stats.add(S::KernelCalls, 1);
-        for part in lanes.chunks(16) {
-            if !self.run_slice(chunk, part, sink) {
-                return false;
-            }
-        }
-        true
+        let views = self.input_views(chunk);
+        lanes.chunks(16).all(|part| self.run_slice(chunk, &views, part, sink))
     }
 
     /// Run ONE slice of up to 16 lanes (of any id groups): the kernel, each
     /// body's lanes (`live & !error`, less those an earlier body emits
     /// identically), then their EMISSION (`emit`).
-    fn run_slice(&self, chunk: &Rt2<N>, lanes: &[usize], sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
+    fn run_slice(&self, chunk: &Rt2<N>, views: &[InputView<N>], lanes: &[usize], sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
         let t_setup = sink.stats.tick_start();
         let n = lanes.len();
         debug_assert!((1..=16).contains(&n));
-        let views = self.input_views(chunk);
         let env = CollisionEnv { room: chunk.room };
         let ctx = AsmCtx::<N>::new(&env as *const CollisionEnv as *const c_void);
         // Per-thread reused buffers: a fresh allocation faults every page.
@@ -240,7 +235,7 @@ impl<N: KernelLanes> AsmKernel<N> {
         let (mut n_bodies, mut n_bodies_taken, mut n_lanes) = (0u64, 0u64, 0u64);
         let t_ph = sink.stats.tick(S::PhSetup, t_setup);
         let ((ihalf, ohalf), _) = self.halves();
-        self.pack_input(&views, lanes, inbuf, ihalf);
+        self.pack_input(views, lanes, inbuf, ihalf);
         let t_ph = sink.stats.tick(S::PhPack, t_ph);
         // The spill frame is on THIS thread's stack: refuse rather than overrun.
         let (frame, stack) = (self.compiled.frame_bytes as usize, thread_stack());
@@ -728,10 +723,14 @@ impl<N: KernelLanes> Registry<N> {
             let Some(k) = self.kernels.get(&(chunk.shape_hash(), key)) else {
                 return self.run_key(chunk, key, &[run[0].1], sink);
             };
+            // The kernel's input columns, once for the chunk.
+            let t = sink.stats.tick_start();
+            let views = k.input_views(chunk);
+            sink.stats.tick(S::PhSetup, t);
             for part in run.chunks(16) {
                 idx.clear();
                 idx.extend(part.iter().map(|&(_, l)| l));
-                if !k.run_slice(chunk, &idx, sink) {
+                if !k.run_slice(chunk, &views, &idx, sink) {
                     return false;
                 }
             }
