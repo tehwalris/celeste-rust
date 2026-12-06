@@ -259,131 +259,140 @@ pub(crate) struct RegionCtx<'a> {
     pub(crate) spool: Option<&'a super::scratch::Scratch>,
 }
 
-/// A unit's bundles, by route: an emission is APPENDED to its route's
-/// bucket (ORed into the last bundle if the same); `drain` merges each
-/// bucket in a table its size (cache-resident, where one table over the
-/// unit missed the cache on most appends).
+/// A unit's BUNDLES, ORed IN PLACE as the emissions come: one table over
+/// the unit, an entry a (route, target key, source, transfer, offset), open
+/// addressing at most half full; `drain` groups them by route and target.
 #[derive(Default)]
 pub(crate) struct UnitBundles {
-    buckets: Vec<(u32, Vec<(Key, Ub)>)>,
-    bucket_of: FxHashMap<u32, u32>,
-    last_route: Option<(u32, u32)>,
-    /// `drain`'s merge table (`index + 1` into the bucket; 0 empty), and
-    /// its target index.
-    slots: Vec<u32>,
+    /// Per slot its entry + 1 (0: empty); a power of two.
+    index: Vec<u32>,
+    entries: Vec<UnitEntry>,
+    /// `drain`'s: the entries by route, a route's place by its id (`MAX`:
+    /// none), a route's targets by key.
+    order: Vec<u32>,
+    slot_of: Vec<u32>,
     t_idx: rustc_hash2::FxHashMap<Key, u32>,
-    /// Emptied buckets kept, at most `SPARE_KEEP` bundles' room (unbounded,
-    /// every bucket grows to the largest route's).
-    spare: Vec<Vec<(Key, Ub)>>,
 }
 
-/// The bundles' room `UnitBundles` keeps in its emptied buckets (20 MB).
-const SPARE_KEEP: usize = 1 << 19;
+/// A unit bundle in its table: its route and target key; the source,
+/// transfer, offset and cells (`t` unset).
+#[derive(Clone, Copy)]
+struct UnitEntry {
+    t_key: Key,
+    route: u32,
+    b: Ub,
+}
+
+/// Slots `UnitBundles` keeps between units: a bigger index is made anew.
+const INDEX_KEEP: usize = 1 << 20;
 
 #[inline]
-fn ub_hash(t_key: Key, b: &Ub) -> u64 {
-    let h = t_key.1.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ t_key.0.wrapping_mul(0xc2b2_ae3d_27d4_eb4f) ^ (b.s as u64).wrapping_mul(0x1656_67b1_9e37_79f9) ^ ((b.x as u64) << 32 | b.o as u64).wrapping_mul(0x85eb_ca77_c2b2_ae63);
+fn ub_hash(route: u32, t_key: Key, s: u32, x: u32, o: u32) -> u64 {
+    let h = t_key.1.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ t_key.0.wrapping_mul(0xc2b2_ae3d_27d4_eb4f) ^ ((route as u64) << 32 | s as u64).wrapping_mul(0x1656_67b1_9e37_79f9) ^ ((x as u64) << 32 | o as u64).wrapping_mul(0x85eb_ca77_c2b2_ae63);
     celeste_engine::runtime2::mix64(h)
 }
 
 impl UnitBundles {
-
     pub(crate) fn clear(&mut self) {
-        let mut room: usize = self.spare.iter().map(Vec::capacity).sum();
-        for (_, mut v) in self.buckets.drain(..) {
-            if room + v.capacity() <= SPARE_KEEP {
-                room += v.capacity();
-                v.clear();
-                self.spare.push(v);
-            }
+        if self.entries.is_empty() {
+            return;
         }
-        self.bucket_of.clear();
-        self.last_route = None;
+        if self.index.len() > INDEX_KEEP {
+            self.index = Vec::new();
+        } else {
+            self.index.fill(0);
+        }
+        self.entries.clear();
     }
 
-    /// OR `bit` into bundle `(route, t_key; s, x, o)` (merged at `drain`).
-    #[inline]
-    pub(crate) fn insert(&mut self, route: u32, t_key: Key, s: u32, x: u32, o: u32, bit: u64) {
-        let k = match self.last_route {
-            Some((r, k)) if r == route => k,
-            _ => {
-                let k = match self.bucket_of.get(&route) {
-                    Some(&k) => k,
-                    None => {
-                        let v = self.spare.pop().unwrap_or_default();
-                        self.buckets.push((route, v));
-                        let k = self.buckets.len() as u32 - 1;
-                        self.bucket_of.insert(route, k);
-                        k
-                    }
-                };
-                self.last_route = Some((route, k));
-                k
-            }
-        };
-        let v = &mut self.buckets[k as usize].1;
-        if let Some(l) = v.last_mut() {
-            if l.0 == t_key && l.1.s == s && l.1.x == x && l.1.o == o {
-                l.1.mask |= bit;
-                return;
-            }
-        }
-        v.push((t_key, Ub { t: 0, s, x, o, mask: bit }));
-    }
-
-    /// `v`'s bundles MERGED in place: each (target key, s, x, o) once, at
-    /// its first place (the first `n` returned), its cells ORed.
-    fn merge(slots: &mut Vec<u32>, v: &mut [(Key, Ub)]) -> usize {
-        let cap = (2 * v.len()).next_power_of_two().max(16);
-        slots.clear();
-        slots.resize(cap, 0);
+    /// The index doubled (or made), every entry placed again.
+    #[cold]
+    fn grow(&mut self) {
+        let cap = (self.index.len() * 2).max(1 << 12);
+        self.index.clear();
+        self.index.resize(cap, 0);
         let m = cap - 1;
-        let mut n = 0usize;
-        for r in 0..v.len() {
-            let (k, u) = v[r];
-            let mut i = ub_hash(k, &u) as usize & m;
-            loop {
-                let e = slots[i];
-                if e == 0 {
-                    v[n] = (k, u);
-                    n += 1;
-                    slots[i] = n as u32;
-                    break;
-                }
-                let g = &mut v[e as usize - 1];
-                if g.0 == k && g.1.s == u.s && g.1.x == u.x && g.1.o == u.o {
-                    g.1.mask |= u.mask;
-                    break;
-                }
+        for (e, x) in self.entries.iter().enumerate() {
+            let mut i = ub_hash(x.route, x.t_key, x.b.s, x.b.x, x.b.o) as usize & m;
+            while self.index[i] != 0 {
                 i = (i + 1) & m;
             }
+            self.index[i] = e as u32 + 1;
         }
-        n
     }
 
-    /// The buckets as `(route, targets, bundles)`, merged, targets named by
-    /// index, the cells `drop(route, key, cell)` says cleared first (refused
-    /// targets; a bundle left without cells goes).
+    /// OR `bit` into bundle `(route, t_key; s, x, o)`.
+    #[inline]
+    pub(crate) fn insert(&mut self, route: u32, t_key: Key, s: u32, x: u32, o: u32, bit: u64) {
+        if (self.entries.len() + 1) * 2 > self.index.len() {
+            self.grow();
+        }
+        let m = self.index.len() - 1;
+        let mut i = ub_hash(route, t_key, s, x, o) as usize & m;
+        loop {
+            match self.index[i] {
+                0 => {
+                    self.entries.push(UnitEntry { t_key, route, b: Ub { t: 0, s, x, o, mask: bit } });
+                    self.index[i] = self.entries.len() as u32;
+                    return;
+                }
+                e => {
+                    let g = &mut self.entries[e as usize - 1];
+                    if g.t_key == t_key && g.route == route && g.b.s == s && g.b.x == x && g.b.o == o {
+                        g.b.mask |= bit;
+                        return;
+                    }
+                }
+            }
+            i = (i + 1) & m;
+        }
+    }
+
+    /// The bundles as `(route, targets, bundles)`, by route, targets named
+    /// by index, the cells `drop(route, key, cell)` says cleared first
+    /// (refused targets; a bundle left without cells goes).
     #[allow(clippy::type_complexity)]
     pub(crate) fn drain(&mut self, drop: Option<&dyn Fn(u32, Key, u32) -> bool>) -> Vec<(u32, Vec<(Key, u64)>, Vec<Ub>)> {
-        let mut buckets = std::mem::take(&mut self.buckets);
-        let mut out = Vec::with_capacity(buckets.len());
-        for (route, v) in &mut buckets {
-            let route = *route;
-            let n = Self::merge(&mut self.slots, v);
+        // The entries by route, each route's in the order first met.
+        let mut routes: Vec<(u32, u32)> = Vec::new();
+        for x in &self.entries {
+            let r = x.route as usize;
+            if self.slot_of.len() <= r {
+                self.slot_of.resize(r + 1, u32::MAX);
+            }
+            if self.slot_of[r] == u32::MAX {
+                self.slot_of[r] = routes.len() as u32;
+                routes.push((x.route, 0));
+            }
+            routes[self.slot_of[r] as usize].1 += 1;
+        }
+        let mut at = 0u32;
+        for r in &mut routes {
+            (r.1, at) = (at, at + r.1);
+        }
+        self.order.clear();
+        self.order.resize(self.entries.len(), 0);
+        for (e, x) in self.entries.iter().enumerate() {
+            let r = &mut routes[self.slot_of[x.route as usize] as usize];
+            self.order[r.1 as usize] = e as u32;
+            r.1 += 1;
+        }
+        let mut out: Vec<(u32, Vec<(Key, u64)>, Vec<Ub>)> = Vec::with_capacity(routes.len());
+        let mut a = 0usize;
+        for &(route, end) in &routes {
+            self.slot_of[route as usize] = u32::MAX;
             self.t_idx.clear();
-            let mut targets: Vec<(Key, u64)> = Vec::new();
-            let mut bundles: Vec<Ub> = Vec::with_capacity(n);
+            let (mut targets, mut bundles): (Vec<(Key, u64)>, Vec<Ub>) = (Vec::new(), Vec::with_capacity(end as usize - a));
             let mut last: Option<(Key, u32)> = None;
-            for &(t_key, mut u) in &v[..n] {
-                let mut m = u.mask;
+            for &e in &self.order[a..end as usize] {
+                let UnitEntry { t_key, b: mut u, .. } = self.entries[e as usize];
                 if let Some(drop) = drop {
-                    for cell in super::layer::bits(m) {
+                    for cell in super::layer::bits(u.mask) {
                         if drop(route, t_key, cell) {
-                            m &= !(1u64 << cell);
+                            u.mask &= !(1u64 << cell);
                         }
                     }
-                    if m == 0 {
+                    if u.mask == 0 {
                         continue;
                     }
                 }
@@ -399,19 +408,15 @@ impl UnitBundles {
                         t
                     }
                 };
-                targets[t as usize].1 |= m;
+                targets[t as usize].1 |= u.mask;
                 u.t = t;
-                u.mask = m;
                 bundles.push(u);
             }
             if !bundles.is_empty() {
                 out.push((route, targets, bundles));
             }
+            a = end as usize;
         }
-        if self.slots.capacity() > 2 * SPARE_KEEP {
-            self.slots = Vec::new();
-        }
-        self.buckets = buckets;
         self.clear();
         out
     }
