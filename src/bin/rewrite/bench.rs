@@ -3,7 +3,7 @@
 //! one backward frame (`backward`), each repeatable; of a start room, the
 //! kernel build (`kernels`: each kernel's size and `llc`'s cost).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use celeste_rust::frame::FrameStep;
 use celeste_rust::search::rem::Rem;
 use celeste_rust::search::tree::TreeDir;
@@ -84,6 +84,17 @@ pub struct FrameArgs {
     /// `--edges`).
     #[arg(long)]
     checkpoint: bool,
+    /// A profile of the steps alone: `perf record -D -1 --control
+    /// fifo:CTL,ACK ...` is enabled around each rep's step (not the tree's
+    /// load, the kernels' build or the fingerprints) through its control
+    /// and ack fifos, `CTL,ACK`.
+    #[arg(long, value_name = "CTL,ACK")]
+    perf_control: Option<String>,
+    /// Each phase's instructions and cycles (`bench::count_phases`: every
+    /// thread's counters read at the phase timers, ~0.2-0.5% of the step's
+    /// instructions; off, the step counts as the perf tier pins it).
+    #[arg(long)]
+    phase_counts: bool,
 }
 
 #[derive(clap::Args)]
@@ -205,6 +216,10 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
     let mut lines: Option<String> = None;
     let mut costs: Vec<celeste_rust::storage::bench::Rep> = Vec::new();
     let counters = celeste_rust::storage::bench::Counters::open().map(celeste_rust::storage::bench::count_steps);
+    if counters.is_some() && a.phase_counts {
+        celeste_rust::storage::bench::count_phases();
+    }
+    let mut perf = a.perf_control.as_deref().map(PerfControl::open).transpose()?;
     for rep in 0..reps {
         let _ = std::fs::remove_dir_all(scratch);
         // A rep runs on a copy of the state; the last on the state itself
@@ -217,7 +232,9 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
             &mut st
         };
         let (ckpt, edges_dir) = (scratch.join("ckpt"), scratch.join("edges"));
+        perf.as_mut().map(|p| p.send("enable")).transpose()?;
         let timed = celeste_rust::storage::bench::timed_step(counters, cfg.threads(), || s.step(&engine, edges.then_some(edges_dir.as_path()), checkpoint.then_some(ckpt.as_path()), None))?;
+        perf.as_mut().map(|p| p.send("disable")).transpose()?;
         // The step's own user instructions (every thread; the perf tier's).
         let counted = timed.rep.counts.map_or(String::new(), |c| format!(" | {} instructions", c[0]));
         eprintln!("[bench] rep {rep}: {} | rep {:.0} ms{counted}", timed.rep.stats.line(), timed.wall_s * 1e3);
@@ -238,6 +255,33 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
         pinned(path, out, omit, a.pin)?;
     }
     Ok(())
+}
+
+/// `perf record`'s control (`--perf-control CTL,ACK`): a command written to
+/// its control fifo, its ack awaited on the other.
+struct PerfControl {
+    ctl: std::fs::File,
+    ack: std::io::BufReader<std::fs::File>,
+}
+
+impl PerfControl {
+    fn open(fifos: &str) -> Result<PerfControl> {
+        let (ctl, ack) = fifos.split_once(',').ok_or_else(|| anyhow::anyhow!("--perf-control CTL,ACK: two fifos, not `{fifos}`"))?;
+        let ctl = std::fs::OpenOptions::new().write(true).open(ctl).with_context(|| format!("perf's control fifo {ctl}"))?;
+        let ack = std::io::BufReader::new(std::fs::File::open(ack).with_context(|| format!("perf's ack fifo {ack}"))?);
+        Ok(PerfControl { ctl, ack })
+    }
+
+    fn send(&mut self, cmd: &str) -> Result<()> {
+        use std::io::{BufRead, Write};
+        writeln!(self.ctl, "{cmd}")?;
+        let mut line = String::new();
+        self.ack.read_line(&mut line)?;
+        // perf ends an ack with a NUL, which the next read begins with.
+        let got = line.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        anyhow::ensure!(got == "ack", "perf answered `{got}` to `{cmd}`");
+        Ok(())
+    }
 }
 
 /// A PIN (`check::pin`) without the kinds in `omit`: passes as pinned, or

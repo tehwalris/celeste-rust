@@ -224,6 +224,32 @@ impl<'de, R: Registry, const K: usize> serde::Deserialize<'de> for Stats<R, K> {
     }
 }
 
+/// A phase timer's reading (`Stats::tick_start`, `--phases`): the TSC and
+/// this thread's phase counters (user instructions and cycles; zeros where
+/// none count, `bench::count_phases`). `OFF`: phases not timed.
+#[derive(Clone, Copy)]
+pub(crate) struct Tick {
+    tsc: u64,
+    hw: [u64; 2],
+}
+
+impl Tick {
+    pub(crate) const OFF: Tick = Tick { tsc: 0, hw: [0; 2] };
+
+    #[inline]
+    fn now() -> Tick {
+        let hw = if super::bench::counting_phases() { super::bench::phase_counts() } else { [0; 2] };
+        // SAFETY: rdtsc reads the time stamp counter; no memory access.
+        Tick { tsc: unsafe { core::arch::x86_64::_rdtsc() }, hw }
+    }
+
+    /// Are the phases timed?
+    #[inline]
+    pub(crate) fn on(&self) -> bool {
+        self.tsc != 0
+    }
+}
+
 /// A lap of a wall timer (`Stats::lap`): its start, and the step counters'
 /// counts there.
 pub(crate) struct Lap {
@@ -280,25 +306,28 @@ impl<R: Registry, const K: usize> Stats<R, K> {
         }
         *lap = next;
     }
-    /// A phase timer's start (`--phases`; off, 0, and `tick` is a no-op).
+    /// A phase timer's start (`--phases`; off, `Tick::OFF`, and `tick` is a
+    /// no-op): the TSC, and this thread's phase counters (`bench::phase_counts`).
     #[inline]
-    pub(crate) fn tick_start(&self) -> u64 {
+    pub(crate) fn tick_start(&self) -> Tick {
         if self.phases {
-            // SAFETY: rdtsc reads the time stamp counter; no memory access.
-            unsafe { core::arch::x86_64::_rdtsc() }
+            Tick::now()
         } else {
-            0
+            Tick::OFF
         }
     }
-    /// Add the ticks since `t0` (a `tick_start`) to phase `s`; returns now.
+    /// Add the ticks (and the phase counters' counts) since `t0` (a
+    /// `tick_start`) to phase `s`; returns now.
     #[inline]
-    pub(crate) fn tick(&mut self, s: R, t0: u64) -> u64 {
-        if t0 == 0 {
-            return 0;
+    pub(crate) fn tick(&mut self, s: R, t0: Tick) -> Tick {
+        if !t0.on() {
+            return Tick::OFF;
         }
-        // SAFETY: as in `tick_start`.
-        let t = unsafe { core::arch::x86_64::_rdtsc() };
-        self.v[s.index()] += t - t0;
+        let t = Tick::now();
+        let k = s.index();
+        self.v[k] += t.tsc - t0.tsc;
+        self.hw[k][0] += t.hw[0].wrapping_sub(t0.hw[0]);
+        self.hw[k][1] += t.hw[1].wrapping_sub(t0.hw[1]);
         t
     }
     /// `o`'s counts and times added (a worker's into the frame's; a `Max`
@@ -422,7 +451,7 @@ mod tests {
         b.add_time(S::Busy, std::time::Duration::from_millis(2));
         a.merge(&b);
         assert_eq!((a.get(S::Emissions), a.show(S::Busy)), (7, "2".to_string()));
-        assert_eq!(a.tick_start(), 0, "no phases: no ticks");
+        assert!(!a.tick_start().on(), "no phases: no ticks");
         let mut lap = Lap::start();
         a.lap(S::Wave, &mut lap);
         assert!(a.get(S::Wave) > 0);

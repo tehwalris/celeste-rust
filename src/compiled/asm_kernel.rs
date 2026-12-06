@@ -296,7 +296,7 @@ impl<N: KernelLanes> AsmKernel<N> {
             }
         }
         self.emit(emit::Slice { chunk, lanes, buf: outbuf, half: ohalf, takes, parts, tuples }, sink);
-        if t_emit != 0 {
+        if t_emit.on() {
             sink.stats.tick(S::PhEmit, t_emit);
         }
         sc.put_back();
