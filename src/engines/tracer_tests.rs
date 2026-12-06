@@ -38,14 +38,15 @@ mod block {
         let start = eng.start_state();
         let b = crate::engines::reference::to_block(start, eng.room()).expect("the start converts");
         let mut st = start.clone();
-        let global = |name: &str| match st.heap.tables[&st.globals].hash.get(name) {
+        let global = |name: &str| match st.global(name) {
             Some(Value::Table(t)) => *t,
             other => panic!("the global {name} holds {other:?}"),
         };
+        let ty = crate::trace::name::Name::of("type");
         let (objects, spawn, player) = (global("objects"), global("player_spawn"), global("player"));
         let items: Vec<_> = st.heap.tables[&objects].arr.iter().filter_map(|v| if let Value::Table(t) = v { Some(*t) } else { None }).collect();
-        let obj = *items.iter().find(|o| st.heap.tables[o].hash.get("type") == Some(&Value::Table(spawn))).expect("the start holds a player_spawn");
-        st.heap.tables.get_mut(&obj).expect("the spawn").hash.insert("type".into(), Value::Table(player));
+        let obj = *items.iter().find(|o| st.heap.tables[o].hash.get(&ty) == Some(&Value::Table(spawn))).expect("the start holds a player_spawn");
+        st.heap.tables.get_mut(&obj).expect("the spawn").hash.insert(ty, Value::Table(player));
         let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::engines::reference::to_block(&st, eng.room()))) else { panic!("a retargeted pointer converted") };
         let msg = e.downcast_ref::<String>().map_or("(not a formatted panic)", |m| m.as_str()).to_string();
         assert!(msg.contains("POINTER TOPOLOGY") && msg.contains(&format!("{:#x}", b.shape_hash())), "{msg}");
@@ -63,11 +64,11 @@ mod block {
         let start = eng.start_state();
         crate::engines::reference::to_block(start, eng.room()).expect("the start converts");
         let mut st = start.clone();
-        let rebind: Vec<(crate::trace::heap::ScopeId, String)> = st.heap.closures.values().flat_map(|cl| cl.captures.iter().map(move |c| (cl.env, c.clone()))).collect();
+        let rebind: Vec<_> = st.heap.closures.values().flat_map(|cl| cl.body.captures.iter().map(|c| (cl.env, *c))).collect();
         assert!(!rebind.is_empty(), "the start's objects hold closures with captures");
         let globals = st.globals;
-        for (env, cap) in &rebind {
-            assert!(st.heap.assign(*env, cap, Value::Table(globals)), "the capture's binding");
+        for (env, cap) in rebind {
+            st.heap.set_local(env, cap, Value::Table(globals));
         }
         let Err(e) = crate::engines::reference::to_block(&st, eng.room()) else { panic!("a capture that is not the owner converted") };
         let e = e.to_string();
@@ -161,7 +162,7 @@ mod widen {
         for (room, file, happened) in routes {
             let s = crate::settings::Settings { room, ..Default::default() };
             let chunks = cart::Chunks::parse(&s).expect("chunks");
-            let frame = &chunks.frame;
+            let frame = chunks.frame;
             let mut it: Interp<Symbolic<P8>> = Interp::new(Symbolic::default());
             let mut st = cart::boot(&mut it, &chunks, s.room).expect("boot");
             let route = crate::concrete::read_inputs(file).expect("the route");

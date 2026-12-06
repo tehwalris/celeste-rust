@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 
 use super::domain::Domain;
 use super::heap::{Heap, Root, ScopeId, Shape, TableId, Value};
+use super::name::Name;
 
 #[derive(Clone)]
 pub struct State<D: Domain> {
@@ -127,9 +128,16 @@ impl<D: Domain> State<D> {
     pub fn new(d: &mut D) -> Self {
         let mut heap = Heap::default();
         let globals = heap.new_table();
-        let scope = heap.new_scope(None);
+        let scope = heap.new_scope(None, &[]);
         let guard = d.boolean(true);
         State { heap, globals, scope, stack: Vec::new(), guard, ended: d.boolean(false), path: Vec::new(), frag: Vec::new(), arc: None }
+    }
+
+    pub fn global(&self, name: &str) -> Option<&Value<D>> {
+        self.heap.tables[&self.globals].hash.get(&Name::of(name))
+    }
+    pub fn set_global(&mut self, name: &str, v: Value<D>) {
+        self.heap.tables.get_mut(&self.globals).expect("the globals").set_global(Name::of(name), v);
     }
 
     pub fn roots(&self) -> Vec<Root> {
@@ -190,8 +198,8 @@ pub fn merge_canon<D: Domain>(d: &mut D, t: &State<D>, f: &State<D>, sides: Side
 /// downstream reads as one: merged, `room.x` would be a select, and the walk
 /// would skip the outcome as "another room", losing its in-room arm.
 fn same_room<D: Domain>(t: &State<D>, f: &State<D>) -> bool {
-    fn room<D: Domain>(s: &State<D>) -> Option<&std::collections::BTreeMap<String, Value<D>>> {
-        match s.heap.tables.get(&s.globals)?.hash.get(super::game::ROOM)? {
+    fn room<D: Domain>(s: &State<D>) -> Option<&std::collections::BTreeMap<Name, Value<D>>> {
+        match s.global(super::game::ROOM)? {
             Value::Table(r) => s.heap.tables.get(r).map(|tab| &tab.hash),
             _ => None,
         }
@@ -293,7 +301,7 @@ fn merge_inner<D: Domain>(
                     let vb = tb.hash.get(k).ok_or_else(|| {
                         anyhow::anyhow!("merge: key {:?} missing after equal shapes", k)
                     })?;
-                    joined.slot(d, cond,*rt, || SlotKey::Hash(k.clone()), va, vb)?;
+                    joined.slot(d, cond,*rt, || SlotKey::Hash(*k), va, vb)?;
                 }
                 for (i, va) in ta.arr.iter().enumerate() {
                     joined.slot(d, cond,*rt, || SlotKey::Arr(i), va, &tb.arr[i])?;
@@ -306,12 +314,10 @@ fn merge_inner<D: Domain>(
                 }
             }
             (Root::Scope(a), Root::Scope(b)) => {
-                let sb = &f.heap.scopes[b];
-                for (k, va) in &t.heap.scopes[a].vars {
-                    let vb = sb.vars.get(k).ok_or_else(|| {
-                        anyhow::anyhow!("merge: local {:?} missing after equal shapes", k)
-                    })?;
-                    joined.slot(d, cond,*rt, || SlotKey::Var(k.clone()), va, vb)?;
+                // Equal shapes declare the same locals.
+                let (sa, sb) = (&t.heap.scopes[a], &f.heap.scopes[b]);
+                for ((i, va), (_, vb)) in sa.declared().zip(sb.declared()) {
+                    joined.slot(d, cond, *rt, || SlotKey::Var(i, sa.locals[i]), va, vb)?;
                 }
             }
             // A closure is immutable; it is in the order only so its scope
@@ -340,9 +346,7 @@ fn merge_inner<D: Domain>(
             (Root::Table(a), SlotKey::Int(k)) => {
                 heap.tables.get_mut(&a).unwrap().ints.insert(k, v);
             }
-            (Root::Scope(a), SlotKey::Var(k)) => {
-                heap.scopes.get_mut(&a).unwrap().vars.insert(k, v);
-            }
+            (Root::Scope(a), SlotKey::Var(i, _)) => heap.declare(a, i, v),
             (root, key) => bail!("merge: slot {} written into {root:?}", key.at(root)),
         }
     }
@@ -380,10 +384,11 @@ fn merge_inner<D: Domain>(
 
 /// A slot of a merge, in `t`'s numbering.
 enum SlotKey {
-    Hash(String),
+    Hash(Name),
     Arr(usize),
     Int(i16),
-    Var(String),
+    /// A local's slot, and its name.
+    Var(usize, Name),
 }
 
 impl SlotKey {
@@ -397,7 +402,7 @@ impl SlotKey {
             SlotKey::Hash(k) => format!("table {id} [{k:?}]"),
             SlotKey::Arr(i) => format!("table {id} [{i}]"),
             SlotKey::Int(k) => format!("table {id} [int {k}]"),
-            SlotKey::Var(k) => format!("local {k:?}"),
+            SlotKey::Var(_, k) => format!("local {k:?}"),
         }
     }
 }
@@ -502,18 +507,18 @@ mod tests {
         let mut d = Symbolic::default();
         let mut s: State<Symbolic<P8>> = State::new(&mut d);
         let player = s.heap.new_table();
-        s.heap.tables.get_mut(&s.globals).unwrap().hash.insert("p".into(), Value::Table(player));
+        s.set_global("p", Value::Table(player));
 
         let same = d.num(P8::from_i16(7));
         let a = d.num(P8::from_i16(1));
         let b = d.num(P8::from_i16(2));
         {
             let t = s.heap.tables.get_mut(&player).unwrap();
-            t.hash.insert("untouched".into(), Value::Num(same));
-            t.hash.insert("x".into(), Value::Num(a));
+            t.hash.insert(Name::of("untouched"), Value::Num(same));
+            t.hash.insert(Name::of("x"), Value::Num(a));
         }
         let mut f = s.clone();
-        f.heap.tables.get_mut(&player).unwrap().hash.insert("x".into(), Value::Num(b));
+        f.heap.tables.get_mut(&player).unwrap().hash.insert(Name::of("x"), Value::Num(b));
 
         let sym = d.graph.leaf(Op::Cell(1));
         let zero = d.num(P8::from_i16(0));
@@ -523,14 +528,11 @@ mod tests {
         f.guard = d.not(&cond);
 
         let m = merge(&mut d, &s, &f).unwrap().expect("same shape merges").state;
-        let player_m = match m.heap.tables[&m.globals].hash["p"] {
-            Value::Table(t) => t,
-            ref v => panic!("expected a table, got {:?}", v),
-        };
+        let Some(&Value::Table(player_m)) = m.global("p") else { panic!("expected a table") };
         let tab = &m.heap.tables[&player_m];
         // The agreed field is the SAME node, not a select of it with itself.
-        assert_eq!(tab.hash["untouched"], Value::Num(same));
-        let x = match tab.hash["x"] {
+        assert_eq!(tab.hash[&Name::of("untouched")], Value::Num(same));
+        let x = match tab.hash[&Name::of("x")] {
             Value::Num(n) => n,
             ref v => panic!("expected a number, got {:?}", v),
         };
@@ -546,7 +548,7 @@ mod tests {
         let mut s: State<Symbolic<P8>> = State::new(&mut d);
         let a = d.num(P8::from_i16(1));
         let b = d.num(P8::from_i16(2));
-        s.heap.tables.get_mut(&s.globals).unwrap().hash.insert("x".into(), Value::Num(a));
+        s.set_global("x", Value::Num(a));
         let zero = d.num(P8::from_i16(0));
         let cell1 = d.graph.leaf(Op::Cell(1));
         let cell2 = d.graph.leaf(Op::Cell(2));
@@ -556,15 +558,12 @@ mod tests {
         s.path.push((g, true));
         let (t, f) = split(&mut d, s, &c);
         let (mut t, f) = (t.unwrap(), f.unwrap());
-        t.heap.tables.get_mut(&t.globals).unwrap().hash.insert("x".into(), Value::Num(b));
+        t.set_global("x", Value::Num(b));
         let (tg, fg) = (t.guard, f.guard);
 
         let m = merge(&mut d, &t, &f).unwrap().expect("same shape merges");
         assert_eq!(m.cond, c, "siblings share a split: the select condition is the branch condition");
-        let x = match m.state.heap.tables[&m.state.globals].hash["x"] {
-            Value::Num(n) => n,
-            ref v => panic!("expected a number, got {:?}", v),
-        };
+        let Some(&Value::Num(x)) = m.state.global("x") else { panic!("expected a number") };
         assert_eq!(d.graph.get(x).args, vec![c, b, a]);
         assert_eq!(m.state.guard, d.or(&tg, &fg), "the guard is still the OR of both sides");
         assert_eq!(m.state.path, vec![(g, true)], "the merged path is the common prefix");

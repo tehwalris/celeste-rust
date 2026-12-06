@@ -23,7 +23,7 @@
 //! input side reads (`widen::read_inputs`).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{anyhow, bail, ensure, Result};
 use celeste_core::room::Room;
@@ -33,11 +33,16 @@ use celeste_engine::shape::Cell;
 use celeste_names as gen;
 
 use crate::builtins::BUILTIN_NAMES;
+use crate::trace::ast::Body;
 use crate::trace::domain::Domain;
-use crate::trace::heap::{BodyId, ClosureId, Heap, Table, TableId, Value};
+use crate::trace::heap::{ClosureId, Heap, Table, TableId, Value};
 use crate::trace::iface::{self, show, Path, Step};
+use crate::trace::name::Name;
 use crate::trace::state::State;
 
+/// The frozen tables (`gen::GLOBAL_NAMES`, `gen::FIELD_NAMES`) as ids.
+static GLOBALS: LazyLock<Vec<Name>> = LazyLock::new(|| gen::GLOBAL_NAMES.iter().map(|n| Name::of(n)).collect());
+static FIELDS: LazyLock<Vec<Name>> = LazyLock::new(|| gen::FIELD_NAMES.iter().map(|n| Name::of(n)).collect());
 
 /// The block of `st`, one lane: its structure, and its values by `num` and
 /// `boolean` (the domain's part). Canonical cell order, its shape hash set,
@@ -65,17 +70,17 @@ fn converted<D: Domain, N: Arithmetic>(
     use celeste_engine::stages::{start, stop, time, St};
     let t_convert = start();
     let globals = &st.heap.tables[&st.globals].hash;
-    let buttons = match globals.get(super::game::BUTTONS) {
+    let buttons = match st.global(super::game::BUTTONS) {
         Some(Value::Table(t)) => Some(*t),
         _ => None,
     };
     let static_strings = gen::STRINGS.iter().map(|s| s.to_string()).collect();
     let mut cx = ToRt2 { st, cells: Vec::new(), cols: Vec::new(), strings: static_strings, tables: HashMap::new(), closures: HashMap::new(), buttons, num, boolean, slots: HashMap::new() };
-    let mut cell_of_global = vec![NONE; gen::GLOBAL_NAMES.len()];
-    for (g, name) in gen::GLOBAL_NAMES.iter().enumerate() {
-        if let Some(v) = globals.get(*name) {
+    let mut cell_of_global = vec![NONE; GLOBALS.len()];
+    for (g, name) in GLOBALS.iter().enumerate() {
+        if let Some(v) = globals.get(name) {
             cell_of_global[g] = cx.slot(v, false, None)?;
-            cx.slots.insert((st.globals, iface::key(name)), cell_of_global[g]);
+            cx.slots.insert((st.globals, Step::Key(*name)), cell_of_global[g]);
         }
     }
     stop(St::to_block_convert, t_convert);
@@ -161,7 +166,7 @@ pub fn skeleton_bound<D: Domain, N: Arithmetic>(st: &State<D>, room: &'static Ro
         // A block holds an integer key in its dense array part.
         let key = match last {
             Step::Int(k) if *k >= 1 => Step::Idx(*k as usize - 1),
-            s => s.clone(),
+            s => *s,
         };
         let c = *slots.get(&(t, key)).ok_or_else(|| anyhow!("{}: no slot of the block (absent, or a name the boundary drops)", show(p)))?;
         ensure!(rt2.cells()[c as usize] == Cell::Val, "{} lands on a {}, not a value cell", show(p), rt2.cells()[c as usize].kind_name());
@@ -275,10 +280,10 @@ where
         let shape = if !table.hash.is_empty() {
             let mut fields = Vec::new();
             for (name, v) in &table.hash {
-                if let Some(f) = gen::field_id(name) {
+                if let Some(f) = FIELDS.iter().position(|n| n == name) {
                     let c = self.slot(v, button, Some(t))?;
-                    self.slots.insert((t, Step::Key(name.clone())), c);
-                    fields.push((f, c));
+                    self.slots.insert((t, Step::Key(*name)), c);
+                    fields.push((f as u32, c));
                 }
             }
             Cell::Obj(fields.into_boxed_slice())
@@ -308,21 +313,22 @@ where
     fn closure(&mut self, c: ClosureId, holder: Option<TableId>) -> Result<u32> {
         let st = self.st;
         let cl = &st.heap.closures[&c];
-        // The engine names a closure by `FN_NAMES` index (`Interp::fn_id_of`);
-        // the cart's anonymous functions never outlive their frame.
-        let f = cl.fn_id.ok_or_else(|| anyhow!("anonymous closure #{c} at a frame boundary"))?;
+        // The engine names a closure by `FN_NAMES` index; the cart's anonymous
+        // functions never outlive their frame.
+        let captures = &cl.body.captures;
+        let f = cl.body.fn_id.ok_or_else(|| anyhow!("anonymous closure #{c} at a frame boundary"))?;
         let name = gen::FN_NAMES[f as usize];
         if let Some(&(h, owner)) = self.closures.get(&c) {
-            ensure!(cl.captures.is_empty() || owner == holder, "closure {name} (#{c}) captures {:?} and is held by two tables, #{owner:?} and #{holder:?}: a capture is identity no key reads (plans/correctness.md C6)", cl.captures);
+            ensure!(captures.is_empty() || owner == holder, "closure {name} (#{c}) captures {captures:?} and is held by two tables, #{owner:?} and #{holder:?}: a capture is identity no key reads (plans/correctness.md C6)");
             return Ok(h);
         }
         let cell = self.cell(Cell::Unk, Col::U(AV::Nil));
         self.closures.insert(c, (cell, holder));
-        let mut caps = Vec::with_capacity(cl.captures.len());
-        for cap in &cl.captures {
-            match st.heap.lookup(cl.env, cap) {
-                Some(Value::Table(t)) if Some(*t) == holder => caps.push(self.table(*t)?),
-                Some(Value::Table(t)) => bail!("closure {name} (#{c}): its capture {cap:?} is table #{t}, not its owner #{holder:?} (the table holding it): a capture is identity no key reads (plans/correctness.md C6)"),
+        let mut caps = Vec::with_capacity(captures.len());
+        for cap in captures {
+            match st.heap.local(cl.env, *cap) {
+                Value::Table(t) if Some(*t) == holder => caps.push(self.table(*t)?),
+                Value::Table(t) => bail!("closure {name} (#{c}): its capture {cap:?} is table #{t}, not its owner #{holder:?} (the table holding it): a capture is identity no key reads (plans/correctness.md C6)"),
                 other => bail!("closure {name} (#{c}): its capture {cap:?} holds {other:?}, not a table"),
             }
         }
@@ -331,41 +337,37 @@ where
     }
 }
 
-/// Per function (`gen::FN_NAMES` index): the body the interpreter registered
-/// and the names its closures capture, which a block does not record.
-pub type FnInfo = HashMap<u32, (BodyId, Vec<String>)>;
+/// Per function (`gen::FN_NAMES` index): its body, which a block does not
+/// record.
+pub type FnInfo<A> = HashMap<u32, &'static Body<A>>;
 
 /// `FnInfo` off a state the interpreter built (the cart toplevel + `_init`).
-/// Every closure of one function agrees on both; a disagreement is a bug.
-pub fn fn_info_of<D: Domain>(base: &State<D>) -> Result<FnInfo> {
-    let mut map: FnInfo = HashMap::new();
+/// Every closure of one function has one body; a disagreement is a bug.
+pub fn fn_info_of<D: Domain>(base: &State<D>) -> Result<FnInfo<D::A>> {
+    let mut map = FnInfo::new();
     for cl in base.heap.closures.values() {
-        let Some(fn_id) = cl.fn_id else { continue };
-        let entry = (cl.body, cl.captures.clone());
-        if let Some(prev) = map.insert(fn_id, entry.clone()) {
-            ensure!(prev == entry, "fn {} has inconsistent closures", gen::FN_NAMES[fn_id as usize]);
-        }
+        let Some(f) = cl.body.fn_id else { continue };
+        ensure!(std::ptr::eq(*map.entry(f).or_insert(cl.body), cl.body), "fn {} has two bodies", gen::FN_NAMES[f as usize]);
     }
     Ok(map)
 }
 
 /// Lane `lane` of a block as a state in domain `d` (plus the builtins of
 /// `base`'s globals, which a block drops).
-pub fn from_block<N: Arithmetic, D: Domain<A = N>, E: Domain>(d: &mut D, rt2: &Rt2<N>, lane: usize, fn_info: &FnInfo, base: &State<E>) -> Result<State<D>> {
+pub fn from_block<N: Arithmetic, D: Domain<A = N>, E: Domain>(d: &mut D, rt2: &Rt2<N>, lane: usize, fn_info: &FnInfo<N>, base: &State<E>) -> Result<State<D>> {
     ensure!(lane < rt2.width, "lane {lane} of a {}-lane block", rt2.width);
     let mut cx = FromBlock { d, rt2, lane, fn_info, heap: Heap::default(), memo: HashMap::new() };
     let globals = cx.heap.new_table();
-    let scope = cx.heap.new_scope(None);
-    let mut named: Vec<(&str, u32)> =
-        gen::GLOBAL_NAMES.iter().zip(rt2.shape.globals()).filter(|(_, &c)| c != NONE).map(|(n, &c)| (*n, c)).collect();
+    let scope = cx.heap.new_scope(None, &[]);
+    let mut named: Vec<(Name, u32)> = GLOBALS.iter().zip(rt2.shape.globals()).filter(|(_, &c)| c != NONE).map(|(n, &c)| (*n, c)).collect();
     named.sort();
     for (name, c) in named {
         let v = cx.slot(c)?;
-        cx.heap.tables.get_mut(&globals).expect("just made").hash.insert(name.to_string(), v);
+        cx.heap.tables.get_mut(&globals).expect("just made").hash.insert(name, v);
     }
     for (k, v) in &base.heap.tables[&base.globals].hash {
         if let Value::Builtin(n) = v {
-            cx.heap.tables.get_mut(&globals).expect("just made").hash.entry(k.clone()).or_insert(Value::Builtin(n));
+            cx.heap.tables.get_mut(&globals).expect("just made").hash.entry(*k).or_insert(Value::Builtin(n));
         }
     }
     let (guard, ended) = (cx.d.boolean(true), cx.d.boolean(false));
@@ -387,7 +389,7 @@ struct FromBlock<'a, N: Arithmetic, D: Domain> {
     d: &'a mut D,
     rt2: &'a Rt2<N>,
     lane: usize,
-    fn_info: &'a FnInfo,
+    fn_info: &'a FnInfo<N>,
     heap: Heap<D>,
     memo: HashMap<u32, Value<D>>,
 }
@@ -426,11 +428,11 @@ impl<N: Arithmetic, D: Domain<A = N>> FromBlock<'_, N, D> {
             Cell::Obj(fields) => {
                 let t = self.heap.new_table();
                 self.memo.insert(cell, Value::Table(t));
-                let mut named: Vec<(&str, u32)> = fields.iter().map(|&(f, c)| (gen::FIELD_NAMES[f as usize], c)).collect();
+                let mut named: Vec<(Name, u32)> = fields.iter().map(|&(f, c)| (FIELDS[f as usize], c)).collect();
                 named.sort();
                 for (name, c) in named {
                     let v = self.slot(c)?;
-                    self.heap.tables.get_mut(&t).expect("just made").hash.insert(name.to_string(), v);
+                    self.heap.tables.get_mut(&t).expect("just made").hash.insert(name, v);
                 }
                 Value::Table(t)
             }
@@ -450,14 +452,16 @@ impl<N: Arithmetic, D: Domain<A = N>> FromBlock<'_, N, D> {
                 Value::Table(t)
             }
             Cell::Clo { f, caps } => {
-                let (body, names) = self.fn_info.get(f).ok_or_else(|| anyhow!("no registered body for {}", gen::FN_NAMES[*f as usize]))?;
-                ensure!(names.len() == caps.len(), "{}: {} captures in the block, {} registered", gen::FN_NAMES[*f as usize], caps.len(), names.len());
-                let env = self.heap.new_scope(None);
-                for (name, &cap) in names.iter().zip(caps.iter()) {
+                let name = gen::FN_NAMES[*f as usize];
+                let body = *self.fn_info.get(f).ok_or_else(|| anyhow!("no registered body for {name}"))?;
+                ensure!(body.captures.len() == caps.len(), "{name}: {} captures in the block, {} in its body", caps.len(), body.captures.len());
+                let env = self.heap.new_scope(None, body.env);
+                for (local, &cap) in body.captures.iter().zip(caps.iter()) {
+                    ensure!(local.hops == 0, "{name} captures {} from outside the scope it is made in", local.name);
                     let v = self.target(cap)?;
-                    self.heap.scopes.get_mut(&env).expect("just made").vars.insert(name.clone(), v);
+                    self.heap.declare(env, local.slot, v);
                 }
-                let c = self.heap.new_closure(*body, env, Some(*f), names.clone());
+                let c = self.heap.new_closure(body, env);
                 self.memo.insert(cell, Value::Func(c));
                 Value::Func(c)
             }

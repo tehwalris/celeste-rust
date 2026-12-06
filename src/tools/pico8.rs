@@ -663,33 +663,23 @@ mod tests {
     /// variants of the fenced differences.
     #[test]
     fn every_hook_the_cart_calls_has_a_stub() {
-        use full_moon::visitors::Visitor;
         // What PICO-8 itself provides, of what the tracer provides.
         const PICO8: &[&str] = &["add", "foreach", "btn", "count", "del", "print", "music", "sfx", "pal", "rectfill", "map", "spr", "camera", "circfill", "min", "max", "abs", "flr", "sin", "rnd", "mget", "fget", "printh"];
-        #[derive(Default)]
-        struct Names {
-            called: std::collections::BTreeSet<String>,
-            defined: std::collections::BTreeSet<String>,
-        }
-        impl Visitor for Names {
-            fn visit_function_call(&mut self, call: &full_moon::ast::FunctionCall) {
-                if let full_moon::ast::Prefix::Name(n) = call.prefix() {
-                    self.called.insert(n.token().to_string());
-                }
-            }
-            fn visit_function_declaration(&mut self, f: &full_moon::ast::FunctionDeclaration) {
-                self.defined.insert(f.name().to_string().trim().to_string());
-            }
-        }
-        let names = |src: &str| {
-            let mut v = Names::default();
-            v.visit_ast(&full_moon::parse(src).expect("Lua"));
-            v
+        // The functions a source defines, and those it calls by name.
+        let names = |src: &str| -> (Vec<String>, Vec<String>) {
+            let code: String = src.lines().map(|l| l.split("--").next().unwrap_or(l)).collect::<Vec<_>>().join("\n");
+            let heads = code.split('(').map(|head| {
+                let at = head.trim_end().rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |i| i + 1);
+                (head[..at].trim_end().to_string(), head[at..].trim().to_string())
+            });
+            let (defined, called): (Vec<_>, Vec<_>) = heads.filter(|(before, _)| !before.ends_with('.')).partition(|(before, _)| before.ends_with("function"));
+            let name = |v: Vec<(String, String)>| v.into_iter().map(|(_, n)| n).collect();
+            (name(defined), name(called))
         };
-        let builtins = names(&format!("{}\n{}", crate::trace::cart::BUILTIN_LEVEL_3, crate::trace::cart::BUILTIN_LEVEL_4));
-        let hooks: Vec<String> = crate::trace::cart::NATIVE.iter().map(|s| s.to_string()).chain(builtins.defined).filter(|n| !PICO8.contains(&n.as_str())).collect();
-        let minimal = names(crate::trace::cart::MINIMAL_CART);
-        let called: Vec<&String> = hooks.iter().filter(|h| minimal.called.contains(*h) && !minimal.defined.contains(*h)).collect();
+        let (builtins, _) = names(&format!("{}\n{}", crate::trace::cart::BUILTIN_LEVEL_3, crate::trace::cart::BUILTIN_LEVEL_4));
+        let hooks: Vec<String> = crate::trace::cart::NATIVE.iter().map(|s| s.to_string()).chain(builtins).filter(|n| !PICO8.contains(&n.as_str())).collect();
+        let (defined, calls) = names(crate::trace::cart::MINIMAL_CART);
+        let called: Vec<&String> = hooks.iter().filter(|h| calls.contains(*h) && !defined.contains(*h)).collect();
         assert!(called.iter().any(|h| *h == "__split_by_round"), "the scan finds the hooks the cart calls: {called:?}");
         let missing: Vec<&&String> = called.iter().filter(|h| !HOOK_STUBS.iter().any(|(n, _)| *n == h.as_str())).collect();
         assert!(missing.is_empty(), "the cart calls tracer hooks PICO-8 has no stub for (HOOK_STUBS): {missing:?}");

@@ -14,12 +14,13 @@ use crate::transpile::graph::{Op, Ty};
 
 use super::domain::{Domain, Symbolic};
 use super::heap::Value;
+use super::name::Name;
 use super::state::State;
 
 /// One step of a path.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Step {
-    Key(String),
+    Key(Name),
     /// A slot of the ARRAY part, zero-based.
     Idx(usize),
     /// An integer key by its Lua key (1-based), written `[#n]`: a key outside
@@ -39,7 +40,7 @@ pub fn show(p: &Path) -> String {
                 if !s.is_empty() {
                     s.push('.');
                 }
-                s.push_str(k);
+                s.push_str(k.text());
             }
             Step::Idx(i) => s.push_str(&format!("[{}]", i)),
             Step::Int(i) => s.push_str(&format!("[#{}]", i)),
@@ -53,7 +54,7 @@ pub fn show(p: &Path) -> String {
 }
 
 pub fn key(k: &str) -> Step {
-    Step::Key(k.to_string())
+    Step::Key(Name::of(k))
 }
 
 /// A scalar outside any domain: what a slot concretely holds.
@@ -85,7 +86,7 @@ pub fn set<D: Domain>(st: &mut State<D>, p: &[Step], v: Value<D>) -> Result<()> 
     let tab = st.heap.tables.get_mut(&t).unwrap();
     match last {
         Step::Key(k) => {
-            tab.hash.insert(k.clone(), v);
+            tab.hash.insert(*k, v);
         }
         Step::Idx(i) => {
             *tab.arr
@@ -128,7 +129,7 @@ fn collect<D: Domain>(
             let tab = &st.heap.tables[t];
             for (k, sub) in &tab.hash {
                 let mut q = p.clone();
-                q.push(Step::Key(k.clone()));
+                q.push(Step::Key(*k));
                 collect(st, q, sub, seen, out);
             }
             for (i, sub) in tab.arr.iter().enumerate() {

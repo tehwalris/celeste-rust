@@ -520,7 +520,7 @@ pub static TABLE: &[Entry] = &[
         why: "A fall floor gains `delay` only when it first breaks, which made \"which floors ever \
               broke\" heap shape. A missing `delay` is written as 0: the cart can tell nil from 0 \
               only by raising (`delay - 1`, `delay <= 0` halt PICO-8 on nil), and \
-              `cart::check_absent_fields` refuses a cart that reads it any other way. Exact on every \
+              `ast::refuse_absent` refuses a cart that reads it any other way. Exact on every \
               execution that does not raise.",
     },
     Entry {
