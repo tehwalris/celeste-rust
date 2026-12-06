@@ -51,6 +51,7 @@ use super::chain;
 use super::love::{self, Tool};
 use super::pico8::{self, original_cart, Cart, Play, Runner, Spec, FENCED};
 use super::tasdb;
+use crate::search::concrete::inputs_text;
 use crate::settings::{Category, Settings};
 
 /// The web UI's data.
@@ -251,7 +252,7 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
     res.set("prologue", prologue);
     let prefer = jd.join("prefer.txt");
     let pre: Vec<u8> = std::iter::repeat(0).take(prologue.max(0) as usize).chain(dbin.iter().copied()).collect();
-    std::fs::write(&prefer, join(&pre))?;
+    std::fs::write(&prefer, inputs_text(&pre))?;
     let horizon = to.map(|t| t as u32).or(ref_frame);
     let tree = jd.join("tree");
     let reuse = job.opt_str("reuse").map(PathBuf::from);
@@ -361,7 +362,7 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
         drop_tree();
         return Ok(res.with("status", "search only: another start class of the room (the widened optimum is the least)"));
     }
-    std::fs::write(jd.join("witness.txt"), join(&ours))?;
+    std::fs::write(jd.join("witness.txt"), inputs_text(&ours))?;
     // 3. verification in the original cart. The search steps a chest's last
     // shake as every draw (`rnd` is an interval; only the balloons are
     // seeded), so its witness may take the berry where the file's chest seed
@@ -530,10 +531,6 @@ fn rewrite<'a>(cx: &Ctx, args: impl IntoIterator<Item = &'a OsStr>) -> Result<()
     Ok(())
 }
 
-fn join(xs: &[u8]) -> String {
-    xs.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")
-}
-
 /// Step 5: the improvement's web UI run (`export-ui` with both runs'
 /// paths, `runs.json`).
 #[allow(clippy::too_many_arguments)]
@@ -636,7 +633,7 @@ pub fn align(r: &Runner, room: (i16, i16), cat: Category, name: &str, prologue: 
     let file = e.file.as_deref().unwrap_or("");
     for (path, label, seq, rr) in [(outdir.join("reference.txt"), format!("{} (community, {name}, original cart): exits f{ea}", &file[..file.len().saturating_sub(4)]), &tas[..], &a), (outdir.join("ours.txt"), format!("ours (search witness, original cart): exits f{eb}"), ours, &b)] {
         let end = ex(rr)?;
-        let mut text = format!("label {label}\ninputs {}\ndashes {}\n0 - -\n", join(seq), dashes(rr, end));
+        let mut text = format!("label {label}\ninputs {}\ndashes {}\n0 - -\n", inputs_text(seq), dashes(rr, end));
         for f in 1..=end {
             match rr.get(&f).filter(|fr| fr.room == room).and_then(pico8::Frame::at) {
                 Some((x, y)) => text += &format!("{f} {x:.0} {y:.0}\n"),
