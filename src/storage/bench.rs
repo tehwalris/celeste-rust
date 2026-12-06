@@ -56,7 +56,7 @@ impl EdgeHashes {
                     *acc = acc.wrapping_add(mix(t ^ s.rotate_left(21) ^ p.rotate_left(42)));
                     *n += 1;
                 });
-            })?;
+            });
             ensure!(!bad, "f{frame}: an edge without its transfer");
             Ok(())
         })?;

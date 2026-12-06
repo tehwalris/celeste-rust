@@ -396,9 +396,10 @@ wave.
   kernels (`decode::decode_rows`); the CUTS (`Prunes::not_expanded`: an
   exit, a row out of the room under a win rectangle, a lost berry, the
   orb's deadline) are decided there;
-- per emission the unit's sink drops level -1's rows (and the ladder's,
-  per batch), keys the row and ORs
-  it into its BUNDLE (source key, transfer, offset, target key -> target
+- a kernel slice's emissions: level -1's rows (and the ladder's, per
+  batch) dropped, the others keyed, MERGED over the slice's bodies (a lane
+  reaches a state by several), then ORed
+  into their BUNDLES (source key, transfer, offset, target key -> target
   cells) in place, one table over the unit, keyed by the target's ROUTE
   (shape, region slot) too;
 - a unit ends as per-route CHUNKS with their pushes. Re-push units make
@@ -463,9 +464,11 @@ state first reached later, or never (its push was empty or dropped).
 
 - **Edge files** (`storage::edges`, `edges/f{F}.bin`): segments by TARGET
   region; a block holds bundles `(source shape and key, transfer, offset,
-  target key) -> mask` over the target region's 64 cells, with sorted
-  dictionaries and a trie of records. ~0.11 B an edge (room (6,2) 100%,
-  f57).
+  target key) -> mask` over the target region's 64 cells: sorted
+  dictionaries of target and source keys, then the records by source, each
+  a group (mask, offset, transfer) and a target (`storage::bundle`). Made
+  for the forward, which writes it once and reads it every frame a source
+  grows; 0.31 B an edge (room (6,2) 100%, f57).
 - **Transfers**: one table per tree, `edges/xfer.bin`.
 - **The source index**: per target region the source regions its edges
   leave (the edge file's header), inverted for the out-edge lookups: the

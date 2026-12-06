@@ -198,7 +198,7 @@ impl Flush {
 
 const MAGIC: &[u8; 4] = b"CSE2";
 /// The edge files' own format version (older trees are rebuilt).
-pub(crate) const VERSION: u32 = 6;
+pub(crate) const VERSION: u32 = 7;
 
 /// One segment's place in an edge file.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
@@ -229,14 +229,40 @@ pub(crate) struct Segment {
 }
 
 impl Segment {
-    pub(crate) fn of_raw(region: u32, raw: &[u8], bundles: u32, edges: u64, z: &mut zstd::bulk::Compressor<'static>) -> Result<Segment> {
-        Ok(Segment { region, bytes: super::scratch::Body::Mem(file::compress(raw, z)?), raw: raw.len() as u32, bundles, edges })
+    /// The bundles of `parts` into the target keys `take` says, as a segment
+    /// of `region` (none: `None`).
+    pub(crate) fn encode(region: u32, parts: &[bundle::Part], take: impl Fn(super::visited::Key) -> bool, enc: &mut SegEncoder) -> Result<Option<Segment>> {
+        let (bundles, edges) = enc.enc.encode(parts, take, &mut enc.raw)?;
+        if bundles == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Segment { region, bytes: super::scratch::Body::Mem(file::compress(&enc.raw, &mut enc.z)?), raw: enc.raw.len() as u32, bundles, edges }))
     }
+}
 
-    /// `bundles` (distinct) as a segment of `region` (`enc`: a scratch encoder).
-    pub(crate) fn encode(region: u32, bundles: &[Bundle], enc: &mut bundle::Encoder, raw: &mut Vec<u8>, z: &mut zstd::bulk::Compressor<'static>) -> Result<Segment> {
-        enc.encode_bundles(bundles, raw);
-        Self::of_raw(region, raw, bundles.len() as u32, bundles.iter().map(|b| b.mask.count_ones() as u64).sum(), z)
+/// What encodes segments: the block encoder, its raw block, the compressor.
+pub(crate) struct SegEncoder {
+    enc: bundle::Encoder,
+    raw: Vec<u8>,
+    z: zstd::bulk::Compressor<'static>,
+}
+
+impl Default for SegEncoder {
+    fn default() -> Self {
+        SegEncoder { enc: Default::default(), raw: Vec::new(), z: file::compressor().expect("a zstd compressor") }
+    }
+}
+
+/// Bundles a worker's encoder keeps room for between segments (~25 MB):
+/// heavy ones are millions of bundles; with less, its buffers are remade.
+const ENCODER_KEEP: usize = 1 << 20;
+
+impl SegEncoder {
+    pub(crate) fn bound(&mut self) {
+        self.enc.bound(ENCODER_KEEP);
+        if self.raw.capacity() > 8 * ENCODER_KEEP {
+            self.raw = Vec::new();
+        }
     }
 }
 
@@ -341,13 +367,14 @@ impl Default for Decoder {
 
 impl Decoder {
     /// Segment `s`'s raw block, opened (its dictionaries read).
-    pub(crate) fn open<'a>(&'a mut self, s: &SegRef) -> Result<bundle::Block<'a>> {
+    pub(crate) fn open(&mut self, s: &SegRef) -> Result<bundle::Block> {
         file::decompress(s.bytes, s.raw, &mut self.z, &mut self.raw)?;
         bundle::Block::open(&self.raw)
     }
 
     pub(crate) fn bundles(&mut self, s: &SegRef, f: impl FnMut(Bundle)) -> Result<()> {
-        self.open(s)?.bundles(f)
+        self.open(s)?.bundles(f);
+        Ok(())
     }
 }
 
@@ -478,7 +505,10 @@ impl<N: Rem> EdgeStore<N> {
     /// Every edge of frame `frame`, each segment's folded into an
     /// accumulator of its own (`init()`); the accumulators, by segment.
     pub(crate) fn par_scan<A: Send>(&self, frame: u32, threads: usize, init: impl Fn() -> A + Sync, f: impl Fn(&mut A, Edge) + Sync) -> Result<Vec<A>> {
-        self.par_blocks(frame, threads, init, |acc, region, blk| blk.bundles(|b| expand(region, &b, |src, dst| f(acc, Edge { src, dst, xfer: b.x }))))
+        self.par_blocks(frame, threads, init, |acc, region, blk| {
+            blk.bundles(|b| expand(region, &b, |src, dst| f(acc, Edge { src, dst, xfer: b.x })));
+            Ok(())
+        })
     }
 
     /// Every segment of frame `frame` opened and folded (`f(acc, target
@@ -599,13 +629,11 @@ pub(crate) fn segments_of(edges: &[(Sk, Sk, u32)]) -> Result<(Vec<Segment>, Vec<
         *by.entry(t.region).or_default().entry((s.shape(), s.key, x, o, t.key)).or_default() |= 1u64 << t.local;
         sources.entry(t.region).or_default().push(s.region);
     }
-    let mut z = super::file::compressor()?;
-    let mut raw = Vec::new();
-    let mut enc = bundle::Encoder::default();
     let mut segs = Vec::new();
     for (region, m) in by {
         let bundles: Vec<Bundle> = m.into_iter().map(|((s_shape, s_key, x, o, t_key), mask)| Bundle { s_shape, s_key, x, o, t_key, mask }).collect();
-        segs.push(Segment::encode(region, &bundles, &mut enc, &mut raw, &mut z)?);
+        let (targets, sources, bundles) = bundle::part_of(&bundles);
+        segs.extend(Segment::encode(region, &[bundle::Part { targets: &targets, sources: &sources, bundles: &bundles, new_x: u32::MAX, x_ids: &[] }], |_| true, &mut SegEncoder::default())?);
     }
     Ok((segs, sources.into_iter().collect()))
 }

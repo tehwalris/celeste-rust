@@ -11,16 +11,13 @@ use anyhow::{ensure, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::RwLock;
 
-use super::bundle::{self, Bundle};
-use super::edges::Segment;
+use super::bundle::{self, Ub};
+use super::edges::{SegEncoder, Segment};
 use super::set::{PackedTable, PlainTable};
 use super::visited::{Key, StateInfo, VisitedSet};
 use super::Sk;
 use crate::search::rem::Rem;
 use celeste_engine::exact::is_provisional;
-
-/// `JobScratch::e_of`'s mark of a provisional target.
-const PROV: u32 = u32::MAX;
 
 /// Items a chunk of an `Arena` holds (a power of two).
 const CHUNK_BITS: u32 = 10;
@@ -143,16 +140,16 @@ impl<N: Rem> Touched<N> {
         }
     }
 
-    /// Merge `cells` (`(cell, hull)`, ascending) into key `key`'s.
+    /// Merge `cells` (a chunk's pushes of one target, by cell) into key `key`'s.
     #[inline]
-    pub(crate) fn push(&mut self, key: Key, cells: &[(u8, AccOf<N>)]) {
+    pub(crate) fn push(&mut self, key: Key, cells: &[(u32, u8, AccOf<N>)]) {
         let e = self.place(key);
         let TouchedKey { cells: mask, start, .. } = *self.keys.at(e);
-        let add = cells.iter().fold(0u64, |m, x| m | 1u64 << x.0);
+        let add = cells.iter().fold(0u64, |m, x| m | 1u64 << x.1);
         let rank = |m: u64, c: u32| (m & ((1u64 << c) - 1)).count_ones();
         if add & !mask == 0 {
             let run = self.slots.slice_mut(start, mask.count_ones() as usize);
-            for &(c, ref a) in cells {
+            for &(_, c, ref a) in cells {
                 run[rank(mask, c as u32) as usize].merge(a);
             }
             return;
@@ -164,7 +161,7 @@ impl<N: Rem> Touched<N> {
             *self.slots.at_mut(at + rank(next, c)) = *self.slots.at(start + i as u32);
         }
         let run = self.slots.slice_mut(at, next.count_ones() as usize);
-        for &(c, ref a) in cells {
+        for &(_, c, ref a) in cells {
             run[rank(next, c as u32) as usize].merge(a);
         }
         self.states += (add & !mask).count_ones() as usize;
@@ -259,17 +256,6 @@ pub(crate) struct Chunk<N: Rem> {
     pub(crate) src_regions: Vec<u32>,
 }
 
-/// A unit bundle (24 B): its target's and source's index in its chunk, its
-/// transfer (the worker's local id), offset and target cells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Ub {
-    pub(crate) t: u32,
-    pub(crate) s: u32,
-    pub(crate) x: u32,
-    pub(crate) o: u32,
-    pub(crate) mask: u64,
-}
-
 pub(crate) struct RouteState<N: Rem> {
     pub(crate) shape: u64,
     pub(crate) slot: u32,
@@ -304,7 +290,6 @@ impl<N: Rem> RouteState<N> {
 }
 
 pub(crate) struct RegionCtx<'a> {
-    pub(crate) frame: u32,
     pub(crate) record: bool,
     /// Per worker, its local transfer ids' global ones.
     pub(crate) remaps: &'a [Vec<u32>],
@@ -477,158 +462,46 @@ impl UnitBundles {
     }
 }
 
-pub(crate) struct JobScratch {
-    /// The job's bundles into provisional targets.
-    prov: Vec<Bundle>,
-    /// The job's targets named densely, as met (and their keys): the
-    /// encoder's arrays the job's size, not its region's (up to 24M).
-    t_loc: rustc_hash2::FxHashMap<Key, u32>,
-    t_keys: Vec<Key>,
-    e_of: Vec<u32>,
-    s_of: Vec<u32>,
-    s_idx: rustc_hash2::FxHashMap<(u32, Key), u32>,
-    s_list: Vec<(u32, Key)>,
-    tbs: Vec<bundle::Tb>,
-    enc: bundle::Encoder,
-    raw: Vec<u8>,
-    z: zstd::bulk::Compressor<'static>,
-}
-
-/// Bundles a worker's region scratch keeps room for between jobs (~25 MB):
-/// heavy jobs are millions of bundles; with less, their buffers are remade.
-const SCRATCH_KEEP: usize = 1 << 20;
-
-impl JobScratch {
-    fn bound(&mut self) {
-        if self.prov.capacity() > SCRATCH_KEEP {
-            self.prov = Vec::new();
-        }
-        if self.tbs.capacity() > SCRATCH_KEEP {
-            self.tbs = Vec::with_capacity(SCRATCH_KEEP);
-            self.raw = Vec::new();
-            self.enc.bound(SCRATCH_KEEP);
-        }
-        if self.s_idx.capacity() > SCRATCH_KEEP {
-            self.s_idx = Default::default();
-            self.s_list = Vec::new();
-        }
-        if self.t_loc.capacity() > SCRATCH_KEEP {
-            self.t_loc = Default::default();
-            self.t_keys = Vec::new();
-        }
-    }
-
-}
-
-impl Default for JobScratch {
-    fn default() -> Self {
-        JobScratch {
-            prov: Vec::new(),
-            t_loc: Default::default(),
-            t_keys: Vec::new(),
-            e_of: Vec::new(),
-            s_of: Vec::new(),
-            s_idx: Default::default(),
-            s_list: Vec::new(),
-            tbs: Vec::new(),
-            enc: bundle::Encoder::default(),
-            raw: Vec::new(),
-            z: super::file::compressor().expect("a zstd compressor"),
-        }
-    }
-}
-
 /// THE REGION PHASE of one route over one slice's `chunks`: the pushes into
 /// its touched states; with `cx.record`, the slice's segment (some bundles
 /// wait: `RouteState::prov`).
 #[inline(never)]
-pub(crate) fn run_route<N: Rem>(st: &mut RouteState<N>, slice: u32, chunks: &[&Chunk<N>], cx: &RegionCtx, sc: &mut JobScratch) -> Result<()> {
-    let record = cx.record;
-    sc.tbs.clear();
-    sc.s_idx.clear();
-    sc.s_list.clear();
-    sc.t_loc.clear();
-    sc.t_keys.clear();
+pub(crate) fn run_route<N: Rem>(st: &mut RouteState<N>, slice: u32, chunks: &[&Chunk<N>], cx: &RegionCtx, enc: &mut SegEncoder) -> Result<()> {
+    let mut waits = false;
     for c in chunks {
-        let mut i = 0usize;
-        let mut cells: Vec<(u8, AccOf<N>)> = Vec::new();
-        while i < c.pushes.len() {
-            let t = c.pushes[i].0;
-            cells.clear();
-            while i < c.pushes.len() && c.pushes[i].0 == t {
-                cells.push((c.pushes[i].1, c.pushes[i].2));
-                i += 1;
-            }
-            let key = c.targets[t as usize].0;
+        for run in c.pushes.chunk_by(|a, b| a.0 == b.0) {
+            let key = c.targets[run[0].0 as usize].0;
             if is_provisional(key) {
                 st.prov_keys.insert(key);
             }
-            st.touched.push(key, &cells);
+            st.touched.push(key, run);
         }
         st.pushes += c.pushes.len() as u64;
-        if !record {
+        if !cx.record {
             continue;
         }
-        let remap: &[u32] = cx.remaps.get(c.worker as usize).map_or(&[], |m| m.as_slice());
         st.sources.extend(c.src_regions.iter().copied());
-        // The targets named in the job (`PROV`: a provisional one).
-        sc.e_of.clear();
-        for &(key, _) in &c.targets {
-            sc.e_of.push(if is_provisional(key) {
-                st.prov_keys.insert(key);
-                PROV
-            } else {
-                let n = sc.t_keys.len() as u32;
-                let l = *sc.t_loc.entry(key).or_insert(n);
-                if l == n {
-                    sc.t_keys.push(key);
-                }
-                l
-            });
-        }
-        sc.s_of.clear();
-        sc.s_of.resize(c.sources.len(), u32::MAX);
-        for b in &c.bundles {
-            // A worker's local id to its global one (`UnitSink::base`).
-            let x = match b.x.checked_sub(cx.new_xfers) {
-                None => b.x,
-                Some(l) => *remap.get(l as usize).ok_or_else(|| anyhow::anyhow!("frame {}: a bundle's transfer {} of worker {} has no global id", cx.frame, b.x, c.worker))?,
-            };
-            let e = sc.e_of[b.t as usize];
-            if e == PROV {
-                let (s_shape, s_key) = c.sources[b.s as usize];
-                sc.prov.push(Bundle { s_shape, s_key, x, o: b.o, t_key: c.targets[b.t as usize].0, mask: b.mask });
-                continue;
-            }
-            let s = match sc.s_of[b.s as usize] {
-                u32::MAX => {
-                    let src = c.sources[b.s as usize];
-                    let n = sc.s_list.len() as u32;
-                    let k = *sc.s_idx.entry(src).or_insert(n);
-                    if k == n {
-                        sc.s_list.push(src);
-                    }
-                    sc.s_of[b.s as usize] = k;
-                    k
-                }
-                k => k,
-            };
-            sc.tbs.push(bundle::Tb { t: e, s, x, o: b.o, mask: b.mask });
+        for &(key, _) in c.targets.iter().filter(|t| is_provisional(t.0)) {
+            st.prov_keys.insert(key);
+            waits = true;
         }
     }
-    if !sc.tbs.is_empty() {
-        let keys = &sc.t_keys;
-        sc.enc.encode(&sc.tbs, keys.len(), |l| keys[l as usize], &sc.s_list, &mut sc.raw);
-        let region = st.region.unwrap_or(u32::MAX);
-        let mut seg = Segment::of_raw(region, &sc.raw, sc.tbs.len() as u32, sc.tbs.iter().map(|t| t.mask.count_ones() as u64).sum(), &mut sc.z)?;
+    if !cx.record {
+        return Ok(());
+    }
+    let parts: Vec<bundle::Part> = chunks
+        .iter()
+        .filter(|c| !c.bundles.is_empty())
+        .map(|c| bundle::Part { targets: &c.targets, sources: &c.sources, bundles: &c.bundles, new_x: cx.new_xfers, x_ids: cx.remaps.get(c.worker as usize).map_or(&[], |m| m.as_slice()) })
+        .collect();
+    if let Some(mut seg) = Segment::encode(st.region.unwrap_or(u32::MAX), &parts, |k| !is_provisional(k), enc)? {
         seg.bytes = seg.bytes.spill(cx.spool)?;
         st.segs.push(((0, slice), seg));
     }
-    if !sc.prov.is_empty() {
-        st.prov.push((slice, Segment::encode(u32::MAX, &sc.prov, &mut sc.enc, &mut sc.raw, &mut sc.z)?));
-        sc.prov.clear();
+    if waits {
+        st.prov.extend(Segment::encode(u32::MAX, &parts, is_provisional, enc)?.map(|seg| (slice, seg)));
     }
-    sc.bound();
+    enc.bound();
     Ok(())
 }
 
@@ -736,25 +609,18 @@ pub(crate) fn sealed<N: Rem>(touch: Touch<N>, parts: Vec<SealPart<N>>) -> Result
 }
 
 /// A WAITED segment re-encoded for `region` with final keys.
-pub(crate) fn reencode(seg: &Segment, region: u32, finals: &FxHashMap<Key, Key>, enc: &mut bundle::Encoder, z: &mut zstd::bulk::Compressor<'static>) -> Result<Segment> {
+pub(crate) fn reencode(seg: &Segment, region: u32, finals: &FxHashMap<Key, Key>) -> Result<Segment> {
     let (mut dz, mut raw) = (zstd::bulk::Decompressor::new()?, Vec::new());
     let super::scratch::Body::Mem(bytes) = &seg.bytes else { anyhow::bail!("a waiting segment spooled") };
     super::file::decompress(bytes, seg.raw as usize, &mut dz, &mut raw)?;
-    let mut v: Vec<Bundle> = Vec::with_capacity(seg.bundles as usize);
-    let mut missing = false;
-    bundle::Block::open(&raw)?.bundles(|mut b| {
-        if is_provisional(b.t_key) {
-            match finals.get(&b.t_key) {
-                Some(&k) => b.t_key = k,
-                None => missing = true,
-            }
-        }
-        v.push(b);
-    })?;
-    ensure!(!missing, "a provisional target key without its final key");
-    ensure!(v.len() == seg.bundles as usize, "a waiting segment of {} bundles decoded to {}", seg.bundles, v.len());
-    let mut out = Vec::new();
-    Segment::encode(region, &v, enc, &mut out, z)
+    let blk = bundle::Block::open(&raw)?;
+    let final_key = |k: &Key| finals.get(k).map(|&k| (k, 0)).ok_or_else(|| anyhow::anyhow!("a provisional target key without its final key"));
+    let targets = blk.t_keys.iter().map(final_key).collect::<Result<Vec<_>>>()?;
+    let mut bundles: Vec<Ub> = Vec::with_capacity(blk.records_len());
+    blk.records(|r| bundles.push(*r));
+    let part = bundle::Part { targets: &targets, sources: &blk.sources, bundles: &bundles, new_x: u32::MAX, x_ids: &[] };
+    let again = Segment::encode(region, &[part], |_| true, &mut SegEncoder::default())?;
+    again.filter(|a| a.bundles == seg.bundles).ok_or_else(|| anyhow::anyhow!("a waiting segment of {} bundles not made again whole", seg.bundles))
 }
 
 #[cfg(test)]
@@ -780,9 +646,9 @@ mod tests {
                     ((next() % 64) as u8, a)
                 })
                 .collect();
-            let cells: Vec<(u8, AccOf<Fixed>)> = cells.into_iter().collect();
+            let cells: Vec<(u32, u8, AccOf<Fixed>)> = cells.into_iter().map(|(c, a)| (0, c, a)).collect();
             touched.push(key, &cells);
-            for (c, a) in cells {
+            for (_, c, a) in cells {
                 want.entry((key, c)).or_default().merge(&a);
             }
         }

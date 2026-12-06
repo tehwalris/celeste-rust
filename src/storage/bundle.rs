@@ -7,10 +7,11 @@
 //!
 //! A BLOCK holds a target region's bundles (a frame's, or a segment): its
 //! distinct target keys and source (shape, key)s sorted and delta-coded
-//! (its dictionaries; ranks, not ids), then the bundles as a sorted trie
-//! (`put_record`), zstd -1 at rest. The trie's order is mask first (equal
-//! masks together), then offset, transfer, source, target: measured
-//! smallest of the 48 orders with absolute masks (~0.08 B an edge).
+//! (its dictionaries; ranks, not ids), its GROUPS (mask, offset, transfer:
+//! few), then the records BY SOURCE - a count a source, then two columns,
+//! each record's group and its target - zstd -1 at rest. Made for the
+//! forward to write (no sort of the whole block) and to skip sources in;
+//! small because a source's groups are its neighbours' (~1 B a bundle).
 
 use anyhow::{anyhow, ensure, Result};
 
@@ -133,17 +134,6 @@ pub(crate) fn get_off(b: &[u8], pos: &mut usize) -> u32 {
     }
 }
 
-/// A bundle as a block's record holds it: source and target as ranks into
-/// the block's dictionaries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Ranked {
-    pub(crate) s: u32,
-    pub(crate) t: u32,
-    pub(crate) x: u32,
-    pub(crate) o: u32,
-    pub(crate) mask: u64,
-}
-
 /// The EDGES of a record or bundle: of its target cells `mask` (target
 /// region slot `t_slot`) at offset `o`, `f(local, target cell, source cell)`
 /// each.
@@ -158,17 +148,17 @@ pub(crate) fn edges(mask: u64, t_slot: u32, o: u32, mut f: impl FnMut(u32, u32, 
 /// A block's dictionaries: the target keys, then the sources, each sorted
 /// and delta-coded (a source's shape as `shape + 1`, or 0 for the previous
 /// one's, its key raw or as a delta).
-pub(crate) fn write_dicts(t: &[Key], s: &[(u32, Key)], out: &mut Vec<u8>) {
+fn write_dicts(t: &[(Key, u32)], s: &[((u32, Key), u32)], out: &mut Vec<u8>) {
     put_varint(out, t.len() as u64);
     let mut prev = 0u128;
-    for (i, &k) in t.iter().enumerate() {
+    for (i, &(k, _)) in t.iter().enumerate() {
         let w = wide(k);
         put_varint128(out, if i == 0 { w } else { w - prev });
         prev = w;
     }
     put_varint(out, s.len() as u64);
     let (mut ps, mut pk) = (0u32, 0u128);
-    for (i, &(shape, k)) in s.iter().enumerate() {
+    for (i, &((shape, k), _)) in s.iter().enumerate() {
         let w = wide(k);
         if i > 0 && shape == ps {
             out.push(0);
@@ -181,64 +171,44 @@ pub(crate) fn write_dicts(t: &[Key], s: &[(u32, Key)], out: &mut Vec<u8>) {
     }
 }
 
-/// One record of a block (`vals`: mask, offset, transfer, source,
-/// target), after `prev`: its level byte (the first field that changed),
-/// that field's delta, the later fields raw (a mask its 8 bytes, an offset
-/// short-coded, never a delta).
-#[inline]
-fn put_record(out: &mut Vec<u8>, prev: Option<&[u64; 5]>, vals: &[u64; 5]) {
-    let l = match prev {
-        None => 0,
-        Some(p) => (0..5).find(|&i| vals[i] != p[i]).expect("distinct records"),
+/// What many of a block's records share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Group {
+    pub(crate) mask: u64,
+    pub(crate) o: u32,
+    pub(crate) x: u32,
+}
+
+/// A column, the 32 bits of each of `v` from `bit` on, all below `n`: 2
+/// bytes each where they fit, else 4.
+fn put_column(out: &mut Vec<u8>, v: &[u64], bit: u32, n: usize) {
+    let (at, w) = (out.len(), if n <= 1 << 16 { 2 } else { 4 });
+    out.resize(at + w * v.len(), 0);
+    let values = v.iter().map(|x| (x >> bit) as u32);
+    match w {
+        2 => out[at..].chunks_exact_mut(2).zip(values).for_each(|(b, x)| b.copy_from_slice(&(x as u16).to_le_bytes())),
+        _ => out[at..].chunks_exact_mut(4).zip(values).for_each(|(b, x)| b.copy_from_slice(&x.to_le_bytes())),
+    }
+}
+
+fn get_column(b: &[u8], pos: &mut usize, len: usize, n: usize) -> Result<Vec<u32>> {
+    let w = if n <= 1 << 16 { 2 } else { 4 };
+    ensure!(b.len() - *pos >= w * len, "an edge block ends in a column");
+    let b = &b[*pos..*pos + w * len];
+    *pos += w * len;
+    let v: Vec<u32> = match w {
+        2 => b.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]]) as u32).collect(),
+        _ => b.chunks_exact(4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect(),
     };
-    out.push(l as u8);
-    for i in l..5 {
-        match i {
-            0 => out.extend_from_slice(&vals[0].to_le_bytes()),
-            1 => put_off(out, vals[1] as u32),
-            _ => match prev {
-                Some(p) if i == l => put_varint(out, vals[i] - p[i]),
-                _ => put_varint(out, vals[i]),
-            },
-        }
-    }
+    let max = v.iter().fold(0, |m, &x| m.max(x));
+    ensure!(len == 0 || (max as usize) < n, "an edge block's column holds {max}, not below {n}");
+    Ok(v)
 }
 
-/// Encode `bundles` (distinct, any order) as a raw block into `out`
-/// (cleared): the reference the grouped `Encoder` is checked against.
-#[cfg(test)]
-pub(crate) fn encode(bundles: &[Bundle], out: &mut Vec<u8>) {
-    out.clear();
-    let mut t: Vec<Key> = bundles.iter().map(|b| b.t_key).collect();
-    t.sort_unstable();
-    t.dedup();
-    let mut s: Vec<(u32, Key)> = bundles.iter().map(|b| (b.s_shape, b.s_key)).collect();
-    s.sort_unstable();
-    s.dedup();
-    write_dicts(&t, &s, out);
-    // The records sorted by the order's fields (ranks through hash maps:
-    // a dictionary's order is its keys').
-    let t_rank: rustc_hash2::FxHashMap<Key, u32> = t.iter().enumerate().map(|(i, &k)| (k, i as u32)).collect();
-    let s_rank: rustc_hash2::FxHashMap<(u32, Key), u32> = s.iter().enumerate().map(|(i, &k)| (k, i as u32)).collect();
-    let mut recs: Vec<[u64; 5]> = bundles
-        .iter()
-        .map(|b| {
-            [b.mask, b.o as u64, b.x as u64, s_rank[&(b.s_shape, b.s_key)] as u64, t_rank[&b.t_key] as u64]
-        })
-        .collect();
-    recs.sort_unstable();
-    debug_assert!(recs.windows(2).all(|w| w[0] != w[1]), "bundles distinct");
-    put_varint(out, recs.len() as u64);
-    for (k, vals) in recs.iter().enumerate() {
-        put_record(out, k.checked_sub(1).map(|j| &recs[j]), vals);
-    }
-}
-
-/// A bundle as the region phase holds it: its target named by an id (the
-/// region table's entry, whose key the encoder looks up), its source by
-/// its index in the route's source list.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Tb {
+/// A bundle (24 B) naming its target and source by their index in lists: a
+/// `Part`'s, or a block's dictionaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ub {
     pub(crate) t: u32,
     pub(crate) s: u32,
     pub(crate) x: u32,
@@ -246,172 +216,203 @@ pub(crate) struct Tb {
     pub(crate) mask: u64,
 }
 
-/// The block encoder of the region phase (writes `encode`'s format), its
-/// scratch reused block to block: targets and sources ranked through dense
-/// arrays over their ids, the records GROUPED by (mask, offset, transfer) -
-/// a block has few, ~1 per 20-50 bundles - so no sort of the whole block.
-#[derive(Default)]
-pub(crate) struct Encoder {
-    t_rank: Vec<u32>,
-    tids: Vec<u32>,
-    s_perm: Vec<u32>,
-    gid: rustc_hash2::FxHashMap<(u64, u64), u32>,
-    groups: Vec<(u64, u64, u32)>,
-    item_g: Vec<u32>,
-    at: Vec<u32>,
-    st: Vec<u64>,
+/// Bundles to encode, distinct in a block: their targets (keys; each one
+/// some bundle's) and sources, and the global ids of the transfers from
+/// `new_x` on.
+#[derive(Clone, Copy)]
+pub(crate) struct Part<'a> {
+    pub(crate) targets: &'a [(Key, u64)],
+    pub(crate) sources: &'a [(u32, Key)],
+    pub(crate) bundles: &'a [Ub],
+    pub(crate) new_x: u32,
+    pub(crate) x_ids: &'a [u32],
 }
 
+/// The block encoder, its scratch reused block to block.
+#[derive(Default)]
+pub(crate) struct Encoder {
+    /// The block's targets and sources numbered as met; per part's target
+    /// its number, then its rank (`NONE`: not the block's).
+    t_id: rustc_hash2::FxHashMap<Key, u32>,
+    t_keys: Vec<(Key, u32)>,
+    t_of: Vec<u32>,
+    s_id: rustc_hash2::FxHashMap<(u32, Key), u32>,
+    sources: Vec<((u32, Key), u32)>,
+    /// The part's sources' numbers, each bundle's.
+    s_of: Vec<u32>,
+    b_s: Vec<u32>,
+    /// Per source its records' count, then its next one's place.
+    at: Vec<u32>,
+    groups: Vec<Group>,
+    /// Per hash the last group made of it: a group another took the place
+    /// of is made again.
+    cache: Vec<u32>,
+    /// The records by source, `group << 32 | target`.
+    recs: Vec<u64>,
+    /// Per group its number, as the sources meet them; and back.
+    number: Vec<u32>,
+    order: Vec<u32>,
+}
+
+/// `Encoder::cache`'s slots.
+const CACHE_BITS: u32 = 10;
+
+const NONE: u32 = u32::MAX;
+
 impl Encoder {
-    /// Buffers back to default if any has room for more than `keep` items.
+    /// Buffers back to default if one has room for more than `keep` bundles.
     pub(crate) fn bound(&mut self, keep: usize) {
-        let big = [self.t_rank.capacity(), self.tids.capacity(), self.s_perm.capacity(), self.item_g.capacity(), self.at.capacity(), self.st.capacity(), self.groups.capacity(), self.gid.capacity()].into_iter().any(|c| c > keep);
-        if big {
+        if self.b_s.capacity() > keep || self.t_id.capacity() > keep || self.s_id.capacity() > keep {
             *self = Encoder::default();
         }
     }
 
-}
-
-impl Encoder {
-    /// `bundles` (distinct, any order) as a raw block into `out`
-    /// (cleared), targets and sources numbered as met: the waiting bundles,
-    /// in the region phase and again at the frame's end (`route::reencode`).
-    pub(crate) fn encode_bundles(&mut self, bundles: &[Bundle], out: &mut Vec<u8>) {
-        let mut t_id: rustc_hash2::FxHashMap<Key, u32> = Default::default();
-        let mut s_id: rustc_hash2::FxHashMap<(u32, Key), u32> = Default::default();
-        let (mut t_keys, mut s_list): (Vec<Key>, Vec<(u32, Key)>) = (Vec::new(), Vec::new());
-        let items: Vec<Tb> = bundles
-            .iter()
-            .map(|b| {
-                let n = t_keys.len() as u32;
-                let t = *t_id.entry(b.t_key).or_insert(n);
-                if t == n {
-                    t_keys.push(b.t_key);
-                }
-                let n = s_list.len() as u32;
-                let s = *s_id.entry((b.s_shape, b.s_key)).or_insert(n);
-                if s == n {
-                    s_list.push((b.s_shape, b.s_key));
-                }
-                Tb { t, s, x: b.x, o: b.o, mask: b.mask }
-            })
-            .collect();
-        self.encode(&items, t_keys.len(), |l| t_keys[l as usize], &s_list, out);
-    }
-
-    /// `items` (distinct) as a raw block into `out` (cleared):
-    /// target ids below `n_ids`, their keys `t_key(id)`; source indices into
-    /// `sources` (distinct; each one some item's).
-    pub(crate) fn encode(&mut self, items: &[Tb], n_ids: usize, t_key: impl Fn(u32) -> Key, sources: &[(u32, Key)], out: &mut Vec<u8>) {
+    /// The bundles of `parts` into the target keys `take` says as a raw
+    /// block into `out` (cleared): its bundles, its edges.
+    pub(crate) fn encode(&mut self, parts: &[Part], take: impl Fn(Key) -> bool, out: &mut Vec<u8>) -> Result<(u32, u64)> {
         out.clear();
-        if self.t_rank.len() < n_ids {
-            self.t_rank.resize(n_ids, u32::MAX);
-        }
-        self.tids.clear();
-        for it in items {
-            if self.t_rank[it.t as usize] == u32::MAX {
-                self.t_rank[it.t as usize] = 0;
-                self.tids.push(it.t);
-            }
-        }
-        let mut tk: Vec<(Key, u32)> = self.tids.iter().map(|&t| (t_key(t), t)).collect();
-        tk.sort_unstable();
-        for (r, &(_, t)) in tk.iter().enumerate() {
-            self.t_rank[t as usize] = r as u32;
-        }
-        let mut order: Vec<u32> = (0..sources.len() as u32).collect();
-        order.sort_unstable_by_key(|&i| sources[i as usize]);
-        self.s_perm.clear();
-        self.s_perm.resize(order.len(), 0);
-        for (r, &i) in order.iter().enumerate() {
-            self.s_perm[i as usize] = r as u32;
-        }
-        let t: Vec<Key> = tk.iter().map(|x| x.0).collect();
-        let s: Vec<(u32, Key)> = order.iter().map(|&i| sources[i as usize]).collect();
-        write_dicts(&t, &s, out);
-        // The groups: (mask, o << 32 | x), numbered as met.
-        self.gid.clear();
+        self.t_id.clear();
+        self.s_id.clear();
         self.groups.clear();
-        self.item_g.clear();
-        let mut last: Option<((u64, u64), u32)> = None;
-        for it in items {
-            let k = (it.mask, (it.o as u64) << 32 | it.x as u64);
-            let g = match last {
-                Some((l, g)) if l == k => g,
-                _ => {
-                    let n = self.groups.len() as u32;
-                    let g = *self.gid.entry(k).or_insert(n);
-                    if g == n {
-                        self.groups.push((k.0, k.1, 0));
-                    }
-                    last = Some((k, g));
-                    g
+        self.t_keys.clear();
+        self.sources.clear();
+        for v in [&mut self.t_of, &mut self.b_s, &mut self.at] {
+            v.clear();
+        }
+        let mut edges = 0u64;
+        for p in parts {
+            let first = self.t_of.len();
+            for &(key, _) in p.targets {
+                let n = self.t_keys.len() as u32;
+                let t = if take(key) { *self.t_id.entry(key).or_insert(n) } else { NONE };
+                if t == n {
+                    self.t_keys.push((key, n));
                 }
-            };
-            self.groups[g as usize].2 += 1;
-            self.item_g.push(g);
-        }
-        // The groups in order, each one's place; its (s << 32 | t)s there.
-        let mut by: Vec<u32> = (0..self.groups.len() as u32).collect();
-        by.sort_unstable_by_key(|&g| (self.groups[g as usize].0, self.groups[g as usize].1));
-        self.at.clear();
-        self.at.resize(self.groups.len(), 0);
-        let mut n = 0u32;
-        for &g in &by {
-            self.at[g as usize] = n;
-            n += self.groups[g as usize].2;
-        }
-        self.st.clear();
-        self.st.resize(items.len(), 0);
-        for (it, &g) in items.iter().zip(&self.item_g) {
-            let p = &mut self.at[g as usize];
-            self.st[*p as usize] = (self.s_perm[it.s as usize] as u64) << 32 | self.t_rank[it.t as usize] as u64;
-            *p += 1;
-        }
-        for &t in &self.tids {
-            self.t_rank[t as usize] = u32::MAX;
-        }
-        put_varint(out, items.len() as u64);
-        let mut prev: Option<[u64; 5]> = None;
-        let mut a = 0usize;
-        for &g in &by {
-            let (mask, ox, len) = self.groups[g as usize];
-            let run = &mut self.st[a..a + len as usize];
-            run.sort_unstable();
-            debug_assert!(run.windows(2).all(|w| w[0] != w[1]), "bundles distinct");
-            // The group's first record after the last group's; the rest
-            // share its mask, offset and transfer: `put_record` at level 3
-            // (the source's delta, the target) or 4 (the target's delta).
-            let vals = |st: u64| [mask, ox >> 32, ox & 0xffff_ffff, st >> 32, st & 0xffff_ffff];
-            put_record(out, prev.as_ref(), &vals(run[0]));
-            for w in run.windows(2) {
-                let ((ps, pt), (s, t)) = ((w[0] >> 32, w[0] & 0xffff_ffff), (w[1] >> 32, w[1] & 0xffff_ffff));
-                if s == ps {
-                    out.push(4);
-                    put_varint(out, t - pt);
-                } else {
-                    out.push(3);
-                    put_varint(out, s - ps);
-                    put_varint(out, t);
-                }
+                self.t_of.push(t);
             }
-            prev = Some(vals(run[run.len() - 1]));
-            a += len as usize;
+            let t_of = &self.t_of[first..];
+            self.s_of.clear();
+            self.s_of.resize(p.sources.len(), NONE);
+            self.b_s.extend(p.bundles.iter().map(|b| {
+                if t_of[b.t as usize] == NONE {
+                    return NONE;
+                }
+                let s = &mut self.s_of[b.s as usize];
+                if *s == NONE {
+                    let n = self.sources.len() as u32;
+                    *s = *self.s_id.entry(p.sources[b.s as usize]).or_insert(n);
+                    if *s == n {
+                        self.sources.push((p.sources[b.s as usize], n));
+                        self.at.push(0);
+                    }
+                }
+                self.at[*s as usize] += 1;
+                edges += b.mask.count_ones() as u64;
+                *s
+            }));
         }
+        // The dictionaries; the targets' ranks, each source's place.
+        self.t_keys.sort_unstable();
+        self.sources.sort_unstable();
+        write_dicts(&self.t_keys, &self.sources, out);
+        let mut rank = vec![0u32; self.t_keys.len()];
+        for (r, &(_, t)) in self.t_keys.iter().enumerate() {
+            rank[t as usize] = r as u32;
+        }
+        for t in self.t_of.iter_mut().filter(|t| **t != NONE) {
+            *t = rank[*t as usize];
+        }
+        let mut n = 0u32;
+        for &(_, s) in &self.sources {
+            let at = &mut self.at[s as usize];
+            put_varint(out, *at as u64);
+            (*at, n) = (n, n + *at);
+        }
+        // The records, placed by source.
+        self.cache.resize(1 << CACHE_BITS, 0);
+        self.recs.resize(n as usize, 0);
+        let (mut t_of, mut b_s) = (&self.t_of[..], &self.b_s[..]);
+        for p in parts {
+            for (b, &s) in p.bundles.iter().zip(b_s) {
+                if s == NONE {
+                    continue;
+                }
+                let x = match b.x.checked_sub(p.new_x) {
+                    None => b.x,
+                    Some(l) => *p.x_ids.get(l as usize).ok_or_else(|| anyhow!("a bundle's transfer {} has no global id", b.x))?,
+                };
+                let group = Group { mask: b.mask, o: b.o, x };
+                let h = (b.mask ^ (b.o as u64) << 40 ^ (x as u64) << 8).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - CACHE_BITS);
+                let g = &mut self.cache[h as usize];
+                if self.groups.get(*g as usize) != Some(&group) {
+                    *g = self.groups.len() as u32;
+                    self.groups.push(group);
+                }
+                let at = &mut self.at[s as usize];
+                self.recs[*at as usize] = (*g as u64) << 32 | t_of[b.t as usize] as u64;
+                *at += 1;
+            }
+            (t_of, b_s) = (&t_of[p.targets.len()..], &b_s[p.bundles.len()..]);
+        }
+        // The groups numbered again as the sources meet them, a source's
+        // records in their order: alike its neighbours'.
+        self.order.clear();
+        self.number.clear();
+        self.number.resize(self.groups.len(), NONE);
+        let mut first = 0usize;
+        for &(_, s) in &self.sources {
+            let end = self.at[s as usize] as usize;
+            let run = &mut self.recs[first..end];
+            for r in run.iter_mut() {
+                let number = &mut self.number[(*r >> 32) as usize];
+                if *number == NONE {
+                    *number = self.order.len() as u32;
+                    self.order.push((*r >> 32) as u32);
+                }
+                *r = (*number as u64) << 32 | *r & 0xffff_ffff;
+            }
+            run.sort_unstable();
+            first = end;
+        }
+        let groups = || self.order.iter().map(|&g| self.groups[g as usize]);
+        put_varint(out, self.groups.len() as u64);
+        groups().for_each(|g| out.extend_from_slice(&g.mask.to_le_bytes()));
+        groups().for_each(|g| put_off(out, g.o));
+        groups().for_each(|g| put_varint(out, g.x as u64));
+        put_column(out, &self.recs, 32, self.groups.len());
+        put_column(out, &self.recs, 0, self.t_keys.len());
+        Ok((n, edges))
     }
 }
 
-/// A raw block, its dictionaries read; `records` walks its bundles.
-pub(crate) struct Block<'a> {
+/// `bundles` (distinct) as a part: its targets, sources and bundles.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn part_of(bundles: &[Bundle]) -> (Vec<(Key, u64)>, Vec<(u32, Key)>, Vec<Ub>) {
+    let (mut targets, mut sources): (Vec<(Key, u64)>, Vec<(u32, Key)>) = bundles.iter().map(|b| ((b.t_key, 0), (b.s_shape, b.s_key))).unzip();
+    targets.sort_unstable();
+    targets.dedup();
+    targets.reverse();
+    sources.sort_unstable();
+    sources.dedup();
+    sources.reverse();
+    let ubs = bundles.iter().map(|b| Ub { t: targets.binary_search_by(|x| (b.t_key, 0).cmp(x)).unwrap() as u32, s: sources.binary_search_by(|x| (b.s_shape, b.s_key).cmp(x)).unwrap() as u32, x: b.x, o: b.o, mask: b.mask }).collect();
+    (targets, sources, ubs)
+}
+
+/// A block, read: a source's records are `starts[s]..starts[s + 1]` of the
+/// columns.
+pub(crate) struct Block {
     pub(crate) t_keys: Vec<Key>,
     pub(crate) sources: Vec<(u32, Key)>,
-    body: &'a [u8],
-    n: usize,
+    pub(crate) groups: Vec<Group>,
+    starts: Vec<u32>,
+    g: Vec<u32>,
+    t: Vec<u32>,
 }
 
-impl<'a> Block<'a> {
-    pub(crate) fn open(raw: &'a [u8]) -> Result<Self> {
+impl Block {
+    pub(crate) fn open(raw: &[u8]) -> Result<Self> {
         let mut pos = 0usize;
         let nt = get_varint(raw, &mut pos) as usize;
         let mut t_keys = Vec::with_capacity(nt);
@@ -434,89 +435,51 @@ impl<'a> Block<'a> {
             }
             sources.push((ps, narrow(pk)));
         }
-        let n = get_varint(raw, &mut pos) as usize;
-        ensure!(pos <= raw.len(), "an edge block's dictionaries past its end");
-        Ok(Block { t_keys, sources, body: &raw[pos..], n })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-
-    /// Every record, in the block's order (`put_record`'s: the fields from
-    /// the level on, the level's a delta past the first record).
-    pub(crate) fn records(&self, f: impl FnMut(&Ranked)) -> Result<()> {
-        self.records_of(|_| true, f)
-    }
-
-    /// The records of the sources `wanted` says (by rank), in the block's
-    /// order. A source comes with the run of level-4 records after it (its
-    /// next targets: the order is by mask, offset, transfer, source,
-    /// target): one not wanted, the run's varints are stepped over, not
-    /// decoded.
-    pub(crate) fn records_of(&self, mut wanted: impl FnMut(u32) -> bool, mut f: impl FnMut(&Ranked)) -> Result<()> {
-        let b = self.body;
-        let mut pos = 0usize;
-        let mut r = Ranked { s: 0, t: 0, x: 0, o: 0, mask: 0 };
-        let mut k = 0usize;
-        while k < self.n {
-            ensure!(pos < b.len(), "an edge block ends at its record {k} of {}", self.n);
-            let l = b[pos] as usize;
-            pos += 1;
-            ensure!(l < 5 && (k > 0 || l == 0), "an edge block's record {k} at level {l}");
-            // A field at the level is a delta (past the first record: the
-            // level is then 0), one after it raw.
-            let field = |at: usize, v: u32, b: &[u8], pos: &mut usize| if l == at { v.wrapping_add(get_varint(b, pos) as u32) } else { get_varint(b, pos) as u32 };
-            if l == 0 {
-                r.mask = u64::from_le_bytes(b[pos..pos + 8].try_into().unwrap());
-                pos += 8;
-            }
-            if l <= 1 {
-                r.o = get_off(b, &mut pos);
-            }
-            if l <= 2 {
-                r.x = field(2, r.x, b, &mut pos);
-            }
-            if l <= 3 {
-                r.s = field(3, r.s, b, &mut pos);
-            }
-            r.t = field(4, r.t, b, &mut pos);
-            k += 1;
-            if l <= 3 && !wanted(r.s) {
-                // A level-4 record is its level byte and one varint.
-                while k < self.n && b.get(pos) == Some(&4) {
-                    pos += 1;
-                    while b.get(pos).is_some_and(|&x| x & 0x80 != 0) {
-                        pos += 1;
-                    }
-                    (pos, k) = (pos + 1, k + 1);
-                }
-                continue;
-            }
-            f(&r);
+        let mut starts = vec![0u32];
+        let mut n = 0u32;
+        for _ in 0..ns {
+            n += get_varint(raw, &mut pos) as u32;
+            starts.push(n);
         }
-        ensure!(pos == b.len(), "an edge block did not decode to its end ({pos} of {} bytes)", b.len());
-        Ok(())
+        let ng = get_varint(raw, &mut pos) as usize;
+        ensure!(raw.len() - pos >= 8 * ng, "an edge block ends in its groups");
+        let mut groups: Vec<Group> = raw[pos..pos + 8 * ng].chunks_exact(8).map(|m| Group { mask: u64::from_le_bytes(m.try_into().expect("8 bytes")), o: 0, x: 0 }).collect();
+        pos += 8 * ng;
+        groups.iter_mut().for_each(|g| g.o = get_off(raw, &mut pos));
+        groups.iter_mut().for_each(|g| g.x = get_varint(raw, &mut pos) as u32);
+        let g = get_column(raw, &mut pos, n as usize, ng)?;
+        let t = get_column(raw, &mut pos, n as usize, nt)?;
+        ensure!(pos == raw.len(), "an edge block did not decode to its end ({pos} of {} bytes)", raw.len());
+        Ok(Block { t_keys, sources, groups, starts, g, t })
+    }
+
+    /// Every record, by source.
+    pub(crate) fn records(&self, mut f: impl FnMut(&Ub)) {
+        for s in 0..self.sources.len() as u32 {
+            for (g, t) in self.run(s) {
+                let Group { mask, o, x } = self.groups[g as usize];
+                f(&Ub { s, t, x, o, mask });
+            }
+        }
+    }
+
+    /// Source `s`'s records: each one's group and target.
+    pub(crate) fn run(&self, s: u32) -> impl ExactSizeIterator<Item = (u32, u32)> + '_ {
+        let run = self.starts[s as usize] as usize..self.starts[s as usize + 1] as usize;
+        self.g[run.clone()].iter().copied().zip(self.t[run].iter().copied())
     }
 
     /// Its records' count.
     pub(crate) fn records_len(&self) -> usize {
-        self.n
+        self.g.len()
     }
 
     /// Every bundle, keys resolved.
-    pub(crate) fn bundles(&self, mut f: impl FnMut(Bundle)) -> Result<()> {
-        let (t, s) = (&self.t_keys, &self.sources);
-        let mut bad = None;
-        self.records(|r| match (t.get(r.t as usize), s.get(r.s as usize)) {
-            (Some(&t_key), Some(&(s_shape, s_key))) => f(Bundle { s_shape, s_key, x: r.x, o: r.o, t_key, mask: r.mask }),
-            _ => bad = Some(*r),
-        })?;
-        match bad {
-            Some(r) => Err(anyhow!("an edge block's record names rank s {} t {} past its dictionaries ({}, {})", r.s, r.t, s.len(), t.len())),
-            None => Ok(()),
-        }
+    pub(crate) fn bundles(&self, mut f: impl FnMut(Bundle)) {
+        self.records(|r| {
+            let (s_shape, s_key) = self.sources[r.s as usize];
+            f(Bundle { s_shape, s_key, x: r.x, o: r.o, t_key: self.t_keys[r.t as usize], mask: r.mask });
+        })
     }
 }
 
@@ -589,73 +552,56 @@ mod tests {
         assert!(some > 1000 && none > 1000, "{some} shifted, {none} refused");
     }
 
-    /// A block decodes to its bundles, wide keys and shapes included (records
-    /// at every level); compression round-trips.
+    /// A block decodes to its bundles, wide keys and shapes included;
+    /// compression round-trips.
     #[test]
     fn blocks_round_trip() {
         let mut v = 7u64;
-        let mut bundles: Vec<Bundle> = (0..3000)
-            .map(|i| {
-                let s_shape = (lcg(&mut v) % 3) as u32;
-                let s_key = if i % 97 == 0 { (lcg(&mut v), lcg(&mut v)) } else { (0, lcg(&mut v) % 50) };
-                let t_key = if i % 89 == 0 { (1 << 40, lcg(&mut v)) } else { (0, lcg(&mut v) % 40) };
-                let (sc, tc) = ((lcg(&mut v) % (GRID as u64 * GRID as u64 + 1)) as u32, (lcg(&mut v) % 64) as u32);
-                Bundle { s_shape, s_key, x: (lcg(&mut v) % 300) as u32, o: offset(sc, tc), t_key, mask: lcg(&mut v) | 1 }
-            })
-            .collect();
-        bundles.sort_unstable();
-        bundles.dedup_by_key(|b| (b.s_shape, b.s_key, b.x, b.o, b.t_key));
         let mut z = super::super::file::compressor().unwrap();
         let mut d = zstd::bulk::Decompressor::new().unwrap();
-        let mut raw = Vec::new();
-        encode(&bundles, &mut raw);
-        let stored = super::super::file::compress(&raw, &mut z).unwrap();
-        let mut back = Vec::new();
-        super::super::file::decompress(&stored, raw.len(), &mut d, &mut back).unwrap();
-        assert_eq!(back, raw);
-        let mut got = Vec::new();
-        Block::open(&back).unwrap().bundles(|b| got.push(b)).unwrap();
-        got.sort_unstable();
-        assert_eq!(got, bundles);
-        // `records_of`: exactly the wanted sources' records, in order.
-        let blk = Block::open(&back).unwrap();
-        let mut all = Vec::new();
-        blk.records(|r| all.push(*r)).unwrap();
-        assert_eq!(all.len(), blk.records_len());
-        for m in [0u32, 1, 2, 3, 7] {
-            let wanted = |s: u32| (s.wrapping_mul(2_654_435_761) >> 7) % 8 <= m;
-            let mut some = Vec::new();
-            blk.records_of(wanted, |r| some.push(*r)).unwrap();
-            assert_eq!(some, all.iter().copied().filter(|r| wanted(r.s)).collect::<Vec<_>>(), "sources wanted below {m}");
-        }
-        // The region phase's encoder writes what `encode` does.
-        let mut ids: Vec<Key> = bundles.iter().map(|b| b.t_key).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let mut srcs: Vec<(u32, Key)> = bundles.iter().map(|b| (b.s_shape, b.s_key)).collect();
-        srcs.sort_unstable();
-        srcs.dedup();
-        srcs.reverse();
-        let items: Vec<Tb> = bundles
-            .iter()
-            .map(|b| Tb { t: ids.binary_search(&b.t_key).unwrap() as u32 * 3 + 1, s: srcs.iter().position(|&x| x == (b.s_shape, b.s_key)).unwrap() as u32, x: b.x, o: b.o, mask: b.mask })
-            .collect();
-        let (mut a, mut b2) = (Vec::new(), Vec::new());
-        encode(&bundles, &mut a);
         let mut enc = Encoder::default();
-        for _ in 0..2 {
-            enc.encode(&items, ids.len() * 3 + 1, |t| ids[(t as usize - 1) / 3], &srcs, &mut b2);
-            assert_eq!(a, b2, "Encoder and encode agree");
+        for (n, xs) in [(3000usize, 300), (100_000, 2), (1, 1), (0, 1), (500, 1)] {
+            let mut bundles: Vec<Bundle> = (0..n)
+                .map(|i| {
+                    let s_shape = (lcg(&mut v) % 3) as u32;
+                    let s_key = if i % 97 == 0 { (lcg(&mut v), lcg(&mut v)) } else { (0, lcg(&mut v) % 50) };
+                    let t_key = if i % 89 == 0 { (1 << 40, lcg(&mut v)) } else { (0, lcg(&mut v) % 400) };
+                    let (sc, tc) = ((lcg(&mut v) % (GRID as u64 * GRID as u64 + 1)) as u32, (lcg(&mut v) % 64) as u32);
+                    let mask = if xs < 10 { 1 } else { lcg(&mut v) | 1 };
+                    Bundle { s_shape, s_key, x: (lcg(&mut v) % xs) as u32, o: if xs < 10 { offset(sc % 4, tc % 4) } else { offset(sc, tc) }, t_key, mask }
+                })
+                .collect();
+            bundles.sort_unstable();
+            bundles.dedup_by_key(|b| (b.s_shape, b.s_key, b.x, b.o, b.t_key));
             let mut shuffled = bundles.clone();
-            shuffled.reverse();
-            enc.encode_bundles(&shuffled, &mut b2);
-            assert_eq!(a, b2, "encode_bundles and encode agree");
+            shuffled.sort_unstable_by_key(|b| b.t_key.1.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b.s_key.1);
+            let mut raw = Vec::new();
+            let (targets, sources, ubs) = part_of(&shuffled);
+            // In two parts, of one list each.
+            let part = |bundles| Part { targets: &targets, sources: &sources, bundles, new_x: u32::MAX, x_ids: &[] };
+            let parts = [part(&ubs[..n / 3]), part(&ubs[n / 3..])];
+            assert_eq!(enc.encode(&parts, |_| true, &mut raw).unwrap(), (bundles.len() as u32, bundles.iter().map(|b| b.mask.count_ones() as u64).sum()));
+            let stored = super::super::file::compress(&raw, &mut z).unwrap();
+            let mut back = Vec::new();
+            super::super::file::decompress(&stored, raw.len(), &mut d, &mut back).unwrap();
+            assert_eq!(back, raw);
+            let blk = Block::open(&back).unwrap();
+            let mut got = Vec::new();
+            blk.bundles(|b| got.push(b));
+            got.sort_unstable();
+            assert_eq!(got, bundles);
+            assert_eq!(blk.records_len(), bundles.len());
+            // A used encoder writes what a new one does.
+            let mut fresh = Vec::new();
+            Encoder::default().encode(&parts, |_| true, &mut fresh).unwrap();
+            assert_eq!(fresh, raw);
+            // Only the taken targets' bundles.
+            let take = |k: Key| k.1 % 3 == 0;
+            enc.encode(&parts, take, &mut raw).unwrap();
+            got.clear();
+            Block::open(&raw).unwrap().bundles(|b| got.push(b));
+            got.sort_unstable();
+            assert_eq!(got, bundles.iter().copied().filter(|b| take(b.t_key)).collect::<Vec<_>>());
         }
-        let mut raw = Vec::new();
-        encode(&[], &mut raw);
-        let b = Block::open(&raw).unwrap();
-        assert!(b.is_empty());
-        b.records(|_| panic!("no records")).unwrap();
     }
-
 }
