@@ -451,6 +451,14 @@ impl<N: Rem> Default for Pusher<N> {
 }
 
 impl<N: Rem> Pusher<N> {
+    /// Hull `h` pushed along transfer `x` into `slot`.
+    #[inline(always)]
+    fn edge(cache: &mut crate::search::hull::PushCache<N>, slot: &mut AccOf<N>, h: HullOf<N>, x: u32, xfers: &Xfers<N>) {
+        slot.merge(cache.get(h, h, x, |a| {
+            h.push(&xfers.get(x), a);
+        }));
+    }
+
     /// The PUSHES of a route's bundles (the route at `slot`): per target
     /// cell the merged `Hull::push`es of its source cells, `(target, cell,
     /// hull)`, the cells nothing reached left out; and the source regions
@@ -474,19 +482,8 @@ impl<N: Rem> Pusher<N> {
         for b in bundles {
             let (off, tm) = (offs[b.t as usize], targets[b.t as usize].1);
             debug_assert_eq!(b.mask & !tm, 0, "a bundle's cells outside its target's");
-            // The bundle's transfer, read at the first push the cache misses.
-            let mut xfer = None;
-            // The edge into target cell `c` from unit lane `lane`.
-            let mut edge = |lane: u32, c: u32| {
-                let h = src.hulls[lane as usize];
-                let pushed = cache.get(&h, &h, b.x, || {
-                    let mut a = AccOf::<N>::default();
-                    h.push(xfer.get_or_insert_with(|| xfers.get(b.x)), &mut a).then_some(a)
-                });
-                if let Some(a) = pushed {
-                    slots[(off + (tm & ((1u64 << c) - 1)).count_ones()) as usize].merge(&a);
-                }
-            };
+            // Target cell `c`'s slot.
+            let at = |c: u32| (off + (tm & ((1u64 << c) - 1)).count_ones()) as usize;
             // Between grid regions, an entry's source cells are one shift of
             // the target cells (`shift_into`); into or out of `NO_CELL`, cell
             // by cell.
@@ -505,7 +502,8 @@ impl<N: Rem> Pusher<N> {
                             let s = shift(part, k);
                             assert!(s & !lanes == 0, "unit {unit}: a bundle's source cell is no lane of the unit");
                             for s_local in super::layer::bits(s) {
-                                edge(lane0 + (lanes & ((1u64 << s_local) - 1)).count_ones(), (s_local as i32 - k) as u32);
+                                let lane = lane0 + (lanes & ((1u64 << s_local) - 1)).count_ones();
+                                Self::edge(cache, &mut slots[at((s_local as i32 - k) as u32)], src.hulls[lane as usize], b.x, xfers);
                             }
                         }
                     }
@@ -518,7 +516,7 @@ impl<N: Rem> Pusher<N> {
                     if regions.last() != Some(&src.srcs[e as usize].0) {
                         regions.push(src.srcs[e as usize].0);
                     }
-                    edge(lane, c);
+                    Self::edge(cache, &mut slots[at(c)], src.hulls[lane as usize], b.x, xfers);
                 }
             }
         }

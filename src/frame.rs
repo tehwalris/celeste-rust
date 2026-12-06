@@ -1099,9 +1099,9 @@ mod tests {
                 if let Some(info) = st.visited().state(sk.region, sk.key, sk.local as u32) {
                     assert_eq!(info.layer as u32, layer, "f{t}: the state's recorded layer");
                     for (y, xs) in r.as_ref().slabs() {
-                        assert!(info.hull.y.contains_seg(y), "f{t}: a reached y segment outside the hull");
+                        assert!(info.hull.y().contains_seg(y), "f{t}: a reached y segment outside the hull");
                         for x in xs {
-                            assert!(info.hull.x.contains_seg(x), "f{t}: a reached x segment outside the hull");
+                            assert!(info.hull.x().contains_seg(x), "f{t}: a reached x segment outside the hull");
                         }
                     }
                 }

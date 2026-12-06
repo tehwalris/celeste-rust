@@ -1112,23 +1112,22 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &rustc_hash2::FxHashMa
             }
             edges += n as u64;
             // The record's pushes: each grown cell's hull along its transfer.
-            let mut xfer = None;
             let mut t = t_of[r.t as usize];
             for &(ei, c, s_local) in &pend[..n] {
                 let e = layer.entries[ei as usize];
-                let [hull, was] = &layer.hulls[e.first as usize + (e.cells & ((1u64 << s_local) - 1)).count_ones() as usize];
-                let Some(acc) = cache.get(hull, was, r.x, || {
-                    let mut a = AccOf::<N>::default();
-                    hull.push_grown(was, xfer.get_or_insert_with(|| N::xfer(&base.pairs[r.x as usize])), &mut a).then_some(a)
-                }) else {
+                let [hull, was] = layer.hulls[e.first as usize + (e.cells & ((1u64 << s_local) - 1)).count_ones() as usize];
+                let acc = cache.get(hull, was, r.x, |a| {
+                    hull.push_grown(&was, &N::xfer(&base.pairs[r.x as usize]), a);
+                });
+                if acc.is_empty() {
                     continue;
-                };
+                }
                 if t == u32::MAX {
                     let route = *route.get_or_insert_with(|| sink.route(t_shape, t_slot));
                     t = accs.target(route, blk.t_keys[r.t as usize]);
                     t_of[r.t as usize] = t;
                 }
-                accs.merge(t, c, &acc);
+                accs.merge(t, c, acc);
             }
         })?;
         let seen = blk.records_len() as u64;

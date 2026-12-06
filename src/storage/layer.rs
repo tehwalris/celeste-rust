@@ -696,7 +696,7 @@ mod tests {
         let meta = FrameMeta { frame: 7, shapes: &[], keys: &adds, emitted: &[] };
         let p = frame_path(&dir, 7);
         let st = |region: u32, key: (u64, u64), local: u8| Sk { region, key, local };
-        let h = |a: u16, b: u16| Hull { x: HArc { start: a, last: b }, y: HArc { start: b, last: a } };
+        let h = |a: u16, b: u16| Hull::new(HArc { start: a, last: b }, HArc { start: b, last: a });
         let hulls: Vec<Hull<Fixed16>> = (0..a.states() as u32).map(|i| h(i as u16, (i * 7) as u16)).collect();
         let g = |sk: Sk, layer: u16, hull: Hull<Fixed16>| Grown { sk, layer, hull };
         let mut grown = vec![g(st(3, (0, 5), 0), 0, h(1, 2)), g(st(3, (0, 5), 9), 0, h(65535, 0)), g(st(3, (1 << 40, 1), 1), 0, h(3, 65535)), g(st(70, (0, 0), 63), 2, h(0, 0)), g(st(4096, (u64::MAX, u64::MAX), 5), 2, h(9, 9)), g(st(5, (0, 1), 5), 6, h(9, 9))];

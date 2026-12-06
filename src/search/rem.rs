@@ -28,11 +28,12 @@ pub trait Word: Copy + Ord + std::hash::Hash + std::fmt::Debug + Default + Send 
     fn get(self) -> u64;
     fn put(self, out: &mut Vec<u8>);
     fn read(b: &[u8]) -> Self;
-    /// The hash of a hull's four words (statistics, fingerprints, the push
-    /// cache's slot).
-    fn hash4(w: [Self; 4]) -> u64;
-    /// Are a hull's four words equal (`PushCache::get`)?
-    fn same4(a: [Self; 4], b: [Self; 4]) -> bool;
+    /// A hull's four words packed (low first), back, and their hash
+    /// (fingerprints, the push cache's slot).
+    type Four: Copy + Eq + Default + Send + Sync;
+    fn four(w: [Self; 4]) -> Self::Four;
+    fn of_four(f: Self::Four) -> [Self; 4];
+    fn hash4(f: Self::Four) -> u64;
 }
 
 impl Word for u16 {
@@ -51,16 +52,18 @@ impl Word for u16 {
     fn read(b: &[u8]) -> u16 {
         u16::from_le_bytes([b[0], b[1]])
     }
-    /// The four words in one, low first: exact.
+    type Four = u64;
     #[inline]
-    fn hash4(w: [u16; 4]) -> u64 {
+    fn four(w: [u16; 4]) -> u64 {
         w[0] as u64 | (w[1] as u64) << 16 | (w[2] as u64) << 32 | (w[3] as u64) << 48
     }
-    /// In one 8-byte compare (field by field cost the push cache's lookup
-    /// 2.6% of a big room's frame).
     #[inline]
-    fn same4(a: [u16; 4], b: [u16; 4]) -> bool {
-        a == b
+    fn of_four(f: u64) -> [u16; 4] {
+        [f as u16, (f >> 16) as u16, (f >> 32) as u16, (f >> 48) as u16]
+    }
+    #[inline]
+    fn hash4(f: u64) -> u64 {
+        f
     }
 }
 
@@ -80,15 +83,19 @@ impl Word for u64 {
     fn read(b: &[u8]) -> u64 {
         u64::from_le_bytes(b[..8].try_into().expect("8 bytes"))
     }
+    type Four = [u64; 4];
+    #[inline]
+    fn four(w: [u64; 4]) -> [u64; 4] {
+        w
+    }
+    #[inline]
+    fn of_four(f: [u64; 4]) -> [u64; 4] {
+        f
+    }
     #[inline]
     fn hash4(w: [u64; 4]) -> u64 {
         use celeste_engine::runtime2::mix64;
         mix64(mix64(w[0] ^ w[1].rotate_left(32)) ^ w[2] ^ w[3].rotate_left(32))
-    }
-    /// Word by word (a miss differs early).
-    #[inline]
-    fn same4(a: [u64; 4], b: [u64; 4]) -> bool {
-        a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
     }
 }
 
