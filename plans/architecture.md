@@ -634,8 +634,7 @@ forward's row observer (`frame::RowCheck`, `check keys`).
   1-6 segments a node).
 - **The UI** (`ui/`) still models the deleted precision ladder (horizons,
   kernel re-run iterations); parked by Philippe.
-- **Level -1**: the platform rooms' tables are refused (a carry's `x -
-  last`), and so are doubles; see plans/level-minus-one.md.
+- **Level -1**: a table in doubles is refused; see plans/level-minus-one.md.
 
 **Left by the 2026-10-16 refactor** (its working doc was
 plans/refactor.md: `git show c4dd3241:plans/refactor.md`).

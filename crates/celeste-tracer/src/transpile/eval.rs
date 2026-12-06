@@ -541,12 +541,19 @@ fn join<A: Arithmetic>(x: Known<A>, y: Known<A>) -> Known<A> {
 /// range, and `mget`'s tiles their hull (a lane's values, not the fold's
 /// sets).
 pub fn eval<A: GraphArith>(g: &Graph<A>, cells: &HashMap<u32, Val<A>>, lanes: Lanes, room: Option<&Room>) -> Vec<Val<A>> {
+    eval_forcing(g, cells, &[], lanes, room)
+}
+
+/// `eval` on the lanes where each node of `forced` holds its value (a CASE
+/// of a split on a node: the lanes where a condition is true, say).
+pub fn eval_forcing<A: GraphArith>(g: &Graph<A>, cells: &HashMap<u32, Val<A>>, forced: &[(NodeId, Val<A>)], lanes: Lanes, room: Option<&Room>) -> Vec<Val<A>> {
     let mut out: Vec<Val<A>> = Vec::with_capacity(g.len());
     for n in 0..g.len() as NodeId {
         let node = g.get(n);
-        let k = match node.op {
-            Op::Cell(c) => cells.get(&c).map_or_else(|| Known::weakest(g.ty(n)), |v| (*v).into()),
-            _ => rule(lanes, room, g, &node.op, &node.args, |i| out[node.args[i] as usize].into(), |m| out[m as usize].into()),
+        let k = match (forced.iter().find(|(f, _)| *f == n), &node.op) {
+            (Some((_, v)), _) => (*v).into(),
+            (None, Op::Cell(c)) => cells.get(c).map_or_else(|| Known::weakest(g.ty(n)), |v| (*v).into()),
+            (None, op) => rule(lanes, room, g, op, &node.args, |i| out[node.args[i] as usize].into(), |m| out[m as usize].into()),
         };
         out.push(k.val());
     }
