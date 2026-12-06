@@ -6,6 +6,7 @@ pub mod backward;
 pub(crate) mod concrete;
 pub(crate) mod driver;
 pub(crate) mod dual;
+pub mod events;
 pub(crate) mod hull;
 pub mod inspect;
 pub(crate) mod known;

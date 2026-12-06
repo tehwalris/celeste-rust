@@ -35,27 +35,20 @@ use profile::Profile;
 pub const SUPERSEDED: &str = "superseded";
 
 /// Every room profile under `root` (`<category>/<room>/`, any depth, but
-/// `SUPERSEDED`): the directories holding a search log, by name (their path
+/// `SUPERSEDED`): the directories holding a finished search (its
+/// `result.json`: a killed one stands for nothing), by name (their path
 /// under `root`).
 pub fn read_profiles(root: &Path) -> Result<Vec<Profile>> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let mut has_log = false;
         for e in std::fs::read_dir(&d).with_context(|| d.display().to_string())? {
             let p = e?.path();
-            if p.is_dir() {
-                if p == root.join(SUPERSEDED) {
-                    continue;
-                }
+            if p.is_dir() && p != root.join(SUPERSEDED) {
                 stack.push(p);
-            } else if is_search_log(&p) {
-                has_log = true;
             }
         }
-        // A finished search only (its `result.json`): a killed one stands
-        // for nothing.
-        if has_log && d.join("result.json").exists() {
+        if crate::search::result::path(&d).exists() {
             let name = d.strip_prefix(root).unwrap_or(&d).display().to_string();
             out.push(Profile::read_dir(&name, &d)?);
         }
@@ -73,6 +66,26 @@ pub fn read_profiles(root: &Path) -> Result<Vec<Profile>> {
     Ok(out)
 }
 
+/// Every finished search under `root` (`superseded` included) without its
+/// statistics record gets one from its log (`profile::log_events`).
+pub fn convert(root: &Path) -> Result<()> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).with_context(|| d.display().to_string())? {
+            let p = e?.path();
+            if p.is_dir() {
+                stack.push(p);
+            }
+        }
+        if crate::search::result::path(&d).exists() && !crate::search::events::path(&d).exists() {
+            let events = profile::log_events(&d)?;
+            crate::search::events::write_events(&d, &events)?;
+            println!("[convert] {}: {} events", d.display(), events.len());
+        }
+    }
+    Ok(())
+}
+
 /// The profiles under `root`, which are exactly the frozen rooms
 /// (`plan::FROZEN`): a lost one would read as a speedup.
 fn frozen_profiles(root: &Path) -> Result<Vec<Profile>> {
@@ -82,11 +95,6 @@ fn frozen_profiles(root: &Path) -> Result<Vec<Profile>> {
     let new: Vec<&str> = ps.iter().map(|p| p.name.as_str()).filter(|n| !want.contains(n)).collect();
     anyhow::ensure!(lost.is_empty() && new.is_empty(), "{}: not the frozen profiles: lost {lost:?}, new {new:?} (a deliberate change: rewrite estimate profiles --pin)", root.display());
     Ok(ps)
-}
-
-/// A search's log: a `*.log`/`*.err` file with a `[search] room` line.
-fn is_search_log(p: &Path) -> bool {
-    p.extension().is_some_and(|x| x == "log" || x == "err") && std::fs::read_to_string(p).is_ok_and(|t| t.contains("[search] room "))
 }
 
 /// A profile's walls by PHASE, measured (seconds): what the estimate

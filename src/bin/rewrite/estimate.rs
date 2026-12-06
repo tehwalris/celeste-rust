@@ -33,6 +33,10 @@ pub enum Command {
     /// `--pin` freezes the rooms and the samples' places
     /// (`gates/estimate/profiles.txt`).
     Profiles(ProfilesArgs),
+    /// THE PROFILES CONVERTED, once: every finished search under the store
+    /// made before the statistics record (`search::events`) gets its
+    /// `stats.jsonl` from its log.
+    Convert(ProfilesArgs),
     /// THE CONCRETE STEP, PROBED: a concrete sample's route states, each
     /// stepped under every input class (`--reps` times, on `--workers`):
     /// a step's worker time, instructions and cycles, classes and leaves,
@@ -123,6 +127,7 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
         Command::Check(a) => celeste_rust::estimate::check(&a.stores.profiles, &a.stores.fixtures, &a.pins, run.threads, a.pin),
         Command::Kernels(a) => celeste_rust::estimate::kernels(&a.stores.profiles, &a.pins, run.threads, a.pin),
         Command::Profiles(a) => profiles(&a),
+        Command::Convert(a) => celeste_rust::estimate::convert(&a.profiles),
         Command::Probe(a) => {
             let ps = read_profiles(&a.profiles)?;
             let p = ps.iter().find(|p| p.name == a.sample).ok_or_else(|| anyhow::anyhow!("no profile {}", a.sample))?;
@@ -137,7 +142,7 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
 /// `estimate profiles`.
 fn profiles(a: &ProfilesArgs) -> Result<()> {
     let ps = read_profiles(&a.profiles)?;
-    anyhow::ensure!(!ps.is_empty(), "{}: no profile (a directory with a search's log)", a.profiles.display());
+    anyhow::ensure!(!ps.is_empty(), "{}: no profile (a directory with a finished search)", a.profiles.display());
     if a.pin {
         std::fs::write("gates/estimate/profiles.txt", celeste_rust::estimate::plan::frozen_text(&ps)?)?;
         println!("frozen: gates/estimate/profiles.txt (built in: rebuild, then `rewrite estimate fixtures`)");

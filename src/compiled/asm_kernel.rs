@@ -800,6 +800,7 @@ impl<N: KernelLanes> Registry<N> {
                     text_digest(&kernels)
                 );
                 let set = KernelSet { hit: true, load_s: t0.elapsed().as_secs_f64(), kernels: kernels.len() as u64, fused, ..Default::default() };
+                crate::search::events::record(crate::search::events::Event::Kernels(set.clone()));
                 return Ok(Registry { kernels, grid: run.settings.region_grid(), set });
             }
         }
@@ -878,6 +879,7 @@ impl<N: KernelLanes> Registry<N> {
             walls,
             ..Default::default()
         };
+        crate::search::events::record(crate::search::events::Event::Kernels(set.clone()));
         Ok(Registry { kernels, grid: run.settings.region_grid(), set })
     }
 }

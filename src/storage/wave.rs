@@ -727,8 +727,10 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     ensure!(cx.edges.is_some() || front.old.is_empty(), "frame {frame}: old states to re-push without the tree's edge files");
     let t_warm = Instant::now();
     engine.warm();
-    if t_warm.elapsed().as_secs_f64() > 0.5 {
-        eprintln!("[warm] f{frame}: engine built in {:.1} s, before the wave", t_warm.elapsed().as_secs_f64());
+    let warm_s = t_warm.elapsed().as_secs_f64();
+    if warm_s > 0.5 {
+        eprintln!("[warm] f{frame}: engine built in {warm_s:.1} s, before the wave");
+        crate::search::events::record(crate::search::events::Event::Warm(warm_s));
     }
     // What the last frame's end and checkpoint freed back to the OS before
     // the wave's threads (new heaps) allocate: kept, it adds to the peak.
