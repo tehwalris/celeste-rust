@@ -7,13 +7,13 @@
 //! question (`transpile::eval`, nothing forked) over every state at once:
 //!
 //! - THE RANGES: per shape, the hull of what each input can hold, from the
-//!   start state up through every frame to a fixpoint (`ranges`);
+//!   start state up through every frame to a fixpoint (`settle`);
 //! - THE TUPLES, where the room has moving platforms: per shape, the values
 //!   its CLOCK - the platforms' JOINT cells (`shape::JOINT`: `x`, `last`,
 //!   `spd.x`, `rem.x`) and `freeze`, which stops them - can hold by the
 //!   filter's horizon, as whole tuples, each with where its states' player
 //!   can be: from the start's, each tuple exact through every frame and every
-//!   other input at its range, to a fixpoint (`tuples`). A carry's `x - last`
+//!   other input at its range, to a fixpoint (`settle`). A carry's `x - last`
 //!   is a number at a tuple, and a player past the screen's edge is a frozen
 //!   frame's, which moves no platform;
 //! - THE REACH: per (shape, player cell), that cell exact, the shape's tuples
@@ -37,7 +37,7 @@ use anyhow::{anyhow, ensure, Result};
 use crate::settings::Settings;
 use crate::trace::heap::Value;
 use crate::trace::iface::{self, Conc};
-use crate::trace::walk::{room_constant_lattice, LatticeWalk, Region, ShapeKey, Walk, WalkFrame};
+use crate::trace::walk::{room_constant_lattice, LatticeWalk, Region, ShapeKey, Walk};
 use crate::trace::widen::field;
 use celeste_engine::shape::JOINT;
 use crate::transpile::eval::{eval, eval_forcing, fold, Lanes, Val};
@@ -87,85 +87,45 @@ fn cone<A: GraphArith>(g: &Graph<A>, roots: &[Vec<NodeId>], room: &celeste_core:
 /// `Sel(c, a, b)` (operands of `out`) with each arm held to what it is on
 /// the lanes that take it, where `c` compares that arm itself with
 /// constants (`held`): `a` where `c` is true, `b` where it is false. The
-/// evaluation joins a select's arms each over its whole hull; on a lane
-/// the arm taken is the condition's: the draw's `if this.x<-1 or this.x>121
-/// then this.x=clamp(this.x,-1,121) end` leaves `x` in [-1, 121], where
-/// the join leaves it the hull it came in with. `None`: neither arm is
-/// compared.
+/// evaluation joins a select's arms each over its whole hull: the draw's `if
+/// this.x<-1 or this.x>121 then this.x=clamp(this.x,-1,121) end` leaves `x`
+/// in [-1, 121], where the join leaves it the hull it came in with.
 fn select<A: GraphArith>(out: &mut Graph<A>, args: &[NodeId]) -> Option<NodeId> {
-    let (c, a, b) = (args[0], args[1], args[2]);
-    if out.ty(a).is_bool() {
-        return None;
+    let (c, mut arms) = (args[0], [args[1], args[2]]);
+    for (v, truth) in arms.iter_mut().zip([true, false]) {
+        let (lo, hi) = held(out, c, *v, truth, 8);
+        if (lo, hi) != A::bounds(A::unknown()) && A::le(lo, hi) {
+            *v = out.fold(Op::Restrict(A::lit(lo), A::lit(hi)), vec![*v]);
+        }
     }
-    // The arm's bound where it is narrower than every number (none where
-    // no lane takes the arm: it stays as it is).
-    let any = A::bounds(A::unknown());
-    let bound = |v: NodeId, truth: bool| held(out, c, v, truth, 8).filter(|r| *r != any);
-    let (ra, rb) = (bound(a, true), bound(b, false));
-    if ra.is_none() && rb.is_none() {
-        return None;
-    }
-    let mut to = |v: NodeId, r: Option<(A, A)>| r.map_or(v, |(lo, hi)| out.fold(Op::Restrict(A::lit(lo), A::lit(hi)), vec![v]));
-    let (a, b) = (to(a, ra), to(b, rb));
-    Some(out.fold(Op::Sel, vec![c, a, b]))
+    (arms != args[1..]).then(|| out.fold(Op::Sel, vec![c, arms[0], arms[1]]))
 }
 
 /// The interval `v` lies in on the lanes where condition `c` is `truth`, by
-/// `c`'s comparisons of `v` itself with constants, through `Not`, `And`,
-/// `Or`, selects of conditions (Lua's `a or b` is one) and constant
-/// conditions, `depth` deep: every number where nothing bounds it, `None`
-/// where no lane makes `c` `truth`. `v > k` is held to `v >= k`: one step
-/// looser, as sound.
-fn held<A: GraphArith>(g: &Graph<A>, c: NodeId, v: NodeId, truth: bool, depth: u32) -> Option<(A, A)> {
-    let n = g.get(c);
-    let any = A::bounds(A::unknown());
-    let meet = |x: Option<(A, A)>, y: Option<(A, A)>| {
-        let ((xl, xh), (yl, yh)) = (x?, y?);
-        Some((A::max(xl, yl), A::min(xh, yh))).filter(|(l, h)| A::le(*l, *h))
-    };
-    let hull = |x: Option<(A, A)>, y: Option<(A, A)>| match (x, y) {
-        (Some((xl, xh)), Some((yl, yh))) => Some((A::min(xl, yl), A::max(xh, yh))),
-        (x, y) => x.or(y),
-    };
-    let on = |c: NodeId, truth: bool| if depth == 0 { Some(any) } else { held(g, c, v, truth, depth - 1) };
+/// `c`'s comparisons of `v` itself with constants under `Not`, `And` and `Or`,
+/// `depth` deep (every number where nothing bounds it; `v < k` is held to
+/// `v <= k`, a step looser; inverted where no lane makes `c` `truth`).
+fn held<A: GraphArith>(g: &Graph<A>, c: NodeId, v: NodeId, truth: bool, depth: u32) -> (A, A) {
+    let (n, all) = (g.get(c), A::bounds(A::unknown()));
     match n.op {
-        Op::ConstBool(b) => (b == truth).then_some(any),
-        Op::Not => on(n.args[0], !truth),
-        // Both sides (an And that is true, an Or that is false), or either.
-        Op::And | Op::Or if (n.op == Op::And) == truth => meet(on(n.args[0], truth), on(n.args[1], truth)),
-        Op::And | Op::Or => hull(on(n.args[0], truth), on(n.args[1], truth)),
-        // A select of conditions: its condition and the arm it takes.
-        Op::Sel => hull(meet(on(n.args[0], true), on(n.args[1], truth)), meet(on(n.args[0], false), on(n.args[2], truth))),
-        Op::Lt | Op::Le | Op::Gt | Op::Ge => {
-            // As `v OP k`: mirrored where `v` is the right operand, negated
-            // where the comparison is false.
-            let mirror = |op: &Op<A>| match op {
-                Op::Lt => Op::Gt,
-                Op::Le => Op::Ge,
-                Op::Gt => Op::Lt,
-                _ => Op::Le,
-            };
-            let negate = |op: &Op<A>| match op {
-                Op::Lt => Op::Ge,
-                Op::Le => Op::Gt,
-                Op::Gt => Op::Le,
-                _ => Op::Lt,
-            };
-            let (k, op) = match (n.args[0] == v, n.args[1] == v, g.point(n.args[0]), g.point(n.args[1])) {
-                (true, false, _, Some(k)) => (k, n.op.clone()),
-                (false, true, Some(k), _) => (k, mirror(&n.op)),
-                _ => return Some(any),
-            };
-            match if truth { op } else { negate(&op) } {
-                Op::Lt => A::below(k).map(|b| (any.0, b)).filter(|(l, h)| A::le(*l, *h)),
-                Op::Le => Some((any.0, k)),
-                _ => Some((k, any.1)),
+        _ if depth == 0 => all,
+        Op::Not => held(g, n.args[0], v, !truth, depth - 1),
+        Op::And | Op::Or => {
+            let [(xl, xh), (yl, yh)] = [0, 1].map(|i| held(g, n.args[i], v, truth, depth - 1));
+            // Both sides (a true And, a false Or), or either.
+            if (n.op == Op::And) == truth { (A::max(xl, yl), A::min(xh, yh)) } else { (A::min(xl, yl), A::max(xh, yh)) }
+        }
+        Op::Lt | Op::Le | Op::Gt | Op::Ge if n.args.contains(&v) => {
+            let left = n.args[0] == v;
+            match g.point(n.args[left as usize]) {
+                Some(k) if (matches!(n.op, Op::Lt | Op::Le) == left) == truth => (all.0, k),
+                Some(k) => (k, all.1),
+                None => all,
             }
         }
-        _ => Some(any),
+        _ => all,
     }
 }
-
 
 /// Is `n` `Hi(v) - Lo(v)`, a value's width?
 fn full_width<A: GraphArith>(g: &Graph<A>, n: NodeId) -> bool {
@@ -272,113 +232,52 @@ fn any<A: GraphArith>(v: Val<A>) -> Val<A> {
     }
 }
 
-/// A frame's outcomes as the ranges and the tuples read them: one cone of
-/// their roots (per outcome its live, then each field) and per outcome where
-/// they go (`Out`).
+/// A frame's outcomes that stay in the room (another room's shape is the
+/// exit, no input of a frame here), as `settle` reads them: one cone of
+/// their roots (per outcome its live, then each field) and per outcome its
+/// shape, its fields (cell, widened to any number) and its unknown booleans.
 struct Flow<A: GraphArith> {
     shape: ShapeKey,
     region: Option<Region>,
     cone: Cone<A>,
-    outs: Vec<Out>,
+    outs: Vec<(ShapeKey, Vec<(u32, bool)>, Vec<u32>)>,
 }
 
-/// An outcome's shape, its fields (cell, widened to any number), its unknown
-/// booleans, and among its fields its CLOCK's members (`Tuples`) in order
-/// (`None` where one is no field of its own or is widened) and its player's
-/// x and y (`None`: no player).
-struct Out {
-    to: ShapeKey,
-    fields: Vec<(u32, bool)>,
-    unknown: Vec<u32>,
-    clock: Option<Vec<usize>>,
-    xy: Option<[usize; 2]>,
-}
-
-fn flows<A: GraphArith>(lw: &LatticeWalk<A>, pool: &crate::par::Pool) -> Result<Vec<Flow<A>>> {
-    let nodes: Vec<((ShapeKey, Option<Region>), &WalkFrame<A>)> = lw.frames.iter().map(|(k, f)| (*k, f)).collect();
-    pool.map(nodes.len(), |i| {
-        let ((shape, region), f) = nodes[i];
+/// Every frame's flow, of the fields `keeps` (an outcome's shape, a cell) says.
+fn flows<A: GraphArith>(lw: &LatticeWalk<A>, pool: &crate::par::Pool, keeps: impl Fn(&ShapeKey, &u32) -> bool + Sync) -> Result<Vec<Flow<A>>> {
+    let (frames, inside): (Vec<_>, BTreeSet<ShapeKey>) = (lw.frames.iter().collect(), lw.reps.keys().copied().collect());
+    pool.map(frames.len(), |i| {
+        let (&(shape, region), f) = frames[i];
         let b = f.bound.as_ref().map_err(|e| anyhow!("{e}"))?;
-        let roots: Vec<Vec<NodeId>> = b.outcomes.iter().map(|o| std::iter::once(o.roots.live).chain(o.roots.fields.iter().copied()).collect()).collect();
-        let outs = f
-            .frame
-            .outs
-            .iter()
-            .zip(&b.outcomes)
-            .map(|(o, b)| {
-                let fields: Vec<(u32, bool)> = b.fields.iter().map(|f| (f.cell, f.uniform.is_some())).collect();
-                let at = |p: iface::Path| o.fields.iter().position(|(q, _, _)| *q == p).ok_or_else(|| anyhow!("an outcome has no {}", iface::show(&p)));
-                let joint = JOINT.cells(&o.rt2);
-                let clock = match joint.is_empty() {
-                    true => Some(Vec::new()),
-                    false => joint.iter().map(|c| fields.iter().position(|f| *f == (*c, false))).chain([Some(at(vec![iface::key(GATE)])?).filter(|g| !fields[*g].1)]).collect(),
-                };
-                let xy = crate::trace::shapes::player_path(&o.st).map(|p| Ok::<_, anyhow::Error>([at(field(&p, &["x"]))?, at(field(&p, &["y"]))?])).transpose()?;
-                Ok(Out { to: o.rt2.shape_hash(), fields, unknown: o.ubool_cells.clone(), clock, xy })
-            })
-            .collect::<Result<_>>()?;
+        let (mut roots, mut outs) = (Vec::new(), Vec::new());
+        for (o, b) in f.frame.outs.iter().zip(&b.outcomes) {
+            let to = o.rt2.shape_hash();
+            if inside.contains(&to) {
+                let kept = || b.fields.iter().zip(&b.roots.fields).filter(|(f, _)| keeps(&to, &f.cell));
+                roots.push(std::iter::once(b.roots.live).chain(kept().map(|(_, n)| *n)).collect());
+                outs.push((to, kept().map(|(f, _)| (f.cell, f.uniform.is_some())).collect(), o.ubool_cells.iter().copied().filter(|c| keeps(&to, c)).collect()));
+            }
+        }
         Ok(Flow { shape, region, cone: cone(&b.graph, &roots, lw.room), outs })
     })
 }
 
 /// The start state's input cells: its constants, its `rnd` draws their
 /// literals.
-fn start_cells<A: GraphArith>(lw: &LatticeWalk<A>) -> Result<HashMap<u32, Val<A>>> {
+fn start_cells<A: GraphArith>(lw: &LatticeWalk<A>) -> Result<Vec<(u32, Val<A>)>> {
     let start = lw.frames.iter().find(|((k, _), _)| *k == lw.start_key).ok_or_else(|| anyhow!("the start's frame is missing"))?.1;
-    let mut first: HashMap<u32, Val<A>> = HashMap::new();
-    for ((p, c), cell) in start.frame.iface.slots.iter().zip(&start.frame.iface.init).zip(&start.frame.in_cells) {
-        let v = match (lw.start_ivals.get(p), c) {
-            (Some(Some((lo, hi))), _) => Val::Num(A::ival(A::from_lit(*lo), A::from_lit(*hi))),
-            (Some(None), _) => Val::Num(A::unknown()),
-            (None, Conc::Num(v)) => Val::exact_num(*v),
-            (None, Conc::Bool(b)) => Val::Bool(Some(*b)),
-        };
-        first.insert(*cell, v);
-    }
-    Ok(first)
-}
-
-/// THE RANGES (the module doc).
-fn ranges<A: GraphArith>(lw: &LatticeWalk<A>, flows: &[Flow<A>], pool: &crate::par::Pool) -> Result<Ranges<A>> {
-    let mut at: Ranges<A> = BTreeMap::from([(lw.start_key, start_cells(lw)?)]);
-    let mut grown: HashMap<(ShapeKey, u32), u32> = HashMap::new();
-    for round in 0.. {
-        ensure!(round < 1000, "the ranges did not settle");
-        let room = lw.room;
-        let next = pool.map(flows.len(), |i| {
-            let f = &flows[i];
-            let Some(cells) = at.get(&f.shape) else { return Ok(Vec::new()) };
-            let vals = eval(&f.cone.graph, cells, Lanes::Over, Some(room));
-            let live = f.cone.outs.iter().zip(&f.outs).filter(|(r, _)| vals[r[0] as usize] != Val::Bool(Some(false)));
-            Ok(live.map(|(r, o)| (o.to, o.fields.iter().zip(&r[1..]).map(|((c, un), n)| (*c, if *un { Val::Num(A::unknown()) } else { vals[*n as usize] })).chain(o.unknown.iter().map(|c| (*c, Val::Bool(None)))).collect::<Vec<_>>())).collect::<Vec<_>>())
-        })?;
-        let mut grew = false;
-        for (to, fields) in next.into_iter().flatten() {
-            // Another room's shape is the exit, no input of a frame here.
-            if !lw.reps.contains_key(&to) {
-                continue;
-            }
-            let m = at.entry(to).or_default();
-            for (c, v) in fields {
-                let w = match m.get(&c) {
-                    None => v,
-                    Some(old) if join(*old, v) == *old => continue,
-                    Some(old) => {
-                        let n = grown.entry((to, c)).or_insert(0u32);
-                        *n += 1;
-                        if *n > GROWTHS { any(*old) } else { join(*old, v) }
-                    }
-                };
-                m.insert(c, w);
-                grew = true;
-            }
-        }
-        if !grew {
-            eprintln!("[level -1] ranges: {} rounds", round + 1);
-            return Ok(at);
-        }
-    }
-    unreachable!()
+    let cells = start.frame.iface.slots.iter().zip(&start.frame.iface.init).zip(&start.frame.in_cells);
+    Ok(cells
+        .map(|((p, c), cell)| {
+            let v = match (lw.start_ivals.get(p), c) {
+                (Some(Some((lo, hi))), _) => Val::Num(A::ival(A::from_lit(*lo), A::from_lit(*hi))),
+                (Some(None), _) => Val::Num(A::unknown()),
+                (None, Conc::Num(v)) => Val::exact_num(*v),
+                (None, Conc::Bool(b)) => Val::Bool(Some(*b)),
+            };
+            (*cell, v)
+        })
+        .collect())
 }
 
 /// THE CLOCK's gate: the global that stops the platforms (a frame that
@@ -388,180 +287,166 @@ fn ranges<A: GraphArith>(lw: &LatticeWalk<A>, flows: &[Flow<A>], pool: &crate::p
 /// cannot hold, whose joins take a freeze's arms to any number.
 const GATE: &str = "freeze";
 
-/// A TUPLE of a shape's clock cells (`Tuples::cells`), each a number.
+/// Per shape its CLOCK's input cells - where it has moving platforms, their
+/// JOINT cells (`shape::JOINT`: every platform's `x`, `last`, `spd.x`,
+/// `rem.x`) and GATE last, else none - and its player's x and y, if it has
+/// one. Which cells are the clock's is a choice of precision: whatever they
+/// do, every tuple a state holds is enumerated.
+#[derive(Default)]
+struct Slots {
+    clock: BTreeMap<ShapeKey, Vec<u32>>,
+    xy: BTreeMap<ShapeKey, [u32; 2]>,
+}
+
+impl Slots {
+    fn of<A: GraphArith>(lw: &LatticeWalk<A>) -> Result<Slots> {
+        let mut s = Slots::default();
+        for ((k, _), wf) in &lw.frames {
+            let slot = |p: iface::Path| wf.frame.iface.slots.iter().position(|q| *q == p).map(|i| wf.frame.in_cells[i]).ok_or_else(|| anyhow!("shape {k:#x}: {} is no input", iface::show(&p)));
+            let mut clock = JOINT.cells(&wf.frame.in_rt2);
+            if !clock.is_empty() {
+                clock.push(slot(vec![iface::key(GATE)])?);
+            }
+            s.clock.insert(*k, clock);
+            if let Some(p) = crate::trace::shapes::player_path(&lw.reps[k]) {
+                s.xy.insert(*k, [slot(field(&p, &["x"]))?, slot(field(&p, &["y"]))?]);
+            }
+        }
+        Ok(s)
+    }
+
+    /// Is `c` a cell the tuples' nodes of shape `k` hold?
+    fn has(&self, k: &ShapeKey, c: &u32) -> bool {
+        self.clock[k].contains(c) || self.xy.get(k).is_some_and(|p| p.contains(c))
+    }
+}
+
+/// A TUPLE: the values of a shape's clock, each a number.
 type Tuple<A> = Vec<<A as celeste_core::arith::Arithmetic>::Lit>;
 
-/// Where a player can be: its x and y.
-type Hull<A> = [Val<A>; 2];
-
-/// THE TUPLES (the module doc): per shape its CLOCK's cells - where it has
-/// moving platforms, their JOINT cells (`shape::JOINT`: every platform's `x`,
-/// `last`, `spd.x`, `rem.x`, sorted) and GATE, else none - and the tuples of
-/// their values its states can hold by step `depth`, each with the floors of
-/// where those states' player can be (no player: the empty hull). Which
-/// cells are the clock's is a choice of precision: whatever they do, every
-/// tuple a state holds is enumerated. A shape without a clock holds the one
-/// empty tuple, its player anywhere in its ranges.
-struct Tuples<A: GraphArith> {
-    cells: BTreeMap<ShapeKey, Vec<u32>>,
-    of: BTreeMap<ShapeKey, Vec<(Tuple<A>, [(i64, i64); 2])>>,
-    /// The step they are enumerated to (`None`: no shape has a clock, and
-    /// the table serves every horizon).
-    depth: Option<u32>,
-}
-
-/// A (shape, tuple) reached: its least step, where its states' player can
-/// be (`None`: none holds a player), the rounds that grew it and the last.
-struct Reached<A: GraphArith> {
+/// A NODE of `settle`: states of one shape, the least step one is reached at,
+/// and what their cells hold.
+struct Node<A: GraphArith> {
     shape: ShapeKey,
-    tuple: Tuple<A>,
     step: u32,
-    held: Option<Hull<A>>,
-    grown: u32,
-    grew: usize,
+    holds: HashMap<u32, Val<A>>,
 }
 
-/// THE TUPLES, to a fixpoint from the start's to step `depth`: each (shape,
-/// tuple) reached, again wherever its step falls or its player's hull grows,
-/// through every frame of its shape - the tuple's cells exact, the player in
-/// its hull, every other input at its range (`at`). Each live outcome's clock
-/// must come out a number in every member (else by cases, `split`, and
-/// where those fail an error: nothing here enumerates a set).
-fn tuples<A: GraphArith>(lw: &LatticeWalk<A>, flows: &[Flow<A>], at: &Ranges<A>, depth: Option<u32>, px: i32, pool: &crate::par::Pool) -> Result<Tuples<A>> {
-    let (mut cells, mut xy): (BTreeMap<ShapeKey, Vec<u32>>, BTreeMap<ShapeKey, [u32; 2]>) = Default::default();
-    for ((k, _), wf) in &lw.frames {
-        let slot = |p: iface::Path| wf.frame.iface.slots.iter().position(|q| *q == p).map(|i| wf.frame.in_cells[i]).ok_or_else(|| anyhow!("shape {k:#x}: {} is no input", iface::show(&p)));
-        let mut c = JOINT.cells(&wf.frame.in_rt2);
-        if !c.is_empty() {
-            c.push(slot(vec![iface::key(GATE)])?);
-        }
-        let had = cells.entry(*k).or_insert_with(|| c.clone());
-        ensure!(*had == c, "shape {k:#x}: its frames' clock cells differ ({had:?} against {c:?})");
-        if let Some(p) = crate::trace::shapes::player_path(&lw.reps[k]) {
-            xy.insert(*k, [slot(field(&p, &["x"]))?, slot(field(&p, &["y"]))?]);
-        }
-    }
-    // A shape's player anywhere in its ranges.
-    let place = |cells: &HashMap<u32, Val<A>>, k: &ShapeKey| -> Option<Hull<A>> {
-        let [x, y] = xy.get(k)?;
-        Some([*cells.get(x)?, *cells.get(y)?])
-    };
-    let anywhere = |k: &ShapeKey| at.get(k).and_then(|c| place(c, k));
-    let floors = |h: Option<Hull<A>>| {
-        h.map_or([(0, -1); 2], |h| {
-            h.map(|v| match v {
-                Val::Num(i) => A::floor_hull(i),
-                Val::Bool(_) => (0, -1),
-            })
+impl<A: GraphArith> Node<A> {
+    /// The floors of where its states' player (its cells `xy`) can be (a cell
+    /// it does not hold at its range `at`).
+    fn floors(&self, xy: &[u32; 2], at: &Ranges<A>) -> [(i64, i64); 2] {
+        xy.map(|c| match self.holds.get(&c).unwrap_or_else(|| &at[&self.shape][&c]) {
+            Val::Num(i) => A::floor_hull(*i),
+            Val::Bool(_) => (0, -1),
         })
-    };
-    let mut of: BTreeMap<ShapeKey, Vec<(Tuple<A>, [(i64, i64); 2])>> = cells.iter().filter(|(_, c)| c.is_empty()).map(|(k, _)| (*k, vec![(Vec::new(), floors(anywhere(k)))])).collect();
-    if of.len() == cells.len() {
-        return Ok(Tuples { cells, of, depth: None });
     }
-    let depth = depth.ok_or_else(|| anyhow!("level -1: the room's moving platforms' tuples are enumerated up to the filter's horizon, and none is given (--level-minus-one H)"))?;
-    let mut by_shape: BTreeMap<ShapeKey, Vec<usize>> = BTreeMap::new();
-    for (i, f) in flows.iter().enumerate() {
-        by_shape.entry(f.shape).or_default().push(i);
-    }
-    let (inside, room): (BTreeSet<ShapeKey>, _) = (lw.reps.keys().copied().collect(), lw.room);
-    let first = start_cells(lw)?;
-    let start: Tuple<A> = cells[&lw.start_key].iter().map(|c| first.get(c).copied().and_then(point::<A>).ok_or_else(|| anyhow!("level -1: the start's clock cell {c} holds no number"))).collect::<Result<_>>()?;
-    let held = place(&first, &lw.start_key);
-    ensure!(held.is_some() == xy.contains_key(&lw.start_key), "level -1: the start holds a player at no place");
-    let mut nodes = vec![Reached { shape: lw.start_key, held, tuple: start.clone(), step: 0, grown: 0, grew: 0 }];
-    let mut index: HashMap<(ShapeKey, Tuple<A>), usize> = [((lw.start_key, start), 0)].into_iter().collect();
-    let mut dirty: BTreeSet<usize> = [0].into_iter().collect();
-    for round in 1.. {
-        if dirty.is_empty() {
-            break;
+}
+
+/// THE TUPLES' PASS of `settle`: over the `ranges`, to step `step`, the
+/// regions' frames `px` wide.
+struct Over<'a, A: GraphArith> {
+    ranges: &'a Ranges<A>,
+    slots: &'a Slots,
+    step: u32,
+    px: i64,
+}
+
+/// THE FIXPOINT of both passes (the module doc): from the start state's, each
+/// node through every frame of its shape, each live outcome's fields joined
+/// into the node they belong to, until none grows.
+///
+/// - THE RANGES (`over` none): a node a shape, holding all its cells; one
+///   that grows GROWTHS times is any value.
+/// - THE TUPLES: a node a shape and tuple of its clock reached by a step,
+///   holding its clock and its player's place (one that grows GROWTHS times
+///   is at its range, as every other cell is), through the frames whose
+///   region that place meets. An outcome's clock is split into numbers
+///   (`split`), or is an error: nothing here enumerates a set.
+fn settle<A: GraphArith>(lw: &LatticeWalk<A>, flows: &[Flow<A>], over: Option<Over<A>>, pool: &crate::par::Pool) -> Result<Vec<Node<A>>> {
+    let (room, over) = (lw.room, over.as_ref());
+    let clock = |k: &ShapeKey| over.map_or(&[][..], |o| &o.slots.clock[k]);
+    let mut nodes: Vec<Node<A>> = Vec::new();
+    let (mut index, mut grown): (HashMap<(ShapeKey, Tuple<A>), usize>, HashMap<(usize, u32), u32>) = Default::default();
+    // A state seen: its node's key, the step, what its other cells hold.
+    let seen = |to: ShapeKey, step: u32, mut holds: Vec<(u32, Val<A>)>| -> Result<((ShapeKey, Tuple<A>), u32, Vec<(u32, Val<A>)>)> {
+        let mut key = Tuple::<A>::new();
+        for c in clock(&to) {
+            let v = holds.iter().position(|h| h.0 == *c).map(|i| holds.swap_remove(i).1);
+            key.push(v.and_then(point).ok_or_else(|| anyhow!("level -1: a state of shape {to:#x} holds no number in its clock's cell {c}: {v:?}"))?);
         }
-        // The frames a node's states can be in: its player's hull meets the
-        // frame's region.
-        let meets = |n: &Reached<A>, f: &Flow<A>| match (f.region, n.held) {
-            (Some(r), Some(h)) => floors(Some(h)).iter().zip([r.ix, r.iy]).all(|((lo, hi), i)| *lo < (i as i64 + 1) * px as i64 && i as i64 * px as i64 <= *hi),
+        Ok(((to, key), step, holds))
+    };
+    let start = start_cells(lw)?.into_iter().filter(|(c, _)| over.is_none_or(|o| o.slots.has(&lw.start_key, c))).collect();
+    let mut found = vec![seen(lw.start_key, 0, start)?];
+    for round in 0..1000 {
+        let mut grew: BTreeMap<ShapeKey, BTreeSet<usize>> = BTreeMap::new();
+        for (key, step, holds) in found {
+            let to = key.0;
+            let n = *index.entry(key).or_insert_with_key(|(_, t)| {
+                nodes.push(Node { shape: to, step: u32::MAX, holds: clock(&to).iter().copied().zip(t.iter().map(|v| Val::exact_num(A::from_lit(*v)))).collect() });
+                nodes.len() - 1
+            });
+            let node = &mut nodes[n];
+            let mut more = step < node.step;
+            node.step = node.step.min(step);
+            for (c, v) in holds {
+                let w = match node.holds.get(&c) {
+                    None => v,
+                    Some(old) if join(*old, v) == *old => continue,
+                    Some(old) => {
+                        let t = grown.entry((n, c)).or_insert(0);
+                        *t += 1;
+                        match over {
+                            _ if *t <= GROWTHS => join(*old, v),
+                            None => any(*old),
+                            Some(o) => join(v, o.ranges[&to][&c]),
+                        }
+                    }
+                };
+                node.holds.insert(c, w);
+                more = true;
+            }
+            if more {
+                grew.entry(to).or_default().insert(n);
+            }
+        }
+        if grew.is_empty() {
+            eprintln!("[level -1] {}: {} nodes, {round} rounds", if over.is_some() { "tuples" } else { "ranges" }, nodes.len());
+            return Ok(nodes);
+        }
+        let meets = |n: &Node<A>, f: &Flow<A>| match (over, f.region) {
+            (Some(o), Some(r)) => o.slots.xy.get(&n.shape).is_none_or(|xy| n.floors(xy, o.ranges).iter().zip([r.ix, r.iy]).all(|((lo, hi), i)| *lo < (i as i64 + 1) * o.px && i as i64 * o.px <= *hi)),
             _ => true,
         };
-        let jobs: Vec<(usize, usize)> = std::mem::take(&mut dirty).into_iter().filter(|n| nodes[*n].step < depth).flat_map(|n| by_shape.get(&nodes[n].shape).into_iter().flatten().filter(|f| meets(&nodes[n], &flows[**f])).map(|f| (n, *f)).collect::<Vec<_>>()).collect();
-        let found = pool.map(jobs.len(), |j| {
-            let (n, f) = (&nodes[jobs[j].0], &flows[jobs[j].1]);
-            let mut c = at.get(&n.shape).cloned().ok_or_else(|| anyhow!("level -1: shape {:#x} is outside the ranges", n.shape))?;
-            c.extend(cells[&n.shape].iter().copied().zip(n.tuple.iter().map(|v| Val::exact_num(A::from_lit(*v)))));
-            if let (Some(xy), Some(h)) = (xy.get(&n.shape), n.held) {
-                c.extend(xy.iter().copied().zip(h));
-            }
-            let vals = eval(&f.cone.graph, &c, Lanes::Over, Some(room));
+        let due = |n: &usize, f: &Flow<A>| over.is_none_or(|o| nodes[*n].step < o.step) && meets(&nodes[*n], f);
+        let jobs: Vec<(usize, &Flow<A>)> = flows.iter().flat_map(|f| grew.get(&f.shape).into_iter().flatten().filter(|n| due(n, f)).map(|n| (*n, f)).collect::<Vec<_>>()).collect();
+        let next = pool.map(jobs.len(), |j| {
+            let (n, f) = (&nodes[jobs[j].0], jobs[j].1);
+            let mut all: HashMap<u32, Val<A>>;
+            let held = match over {
+                None => &n.holds,
+                Some(o) => {
+                    all = o.ranges[&n.shape].clone();
+                    all.extend(&n.holds);
+                    &all
+                }
+            };
+            let vals = eval(&f.cone.graph, held, Lanes::Over, Some(room));
             let mut next = Vec::new();
-            for (r, o) in f.cone.outs.iter().zip(&f.outs) {
-                if vals[r[0] as usize] == Val::Bool(Some(false)) || !inside.contains(&o.to) {
-                    continue;
-                }
-                let members = o.clock.as_ref().ok_or_else(|| anyhow!("level -1: an outcome of shape {:#x} into {:#x} lacks a clock member among its fields, or widens one", n.shape, o.to))?;
-                let roots = Roots { live: r[0], clock: members.iter().map(|m| r[1 + m]).collect(), xy: o.xy.map(|p| p.map(|m| r[1 + m])) };
-                let cases = roots.case(&vals).map(|c| vec![c]).or_else(|| split(&f.cone.graph, &roots, &c, &mut Vec::new(), room, &mut 256)).ok_or_else(|| {
-                    let open: Vec<_> = roots.clock.iter().map(|m| vals[*m as usize]).filter(|v| point(*v).is_none()).collect();
-                    anyhow!("level -1: from shape {:#x} at its tuple {:?} an outcome into {:#x} holds a clock member that is no number ({open:?}), on no split of the selects' conditions they read", n.shape, n.tuple, o.to)
-                })?;
-                next.extend(cases.into_iter().map(|(t, h)| (o.to, t, h)));
+            for (r, (to, fields, unknown)) in f.cone.outs.iter().zip(&f.outs) {
+                let members: Vec<NodeId> = clock(to).iter().filter_map(|c| fields.iter().position(|f| *f == (*c, false))).map(|i| r[1 + i]).collect();
+                let mut take = |vals: &[Val<A>]| next.push(seen(*to, n.step + 1, fields.iter().zip(&r[1..]).map(|((c, un), n)| (*c, if *un { Val::Num(A::unknown()) } else { vals[*n as usize] })).chain(unknown.iter().map(|c| (*c, Val::Bool(None)))).collect::<Vec<_>>()));
+                split(&f.cone.graph, r[0], &members, &vals, &mut Vec::new(), &|forced| eval_forcing(&f.cone.graph, held, forced, Lanes::Over, Some(room)), &mut take);
             }
-            Ok(next)
+            next.into_iter().collect::<Result<Vec<_>>>()
         })?;
-        for ((n, _), found) in jobs.into_iter().zip(found) {
-            for (to, t, h) in found {
-                let step = nodes[n].step + 1;
-                ensure!(h.is_some() == xy.contains_key(&to), "level -1: an outcome into shape {to:#x} and the shape disagree on having a player");
-                let m = *index.entry((to, t)).or_insert_with_key(|(_, t)| {
-                    nodes.push(Reached { shape: to, tuple: t.clone(), step: u32::MAX, held: None, grown: 0, grew: 0 });
-                    nodes.len() - 1
-                });
-                let r = &mut nodes[m];
-                let held = match (r.held, h) {
-                    (Some(a), Some(b)) => Some([0, 1].map(|i| join(a[i], b[i]))),
-                    (a, b) => a.or(b),
-                };
-                // Grown GROWTHS rounds: anywhere in its shape's ranges.
-                let held = match held {
-                    Some(h) if held != r.held && r.grown >= GROWTHS => {
-                        let a = anywhere(&to).unwrap_or([Val::Num(A::unknown()); 2]);
-                        Some([0, 1].map(|i| join(h[i], a[i])))
-                    }
-                    held => held,
-                };
-                if held == r.held && step >= r.step {
-                    continue;
-                }
-                if held != r.held && r.grew != round {
-                    (r.grown, r.grew) = (r.grown + 1, round);
-                }
-                (r.held, r.step) = (held, r.step.min(step));
-                dirty.insert(m);
-            }
-        }
+        found = next.into_iter().flatten().collect();
     }
-    for n in nodes.into_iter().filter(|n| cells.get(&n.shape).is_some_and(|c| !c.is_empty())) {
-        of.entry(n.shape).or_default().push((n.tuple, floors(n.held)));
-    }
-    Ok(Tuples { cells, of, depth: Some(depth) })
+    Err(anyhow!("level -1: the fixpoint did not settle"))
 }
 
-/// An outcome's roots the tuples read: its live, its clock members, its
-/// player's x and y (`None`: no player).
-struct Roots {
-    live: NodeId,
-    clock: Vec<NodeId>,
-    xy: Option<[NodeId; 2]>,
-}
-
-impl Roots {
-    /// The tuple and the player's hulls it leaves under `vals`, where every
-    /// member is a number (`None` where one is not).
-    fn case<A: GraphArith>(&self, vals: &[Val<A>]) -> Option<(Tuple<A>, Option<Hull<A>>)> {
-        let t = self.clock.iter().map(|n| point(vals[*n as usize])).collect::<Option<_>>()?;
-        Some((t, self.xy.map(|p| p.map(|n| vals[n as usize]))))
-    }
-}
-
-/// A value as a clock member's: a number, else `None`.
+/// A value as a clock's: a number, else `None`.
 fn point<A: GraphArith>(v: Val<A>) -> Option<A::Lit> {
     match v {
         Val::Num(iv) => A::as_point(iv).map(A::lit),
@@ -569,34 +454,26 @@ fn point<A: GraphArith>(v: Val<A>) -> Option<A::Lit> {
     }
 }
 
-/// The (tuple, player's hulls) an outcome (`roots`) leaves on `cells` where
-/// a clock member is no number (a frame's paths joined by a select whose
-/// condition the ranges leave open: a dash that starts this frame freezes
-/// the clock, one that does not leaves it running): by cases on such a
-/// condition (`undecided`), each way, and on (`forced`: the case so far),
-/// each case's where it is live (`budget`: evaluations left). `None` where
-/// no such cases give numbers.
-fn split<A: GraphArith>(g: &Graph<A>, roots: &Roots, cells: &HashMap<u32, Val<A>>, forced: &mut Vec<(NodeId, Val<A>)>, room: &celeste_core::room::Room, budget: &mut usize) -> Option<Vec<(Tuple<A>, Option<Hull<A>>)>> {
-    if *budget == 0 {
-        return None;
+/// Where an outcome is live (its root `live` in `vals`), `take` its values:
+/// as they are where its clock's `members` are numbers, else (a select the
+/// ranges leave open joins a frame's paths: a dash that starts this frame
+/// freezes the clock, one that does not leaves it running) in each case of
+/// such a select's condition (`undecided`), each way, and on, at most 8 deep
+/// (`forced`: the case so far; `at`: the values in one).
+fn split<A: GraphArith>(g: &Graph<A>, live: NodeId, members: &[NodeId], vals: &[Val<A>], forced: &mut Vec<(NodeId, Val<A>)>, at: &dyn Fn(&[(NodeId, Val<A>)]) -> Vec<Val<A>>, take: &mut dyn FnMut(&[Val<A>])) {
+    if vals[live as usize] == Val::Bool(Some(false)) {
+        return;
     }
-    *budget -= 1;
-    let vals = eval_forcing(g, cells, forced, Lanes::Over, Some(room));
-    if vals[roots.live as usize] == Val::Bool(Some(false)) {
-        return Some(Vec::new());
+    match members.iter().find_map(|m| undecided(g, vals, *m)).filter(|_| forced.len() < 8) {
+        None => take(vals),
+        Some(c) => {
+            for b in [false, true] {
+                forced.push((c, Val::Bool(Some(b))));
+                split(g, live, members, &at(forced), forced, at, take);
+                forced.pop();
+            }
+        }
     }
-    if let Some(c) = roots.case(&vals) {
-        return Some(vec![c]);
-    }
-    let c = roots.clock.iter().find_map(|m| undecided(g, &vals, *m))?;
-    let mut all = Vec::new();
-    for b in [false, true] {
-        forced.push((c, Val::Bool(Some(b))));
-        let ts = split(g, roots, cells, forced, room, budget);
-        forced.pop();
-        all.extend(ts?);
-    }
-    Some(all)
 }
 
 /// The condition of the first select on `n`'s way down that the values leave
@@ -630,23 +507,6 @@ struct Move {
     to: BTreeMap<ShapeKey, [i64; 4]>,
 }
 
-impl Move {
-    /// The cells `b` of shape `to` reached too.
-    fn meet(&mut self, to: ShapeKey, b: [i64; 4]) {
-        let h = self.to.entry(to).or_insert(b);
-        *h = [h[0].min(b[0]), h[1].max(b[1]), h[2].min(b[2]), h[3].max(b[3])];
-    }
-
-    /// What `o` can do too.
-    fn join(&mut self, o: Move) {
-        self.exit |= o.exit;
-        self.dead = [0, 1].map(|k| self.dead[k] || o.dead[k]);
-        for (to, b) in o.to {
-            self.meet(to, b);
-        }
-    }
-}
-
 /// THE REACH (the module doc): per (shape, region) with a player, per cell.
 type Reach = Vec<((ShapeKey, Region), Vec<((i32, i32), Move)>)>;
 
@@ -655,16 +515,7 @@ type Reach = Vec<((ShapeKey, Region), Vec<((i32, i32), Move)>)>;
 #[derive(Default)]
 struct Ends {
     n: u64,
-    why: Vec<String>,
-}
-
-impl Ends {
-    fn add(&mut self, o: Ends) {
-        self.n += o.n;
-        if self.why.is_empty() {
-            self.why = o.why;
-        }
-    }
+    why: Option<String>,
 }
 
 struct Level1 {
@@ -672,7 +523,7 @@ struct Level1 {
     class: BTreeMap<ShapeKey, usize>,
     ends: Ends,
     times: String,
-    /// The step the platforms' tuples are enumerated to (`Tuples::depth`).
+    /// The step the platforms' tuples are enumerated to (`CostToGo::bound`).
     bound: Option<u32>,
 }
 
@@ -687,13 +538,12 @@ struct Frame<'a, A: GraphArith> {
     roots: Vec<Vec<NodeId>>,
 }
 
-fn frames<'a, A: GraphArith>(lw: &'a LatticeWalk<A>, s: &Settings) -> Result<Vec<Frame<'a, A>>> {
+fn frames<'a, A: GraphArith>(lw: &'a LatticeWalk<A>, slots: &Slots, s: &Settings) -> Result<Vec<Frame<'a, A>>> {
     let mut frames: Vec<Frame<A>> = Vec::new();
     for ((shape, region), wf) in &lw.frames {
-        let (Some(region), Some(p)) = (region, crate::trace::shapes::player_path(&lw.reps[shape])) else { continue };
-        let cell = |a: &str| wf.frame.iface.slots.iter().position(|q| *q == field(&p, &[a])).map(|i| wf.frame.in_cells[i]).ok_or_else(|| anyhow!("the player's {a} is no input"));
+        let (Some(region), Some(xy)) = (region, slots.xy.get(shape)) else { continue };
         let b = wf.bound.as_ref().map_err(|e| anyhow!("{e}"))?;
-        let mut f = Frame { node: (*shape, *region), graph: &b.graph, xy: [cell("x")?, cell("y")?], class: Vec::new(), to: Vec::new(), roots: Vec::new() };
+        let mut f = Frame { node: (*shape, *region), graph: &b.graph, xy: *xy, class: Vec::new(), to: Vec::new(), roots: Vec::new() };
         for (o, bo) in wf.frame.outs.iter().zip(&b.outcomes) {
             let at = |p: iface::Path| o.fields.iter().position(|(q, _, _)| *q == p).map(|i| bo.roots.fields[i]).ok_or_else(|| anyhow!("an outcome has no {}", iface::show(&p)));
             let room = |k: &str| at(vec![iface::key(crate::trace::game::ROOM), iface::key(k)]);
@@ -710,35 +560,17 @@ fn frames<'a, A: GraphArith>(lw: &'a LatticeWalk<A>, s: &Settings) -> Result<Vec
     Ok(frames)
 }
 
-/// What the states of a cell with the clocks `ts` can do (`judge`): the
-/// clock at its tuples' hull, which each tuple's move is in; where that
-/// leaves an outcome's model open, its parts' moves joined instead: by
-/// `GATE`'s value (a clock's last member), then each tuple alone.
-fn refine<A: GraphArith>(ts: &[&Tuple<A>], clock: &[u32], cells: &mut HashMap<u32, Val<A>>, judge: &dyn Fn(&HashMap<u32, Val<A>>, &[&Tuple<A>]) -> Result<(Move, Ends)>) -> Result<(Move, Ends)> {
-    for (i, c) in clock.iter().enumerate() {
-        cells.insert(*c, ts.iter().map(|t| Val::exact_num(A::from_lit(t[i]))).reduce(join).expect("a tuple"));
-    }
-    let (m, e) = judge(cells, ts)?;
-    if e.n == 0 || ts.len() == 1 {
-        return Ok((m, e));
-    }
+/// A cell's tuples in parts (`reach`): by `GATE`'s value, a clock's last
+/// member, or where they share it each alone.
+fn parts<A: GraphArith>(ts: Vec<&Tuple<A>>) -> Vec<Vec<&Tuple<A>>> {
     let mut parts: Vec<Vec<&Tuple<A>>> = Vec::new();
-    for t in ts {
+    for t in &ts {
         match parts.iter_mut().find(|p| p[0].last() == t.last()) {
             Some(p) => p.push(t),
             None => parts.push(vec![t]),
         }
     }
-    if parts.len() == 1 {
-        parts = ts.iter().map(|t| vec![*t]).collect();
-    }
-    let (mut m, mut e) = (Move::default(), Ends::default());
-    for p in parts {
-        let (mp, ep) = refine(&p, clock, cells, judge)?;
-        m.join(mp);
-        e.add(ep);
-    }
-    Ok((m, e))
+    if parts.len() > 1 { parts } else { ts.into_iter().map(|t| vec![t]).collect() }
 }
 
 fn reach<A: GraphArith>(run: &crate::settings::Run, depth: Option<u32>) -> Result<Level1> {
@@ -747,74 +579,88 @@ fn reach<A: GraphArith>(run: &crate::settings::Run, depth: Option<u32>) -> Resul
     let t_walk = t.elapsed().as_secs_f64();
     let s = &*run.settings;
     let pool = crate::par::Pool::new(s.threads());
+    let px = s.region_grid().ok_or_else(|| anyhow!("level -1 reads the regions' frames: not under --region off"))?.px;
+    let slots = Slots::of(&lw)?;
     let t = std::time::Instant::now();
-    let flows = flows(&lw, &pool)?;
-    let at = ranges(&lw, &flows, &pool)?;
+    let nodes = settle(&lw, &flows(&lw, &pool, |_, _| true)?, None, &pool)?;
+    let at: Ranges<A> = nodes.iter().map(|n| (n.shape, n.holds.clone())).collect();
     let t_ranges = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
-    let px = s.region_grid().ok_or_else(|| anyhow!("level -1 reads the regions' frames: not under --region off"))?.px;
-    let tuples = tuples(&lw, &flows, &at, depth, px, &pool)?;
-    let t_tuples = t.elapsed().as_secs_f64();
-    drop(flows);
+    // Without a clock the ranges' nodes are the tuples', for every horizon.
+    let (nodes, bound, times) = match slots.clock.values().all(Vec::is_empty) {
+        true => (nodes, None, String::new()),
+        false => {
+            let step = depth.ok_or_else(|| anyhow!("level -1: the room's moving platforms' tuples are enumerated up to the filter's horizon, and none is given (--level-minus-one H)"))?;
+            let nodes = settle(&lw, &flows(&lw, &pool, |k, c| slots.has(k, c))?, Some(Over { ranges: &at, slots: &slots, step, px: px as i64 }), &pool)?;
+            let times = format!(", tuples {:.2} s ({} by step {step})", t.elapsed().as_secs_f64(), nodes.len());
+            (nodes, Some(step), times)
+        }
+    };
+    // Per shape with a player its tuples, each with where its states' player can be.
+    let mut of: BTreeMap<ShapeKey, Vec<(Tuple<A>, [(i64, i64); 2])>> = BTreeMap::new();
+    for n in &nodes {
+        if let Some(xy) = slots.xy.get(&n.shape) {
+            let t = slots.clock[&n.shape].iter().map(|c| point(n.holds[c]).expect("a clock's number")).collect();
+            of.entry(n.shape).or_default().push((t, n.floors(xy, &at)));
+        }
+    }
     let win = crate::frame::win_rect(s);
     let class: BTreeMap<ShapeKey, usize> = lw.reps.iter().map(|(k, st)| (*k, class_of(st, s))).collect();
-    let frames = frames(&lw, s)?;
+    let frames = frames(&lw, &slots, s)?;
     let (room, t) = (lw.room, std::time::Instant::now());
     let per = pool.map(frames.len(), |i| {
         let f = &frames[i];
         let (mut out, mut ends) = (Vec::new(), Ends::default());
-        // A shape no state holds by the tuples' step: no cell of it is reached.
-        let (clock, of) = (&tuples.cells[&f.node.0], tuples.of.get(&f.node.0).map_or(&[][..], Vec::as_slice));
-        let Some(mut cells) = at.get(&f.node.0).cloned().filter(|_| !of.is_empty()) else { return Ok((out, ends)) };
-        let c = cone(f.graph, &f.roots, room);
-        // One evaluation: its move, and its outcomes whose model may end.
-        let judge = |cells: &HashMap<u32, Val<A>>, budget: usize, at: &dyn Fn() -> String| -> Result<(Move, Ends)> {
-            let vals = eval(&c.graph, cells, Lanes::Over, Some(room));
-            let int = |n: NodeId| match vals[n as usize] {
-                Val::Num(i) => A::floor_hull(i),
-                _ => (i64::MIN, i64::MAX),
-            };
-            let (mut m, mut ends) = (Move::default(), Ends::default());
-            for ((r, &k), to) in c.outs.iter().zip(&f.class).zip(&f.to) {
-                if vals[r[0] as usize] == Val::Bool(Some(false)) {
-                    continue;
-                }
-                if vals[r[1] as usize] != Val::Bool(Some(false)) {
-                    let e = crate::transpile::why::Explain { g: &c.graph, vals: Some(&vals) };
-                    if let Some(d) = e.disjuncts(r[1]).into_iter().find(|d| !never(&c.graph, &vals, *d, budget)) {
-                        ends.n += 1;
-                        if ends.why.is_empty() {
-                            ends.why.push(format!("{}: {}", at(), e.tree(d, 8)));
-                        }
-                    }
-                }
-                let (rx, ry) = (int(r[2]), int(r[3]));
-                ensure!(rx.0 == rx.1 && ry.0 == ry.1, "an outcome's room is no constant");
-                if (rx.0, ry.0) != (s.room.0 as i64, s.room.1 as i64) {
-                    m.exit |= win.is_none() && k == 1;
-                } else if r.len() == 4 {
-                    m.dead[k] = true;
-                } else {
-                    let ((x0, x1), (y0, y1)) = (int(r[4]), int(r[5]));
-                    m.exit |= win.is_some_and(|(xl, xh, yl, yh)| x0 <= xh as i64 && xl as i64 <= x1 && y0 <= yh as i64 && yl as i64 <= y1);
-                    m.meet(*to, [x0, x1, y0, y1]);
-                }
-            }
-            Ok((m, ends))
-        };
+        // (None: a shape no state reaches, by the tuples' step.)
+        let (Some(of), Some(mut cells)) = (of.get(&f.node.0), at.get(&f.node.0).cloned()) else { return Ok((out, ends)) };
+        let (c, clock) = (cone(f.graph, &f.roots, room), &slots.clock[&f.node.0]);
         for (y, x) in (0..px * px).map(|k| (f.node.1.iy as i32 * px + k / px, f.node.1.ix as i32 * px + k % px)) {
-            // The shape's tuples whose states' player can be here.
-            let here: Vec<&Tuple<A>> = of.iter().filter(|(_, h)| [x, y].iter().zip(h).all(|(v, (lo, hi))| (*lo..=*hi).contains(&(*v as i64)))).map(|(t, _)| t).collect();
-            if here.is_empty() {
+            // The tuples whose states' player can be here, at their hull,
+            // which each one's move is in; where an outcome's model may end
+            // there (a short look at its cases), their parts instead.
+            let mut todo: Vec<Vec<&Tuple<A>>> = vec![of.iter().filter(|(_, h)| [x, y].iter().zip(h).all(|(v, (lo, hi))| (*lo..=*hi).contains(&(*v as i64)))).map(|(t, _)| t).collect()];
+            if todo[0].is_empty() {
                 continue;
             }
             for (c, v) in f.xy.iter().zip([x, y]) {
                 cells.insert(*c, Val::exact_num(A::from_i16(v as i16)));
             }
-            // (A part that stays open goes on to its own parts: a short look
-            // at its cases, not `cases` over a hull of platforms.)
-            let (m, e) = refine(&here, clock, &mut cells, &|cells, ts| judge(cells, if ts.len() > 1 { CASES / 64 } else { CASES }, &|| if ts.len() > 1 || clock.is_empty() { format!("({x}, {y})") } else { format!("({x}, {y}), its clock at {:?}", ts[0]) }))?;
-            ends.add(e);
+            let mut m = Move::default();
+            while let Some(ts) = todo.pop() {
+                for (i, c) in clock.iter().enumerate() {
+                    cells.insert(*c, ts.iter().map(|t| Val::exact_num(A::from_lit(t[i]))).reduce(join).expect("a tuple"));
+                }
+                let vals = eval(&c.graph, &cells, Lanes::Over, Some(room));
+                let int = |n: NodeId| match vals[n as usize] {
+                    Val::Num(i) => A::floor_hull(i),
+                    _ => (i64::MIN, i64::MAX),
+                };
+                let e = crate::transpile::why::Explain { g: &c.graph, vals: Some(&vals) };
+                let (yes, budget) = (|n: NodeId| vals[n as usize] != Val::Bool(Some(false)), if ts.len() > 1 { CASES / 64 } else { CASES });
+                let ends_at = |r: &[NodeId]| if yes(r[1]) { e.disjuncts(r[1]).into_iter().find(|d| !never(&c.graph, &vals, *d, budget)) } else { None };
+                if ts.len() > 1 && c.outs.iter().any(|r| yes(r[0]) && ends_at(r).is_some()) {
+                    todo.extend(parts::<A>(ts));
+                    continue;
+                }
+                for ((r, &k), to) in c.outs.iter().zip(&f.class).zip(&f.to).filter(|((r, _), _)| yes(r[0])) {
+                    if let Some(d) = (ts.len() == 1).then(|| ends_at(r)).flatten() {
+                        ends.n += 1;
+                        ends.why.get_or_insert_with(|| format!("({x}, {y}), the clock at {:?}: {}", ts[0], e.tree(d, 8)));
+                    }
+                    let (rx, ry) = (int(r[2]), int(r[3]));
+                    ensure!(rx.0 == rx.1 && ry.0 == ry.1, "an outcome's room is no constant");
+                    if (rx.0, ry.0) != (s.room.0 as i64, s.room.1 as i64) {
+                        m.exit |= win.is_none() && k == 1;
+                    } else if r.len() == 4 {
+                        m.dead[k] = true;
+                    } else {
+                        let ((x0, x1), (y0, y1)) = (int(r[4]), int(r[5]));
+                        m.exit |= win.is_some_and(|(xl, xh, yl, yh)| x0 <= xh as i64 && xl as i64 <= x1 && y0 <= yh as i64 && yl as i64 <= y1);
+                        let b = m.to.entry(*to).or_insert([x0, x1, y0, y1]);
+                        *b = [b[0].min(x0), b[1].max(x1), b[2].min(y0), b[3].max(y1)];
+                    }
+                }
+            }
             out.push(((x, y), m));
         }
         Ok((out, ends))
@@ -822,13 +668,11 @@ fn reach<A: GraphArith>(run: &crate::settings::Run, depth: Option<u32>) -> Resul
     let mut ends = Ends::default();
     let mut reach: Reach = Vec::new();
     for (f, (cells, e)) in frames.iter().zip(per) {
-        ends.add(e);
+        ends = Ends { n: ends.n + e.n, why: ends.why.or(e.why) };
         reach.push((f.node, cells));
     }
-    let n: usize = tuples.of.iter().filter(|(k, _)| !tuples.cells[*k].is_empty()).map(|(_, t)| t.len()).sum();
-    let joint = tuples.depth.map_or(String::new(), |d| format!(", tuples {t_tuples:.2} s ({n} by step {d})"));
-    let times = format!("walk {t_walk:.1} s, ranges {t_ranges:.2} s{joint}, reach {:.2} s ({} frames, {} workers)", t.elapsed().as_secs_f64(), reach.len(), s.threads());
-    Ok(Level1 { reach, class, ends, times, bound: tuples.depth })
+    let times = format!("walk {t_walk:.1} s, ranges {t_ranges:.2} s{times}, reach {:.2} s ({} frames, {} workers)", t.elapsed().as_secs_f64(), reach.len(), s.threads());
+    Ok(Level1 { reach, class, ends, times, bound })
 }
 
 /// The grid of the distances: the screen and a margin.
@@ -897,7 +741,7 @@ fn distances(l: &Level1, (spawn, home): (u32, (i32, i32))) -> BTreeMap<ShapeKey,
 /// player, cell) and its distance. An error where a frame's model may end
 /// (`Ends`) or the table is otherwise unproven. A room with moving platforms
 /// has its table for its filter's horizon (`--level-minus-one H`: its
-/// tuples by that step, `Tuples`), every other one a table for every horizon.
+/// tuples by that step, `settle`), every other one a table for every horizon.
 fn build(s: &Settings) -> Result<CostToGo> {
     let run = crate::settings::Run::new(s, crate::abstraction::Level::EXACT);
     let l = crate::with_arith!(s.arith, N => reach::<N>(&run, steps(s)))?;
@@ -905,7 +749,7 @@ fn build(s: &Settings) -> Result<CostToGo> {
         l.ends.n == 0,
         "level -1: a traced frame's model may end on {} outcomes the table cannot rule out, e.g. {}",
         l.ends.n,
-        l.ends.why.first().map_or("", String::as_str)
+        l.ends.why.unwrap_or_default()
     );
     let (spawn, home) = crate::with_arith!(s.arith, N => respawn::<N>(s))?;
     let ds = distances(&l, (spawn, home));
@@ -936,7 +780,7 @@ pub struct CostToGo {
     d: rustc_hash::FxHashMap<(u64, i16, i16), u32>,
     /// The start state's d: no exit is sooner than this.
     pub start_d: u32,
-    /// The step its moving platforms' tuples were enumerated to (`Tuples`):
+    /// The step its moving platforms' tuples were enumerated to (`settle`):
     /// it judges horizons up to that step alone. `None`: every horizon (no
     /// platforms; a tree's own table, judged at the tree's horizon).
     bound: Option<u32>,
@@ -1346,12 +1190,12 @@ mod tests {
         let frozen = g.fold(Op::Gt, vec![freeze, zero]);
         let (x1, rem1) = (g.fold(Op::Add, vec![x, one]), g.fold(Op::Sub, vec![rem, one]));
         let (xs, rems) = (g.fold(Op::Sel, vec![frozen, x, x1]), g.fold(Op::Sel, vec![frozen, rem, rem1]));
-        let roots = Roots { live: g.leaf(Op::ConstBool(true)), clock: vec![xs, rems], xy: None };
-        let cells = |lo: i32, hi: i32| -> HashMap<u32, Val<Fixed>> { [(0, Val::exact_num(P8::from_raw(5 << 16))), (1, Val::exact_num(P8::from_raw(0xa666))), (2, Val::Num(Pico8NumInterval::new(P8::from_raw(lo << 16), P8::from_raw(hi << 16))))].into_iter().collect() };
+        let live = g.leaf(Op::ConstBool(true));
         let split_at = |lo: i32, hi: i32| {
-            let c = cells(lo, hi);
-            let vals = eval(&g, &c, Lanes::Over, Some(room));
-            let mut ts: Vec<Tuple<Fixed>> = roots.case(&vals).map(|c| vec![c]).or_else(|| split(&g, &roots, &c, &mut Vec::new(), room, &mut 256)).expect("numbers").into_iter().map(|(t, _)| t).collect();
+            let cells: HashMap<u32, Val<Fixed>> = [(0, Val::exact_num(P8::from_raw(5 << 16))), (1, Val::exact_num(P8::from_raw(0xa666))), (2, Val::Num(Pico8NumInterval::new(P8::from_raw(lo << 16), P8::from_raw(hi << 16))))].into_iter().collect();
+            let at = |forced: &[(NodeId, Val<Fixed>)]| eval_forcing(&g, &cells, forced, Lanes::Over, Some(room));
+            let mut ts: Vec<Tuple<Fixed>> = Vec::new();
+            split(&g, live, &[xs, rems], &at(&[]), &mut Vec::new(), &at, &mut |vals| ts.push([xs, rems].iter().map(|n| point(vals[*n as usize]).expect("a number")).collect()));
             ts.sort();
             ts
         };
