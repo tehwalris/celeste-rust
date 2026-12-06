@@ -62,10 +62,10 @@ const SITE: &str = "/var/tmp/celeste-ui/staging/data";
 /// A job's keys: what a jobs file gives, and what `expand` adds.
 const JOB_KEYS: &[&str] = &["cat", "room", "name", "offset", "levels", "mem", "flags", "tag", "timeout", "reuse", "to", "keep_tree", "witness", "jank"];
 
-/// A JSON object in the order its keys were first set, written as Python's
-/// `json.dumps` writes one (`, `, `: `, ASCII).
+/// A JSON object in the order its keys were first set (a results.jsonl
+/// line reads in the order the job set them).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Row(pub Vec<(String, Value)>);
+pub struct Row(Vec<(String, Value)>);
 
 impl Row {
     pub fn set(&mut self, k: &str, v: impl Into<Value>) {
@@ -78,48 +78,15 @@ impl Row {
     pub fn get(&self, k: &str) -> Option<&Value> {
         self.0.iter().find(|(key, _)| key == k).map(|e| &e.1)
     }
-    /// `{**self, k: v}`.
+    /// `self` with `k` set.
     fn with(&self, k: &str, v: impl Into<Value>) -> Row {
         let mut r = self.clone();
         r.set(k, v);
         r
     }
+    /// The JSON line.
     pub fn dumps(&self) -> String {
-        format!("{{{}}}", self.0.iter().map(|(k, v)| format!("{}: {}", py_json(&Value::String(k.clone())), py_json(v))).collect::<Vec<_>>().join(", "))
-    }
-}
-
-/// `v` as Python's `json.dumps` writes it.
-pub fn py_json(v: &Value) -> String {
-    match v {
-        Value::Null => "null".into(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => match n.as_f64() {
-            Some(f) if n.is_f64() => pico8::py_float(&f.to_string()).unwrap_or_else(|_| n.to_string()),
-            _ => n.to_string(),
-        },
-        Value::String(s) => {
-            let mut out = String::from("\"");
-            for c in s.chars() {
-                match c {
-                    '"' => out += "\\\"",
-                    '\\' => out += "\\\\",
-                    '\n' => out += "\\n",
-                    '\r' => out += "\\r",
-                    '\t' => out += "\\t",
-                    c if (c as u32) < 0x20 || (c as u32) > 0x7e => {
-                        let mut buf = [0u16; 2];
-                        for u in c.encode_utf16(&mut buf) {
-                            out += &format!("\\u{u:04x}");
-                        }
-                    }
-                    c => out.push(c),
-                }
-            }
-            out + "\""
-        }
-        Value::Array(xs) => format!("[{}]", xs.iter().map(py_json).collect::<Vec<_>>().join(", ")),
-        Value::Object(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{}: {}", py_json(&Value::String(k.clone())), py_json(v))).collect::<Vec<_>>().join(", ")),
+        format!("{{{}}}", self.0.iter().map(|(k, v)| format!("{}:{v}", Value::from(k.as_str()))).collect::<Vec<_>>().join(","))
     }
 }
 
@@ -178,7 +145,7 @@ pub fn check_job(job: Job) -> Result<Job> {
     if !bad.is_empty() {
         let s = |k: &str| job.0.get(k).and_then(Value::as_str).map_or("None".to_string(), str::to_string);
         let l1 = if bad.iter().any(|k| k == "l1") { "; `l1` was removed: every search runs level -1 where its table can be built" } else { "" };
-        bail!("job {}/{}: unknown keys {} (the module's doc lists them){l1}", s("cat"), s("name"), chain::py_list(&bad));
+        bail!("job {}/{}: unknown keys {bad:?} (the module's doc lists them){l1}", s("cat"), s("name"));
     }
     Ok(job)
 }
@@ -188,7 +155,6 @@ pub fn check_job(job: Job) -> Result<Job> {
 /// every balloon 0): the frame the room changes during, and the frames.
 pub fn replay_exit(r: &Runner, room: (i16, i16), inputs: &[u8], seeds: &[String], cat: Category, jank: Option<usize>) -> Result<(Option<u32>, Vec<pico8::Frame>)> {
     let seeds: Vec<String> = if seeds.is_empty() { vec!["0".into()] } else { seeds.to_vec() };
-    let seeds = seeds.iter().map(|s| pico8::py_float(s)).collect::<Result<Vec<_>>>()?;
     let spec = Spec { cart: Cart::Original(original_cart()), play: Play::Room { room, inputs: inputs.to_vec(), seeds: Some(seeds) }, frames: inputs.len() + 3, one_dash: cat.gemskip(), jank: jank.filter(|&j| j > 0), load_draw: false, dump: false, trace_objects: false, fenced: FENCED };
     let fs = pico8::frames(&r.run(&spec)?);
     Ok((pico8::exit_frame(&fs, room), fs))
@@ -447,19 +413,17 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
     if let Some(level) = level {
         let db = love::play(Tool::Uct, level, &dbpath, cat.gemskip(), None)?;
         res.set("uct_db", format!("{} {} inputs", if db.finished { "finished" } else { "NOT finished" }, db.count));
-        let mut cuts = vec![prologue];
-        if (lead as i64) < prologue {
-            cuts.push(lead as i64);
-        }
-        cuts.push(prologue - 1);
-        cuts.retain(|&c| !py_slice(&ours, c).iter().any(|&b| b != 0));
+        // The cuts (the frames dropped from the witness's start) that drop
+        // no press.
+        let cuts: Vec<usize> = [Some(prologue), ((lead as i64) < prologue).then_some(lead as i64), Some(prologue - 1)].into_iter().flatten().filter_map(|c| usize::try_from(c).ok()).filter(|&c| ours.iter().take(c).all(|&b| b == 0)).collect();
+        let tail = |cut: usize| ours.get(cut..).unwrap_or(&[]);
         let slots: Vec<&str> = crate::trace::cart::room_objects(room).into_iter().filter(|o| o.seeded).map(|o| o.kind).collect();
-        let mut tries: Vec<(Vec<String>, i64)> = cuts.iter().map(|&c| (seeds.clone(), c)).collect();
+        let mut tries: Vec<(Vec<String>, usize)> = cuts.iter().map(|&c| (seeds.clone(), c)).collect();
         for n in love::nudged_seeds(&seeds, &slots, 10)? {
             tries.extend(cuts.iter().map(|&c| (n.clone(), c)));
         }
         // Each candidate once: a room without balloons nudges nothing.
-        let mut seen: Vec<(Vec<String>, i64)> = Vec::new();
+        let mut seen: Vec<(Vec<String>, usize)> = Vec::new();
         tries.retain(|t| {
             let new = !seen.contains(t);
             seen.push(t.clone());
@@ -467,12 +431,12 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
         });
         // Every candidate's row; without a VALID one the record shows the
         // first (the file's seeds at the reference's cut), not the last tried.
-        let mut tried: Vec<(i64, Vec<String>, String)> = Vec::new();
+        let mut tried: Vec<(usize, Vec<String>, String)> = Vec::new();
         let file = entry.file.clone().context("an entry with a file")?;
         if let Some((sd, cut)) = tries.first() {
             let dir = jd.join(cat.to_string());
             std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join(&file), tasdb::text(sd, py_tail(&ours, *cut)))?;
+            std::fs::write(dir.join(&file), tasdb::text(sd, tail(*cut)))?;
             file_of_ours = Some(dir.join(&file));
         }
         for (sd, cut) in tries {
@@ -480,7 +444,7 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
                 continue;
             }
             let mine = jd.join(format!("ours-{file}"));
-            std::fs::write(&mine, tasdb::text(&sd, py_tail(&ours, cut)))?;
+            std::fs::write(&mine, tasdb::text(&sd, tail(cut)))?;
             // A replay or tool run that fails fails the job.
             let row = super::uploads::check(r, &mine, false, Some(dbcat))?;
             tried.push((cut, sd.clone(), row.clone()));
@@ -503,7 +467,7 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
         if !tried.is_empty() && res.get("upload").is_none() {
             res.set("real_play", tried[0].2.clone());
             res.set("real_play_cut", tried[0].0);
-            let mut cuts: Vec<i64> = tried.iter().map(|t| t.0).collect();
+            let mut cuts: Vec<usize> = tried.iter().map(|t| t.0).collect();
             cuts.sort();
             cuts.dedup();
             let mut lists: Vec<&Vec<String>> = tried.iter().map(|t| &t.1).collect();
@@ -566,18 +530,6 @@ fn rewrite<'a>(cx: &Ctx, args: impl IntoIterator<Item = &'a OsStr>) -> Result<()
     Ok(())
 }
 
-/// Python's `xs[:c]` (`c` negative: from the end).
-fn py_slice(xs: &[u8], c: i64) -> &[u8] {
-    let n = xs.len() as i64;
-    &xs[..(if c < 0 { (n + c).max(0) } else { c.min(n) }) as usize]
-}
-
-/// Python's `xs[c:]`.
-fn py_tail(xs: &[u8], c: i64) -> &[u8] {
-    let n = xs.len() as i64;
-    &xs[(if c < 0 { (n + c).max(0) } else { c.min(n) }) as usize..]
-}
-
 fn join(xs: &[u8]) -> String {
     xs.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")
 }
@@ -624,8 +576,8 @@ pub fn ui_label(room: &str, label: &str, opt: u32, tasn: &str, reference: u32, r
     if exit.and_then(Value::as_u64) != Some(u64::from(opt)) {
         why.push(format!("the original cart exits at {}", exit.and_then(Value::as_u64).map_or("None".into(), |e| e.to_string())));
     }
-    if let Some(d) = res.get("diagonal_dashes").and_then(Value::as_array).filter(|d| !d.is_empty()) {
-        why.push(format!("diagonal dashes at {}", py_json(&Value::Array(d.clone()))));
+    if let Some(d) = res.get("diagonal_dashes").filter(|d| d.as_array().is_some_and(|a| !a.is_empty())) {
+        why.push(format!("diagonal dashes at {d}"));
     }
     if res.get("berry") == Some(&Value::Bool(false)) {
         why.push("no berry".into());
@@ -652,7 +604,7 @@ pub fn align(r: &Runner, room: (i16, i16), cat: Category, name: &str, prologue: 
     let tas: Vec<u8> = std::iter::repeat(0).take(prologue.max(0) as usize).chain(tasdb::read(&tasdb::path(&cat.to_string(), &e)?)?.1).collect();
     let run = |seq: &[u8]| -> Result<std::collections::BTreeMap<u32, pico8::Frame>> {
         let seeds: Vec<String> = if seeds.is_empty() { vec!["0".into()] } else { seeds.to_vec() };
-        let spec = Spec { cart: Cart::Original(original_cart()), play: Play::Room { room, inputs: seq.to_vec(), seeds: Some(seeds.iter().map(|s| pico8::py_float(s)).collect::<Result<_>>()?) }, frames: seq.len() + 1, one_dash: cat.gemskip(), jank: jank.filter(|&j| j > 0), load_draw: false, dump: false, trace_objects: false, fenced: FENCED };
+        let spec = Spec { cart: Cart::Original(original_cart()), play: Play::Room { room, inputs: seq.to_vec(), seeds: Some(seeds) }, frames: seq.len() + 1, one_dash: cat.gemskip(), jank: jank.filter(|&j| j > 0), load_draw: false, dump: false, trace_objects: false, fenced: FENCED };
         Ok(pico8::frames(&r.run(&spec)?).into_iter().map(|fr| (fr.f, fr)).collect())
     };
     // The buttons as letters, `-` for none (`LRUDJX`).
@@ -660,7 +612,7 @@ pub fn align(r: &Runner, room: (i16, i16), cat: Category, name: &str, prologue: 
     // The replay runs one frame past the inputs (a path file holds at most
     // that many); a run that has not left by then is not a route under these seeds.
     let ex = |rr: &std::collections::BTreeMap<u32, pico8::Frame>| -> Result<u32> {
-        rr.values().filter(|fr| fr.room != room).map(|fr| fr.f).min().with_context(|| format!("does not leave room {},{} by f{} (the balloon seeds {}?)", room.0, room.1, rr.keys().max().copied().unwrap_or(0), chain::py_list(seeds)))
+        rr.values().filter(|fr| fr.room != room).map(|fr| fr.f).min().with_context(|| format!("does not leave room {},{} by f{} (the balloon seeds {seeds:?}?)", room.0, room.1, rr.keys().max().copied().unwrap_or(0)))
     };
     let (a, b) = (run(&tas)?, run(ours)?);
     let (ea, eb) = (ex(&a)?, ex(&b)?);
@@ -798,22 +750,21 @@ mod tests {
     fn an_unknown_job_key_is_refused() {
         let job: serde_json::Map<String, Value> = serde_json::from_str(r#"{"cat": "100", "room": "4,0", "name": "500m", "offset": 25, "levels": "r0sx", "flgs": []}"#).expect("json");
         let e = check_job(Job(job)).expect_err("a typo").to_string();
-        assert_eq!(e, "job 100/500m: unknown keys ['flgs'] (the module's doc lists them)");
+        assert_eq!(e, "job 100/500m: unknown keys [\"flgs\"] (the module's doc lists them)");
         let job: serde_json::Map<String, Value> = serde_json::from_str(r#"{"cat": "100", "room": "4,0", "name": "500m", "l1": false}"#).expect("json");
         assert!(check_job(Job(job)).expect_err("the removed key").to_string().contains("`l1` was removed"));
     }
 
-    /// The rows are written as the runner has always written them.
+    /// A row is one JSON line, its keys in the order they were first set.
     #[test]
-    fn rows_are_written_as_python_wrote_them() {
+    fn a_row_is_a_json_line_in_its_keys_order() {
         let mut r = Row::default();
         r.set("key", "100/500m");
         r.set("jank", Option::<usize>::None);
         r.set("classes", json!([[2], [3, 4]]));
-        r.set("peak_gb", 1.0);
         r.set("real_play", "a\tb · c");
         r.set("key", "x");
-        assert_eq!(r.dumps(), r#"{"key": "x", "jank": null, "classes": [[2], [3, 4]], "peak_gb": 1.0, "real_play": "a\tb \u00b7 c"}"#);
+        assert_eq!(r.dumps(), r#"{"key":"x","jank":null,"classes":[[2],[3,4]],"real_play":"a\tb · c"}"#);
     }
 
     /// An unverified result is labelled so in the web UI.
