@@ -78,7 +78,7 @@ pub fn shape_key<A: GraphArith>(st: &super::state::State<super::domain::Symbolic
 /// arena: a trace starts from its `from_block`, the heap the reference engine
 /// reads.
 struct Reps<A: GraphArith> {
-    fn_info: super::block::FnInfo,
+    fn_info: super::block::FnInfo<A>,
     /// The boot state: the builtins a block drops.
     base: super::state::State<super::domain::Symbolic<A>>,
     room: &'static celeste_core::room::Room,
@@ -155,8 +155,8 @@ fn successor_regions<A: GraphArith>(
 /// state has gets the spawn object's hull by type (`NoPlayer::bounds`). A
 /// lane outside declines.
 fn no_player_ranges<A: GraphArith>(
-    it: &mut super::interp::Interp<'static, super::domain::Symbolic<A>>,
-    chunks: &'static super::cart::Chunks,
+    it: &mut super::interp::Interp<super::domain::Symbolic<A>>,
+    chunks: &super::cart::Chunks<A>,
     reps: &Reps<A>,
     start: &super::state::State<super::domain::Symbolic<A>>,
     opts: crate::abstraction::Level,
@@ -240,8 +240,8 @@ const NO_PLAYER_FRAMES: usize = 240;
 /// Returns the states explored, the outcomes followed and those where the
 /// player appears.
 fn explore_no_player<A: GraphArith>(
-    it: &mut super::interp::Interp<'static, super::domain::Symbolic<A>>,
-    chunks: &'static super::cart::Chunks,
+    it: &mut super::interp::Interp<super::domain::Symbolic<A>>,
+    chunks: &super::cart::Chunks<A>,
     reps: &Reps<A>,
     entry: Entry<A>,
     opts: crate::abstraction::Level,
@@ -420,9 +420,9 @@ mod tests {
     /// and 0 (equal to the cart's `==`) are two states, and equal bits one.
     #[test]
     fn a_no_player_states_identity_is_its_constants_bits() {
-        use super::super::iface::{Conc, Step};
+        use super::super::iface::{key, Conc};
         use celeste_core::arith::Float;
-        let at = |v: f64| std::collections::BTreeMap::from([(vec![Step::Key("x".into())], Conc::Num(Float::new(v).expect("finite")))]);
+        let at = |v: f64| std::collections::BTreeMap::from([(vec![key("x")], Conc::Num(Float::new(v).expect("finite")))]);
         assert!(super::state_id(1, &at(0.0)) != super::state_id(1, &at(-0.0)));
         assert!(super::state_id(1, &at(0.5)) == super::state_id(1, &at(0.5)));
         assert!(super::state_id(1, &at(0.5)) != super::state_id(2, &at(0.5)));
@@ -440,7 +440,7 @@ mod tests {
             let (mut tr, start) = super::boot::<celeste_core::arith::Fixed>(&crate::settings::Run::new(&s, level)).expect("boot");
             tr.it.max_nodes = max_nodes.unwrap_or(tr.it.max_nodes);
             let reps = super::Reps::new(&start, tr.it.room.expect("boot loads the room")).expect("the start's functions");
-            super::no_player_ranges(&mut tr.it, tr.chunks, &reps, &start, level)
+            super::no_player_ranges(&mut tr.it, &tr.chunks, &reps, &start, level)
         };
         let unseeded = chain(Settings { room: (5, 0), ..Default::default() }, None).expect("an `rnd` draw ends the chain quietly");
         assert!(!unseeded.on, "a start with an `rnd` draw bounds nothing");
@@ -506,10 +506,10 @@ mod tests {
 
 /// The walk's tracer at `run`'s start room, every frame traced at its level.
 fn boot<A: GraphArith>(run: &crate::settings::Run) -> Result<(Tracer<A>, super::state::State<super::domain::Symbolic<A>>)> {
-    let chunks = super::cart::Chunks::parse(&run.settings)?.leak();
+    let chunks = super::cart::Chunks::parse(&run.settings)?;
     let mut it = super::interp::Interp::new(super::domain::Symbolic::<A>::default());
     it.d.level = run.level;
-    let start = super::cart::boot(&mut it, chunks, run.settings.room)?;
+    let start = super::cart::boot(&mut it, &chunks, run.settings.room)?;
     Ok((Tracer { it, chunks }, start))
 }
 
@@ -521,7 +521,7 @@ fn boot<A: GraphArith>(run: &crate::settings::Run) -> Result<(Tracer<A>, super::
 pub fn room_constant_lattice<A: GraphArith>(walk: &Walk) -> Result<LatticeWalk<A>> {
     let opts = walk.run.level;
     let (Tracer { mut it, chunks }, start) = boot::<A>(walk.run)?;
-    let (mut w, mut frontier) = WalkState::start(&mut it, chunks, &start, walk)?;
+    let (mut w, mut frontier) = WalkState::start(&mut it, &chunks, &start, walk)?;
     // THE ROUNDS: each traces its frontier in parallel against a lattice
     // snapshot; results apply in node order between rounds. Each frame is
     // bound in the worker arena it was traced in. The run's `--threads`
@@ -540,7 +540,7 @@ pub fn room_constant_lattice<A: GraphArith>(walk: &Walk) -> Result<LatticeWalk<A
         // Per job a FRESH arena from its worker's copy, so a graph depends
         // on the job, not on the scheduling.
         let traced: Vec<WalkTraced<A>> = pool.map_on(&mut tracers, jobs.len(), |tr, i| walk_trace(&mut tr.clone(), &w.reps, &jobs[i], opts, w.grid, walk.only, w.room0))?;
-        let (mut next, respawned) = w.apply(&mut it, chunks, &jobs, traced)?;
+        let (mut next, respawned) = w.apply(&mut it, &chunks, &jobs, traced)?;
         if respawned {
             w.respawned()?;
         }
@@ -590,8 +590,8 @@ impl<A: GraphArith> WalkState<A> {
     /// inputs, its shape's representative, constants and regions), and the
     /// first round's frontier: the start's regions.
     fn start(
-        it: &mut super::interp::Interp<'static, super::domain::Symbolic<A>>,
-        chunks: &'static super::cart::Chunks,
+        it: &mut super::interp::Interp<super::domain::Symbolic<A>>,
+        chunks: &super::cart::Chunks<A>,
         start: &super::state::State<super::domain::Symbolic<A>>,
         walk: &Walk,
     ) -> Result<(Self, Vec<WalkNode>)> {
@@ -692,8 +692,8 @@ impl<A: GraphArith> WalkState<A> {
     /// this round, and whether a respawn was explored.
     fn apply(
         &mut self,
-        it: &mut super::interp::Interp<'static, super::domain::Symbolic<A>>,
-        chunks: &'static super::cart::Chunks,
+        it: &mut super::interp::Interp<super::domain::Symbolic<A>>,
+        chunks: &super::cart::Chunks<A>,
         jobs: &[WalkJob<A>],
         traced: Vec<WalkTraced<A>>,
     ) -> Result<(std::collections::BTreeSet<WalkNode>, bool)> {
@@ -736,8 +736,8 @@ impl<A: GraphArith> WalkState<A> {
     /// a narrowed shape `dirty`. True if it was a respawn entry, explored.
     fn outcome(
         &mut self,
-        it: &mut super::interp::Interp<'static, super::domain::Symbolic<A>>,
-        chunks: &'static super::cart::Chunks,
+        it: &mut super::interp::Interp<super::domain::Symbolic<A>>,
+        chunks: &super::cart::Chunks<A>,
         (k, region): WalkNode,
         o: WalkOutcome<A>,
         next: &mut std::collections::BTreeSet<WalkNode>,
@@ -920,7 +920,7 @@ fn walk_trace<A: GraphArith>(
     tr.it.illegal.clear();
     let st = reps.state(&reps.blocks[&job.node.0], &mut tr.it.d)?;
     let spec = frame::TraceSpec { roots: &job.roots, pin: &job.pin, ival: &job.ival, bounds: &job.bounds, ..Default::default() };
-    let f = match frame::trace_frame(&mut tr.it, tr.chunks, st, &spec) {
+    let f = match frame::trace_frame(&mut tr.it, &tr.chunks, st, &spec) {
         Ok(f) => f,
         // A refused trace's poisoned paths count too.
         Err(e) => return Ok(WalkTraced::Refused(format!("{:#}", e), std::mem::take(&mut tr.it.illegal))),
@@ -968,8 +968,8 @@ fn walk_trace<A: GraphArith>(
 /// The tracer a walk ran in, kept to re-trace a shape in the same arena.
 #[derive(Clone)]
 pub struct Tracer<A: GraphArith> {
-    pub it: super::interp::Interp<'static, super::domain::Symbolic<A>>,
-    pub chunks: &'static super::cart::Chunks,
+    pub it: super::interp::Interp<super::domain::Symbolic<A>>,
+    pub chunks: super::cart::Chunks<A>,
 }
 
 /// What a lattice walk runs under: the run's settings and, for a test,

@@ -310,8 +310,6 @@ frame under `--split-frame`: `settings::Clock`). The most common:
 ./safe-run.sh -- ./target/quick/rewrite gate --search-dir DIR
 ./safe-run.sh -- ./target/quick/rewrite check keys --tree DIR --step F
 ./safe-run.sh -- ./target/quick/rewrite explain --tree DIR --step F --state S
-# A float witness against a nudged libm `sin`.
-./safe-run.sh -- ./target/quick/rewrite robust --arith float --room X,Y [category] --inputs FILE
 # THE ESTIMATE: total runtime and peak memory over every profiled room from
 # sampled frames (--detail any/3_0: one room's lines; --startup: model the
 # start-up too, ~3 min more); its correctness pass; the profiles' breakdown.

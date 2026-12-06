@@ -157,7 +157,7 @@ impl<A: GraphArith> Default for TraceSpec<'_, A> {
 /// Symbolize `spec.roots`, free the buttons, and trace one frame (`chunks`'
 /// reset, then its frame), the tracer's level as `spec` says and restored
 /// after.
-pub fn trace_frame<'a, A: GraphArith>(it: &mut Interp<'a, Symbolic<A>>, chunks: &'a super::cart::Chunks, st: State<Symbolic<A>>, spec: &TraceSpec<A>) -> Result<Frame<A>> {
+pub fn trace_frame<A: GraphArith>(it: &mut Interp<Symbolic<A>>, chunks: &super::cart::Chunks<A>, st: State<Symbolic<A>>, spec: &TraceSpec<A>) -> Result<Frame<A>> {
     let saved = it.d.level;
     if let Some(level) = spec.level {
         it.d.level = level;
@@ -167,7 +167,7 @@ pub fn trace_frame<'a, A: GraphArith>(it: &mut Interp<'a, Symbolic<A>>, chunks: 
     f
 }
 
-fn trace<'a, A: GraphArith>(it: &mut Interp<'a, Symbolic<A>>, chunks: &'a super::cart::Chunks, st: State<Symbolic<A>>, spec: &TraceSpec<A>) -> Result<Frame<A>> {
+fn trace<A: GraphArith>(it: &mut Interp<Symbolic<A>>, chunks: &super::cart::Chunks<A>, st: State<Symbolic<A>>, spec: &TraceSpec<A>) -> Result<Frame<A>> {
     let TraceSpec { roots, pin, ival, bounds, merge_refused_on, .. } = *spec;
     let widen = !spec.concrete;
     it.trace_start_nodes = it.d.node_count();
@@ -234,8 +234,8 @@ fn trace<'a, A: GraphArith>(it: &mut Interp<'a, Symbolic<A>>, chunks: &'a super:
     } else {
         None
     };
-    let st = super::cart::run_one(it, &chunks.reset, st)?;
-    let finished = it.exec_block(chunks.frame.nodes(), st)?;
+    let st = super::cart::run_one(it, chunks.reset, st)?;
+    let finished = it.exec_block(chunks.frame, st)?;
     // The whole frame's error (inputs this kernel was not built for), OR-ed
     // into every outcome's.
     let global = {
@@ -295,7 +295,7 @@ fn trace<'a, A: GraphArith>(it: &mut Interp<'a, Symbolic<A>>, chunks: &'a super:
 /// its error the frame's (`global`), where its model ended, and what its
 /// widenings owe.
 fn finish_outcome<A: GraphArith>(
-    it: &mut Interp<'_, Symbolic<A>>,
+    it: &mut Interp<Symbolic<A>>,
     mut s: State<Symbolic<A>>,
     widen: bool,
     global: NodeId,
@@ -350,7 +350,7 @@ fn finish_outcome<A: GraphArith>(
 mod tests {
     use super::*;
     use celeste_core::arith::Fixed;
-    use crate::trace::cart;
+    use crate::trace::{ast, cart};
     use crate::transpile::eval::{eval, Lanes, Val};
     use crate::transpile::graph::Graph;
 
@@ -439,7 +439,7 @@ mod tests {
     fn a_body_pinned_to_a_pm1_key_refuses_any_other_key() {
         let s = crate::settings::Settings::default();
         let chunks = cart::Chunks::parse(&s).expect("chunks");
-        let frame = &chunks.frame;
+        let frame = chunks.frame;
         let mut it: Interp<Symbolic<Fixed>> = Interp::new(Symbolic::default());
         let mut st = cart::boot(&mut it, &chunks, s.room).expect("boot");
         let mut player = None;
@@ -495,14 +495,13 @@ mod tests {
     fn ice_at_answers_the_tile_scan_in_every_room() {
         let s = crate::settings::Settings::default();
         let chunks = cart::Chunks::parse(&s).expect("chunks");
-        // Parsed before the interpreter, which borrows the ASTs it runs.
         let rects: Vec<(i16, i16, i16, i16)> = (0..16i16)
             .flat_map(|i| (0..16i16).map(move |j| (i * 8, j * 8)))
             .flat_map(|(x, y)| [(x, y, 8, 8), (x + 1, y + 3, 6, 5)])
             .collect();
         let probes: Vec<_> = rects
             .iter()
-            .map(|(x, y, w, h)| full_moon::parse(&format!("ice_probe = ice_at({x},{y},{w},{h})")).expect("parse probe"))
+            .map(|(x, y, w, h)| ast::parse(&format!("ice_probe = ice_at({x},{y},{w},{h})")).expect("parse probe"))
             .collect();
         let mut it: Interp<Symbolic<Fixed>> = Interp::new(Symbolic::default());
         let st = cart::boot(&mut it, &chunks, s.room).expect("boot");
@@ -562,10 +561,10 @@ mod tests {
     fn native_tile_flag_at_answers_the_carts_lua_loop() {
         let s = crate::settings::Settings::default();
         let chunks = cart::Chunks::parse(&s).expect("chunks");
-        let keep = full_moon::parse("lua_tile_flag_at = tile_flag_at").expect("parse");
+        let keep = ast::parse("lua_tile_flag_at = tile_flag_at").expect("parse");
         // Positions -24..8 and 120..152 on each axis, five boxes: the
         // mapped ones (`room::MAPPED`) and two the scan answers.
-        let probe = full_moon::parse(
+        let probe = ast::parse(
             "
 boxes = { {1, 1, 0}, {6, 5, 0}, {8, 8, 0}, {3, 10, 0}, {6, 5, 4} }
 tfa_bad = 0
@@ -602,10 +601,10 @@ end
         it.room = Some(celeste_core::room::Room::of(s.room));
         // `cart::boot`, with the Lua `tile_flag_at` kept under another name.
         let st = cart::fresh_state::<Symbolic<Fixed>>(&mut it.d);
-        let st = cart::run_one(&mut it, &chunks.top, st).expect("toplevel");
-        let mut st = cart::run_one(&mut it, &keep, st).expect("keep the Lua tile_flag_at");
+        let st = cart::run_one(&mut it, chunks.top, st).expect("toplevel");
+        let mut st = cart::run_one(&mut it, keep, st).expect("keep the Lua tile_flag_at");
         cart::inject_tile_flag_at(&mut st);
-        let st = cart::run_one(&mut it, &chunks.init, st).expect("_init");
+        let st = cart::run_one(&mut it, chunks.init, st).expect("_init");
         let rooms: Vec<(i16, i16)> = (0..8i16).flat_map(|rx| (0..4i16).map(move |ry| (rx, ry))).collect();
         let base = std::sync::Mutex::new((it, st));
         let hits: u64 = crate::par::Pool::new(16)
@@ -624,7 +623,7 @@ end
                         let n = it.d.num(crate::pico8_num::Pico8Num::from_i16(v));
                         iface::set(&mut o, &[iface::key("room"), iface::key(k)], Value::Num(n))?;
                     }
-                    let s = cart::run_one(it, &probe, o)?;
+                    let s = cart::run_one(it, probe, o)?;
                     let num = |name: &str| -> i32 {
                         let Some(Value::Num(n)) = iface::get(&s, &[iface::key(name)]) else { panic!("{name} is not a number") };
                         it.d.as_const(&n).and_then(|v| v.as_i16()).unwrap_or_else(|| panic!("{name} is not a constant integer")) as i32
@@ -661,14 +660,14 @@ function f(amount)
   return n
 end
 ";
-        let top = full_moon::parse(src).expect("parse");
-        let call = full_moon::parse("result = f(amount)").expect("parse call");
+        let top = ast::parse(src).expect("parse");
+        let call = ast::parse("result = f(amount)").expect("parse call");
         let mut it: Interp<Symbolic<Fixed>> = Interp::new(Symbolic::default());
         let st = cart::fresh_state::<Symbolic<Fixed>>(&mut it.d);
-        let mut st = cart::run_one(&mut it, &top, st).expect("toplevel");
+        let mut st = cart::run_one(&mut it, top, st).expect("toplevel");
         let cell = it.d.graph.leaf(crate::transpile::graph::Op::Cell(0));
         iface::set(&mut st, &[iface::key("amount")], Value::Num(cell)).expect("set amount");
-        let st = cart::run_one(&mut it, &call, st).expect("call f");
+        let st = cart::run_one(&mut it, call, st).expect("call f");
         let Some(Value::Num(node)) = iface::get(&st, &[iface::key("result")]) else {
             panic!("f did not return a number")
         };

@@ -79,15 +79,9 @@ pub(super) fn search<C: Concrete>(c: &C, frames: u32, bound: u32, prefer: Option
     // BREADTH-FIRST: the first layer with a win is the optimum.
     let mut t = std::time::Instant::now();
     let ls = layers(c, &mut engines, start, frames, &Policy { inputs: &|k| Some(input_order(prefer, k).collect()), replay: false }, |k, before, next, won, steps| {
-        eprintln!(
-            "[{name}] layer {:3}: {before} states -> {} inside W{}{}; {steps} steps so far, {:.1} s, rss {:.1} GB",
-            k + 1,
-            next.len(),
-            c.note(next),
-            if won { ", A WIN" } else { "" },
-            t.elapsed().as_secs_f64(),
-            crate::metrics::current_rss_gb()
-        );
+        let (s, rss_gb) = (t.elapsed().as_secs_f64(), crate::metrics::current_rss_gb());
+        eprintln!("[{name}] layer {:3}: {before} states -> {} inside W{}{}; {steps} steps so far, {s:.1} s, rss {rss_gb:.1} GB", k + 1, next.len(), c.note(next), if won { ", A WIN" } else { "" });
+        super::events::record(super::events::Event::Layer { k: k + 1, before: before as u64, steps_so_far: steps, s, rss_gb });
         t = std::time::Instant::now();
     })?;
     let steps = ls.steps;
@@ -177,17 +171,14 @@ fn dfs_at_bound<C: Concrete>(c: &C, eng: &mut C::Engine, start: &C::State, frame
     let t = std::time::Instant::now();
     let mut cx = Dfs { c, eng, from: frames - bound, frames: bound, prefer, dead: FxHashSet::default(), path: Vec::new(), steps: 0, budget: c.budget() };
     let found = dfs(&mut cx, start, 0)?;
-    eprintln!(
-        "[{}] depth-first at the bound f{bound}: {} after {} steps, {:.1} s",
-        C::NAME,
-        match found {
-            Some(true) => "a win",
-            Some(false) => "no win (exhaustive)",
-            None => "out of budget",
-        },
-        cx.steps,
-        t.elapsed().as_secs_f64()
-    );
+    let s = t.elapsed().as_secs_f64();
+    let outcome = match found {
+        Some(true) => "a win",
+        Some(false) => "no win (exhaustive)",
+        None => "out of budget",
+    };
+    eprintln!("[{}] depth-first at the bound f{bound}: {outcome} after {} steps, {s:.1} s", C::NAME, cx.steps);
+    super::events::record(super::events::Event::DepthFirst { steps: cx.steps, s });
     Ok((found == Some(true)).then_some(cx.path))
 }
 
@@ -416,6 +407,7 @@ pub(super) fn concrete_search<N: Rem>(side: &Side<'_, N>, horizon: u32, bound: u
     let (s, clock) = (&*side.run.settings, side.run.settings.clock());
     ensure!(clock.boundary(horizon), "the horizon {horizon} is not a whole number of frames ({} steps each)", clock.per_frame);
     eprintln!("[concrete] {} nodes; {} workers; the arc bound f{bound}", side.w.len(), s.threads().max(1));
+    super::events::record(super::events::Event::Concrete);
     let path = search(&Single(side), clock.frame_of(horizon), bound, prefer, s.threads())?;
     Ok(path.map(|p| Witness { inputs: p.inputs, cells: p.labels }))
 }

@@ -1,5 +1,6 @@
-//! The tracer: an interpreter over the cart's Lua AST that leaves a graph IR
-//! behind, with no rewrites in between. The AST, not a CFG: a join point is
+//! The tracer: an interpreter over the cart's Lua that leaves a graph IR
+//! behind, with no rewrites in between. It runs the resolved AST (`ast`: every
+//! name a slot or an id), not a CFG: a join point is
 //! syntactic (the end of an `if`), so "trace both arms and merge" is
 //! ordinary recursion, and calls are recursion too. The cart uses no
 //! `while`, `repeat`, generic `for`, `goto`, varargs or metatables. The heap
@@ -13,6 +14,7 @@
 //! the arms disagree.
 
 pub mod refdomain;
+pub mod ast;
 pub mod bind;
 pub mod block;
 pub mod cart;
@@ -24,6 +26,7 @@ pub mod lower;
 pub mod split;
 pub mod walk;
 pub mod interp;
+pub mod name;
 pub mod shapes;
 pub mod state;
 pub mod frame;

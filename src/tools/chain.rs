@@ -133,13 +133,6 @@ pub fn death_seg(line: &str) -> Option<usize> {
     line.strip_prefix("death seg ")?.split_whitespace().next()?.parse().ok()
 }
 
-/// Python's `repr` of a list of strings, as this tool has always printed
-/// its failures.
-pub fn py_list(xs: &[String]) -> String {
-    let one = |s: &String| if s.contains('\'') && !s.contains('"') { format!("\"{s}\"") } else { format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'")) };
-    format!("[{}]", xs.iter().map(one).collect::<Vec<_>>().join(", "))
-}
-
 /// The loading-frame index J real play enters `level` with: the leaving
 /// player's index in the category's boot chain (its database files from
 /// 100m); `None` for 100m (the boot's loading frame updates no object).
@@ -168,7 +161,7 @@ pub fn entry_jank(r: &Runner, cat: Cat, level: i16) -> Result<Option<usize>> {
         first += match (dead.first(), stuck) {
             (Some(&d), _) => d as i16,
             (None, Some(s)) => s as i16 + 1,
-            (None, None) => bail!("the {cat} boot chain to level {level} failed: {}", py_list(&bad)),
+            (None, None) => bail!("the {cat} boot chain to level {level} failed: {bad:?}"),
         };
         if first >= level {
             // The previous room's file is what breaks: `level` is IL-loaded.
@@ -189,7 +182,7 @@ pub fn check_start(reference: &[String], ours: &[String]) -> Result<(Vec<String>
     let mine: Vec<(String, BTreeMap<String, String>)> = ours.iter().filter(|l| l.starts_with("obj ")).map(|l| fields(l)).collect::<Result<_>>()?;
     let (mut diffs, mut only) = (Vec::new(), std::collections::BTreeSet::new());
     if pico.iter().map(|(h, _)| kind(h)).ne(mine.iter().map(|(h, _)| kind(h))) {
-        let heads = |v: &[(String, BTreeMap<String, String>)]| py_list(&v.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>());
+        let heads = |v: &[(String, BTreeMap<String, String>)]| format!("{:?}", v.iter().map(|(h, _)| h).collect::<Vec<_>>());
         diffs.push(format!("object lists differ: {} vs {}", heads(&pico), heads(&mine)));
     }
     for ((_, fp), (hm, fm)) in pico.iter().zip(&mine) {
@@ -226,7 +219,7 @@ pub fn vary(r: &Runner, level: i16, cats: &[Cat]) -> Result<(Vec<(Cat, String, O
         let k = level as usize - 2;
         runs.push(match exits.get(k) {
             Some(e) => (c, format!("J {} of {}", e.get("player_idx").map_or("", String::as_str), e.get("of").map_or("", String::as_str)), Some(dump).filter(|d| !d.is_empty())),
-            None => (c, format!("failed: {}", py_list(&bad)), None),
+            None => (c, format!("failed: {bad:?}"), None),
         });
     }
     let mut differ: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
@@ -261,6 +254,5 @@ mod tests {
         assert_eq!(summary("chain", &lines, 3).0, "chain: PREVIOUS ROOM FAILED (death seg 2 f20)");
         assert_eq!(summary("IL", &lines[..1], 1).0, "IL: exit 91f berry false");
         assert_eq!(summary("x", &[], 3).0, "x: PREVIOUS ROOM DID NOT EXIT (segment 1 of 3)");
-        assert_eq!(py_list(&["a".into(), "it's".into()]), "['a', \"it's\"]");
     }
 }

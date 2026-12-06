@@ -28,8 +28,11 @@ the original cart in LÖVE 11.5's LuaJIT on x86-64, and compute the same:
 
 MATCH EXACTLY OR RAISE: a non-finite result (overflow, division by zero,
 NaN) has no counterpart we model; the checked operations return `None` and
-the callers raise. Bit-exact is defined on this machine's glibc (2.42);
-other libms are the robustness report's question (below).
+the callers raise. Bit-exact is defined on this machine's glibc (2.42).
+The robustness report against other libms (`rewrite robust`: the witness
+under MPFR's correctly rounded `sin` and ulp nudges; all four validation
+witnesses were ROBUST) was deleted on 2026-12-06: `git show
+f3be99b7:src/search/robust.rs`.
 
 **The oracle.** `engines::oracle`'s tests replay the tools' exact traces
 (every number of every object as a hex float, after `_update` and `_draw`)
@@ -101,14 +104,13 @@ One axis, one frame: `r1 = fl(r + ox)`, `k = floor(fl(r1 + 0.5))`,
   corners bound the rounded values (`fl` is monotone); `sin` of an
   interval is `[-1, 1]`. Corners are taken in the total order (`-0` below
   `0`). A box `[0, 0]` holds `-0` lanes too, so it never folds to the
-  constant `+0` (`GraphArith::alone_in_its_value`); a pixel or a world's
-  value is pinned as its value box (`garith::value_box`).
+  constant `+0` (`GraphArith::alone_in_its_value`).
 - Folding is bit-identical only (`x+0`, `x*0`, `(x+a)-a` are refused). One
-  exception, exact by argument: `(x + c) - x -> c` where `x` is an integer
-  input (a platform's `x`: every world's is whole, checked) and `c` an
-  integer or a literal with integer ends (`Symbolic::exact_sum`).
-- The level flags `h f n p` work in float. Their hooks (near floors,
-  platforms and their worlds, literal pins) are generic; the containment
+  exception, exact by argument: `(x + c) - x -> c` where `x` is an integer,
+  the sum below 2^53, and `c` an integer or a literal with integer ends
+  (`Symbolic::exact_sum`).
+- The level flags `f` and `n` work in float. Their hooks (the fly fruit,
+  near floors, literal pins) are generic; the containment
   proof (`widen::within`) runs on exact doubles. At `n` a balloon is
   widened whole (timer, sprite, bob and phase: plans/abstractions.md).
 - Level -1 is built in the run's arithmetic: ranges in the total order, a
@@ -170,16 +172,6 @@ arithmetics. Philippe's rule (b): the file's length is the FLOAT exit
   the dual witness's path (the float half's); `export-ui` reads every tree
   in the arithmetic its record names, a dual record's levels named by half.
 
-## The robustness report
-
-`rewrite robust --arith float --inputs FILE` (`search::robust`): the
-witness replayed under the run's float tool and seeds with glibc's `sin`,
-MPFR's correctly rounded `sin` (`libmpfr.so.6`, loaded at run time), every
-`sin` call one ulp up, every call one ulp down, and 8 runs moving each call
-by -1, 0 or +1 ulp at random (`lua_f64::with_sin_nudge`). A variant whose
-first win differs from glibc's is FRAGILE: flagged, not rejected. Run so far
-on the four validation witnesses only; all four are ROBUST.
-
 ## Validation
 
 Every witness is checked in every tool: `rewrite validate uploads`
@@ -202,10 +194,9 @@ tool file starts on the player's first frame.
 
 ## Checks
 
-- t0: `lua_f64`'s tests (cut points, ties, `-0`, the `sin` call, the nudged
-  `sin`), the goldens (both tools, and the local ones), the kernels'
-  bit-exact op tests and FMA refusal, the float table of room (1,0) (an
-  ignored test).
+- t0: `lua_f64`'s tests (cut points, ties, `-0`, the `sin` call), the
+  goldens (both tools, and the local ones), the kernels' bit-exact op tests
+  and FMA refusal, the float table of room (1,0) (an ignored test).
 - t1: the float twins of the fixtures (`f10`, `f42n`, `f42x`, `f10arc`):
   one frame each of f10 and f42n exact, f42n's keys, a backward frame,
   check ref, check arcs and check widen.
@@ -221,7 +212,6 @@ tool file starts on the player's first frame.
 - At `n`, `check ref` and `check arcs` skip most rows over the path cap (the
   reference forks a widened object per path), in both arithmetics; object
   rooms are checked at `r0sx`.
-- The robustness report has not been run on the earlier float witnesses.
 - `-0`/`+0` are different codes (exact); a canonicalization is deferred
   until a proof that no read tells them apart.
 - The diagnostics `census` and `trajectory` are fixed-only.

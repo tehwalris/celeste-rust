@@ -4,6 +4,9 @@
 
 use anyhow::{anyhow, Context, Result};
 
+use celeste_core::arith::Arithmetic;
+
+use super::ast::{self, Block};
 use super::domain::Domain;
 use super::heap::Value;
 use super::interp::{Flow, Interp};
@@ -39,13 +42,7 @@ pub const NATIVE: &[&str] = &[
 /// toplevel, or the Lua definition overwrites it: the Lua version scans a
 /// tile range, a loop over symbolic bounds once the coordinates are unknown.
 pub fn inject_tile_flag_at<D: Domain>(st: &mut State<D>) {
-    let g = st.globals;
-    st.heap
-        .tables
-        .get_mut(&g)
-        .unwrap()
-        .hash
-        .insert("tile_flag_at".to_string(), Value::Builtin("tile_flag_at"));
+    st.set_global("tile_flag_at", Value::Builtin("tile_flag_at"));
 }
 
 /// What ONE FRAME is, for the tracer (`trace_frame` runs the button reset
@@ -280,7 +277,7 @@ fn apply_loading_frame(game: &str, j: usize, (rx, ry): (i16, i16)) -> Result<Str
 /// The minimal cart's index of room `(rx, ry)`'s first object updated by the
 /// loading frame, the original's J-th: one past the minimal cart's objects
 /// the original creates before it.
-fn minimal_index(room: (i16, i16), j: usize) -> usize {
+pub fn minimal_index(room: (i16, i16), j: usize) -> usize {
     1 + room_objects(room).iter().take(j.saturating_sub(1)).filter(|o| o.minimal).count()
 }
 
@@ -325,129 +322,47 @@ fn forbid_straight_dashes(game: &str) -> Result<String> {
     Ok(game)
 }
 
-/// Refuse a program that could tell an absent-as-zero field's missing value
-/// (nil) from the 0 every frame writes there: every `.field` must be an
-/// assignment target or a DIRECT operand of arithmetic or an ordering
-/// comparison, runtime errors on nil (checked by counting). A bracketed
-/// `t["field"]` is refused at trace time (`Interp::index_key`).
-pub fn check_absent_fields(ast: &full_moon::ast::Ast) -> Result<()> {
-    use full_moon::ast;
-    use full_moon::visitors::Visitor;
-    fn names_field(e: &ast::VarExpression, field: &str) -> bool {
-        matches!(e.suffixes().last(), Some(ast::Suffix::Index(ast::Index::Dot { name, .. })) if name.token().to_string().trim() == field)
-    }
-    struct Count {
-        field: &'static str,
-        all: usize,
-        safe: usize,
-    }
-    impl Visitor for Count {
-        fn visit_index(&mut self, node: &ast::Index) {
-            if let ast::Index::Dot { name, .. } = node {
-                if name.token().to_string().trim() == self.field {
-                    self.all += 1;
-                }
-            }
-        }
-        fn visit_expression(&mut self, node: &ast::Expression) {
-            if let ast::Expression::BinaryOperator { lhs, binop, rhs } = node {
-                use ast::BinOp;
-                let crashes_on_nil = matches!(
-                    binop,
-                    BinOp::Plus(_)
-                        | BinOp::Minus(_)
-                        | BinOp::Star(_)
-                        | BinOp::Slash(_)
-                        | BinOp::Percent(_)
-                        | BinOp::Caret(_)
-                        | BinOp::LessThan(_)
-                        | BinOp::LessThanEqual(_)
-                        | BinOp::GreaterThan(_)
-                        | BinOp::GreaterThanEqual(_)
-                );
-                if crashes_on_nil {
-                    for side in [lhs, rhs] {
-                        if let ast::Expression::Var(ast::Var::Expression(ve)) = &**side {
-                            if names_field(ve, self.field) {
-                                self.safe += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        fn visit_assignment(&mut self, node: &ast::Assignment) {
-            for v in node.variables().iter() {
-                if let ast::Var::Expression(ve) = v {
-                    if names_field(ve, self.field) {
-                        self.safe += 1;
-                    }
-                }
-            }
-        }
-    }
-    for (_, field) in celeste_engine::widening::absent_as_zero() {
-        let mut c = Count { field, all: 0, safe: 0 };
-        c.visit_ast(ast);
-        anyhow::ensure!(
-            c.all == c.safe,
-            "`.{field}` is absent-as-zero (`Stored::AbsentAsZero`), but {} of its {} uses could tell nil from 0 (not an assignment target, arithmetic or an ordering comparison)",
-            c.all - c.safe,
-            c.all
-        );
-    }
-    Ok(())
-}
-
 pub fn fresh_state<D: Domain>(d: &mut D) -> State<D> {
     let mut st = State::new(d);
-    let globals = &mut st.heap.tables.get_mut(&st.globals).expect("the globals table").hash;
     for name in NATIVE {
-        globals.insert((*name).to_string(), Value::Builtin(name));
+        st.set_global(name, Value::Builtin(name));
     }
     st
 }
 
 /// Run one chunk and require exactly one end state.
-pub fn run_one<'a, D: Domain>(it: &mut Interp<'a, D>, ast: &'a full_moon::ast::Ast, st: State<D>) -> Result<State<D>> {
-    let out = it.exec_block(ast.nodes(), st)?;
+pub fn run_one<D: Domain>(it: &mut Interp<D>, chunk: &Block<D::A>, st: State<D>) -> Result<State<D>> {
+    let out = it.exec_block(chunk, st)?;
     anyhow::ensure!(out.len() == 1, "expected one state, got {}", out.len());
     let (s, f) = out.into_iter().next().expect("one state");
     anyhow::ensure!(!matches!(f, Flow::Break), "break at chunk toplevel");
     Ok(s)
 }
 
-/// The cart's chunks under settings `s`, parsed: the toplevel (its
-/// absent-as-zero fields checked), `_init()`, the button reset and one frame
-/// (`FRAME_CODE`).
-pub struct Chunks {
-    pub top: full_moon::ast::Ast,
-    pub init: full_moon::ast::Ast,
-    pub reset: full_moon::ast::Ast,
-    pub frame: full_moon::ast::Ast,
+/// The cart's chunks under settings `s`: the toplevel, `_init()`, the button
+/// reset and one frame (`FRAME_CODE`).
+#[derive(Clone, Copy)]
+pub struct Chunks<A: Arithmetic> {
+    pub top: &'static Block<A>,
+    pub init: &'static Block<A>,
+    pub reset: &'static Block<A>,
+    pub frame: &'static Block<A>,
 }
 
-impl Chunks {
-    pub fn parse(s: &crate::settings::Settings) -> Result<Chunks> {
-        let parse = |what: &str, src: &str| full_moon::parse(src).map_err(|e| anyhow!("parse {what}: {e:?}"));
-        let top = parse("the cart", &sources(s)?)?;
-        check_absent_fields(&top)?;
-        Ok(Chunks { top, init: parse("_init", "_init()")?, reset: parse("the reset", "__reset_button_states()")?, frame: parse("the frame", FRAME_CODE)? })
-    }
-
-    /// For an interpreter kept past its caller, which borrows its chunks.
-    pub fn leak(self) -> &'static Chunks {
-        Box::leak(Box::new(self))
+impl<A: Arithmetic> Chunks<A> {
+    pub fn parse(s: &crate::settings::Settings) -> Result<Chunks<A>> {
+        let top = ast::parse(&sources(s)?).context("the cart")?;
+        Ok(Chunks { top, init: ast::parse("_init()")?, reset: ast::parse("__reset_button_states()")?, frame: ast::parse(FRAME_CODE)? })
     }
 }
 
 /// Room `room`'s START in `it`: the room's tiles in place, the
 /// toplevel run, the native `tile_flag_at` in place of the Lua one,
 /// `_init()` run.
-pub fn boot<'a, D: Domain>(it: &mut Interp<'a, D>, chunks: &'a Chunks, room: (i16, i16)) -> Result<State<D>> {
+pub fn boot<D: Domain>(it: &mut Interp<D>, chunks: &Chunks<D::A>, room: (i16, i16)) -> Result<State<D>> {
     it.room = Some(celeste_core::room::Room::of(room));
     let st = fresh_state(&mut it.d);
-    let mut st = run_one(it, &chunks.top, st)?;
+    let mut st = run_one(it, chunks.top, st)?;
     inject_tile_flag_at(&mut st);
-    run_one(it, &chunks.init, st)
+    run_one(it, chunks.init, st)
 }

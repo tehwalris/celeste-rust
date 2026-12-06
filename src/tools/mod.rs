@@ -9,7 +9,6 @@ pub mod draws;
 pub mod golden;
 pub mod love;
 pub mod pico8;
-pub mod pyrandom;
 pub mod tasdb;
 pub mod uploads;
 

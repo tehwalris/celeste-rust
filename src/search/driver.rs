@@ -48,10 +48,10 @@ pub struct SearchSpec<'a> {
 pub fn run(spec: &SearchSpec) -> Result<SearchResult> {
     let levels: Vec<Level> = spec.level.split(',').map(Level::parse).collect::<std::result::Result<_, _>>().map_err(|e| anyhow::anyhow!(e))?;
     let t0 = std::time::Instant::now();
-    // The record of THIS run: none until it decides, and its marks record
-    // none until its final level's arc phase writes it.
+    // The record of THIS run (and its statistics): none until it decides,
+    // and its marks record none until its final level's arc phase writes it.
     std::fs::create_dir_all(spec.dir)?;
-    for p in [super::result::path(spec.dir), super::result::marks_path(spec.dir, Marks::Support), super::result::marks_path(spec.dir, Marks::Arc)] {
+    for p in [super::result::path(spec.dir), super::events::path(spec.dir), super::result::marks_path(spec.dir, Marks::Support), super::result::marks_path(spec.dir, Marks::Arc)] {
         match std::fs::remove_file(p) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
@@ -84,6 +84,7 @@ pub fn run(spec: &SearchSpec) -> Result<SearchResult> {
     res.verdict = verdict;
     res.wall_s = t0.elapsed().as_secs_f64();
     res.peak_gb = crate::metrics::peak_rss_gb();
+    super::events::write(spec.dir)?;
     res.write(spec.dir)?;
     Ok(res)
 }
@@ -265,6 +266,7 @@ fn run_levels<N: KernelLanes>(
         let forward_s = t.elapsed().as_secs_f64();
         // `f` counts search steps.
         eprintln!("[search] level {li} ({lvl}): forward to f{steps} in {forward_s:.1} s; first win {first_win:?}");
+        super::events::record(super::events::Event::Level { spec: lvl.to_string(), forward_s });
         crate::metrics::mem_phase("forward");
         // THE ARC PHASE (the final level's marks recorded), and the concrete
         // search at the LAST level only: a coarser level's bound is loose
@@ -362,6 +364,7 @@ impl<N: Rem> ArcPhase<N> {
         let start = w.index(seeds.start);
         let steps = optimum(&w, start, start_point::<N>(), horizon);
         eprintln!("[arc] backward {tb:.2} s; optimum {steps:?} (steps)");
+        super::events::record(super::events::Event::Backward(tb));
         let arcs = Arcs { w, shapes: seeds.shapes.clone(), space: seeds.space.clone(), run: run.clone(), horizon, start, steps };
         Ok(ArcPhase { seeds, arcs })
     }
@@ -388,7 +391,9 @@ impl<N: Rem> ArcPhase<N> {
         let tr = std::time::Instant::now();
         let mut g = ReachEdges::new(&self.seeds.store, &self.arcs.w, self.seeds.win_ids(), threads);
         let last = inside_w(&self.arcs.w, &mut g, &self.seeds.pairs, self.arcs.start, start_point::<N>(), self.arcs.horizon, threads)?;
-        eprintln!("[arc] reach {:.2} s ({} reached nodes' {} out-edges loaded)", tr.elapsed().as_secs_f64(), g.sizes().0, g.sizes().1);
+        let reach_s = tr.elapsed().as_secs_f64();
+        eprintln!("[arc] reach {reach_s:.2} s ({} reached nodes' {} out-edges loaded)", g.sizes().0, g.sizes().1);
+        super::events::record(super::events::Event::Reach(reach_s));
         drop(g);
         crate::metrics::mem_phase("arc: reach");
         Ok(last)

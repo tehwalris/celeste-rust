@@ -80,8 +80,8 @@ fn words(code: &str) -> impl Iterator<Item = &str> {
 /// declarations (a trait method's every `fn` line is one), so a common
 /// name (`pos`, `new`) passes on any use of the word: the check misses
 /// some dead code, and never flags a called function. Trait methods called
-/// only by their trait's machinery (`fmt` by `{}`, `drop`, the `full_moon`
-/// visitor's `visit_*`) are named in `CALLED_BY_THEIR_TRAIT`.
+/// only by their trait's machinery (`fmt` by `{}`, `drop`) are named in
+/// `CALLED_BY_THEIR_TRAIT`.
 #[test]
 fn every_function_is_called() {
     const CALLED_BY_THEIR_TRAIT: &[&str] = &["main", "fmt", "drop", "hash", "deref", "add_assign"];

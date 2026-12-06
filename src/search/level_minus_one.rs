@@ -1029,6 +1029,7 @@ pub fn table(s: &crate::settings::Settings) -> Result<&'static CostToGo> {
         .join()
         .map_err(|p| anyhow!("the level -1 builder panicked: {}", p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("?")))??;
     eprintln!("[level -1] table ready in {:.1} s: the start state's d = {}", t.elapsed().as_secs_f64(), table.start_d);
+    super::events::record(super::events::Event::LevelMinusOne(t.elapsed().as_secs_f64()));
     let table: &'static _ = Box::leak(Box::new(table));
     tables.push((key, table));
     Ok(table)
@@ -1042,6 +1043,7 @@ fn cost_to_go(s: &crate::settings::Settings) -> Result<CostToGo> {
         match CostToGo::load(&path) {
             Ok(Some(t)) => {
                 eprintln!("[level -1] table read from {} ({} entries)", path.display(), t.d.len());
+                super::events::record(super::events::Event::LevelMinusOneRead);
                 return Ok(CostToGo { bound, ..t });
             }
             Ok(None) => {}

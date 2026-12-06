@@ -6,6 +6,7 @@ pub mod backward;
 pub(crate) mod concrete;
 pub(crate) mod driver;
 pub(crate) mod dual;
+pub mod events;
 pub(crate) mod hull;
 pub mod inspect;
 pub(crate) mod known;
@@ -14,7 +15,6 @@ pub(crate) mod reach;
 pub(crate) mod replay;
 pub mod rem;
 pub mod result;
-pub mod robust;
 pub mod tree;
 
 pub use driver::{check_known, run, SearchSpec};

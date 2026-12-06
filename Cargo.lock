@@ -84,7 +84,6 @@ dependencies = [
  "celeste-names",
  "celeste-tracer",
  "clap",
- "full_moon",
  "libc",
  "libmimalloc-sys",
  "memmap2",

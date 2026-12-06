@@ -222,6 +222,7 @@ pub fn startup(args: &Settings, float: bool, adjust: impl FnOnce(&mut Settings))
     let set: Vec<String> = s.rows().into_iter().zip(Settings::default().rows()).filter(|(a, d)| a.text != d.text).flat_map(|(a, _)| a.flag()).collect();
     if !set.is_empty() {
         eprintln!("[settings] {}", set.join(" "));
+        crate::search::events::record(crate::search::events::Event::Settings(set.join(" ")));
     }
     Ok(s)
 }

@@ -1,18 +1,21 @@
-//! The AST interpreter, generic over the domain. Control flow is recursion
-//! (a call hands the callee the state and gets it back; nothing is inlined).
-//! Anything that runs code returns a LIST of outcomes: an undecided branch
-//! runs both arms, which do not always merge back.
+//! The interpreter of the resolved Lua (`ast`), generic over the domain.
+//! Control flow is recursion (a call hands the callee the state and gets it
+//! back; nothing is inlined). Anything that runs code returns a LIST of
+//! outcomes: an undecided branch runs both arms, which do not always merge
+//! back.
 
-use anyhow::{anyhow, bail, Result};
-use full_moon::ast;
-use full_moon::tokenizer::{Symbol, TokenType};
+use anyhow::{anyhow, bail, ensure, Result};
 
 use celeste_core::arith::Arithmetic;
 
+use super::ast::{Block, Expr, For, Op, Split, Stmt, Var};
 use super::domain::{refuse_unknown, Arith, Cmp, Domain, Fun1, Fun2};
-use crate::transpile::graph::Cut;
-use super::heap::{BodyId, TableId, Value};
+use super::game::{AXES, MOVE_STEP, PLAYER, ROOM};
+use super::heap::{push_value, Root, TableId, Value};
+use super::iface;
+use super::name::Name;
 use super::state::{merge_canon, split, Canon, Sides, State};
+use crate::transpile::graph::Cut;
 
 #[derive(Clone)]
 pub enum Flow<D: Domain> {
@@ -45,13 +48,8 @@ pub type Outcome<D> = Multi<D, Flow<D>>;
 /// The interpreter. Cloneable so workers can trace from copies of one
 /// walked tracer.
 #[derive(Clone)]
-pub struct Interp<'a, D: Domain> {
+pub struct Interp<D: Domain> {
     pub d: D,
-    bodies: Vec<&'a ast::FunctionBody>,
-    /// AST node (by address) -> its id, so one `function ... end` evaluated
-    /// twice is the SAME body (the body is part of the SHAPE).
-    body_ids: std::collections::HashMap<usize, BodyId>,
-    hint: Vec<std::borrow::Cow<'a, str>>,
     /// Paths poisoned by `poison` (a Lua error), counted by reason so a
     /// modelling gap stays visible.
     pub illegal: std::collections::BTreeMap<String, usize>,
@@ -71,33 +69,23 @@ pub struct Interp<'a, D: Domain> {
     room_flags: std::collections::HashMap<(i16, i16, i16), bool>,
     /// Literal splits handed out: the ids in `State::frag`.
     next_split: usize,
+    /// What the operands of the expressions being evaluated refer to: ids held
+    /// outside the state (`state::merge_canon`'s `held`).
+    held: Vec<Root>,
     /// THE ARC CAPTURE (`search::rem::decode`), set per level-0 trace: every
     /// split of a remainder (`__split_by_round`, `__split_by_flr`) must name
     /// its site and the player's record what they did (`State::arc`).
     pub arc_capture: bool,
-    /// The site of the split call being made.
-    split_site: Option<SplitSite>,
     /// THE BUTTON READS (`ReferenceEngine::frame_reads`): the button table and a
     /// mask of the buttons the frame read from it (bit `i - 1` for
     /// `[i]`; any other read of the table sets every bit).
     pub button_reads: Option<(TableId, u8)>,
 }
 
-/// What a split of `obj.rem.x|y` splits: the PLAYER's remainder on an axis,
-/// or another object's.
-#[derive(Clone, Copy, Debug)]
-enum SplitSite {
-    Player(usize),
-    Other,
-}
-
-impl<'a, D: Domain> Interp<'a, D> {
+impl<D: Domain> Interp<D> {
     pub fn new(d: D) -> Self {
         Interp {
             d,
-            bodies: Vec::new(),
-            body_ids: std::collections::HashMap::new(),
-            hint: Vec::new(),
             illegal: Default::default(),
             raised: Vec::new(),
             room: None,
@@ -107,159 +95,38 @@ impl<'a, D: Domain> Interp<'a, D> {
             prints: Vec::new(),
             room_flags: std::collections::HashMap::new(),
             next_split: 0,
+            held: Vec::new(),
             arc_capture: false,
-            split_site: None,
             button_reads: None,
         }
     }
 
-    /// The engine's index for function `name` (`FN_NAMES` spells `base_N`):
-    /// a unique BASE; `anonymous` is refused.
-    fn fn_id_of(name: &str) -> Option<u32> {
-        let mut found = None;
-        for (i, n) in celeste_names::gen::FN_NAMES.iter().enumerate() {
-            let base = match n.rfind('_') {
-                Some(k) if n[k + 1..].chars().all(|c| c.is_ascii_digit()) => &n[..k],
-                _ => *n,
-            };
-            if base == name {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(i as u32);
-            }
-        }
-        found
-    }
-
-    /// The name a function expression is stored under, as `FN_NAMES` spells
-    /// it (`player = { init = function ... }` is `player.init`).
-    fn hint_name(&self) -> Option<String> {
-        if self.hint.is_empty() {
-            return None;
-        }
-        Some(self.hint.join("."))
-    }
-
-    /// The free variables of a body that resolve to a LOCAL of the defining
-    /// scope (`shape::Cell::Clo`'s captures), decided syntactically over variable
-    /// positions only (`obj.x` does not capture `x`); the rest are globals.
-    fn captures_of(
-        &self,
-        body: &'a ast::FunctionBody,
-        env: super::heap::ScopeId,
-        st: &State<D>,
-    ) -> Vec<String> {
-        // `Visit::visit`, not the `visit_function_body` hook (which recurses
-        // into nothing).
-        use full_moon::visitors::{Visit, Visitor};
-
-        #[derive(Default)]
-        struct Names {
-            order: Vec<String>,
-            seen: std::collections::HashSet<String>,
-            /// Names bound inside the body, nested functions' too (over-subtracts).
-            bound: std::collections::HashSet<String>,
-        }
-        impl Names {
-            fn push(&mut self, n: String) {
-                if self.seen.insert(n.clone()) {
-                    self.order.push(n);
-                }
-            }
-        }
-        impl Visitor for Names {
-            fn visit_var(&mut self, v: &ast::Var) {
-                if let ast::Var::Name(t) = v {
-                    self.push(t.token().to_string().trim().to_string());
-                }
-            }
-            fn visit_prefix(&mut self, p: &ast::Prefix) {
-                if let ast::Prefix::Name(t) = p {
-                    self.push(t.token().to_string().trim().to_string());
-                }
-            }
-            fn visit_function_body(&mut self, b: &ast::FunctionBody) {
-                for p in b.parameters() {
-                    if let ast::Parameter::Name(t) = p {
-                        self.bound.insert(t.token().to_string().trim().to_string());
-                    }
-                }
-            }
-            fn visit_local_assignment(&mut self, la: &ast::LocalAssignment) {
-                for n in la.names() {
-                    self.bound.insert(n.token().to_string().trim().to_string());
-                }
-            }
-            fn visit_local_function(&mut self, lf: &ast::LocalFunction) {
-                self.bound.insert(lf.name().token().to_string().trim().to_string());
-            }
-            fn visit_numeric_for(&mut self, f: &ast::NumericFor) {
-                self.bound
-                    .insert(f.index_variable().token().to_string().trim().to_string());
-            }
-            fn visit_generic_for(&mut self, f: &ast::GenericFor) {
-                for n in f.names() {
-                    self.bound.insert(n.token().to_string().trim().to_string());
-                }
-            }
-        }
-        let mut names = Names::default();
-        body.visit(&mut names);
-        names
-            .order
-            .iter()
-            .filter(|n| !names.bound.contains(*n))
-            .filter(|n| st.heap.lookup(env, n).is_some())
-            .cloned()
-            .collect()
-    }
-
-    fn intern_body(&mut self, b: &'a ast::FunctionBody) -> BodyId {
-        // By ADDRESS: the AST outlives the interpreter and never moves.
-        let k = b as *const ast::FunctionBody as usize;
-        if let Some(id) = self.body_ids.get(&k) {
-            return *id;
-        }
-        self.bodies.push(b);
-        let id = (self.bodies.len() - 1) as BodyId;
-        self.body_ids.insert(k, id);
-        id
-    }
-
-    /// Run a block. A BLOCK IS A SCOPE, as in Lua: a leaked `local` is part of
-    /// `Shape::scopes` and would keep arms from merging.
-    pub fn exec_block(&mut self, block: &'a ast::Block, st: State<D>) -> Result<Outcome<D>> {
-        if !declares_local(block) {
-            return self.exec_block_flat(block, st);
-        }
-        let mut st = st;
+    pub fn exec_block(&mut self, block: &Block<D::A>, mut st: State<D>) -> Result<Outcome<D>> {
         let outer = st.scope;
-        st.scope = st.heap.new_scope(Some(outer));
-        let mut out = self.exec_block_flat(block, st)?;
-        for (s, _) in out.iter_mut() {
-            s.scope = outer;
+        if !block.locals.is_empty() {
+            st.scope = st.heap.new_scope(Some(outer), block.locals);
         }
-        Ok(out)
-    }
-
-    fn exec_block_flat(&mut self, block: &'a ast::Block, st: State<D>) -> Result<Outcome<D>> {
         let mut live: Outcome<D> = vec![(st, Flow::Normal)];
-        for stmt in block.stmts() {
-            let mut next: Outcome<D> = Vec::new();
-            for (s, f) in live {
-                if !f.is_normal() {
-                    next.push((s, f));
-                    continue;
+        for stmt in &block.stmts {
+            let mut next: Outcome<D> = Vec::with_capacity(live.len());
+            for (mut s, f) in live {
+                match stmt {
+                    _ if !f.is_normal() => next.push((s, f)),
+                    // A RAISED path executes no further (its lanes are in the
+                    // raise row).
+                    _ if self.d.decide(&s.guard) == Some(false) => {}
+                    Stmt::Do(e) if e.straight => {
+                        self.value(e, &mut s)?;
+                        next.push((s, f));
+                    }
+                    _ => next.extend(self.exec_stmt(stmt, s)?),
                 }
-                // A RAISED path executes no further (its lanes are in the
-                // raise row).
-                if self.d.decide(&s.guard) == Some(false) {
-                    continue;
-                }
-                next.extend(self.exec_stmt(stmt, s)?);
             }
-            live = self.collapse(next)?;
+            live = next;
+            if matches!(stmt, Stmt::Return(_) | Stmt::Break) {
+                break;
+            }
+            live = self.collapse(live)?;
             if live.len() > self.max_states {
                 bail!(
                     "frontier grew to {} states (limit {}, {} of them returned) - something is fanning out \
@@ -281,226 +148,103 @@ impl<'a, D: Domain> Interp<'a, D> {
                 break;
             }
         }
-        if let Some(last) = block.last_stmt() {
-            let mut next: Outcome<D> = Vec::new();
-            for (s, f) in live {
-                if !f.is_normal() {
-                    next.push((s, f));
-                    continue;
-                }
-                next.extend(self.exec_last(last, s)?);
-            }
-            live = next;
+        for (s, _) in &mut live {
+            s.scope = outer;
         }
         Ok(live)
     }
 
-    fn exec_last(&mut self, last: &'a ast::LastStmt, st: State<D>) -> Result<Outcome<D>> {
-        Ok(match last {
-            ast::LastStmt::Break(_) => vec![(st, Flow::Break)],
-            ast::LastStmt::Return(r) => {
-                if r.returns().len() > 1 {
-                    bail!("multiple return values are not supported");
-                }
-                match r.returns().iter().next() {
-                    Some(e) => self
-                        .eval(e, st)?
-                        .into_iter()
-                        .map(|(s, v)| (s, Flow::Return(v)))
-                        .collect(),
-                    None => vec![(st, Flow::Return(Value::Nil))],
-                }
-            }
-            other => bail!("unsupported last statement {:?}", other),
+    fn exec_stmt(&mut self, stmt: &Stmt<D::A>, st: State<D>) -> Result<Outcome<D>> {
+        Ok(match stmt {
+            Stmt::Do(e) => self.eval(e, st)?.into_iter().map(|(s, _)| (s, Flow::Normal)).collect(),
+            Stmt::Return(e) => self.eval(e, st)?.into_iter().map(|(s, v)| (s, Flow::Return(v))).collect(),
+            Stmt::Break => vec![(st, Flow::Break)],
+            Stmt::If(arms, els) => self.exec_arms(arms, els.as_ref(), st)?,
+            Stmt::For(f) => self.exec_for(f, st)?,
         })
     }
 
-    fn exec_stmt(&mut self, stmt: &'a ast::Stmt, st: State<D>) -> Result<Outcome<D>> {
-        match stmt {
-            ast::Stmt::LocalAssignment(la) => {
-                let names: Vec<_> = la.names().iter().collect();
-                let exprs: Vec<_> = la.expressions().iter().collect();
-                let mut cur: Vec<State<D>> = vec![st];
-                for (i, name) in names.iter().enumerate() {
-                    let n = ident(name)?;
-                    let mut next = Vec::new();
-                    for s in cur {
-                        match exprs.get(i) {
-                            Some(e) => {
-                                self.hint.push(n.into());
-                                let vs = self.eval(e, s);
-                                self.hint.pop();
-                                for (mut s, v) in vs? {
-                                    s.heap.declare(s.scope, n, v);
-                                    next.push(s);
-                                }
-                            }
-                            None => {
-                                let mut s = s;
-                                s.heap.declare(s.scope, n, Value::Nil);
-                                next.push(s);
-                            }
-                        }
-                    }
-                    cur = next;
-                }
-                Ok(cur.into_iter().map(|s| (s, Flow::Normal)).collect())
-            }
-            ast::Stmt::Assignment(a) => {
-                let var = a
-                    .variables()
-                    .iter()
-                    .next()
-                    .ok_or_else(|| anyhow!("assignment with no variable"))?;
-                if a.variables().len() > 1 {
-                    bail!("multiple assignment is not supported");
-                }
-                let e = a
-                    .expressions()
-                    .iter()
-                    .next()
-                    .ok_or_else(|| anyhow!("assignment with no expression"))?;
-                // TARGET FIRST, then the value.
-                let hint = target_hint(var);
-                let mut out = Vec::new();
-                for (s, tgt) in self.resolve_target(var, st)? {
-                    if let Some(h) = &hint {
-                        self.hint.push(h.clone().into());
-                    }
-                    let vs = self.eval(e, s);
-                    if hint.is_some() {
-                        self.hint.pop();
-                    }
-                    for (mut s2, v) in vs? {
-                        self.store(&tgt, v, &mut s2)?;
-                        out.push(s2);
-                    }
-                }
-                Ok(out.into_iter().map(|s| (s, Flow::Normal)).collect())
-            }
-            ast::Stmt::FunctionCall(call) => Ok(self
-                .eval_call(call, st)?
-                .into_iter()
-                .map(|(s, _)| (s, Flow::Normal))
-                .collect()),
-            ast::Stmt::FunctionDeclaration(f) => {
-                let body = self.intern_body(f.body());
-                let mut s = st;
-                let name = f.name().to_string().trim().to_string();
-                if name.contains('.') || name.contains(':') {
-                    bail!("qualified function names are not supported: {:?}", name);
-                }
-                let caps = self.captures_of(f.body(), s.scope, &s);
-                let c = s.heap.new_closure(body, s.scope, Self::fn_id_of(&name), caps);
-                let v = Value::Func(c);
-                if !s.heap.assign(s.scope, &name, v.clone()) {
-                    let g = s.globals;
-                    s.heap.tables.get_mut(&g).unwrap().hash.insert(name, v);
-                }
-                Ok(vec![(s, Flow::Normal)])
-            }
-            ast::Stmt::If(iff) => self.exec_if(iff, st),
-            ast::Stmt::NumericFor(f) => self.exec_for(f, st),
-            other => bail!("unsupported statement {:?}", other),
-        }
-    }
-
-    /// `if`: a decided condition takes its arm; an undecided one runs BOTH.
-    fn exec_if(&mut self, iff: &'a ast::If, st: State<D>) -> Result<Outcome<D>> {
-        // `elseif` chains are nested arms: recurse over the tail.
-        let mut arms: Vec<(&'a ast::Expression, &'a ast::Block)> =
-            vec![(iff.condition(), iff.block())];
-        if let Some(eis) = iff.else_if() {
-            for ei in eis {
-                arms.push((ei.condition(), ei.block()));
-            }
-        }
-        self.exec_arms(&arms, iff.else_block(), st)
-    }
-
-    fn exec_arms(
-        &mut self,
-        arms: &[(&'a ast::Expression, &'a ast::Block)],
-        els: Option<&'a ast::Block>,
-        st: State<D>,
-    ) -> Result<Outcome<D>> {
-        let Some(((cond_e, blk), rest)) = arms.split_first() else {
-            return Ok(match els {
-                Some(b) => self.exec_block(b, st)?,
-                None => vec![(st, Flow::Normal)],
-            });
+    fn exec_arms(&mut self, arms: &[(Expr<D::A>, Block<D::A>)], els: Option<&Block<D::A>>, st: State<D>) -> Result<Outcome<D>> {
+        let Some(((cond, block), rest)) = arms.split_first() else {
+            return match els {
+                Some(b) => self.exec_block(b, st),
+                None => Ok(vec![(st, Flow::Normal)]),
+            };
         };
-        let mut out: Outcome<D> = Vec::new();
-        for (s, cv) in self.eval(cond_e, st)? {
-            let cond = self.truthy(&cv);
-            out.extend(match self.d.decide(&cond) {
-                Some(true) => self.exec_block(blk, s)?,
-                Some(false) => self.exec_arms(rest, els, s)?,
-                None => {
-                    let (ts, fs) = split(&mut self.d, s, &cond);
-                    let t = match ts {
-                        Some(x) => self.exec_block(blk, x)?,
-                        None => Vec::new(),
-                    };
-                    let f = match fs {
-                        Some(x) => self.exec_arms(rest, els, x)?,
-                        None => Vec::new(),
-                    };
-                    if t.is_empty() || f.is_empty() {
-                        let mut both = t;
-                        both.extend(f);
-                        both
-                    } else {
-                        {
-                            let mut all = t;
-                            all.extend(f);
-                            self.collapse(all)?
-                        }
-                    }
-                }
-            });
+        let mut out = Vec::new();
+        for (s, v) in self.eval(cond, st)? {
+            let c = self.truthy(&v);
+            out.extend(self.branch(s, &c, |it, s| it.exec_block(block, s), |it, s, _| it.exec_arms(rest, els, s), Self::collapse)?);
         }
         Ok(out)
+    }
+
+    /// Run `then` where `cond` holds and `els` where it does not: a decided
+    /// condition runs its side, an undecided one SPLITS the state (`els` is
+    /// told) and merges what the two come to.
+    fn branch<T>(
+        &mut self,
+        st: State<D>,
+        cond: &D::Bool,
+        then: impl FnOnce(&mut Self, State<D>) -> Result<Multi<D, T>>,
+        els: impl FnOnce(&mut Self, State<D>, bool) -> Result<Multi<D, T>>,
+        collapse: fn(&mut Self, Multi<D, T>) -> Result<Multi<D, T>>,
+    ) -> Result<Multi<D, T>> {
+        match self.d.decide(cond) {
+            Some(true) => return then(self, st),
+            Some(false) => return els(self, st, false),
+            None => {}
+        }
+        let (ts, fs) = split(&mut self.d, st, cond);
+        let mut t = ts.map_or(Ok(Vec::new()), |s| then(self, s))?;
+        let f = fs.map_or(Ok(Vec::new()), |s| els(self, s, true))?;
+        let one_sided = t.is_empty() || f.is_empty();
+        t.extend(f);
+        if one_sided { Ok(t) } else { collapse(self, t) }
     }
 
     /// Merge every mergeable pair of outcomes to a fixpoint, not only siblings
     /// (an `elseif` ladder in a loop leaves one `return` per rung). Run after
     /// every statement.
     pub fn collapse(&mut self, outs: Outcome<D>) -> Result<Outcome<D>> {
-        let independent = |it: &mut Self, c: &D::Bool, a: &Flow<D>, b: &Flow<D>| match (a, b) {
-            (Flow::Return(x), Flow::Return(y)) => it.joins_independent(c, x, y),
-            _ => true,
-        };
-        self.collapse_by(outs, Self::can_join, independent, Self::join_flow)
+        let value = |f: &Flow<D>| if let Flow::Return(v) = f { Some(v.clone()) } else { None };
+        self.collapse_by(outs, Self::can_join, value, Self::join_flow)
     }
 
     /// The same fixpoint for a fanned-out EXPRESSION's value outcomes.
     pub fn collapse_values(&mut self, outs: Multi<D, Value<D>>) -> Result<Multi<D, Value<D>>> {
-        self.collapse_by(outs, |_, a, b| joinable(a, b), Self::joins_independent, Self::join_value)
+        self.collapse_by(outs, |_, a, b| joinable(a, b), |v| Some(v.clone()), Self::join_value)
     }
 
     /// `collapse` of outcomes carrying a `T` (a flow, a value): pairs whose
-    /// `T`s are `joinable` merge, siblings first, `independent` allowing a join
-    /// on the merge's condition; `join` joins them.
+    /// `T`s are `joinable` merge, siblings first, where their values (`value`)
+    /// may join on the merge's condition; `join` joins them.
     fn collapse_by<T>(
         &mut self,
         mut outs: Multi<D, T>,
         joinable: fn(&Self, &T, &T) -> bool,
-        independent: fn(&mut Self, &D::Bool, &T, &T) -> bool,
+        value: fn(&T) -> Option<Value<D>>,
         join: fn(&mut Self, &D::Bool, &T, &T) -> T,
     ) -> Result<Multi<D, T>> {
         self.drop_raised(&mut outs);
+        if outs.len() < 2 {
+            return Ok(outs);
+        }
         let mut pairing = Pairing::new(outs.len());
         'again: loop {
             let states: Vec<&State<D>> = outs.iter().map(|o| &o.0).collect();
             pairing.prepare(&states)?;
             let pairs = super::state::merge_order(&states, |i, j| pairing.may_merge(i, j) && joinable(self, &outs[i].1, &outs[j].1));
             for (i, j) in pairs {
-                let Some(m) = merge_canon(&mut self.d, &outs[i].0, &outs[j].0, pairing.sides(i, j))? else {
+                // Joinable values that refer to an object are one id.
+                let values = value(&outs[i].1).zip(value(&outs[j].1));
+                let mut held = self.held.clone();
+                values.iter().for_each(|(v, _)| push_value(v, &mut held));
+                let Some(m) = merge_canon(&mut self.d, &outs[i].0, &outs[j].0, pairing.sides(i, j), &held)? else {
                     pairing.refuse(i, j);
                     continue;
                 };
-                if !independent(self, &m.cond, &outs[i].1, &outs[j].1) {
+                if values.is_some_and(|(a, b)| !self.joins_independent(&m.cond, &a, &b)) {
                     pairing.refuse(i, j);
                     continue;
                 }
@@ -563,39 +307,23 @@ impl<'a, D: Domain> Interp<'a, D> {
     }
 
     /// Numeric `for`; a symbolic bound is unrolled (`run_for_symbolic`).
-    fn exec_for(&mut self, f: &'a ast::NumericFor, st: State<D>) -> Result<Outcome<D>> {
-        if f.step().is_some() {
-            bail!("numeric for with an explicit step is not supported");
-        }
-        let name = ident(f.index_variable())?;
-        let mut all: Outcome<D> = Vec::new();
+    fn exec_for(&mut self, f: &For<D::A>, st: State<D>) -> Result<Outcome<D>> {
         // Bounds can fan out: each combination is its own loop.
-        let mut bounds: Multi<D, Bound<D>> = Vec::new();
-        for (s, from) in self.eval(f.start(), st)? {
-            for (s, to) in self.eval(f.end(), s)? {
+        let mut loops = Vec::new();
+        for (s, from) in self.eval(&f.from, st)? {
+            for (s, to) in self.eval(&f.to, s)? {
                 let (Value::Num(a), Value::Num(b)) = (&from, &to) else {
                     bail!("numeric for bounds must be numbers");
                 };
-                match (self.d.as_const(a), self.d.as_const(b)) {
-                    (Some(a), Some(b)) => bounds.push((s, Bound::Concrete(a, b))),
-                    // Either end unknown: the variable is `start + k`.
-                    _ => bounds.push((s, Bound::Symbolic(a.clone(), b.clone()))),
-                }
+                loops.push((s, a.clone(), b.clone()));
             }
         }
-        for (s, b) in bounds {
-            all.extend(match b {
-                Bound::Concrete(from, to) => self.run_for(f, &name, from, to, s)?,
-                Bound::Symbolic(start, limit) => {
-                    let n = unroll_bound(f).ok_or_else(|| {
-                        anyhow!(
-                            "numeric for with symbolic limit `{}` has no unroll bound - \
-                             annotate the loop in the cart (`do --@unroll N`)",
-                            f.end().to_string().trim()
-                        )
-                    })?;
-                    self.run_for_symbolic(f, &name, start, limit, s, n)?
-                }
+        let mut all: Outcome<D> = Vec::new();
+        for (s, from, to) in loops {
+            all.extend(match (self.d.as_const(&from), self.d.as_const(&to)) {
+                (Some(from), Some(to)) => self.run_for(f, from, to, s)?,
+                // Either end unknown: the variable is `start + k`.
+                _ => self.run_for_symbolic(f, from, to, s)?,
             });
         }
         Ok(all)
@@ -604,17 +332,12 @@ impl<'a, D: Domain> Interp<'a, D> {
     /// Unroll a loop whose limit is unknown at trace time, masking each
     /// iteration by `i <= limit`. A lane still looping when the bound runs
     /// out is an error (`State::ended`), so the bound is performance only.
-    fn run_for_symbolic(
-        &mut self,
-        f: &'a ast::NumericFor,
-        name: &str,
-        start: D::Num,
-        limit: D::Num,
-        s: State<D>,
-        bound: u32,
-    ) -> Result<Outcome<D>> {
-    // A state LEAVES the loop and never re-enters: the guard is opaque,
-    // so a re-tested `i <= limit` would split under `g and c and not c`.
+    fn run_for_symbolic(&mut self, f: &For<D::A>, start: D::Num, limit: D::Num, s: State<D>) -> Result<Outcome<D>> {
+        let bound = f.unroll.ok_or_else(|| {
+            anyhow!("numeric for with symbolic limit `{}` has no unroll bound - annotate the loop in the cart (`do --@unroll N`)", f.to.text)
+        })?;
+        // A state LEAVES the loop and never re-enters: the guard is opaque,
+        // so a re-tested `i <= limit` would split under `g and c and not c`.
         let mut running: Outcome<D> = vec![(s, Flow::Normal)];
         let mut done: Outcome<D> = Vec::new();
         for k in 0..bound {
@@ -629,11 +352,11 @@ impl<'a, D: Domain> Interp<'a, D> {
                 let cond = self.d.compare(Cmp::Le, &iv, &limit)?;
                 match self.d.decide(&cond) {
                     Some(false) => done.push((s, Flow::Normal)),
-                    Some(true) => next.extend(self.for_body(f, name, &iv, s)?),
+                    Some(true) => next.extend(self.for_body(f, &iv, s)?),
                     None => {
                         let (ts, fs) = split(&mut self.d, s, &cond);
                         if let Some(x) = ts {
-                            next.extend(self.for_body(f, name, &iv, x)?);
+                            next.extend(self.for_body(f, &iv, x)?);
                         }
                         if let Some(x) = fs {
                             done.push((x, Flow::Normal));
@@ -654,34 +377,19 @@ impl<'a, D: Domain> Interp<'a, D> {
         self.collapse(done)
     }
 
-    fn for_body(
-        &mut self,
-        f: &'a ast::NumericFor,
-        name: &str,
-        iv: &D::Num,
-        mut cur: State<D>,
-    ) -> Result<Outcome<D>> {
-        let body_scope = cur.heap.new_scope(Some(cur.scope));
-        cur.heap.declare(body_scope, name, Value::Num(iv.clone()));
-        let outer = cur.scope;
-        cur.scope = body_scope;
-        let mut out = Vec::new();
-        for (mut s2, f2) in self.exec_block(f.block(), cur)? {
-            s2.scope = outer;
-            // `Flow::Break` passes THROUGH: the caller ends the loop.
-            out.push((s2, f2));
+    /// `Flow::Break` passes THROUGH: the caller ends the loop.
+    fn for_body(&mut self, f: &For<D::A>, iv: &D::Num, mut s: State<D>) -> Result<Outcome<D>> {
+        let outer = s.scope;
+        s.scope = s.heap.new_scope(Some(outer), f.var);
+        s.heap.declare(s.scope, 0, Value::Num(iv.clone()));
+        let mut out = self.exec_block(&f.body, s)?;
+        for (s, _) in &mut out {
+            s.scope = outer;
         }
         Ok(out)
     }
 
-    fn run_for(
-        &mut self,
-        f: &'a ast::NumericFor,
-        name: &str,
-        from: Num<D>,
-        to: Num<D>,
-        s: State<D>,
-    ) -> Result<Outcome<D>> {
+    fn run_for(&mut self, f: &For<D::A>, from: Num<D>, to: Num<D>, s: State<D>) -> Result<Outcome<D>> {
         let mut running: Outcome<D> = vec![(s, Flow::Normal)];
         let mut done: Outcome<D> = Vec::new();
         let mut i = from;
@@ -689,12 +397,12 @@ impl<'a, D: Domain> Interp<'a, D> {
             let mut next: Outcome<D> = Vec::new();
             for (cur, _) in std::mem::take(&mut running) {
                 let iv = self.d.num(i);
-                next.extend(self.for_body(f, name, &iv, cur)?);
+                next.extend(self.for_body(f, &iv, cur)?);
             }
             leave_loop(next, &mut done, &mut running);
             // Past 32767 the console's counter WRAPS (and the loop never
             // ends): an error, as every overflow.
-            i = D::A::add(i, D::A::from_i16(1)).ok_or_else(|| anyhow!("`for {name}={from:?},{to:?}`: the counter overflows past {i:?} (PICO-8 would wrap it)"))?;
+            i = D::A::add(i, D::A::from_i16(1)).ok_or_else(|| anyhow!("`for {}={from:?},{to:?}`: the counter overflows past {i:?} (PICO-8 would wrap it)", f.var[0]))?;
         }
         done.extend(running);
         Ok(done)
@@ -709,316 +417,201 @@ impl<'a, D: Domain> Interp<'a, D> {
         }
     }
 
-    pub fn eval(
-        &mut self,
-        e: &'a ast::Expression,
-        st: State<D>,
-    ) -> Result<Multi<D, Value<D>>> {
-        match e {
-            ast::Expression::Number(n) => {
-                let TokenType::Number { text } = n.token_type() else {
-                    bail!("expected a number literal");
-                };
-                let v = D::A::parse_literal(text)?;
-                let n = self.d.num(v);
-                Ok(vec![(st, Value::Num(n))])
-            }
-            ast::Expression::String(s) => {
-                let TokenType::StringLiteral { literal, .. } = s.token_type() else {
-                    bail!("expected a string literal");
-                };
-                Ok(vec![(st, Value::Str(literal.to_string().into()))])
-            }
-            ast::Expression::Symbol(sym) => {
-                let TokenType::Symbol { symbol } = sym.token_type() else {
-                    bail!("expected a symbol");
-                };
-                let v = match symbol {
-                    Symbol::True => Value::Bool(self.d.boolean(true)),
-                    Symbol::False => Value::Bool(self.d.boolean(false)),
-                    Symbol::Nil => Value::Nil,
-                    other => bail!("unsupported symbol {:?}", other),
-                };
-                Ok(vec![(st, v)])
-            }
-            ast::Expression::Parentheses { expression, .. } => self.eval(expression, st),
-            ast::Expression::UnaryOperator { unop, expression } => {
-                let mut out = Vec::new();
-                for (st, v) in self.eval(expression, st)? {
-                    out.push(match unop {
-                        ast::UnOp::Minus(_) => {
-                            let Value::Num(n) = v else { bail!("unary minus on a non-number") };
-                            let r = self.d.fun1(Fun1::Neg, &n).map_err(|err| anyhow!("in `{}`: {:#}", source_text(e), err))?;
-                            (st, Value::Num(r))
-                        }
-                        ast::UnOp::Hash(_) => {
-                            let Value::Table(t) = v else { bail!("# of a non-table") };
-                            // `Table::len`, NOT `arr.len()` (holes).
-                            let len = st.heap.tables[&t].len().ok_or_else(|| {
-                                anyhow!(
-                                    "# of a table this model cannot measure exactly: PICO-8's \
-                                     length searches the array part's CAPACITY, which depends \
-                                     on rehash history, not on the keys"
-                                )
-                            })? as i16;
-                            let n = self.d.int(len);
-                            (st, Value::Num(n))
-                        }
-                        ast::UnOp::Not(_) => {
-                            let t = self.truthy(&v);
-                            let r = self.d.not(&t);
-                            (st, Value::Bool(r))
-                        }
-                        other => bail!("unsupported unary operator {:?}", other),
-                    });
-                }
-                Ok(out)
-            }
-            ast::Expression::BinaryOperator { lhs, binop, rhs } => {
-                self.eval_binop(lhs, binop, rhs, st).map_err(|err| anyhow!("in `{}`: {:#}", source_text(e), err))
-            }
-            ast::Expression::Var(v) => match v {
-                ast::Var::Name(t) => {
-                    let n = ident(t)?;
-                    let val = self.read_name(n, &st);
-                    Ok(vec![(st, val)])
-                }
-                ast::Var::Expression(ve) => {
-                    let suffixes: Vec<_> = ve.suffixes().collect();
-                    self.walk_suffixes(ve.prefix(), &suffixes, st)
-                }
-                other => bail!("unsupported var {:?}", other),
-            },
-            ast::Expression::FunctionCall(call) => self.eval_call(call, st),
-            ast::Expression::Function((_, body)) => {
-                let id = self.intern_body(body);
-                let fn_id = self.hint_name().and_then(|n| Self::fn_id_of(&n));
-                let st = st;
-                let env = st.scope;
-                let caps = self.captures_of(body, env, &st);
-                let mut st = st;
-                let c = st.heap.new_closure(id, env, fn_id, caps);
-                Ok(vec![(st, Value::Func(c))])
-            }
-            ast::Expression::TableConstructor(t) => {
-                let mut cur: Multi<D, TableId> = {
-                    let mut st = st;
-                    let id = st.heap.new_table();
-                    vec![(st, id)]
-                };
-                for field in t.fields() {
-                    let mut next: Multi<D, TableId> = Vec::new();
-                    for (st, id) in cur {
-                        match field {
-                            ast::Field::NameKey { key, value, .. } => {
-                                let k = ident(key)?;
-                                self.hint.push(k.into());
-                                let vs = self.eval(value, st);
-                                self.hint.pop();
-                                for (mut st, v) in vs? {
-                                    st.heap.tables.get_mut(&id).unwrap().hash.insert(k.to_owned(), v);
-                                    next.push((st, id));
-                                }
-                            }
-                            ast::Field::NoKey(e) => {
-                                for (mut st, v) in self.eval(e, st)? {
-                                    st.heap.tables.get_mut(&id).unwrap().arr.push(v);
-                                    next.push((st, id));
-                                }
-                            }
-                            other => bail!("unsupported table field {:?}", other),
-                        }
-                    }
-                    cur = next;
-                }
-                Ok(cur.into_iter().map(|(st, id)| (st, Value::Table(id))).collect())
-            }
-            other => bail!("unsupported expression {:?}", other),
+    /// `e`'s value, per outcome.
+    fn eval(&mut self, e: &Expr<D::A>, mut st: State<D>) -> Result<Multi<D, Value<D>>> {
+        if e.straight {
+            let v = self.value(e, &mut st)?;
+            return Ok(vec![(st, v)]);
         }
+        self.eval_forking(e, st).map_err(|err| within(e, err))
     }
 
-    fn eval_binop(
-        &mut self,
-        lhs: &'a ast::Expression,
-        binop: &ast::BinOp,
-        rhs: &'a ast::Expression,
-        st: State<D>,
-    ) -> Result<Multi<D, Value<D>>> {
+    /// A STRAIGHT expression's value.
+    fn value(&mut self, e: &Expr<D::A>, st: &mut State<D>) -> Result<Value<D>> {
+        let v = match &e.args[..] {
+            [] => self.apply(e, &[], st),
+            [a] => {
+                let a = self.value(a, st)?;
+                self.apply(e, &[a], st)
+            }
+            [a, b] => {
+                let (a, b) = (self.value(a, st)?, self.value(b, st)?);
+                self.apply(e, &[a, b], st)
+            }
+            args => {
+                let vs = args.iter().map(|a| self.value(a, st)).collect::<Result<Vec<_>>>()?;
+                self.apply(e, &vs, st)
+            }
+        };
+        v.map_err(|err| within(e, err))
+    }
+
+    fn eval_forking(&mut self, e: &Expr<D::A>, st: State<D>) -> Result<Multi<D, Value<D>>> {
+        let mut out = Vec::new();
         // `and`/`or` short-circuit and return VALUES (`btn(r) and 1`): an
         // undecided condition fans out; sides merge only if kinds agree.
-        if matches!(binop, ast::BinOp::And(_) | ast::BinOp::Or(_)) {
-            let is_and = matches!(binop, ast::BinOp::And(_));
-            let mut out = Vec::new();
-            for (st, a) in self.eval(lhs, st)? {
+        if let Op::And | Op::Or = e.op {
+            let is_and = matches!(e.op, Op::And);
+            for (st, a) in self.eval(&e.args[0], st)? {
                 let t = self.truthy(&a);
-                match self.d.decide(&t) {
-                    Some(x) if x == is_and => out.extend(self.eval(rhs, st)?),
-                    Some(_) => out.push((st, a)),
-                    None => {
-                        let taken_cond = if is_and { t.clone() } else { self.d.not(&t) };
-                        let (ts, fs) = split(&mut self.d, st, &taken_cond);
-                        let taken = match ts {
-                            Some(x) => self.eval(rhs, x)?,
-                            None => Vec::new(),
-                        };
-                        let kept: Multi<D, Value<D>> = match fs {
-                            // Hand on the CONSTANT `!is_and`, not the node just
-                            // split on, or an enclosing `or` splits on it again.
-                            Some(x) => {
-                                let v = match a {
-                                    Value::Bool(_) => Value::Bool(self.d.boolean(!is_and)),
-                                    other => other,
-                                };
-                                vec![(x, v)]
-                            }
-                            None => Vec::new(),
-                        };
-                        if taken.is_empty() || kept.is_empty() {
-                            out.extend(taken);
-                            out.extend(kept);
-                        } else {
-                            let mut all = taken;
-                            all.extend(kept);
-                            out.extend(self.collapse_values(all)?);
-                        }
-                    }
-                }
+                let goes_on = if is_and { t } else { self.d.not(&t) };
+                let keep = |it: &mut Self, st: State<D>, split: bool| {
+                    // Hand on the CONSTANT `!is_and`, not the node just
+                    // split on, or an enclosing `or` splits on it again.
+                    let v = if split && matches!(a, Value::Bool(_)) { Value::Bool(it.d.boolean(!is_and)) } else { a };
+                    Ok(vec![(st, v)])
+                };
+                out.extend(self.branch(st, &goes_on, |it, st| it.eval(&e.args[1], st), keep, Self::collapse_values)?);
             }
             return Ok(out);
         }
-        let mut out = Vec::new();
-        for (st, a) in self.eval(lhs, st)? {
-            for (mut st, b) in self.eval(rhs, st)? {
-                let (v, illegal) = self.binop_values(binop, &a, &b)?;
-                if let Some(why) = illegal {
-                    let t = format!("{}{}{}", lhs, binop, rhs);
-                    let t = t.trim();
-                    self.poison(&mut st, format!("`{}`: {}", &t[..t.len().min(48)], why));
+        // Each operand in every outcome of those before it.
+        let mut cur: Multi<D, Vec<Value<D>>> = vec![(st, Vec::with_capacity(e.args.len()))];
+        for a in &e.args {
+            if a.straight {
+                for (st, vs) in &mut cur {
+                    vs.push(self.value(a, st)?);
                 }
+                continue;
+            }
+            let mut next = Vec::new();
+            for (st, vs) in cur {
+                let held = self.held.len();
+                vs.iter().for_each(|v| push_value(v, &mut self.held));
+                let outs = self.eval(a, st);
+                self.held.truncate(held);
+                for (st, v) in outs? {
+                    next.push((st, [&vs[..], &[v]].concat()));
+                }
+            }
+            cur = next;
+        }
+        for (mut st, vs) in cur {
+            if let Op::Call(split) = e.op {
+                out.extend(self.call(&vs[0], &vs[1..], split, st)?);
+            } else {
+                let v = self.apply(e, &vs, &mut st)?;
                 out.push((st, v));
             }
         }
         Ok(out)
     }
 
+    /// `e` of its operands' values `vs` (a call and a short circuit aside:
+    /// `eval_forking`).
+    fn apply(&mut self, e: &Expr<D::A>, vs: &[Value<D>], st: &mut State<D>) -> Result<Value<D>> {
+        Ok(match (&e.op, vs) {
+            (Op::Nil, _) => Value::Nil,
+            (Op::Bool(b), _) => Value::Bool(self.d.boolean(*b)),
+            (Op::Num(n), _) => Value::Num(self.d.num(*n)),
+            (Op::Str(s), _) => Value::Str(s.clone()),
+            (Op::Var(v), _) => read(*v, st),
+            (Op::Field(f), [t]) => self.get(t, Key::Field(*f), st)?,
+            (Op::Index, [t, k]) => {
+                let k = self.index_key(k)?;
+                self.get(t, k, st)?
+            }
+            (Op::Neg, [Value::Num(n)]) => Value::Num(self.d.fun1(Fun1::Neg, n)?),
+            (Op::Neg, _) => bail!("unary minus on a non-number"),
+            (Op::Len, [Value::Table(t)]) => {
+                // `Table::len`, NOT `arr.len()` (holes).
+                let len = st.heap.tables[t].len().ok_or_else(|| {
+                    anyhow!(
+                        "# of a table this model cannot measure exactly: PICO-8's \
+                         length searches the array part's CAPACITY, which depends \
+                         on rehash history, not on the keys"
+                    )
+                })?;
+                Value::Num(self.d.int(len as i16))
+            }
+            (Op::Len, _) => bail!("# of a non-table"),
+            (Op::Not, [v]) => {
+                let t = self.truthy(v);
+                Value::Bool(self.d.not(&t))
+            }
+            (Op::Arith(op), [Value::Num(x), Value::Num(y)]) => Value::Num(self.d.arith(*op, x, y)?),
+            (Op::Arith(_), [a, b]) => {
+                self.poison(st, e, format!("arithmetic on {} and {}", kind_of(a), kind_of(b)));
+                Value::Num(self.d.int(0))
+            }
+            (Op::Cmp(op), [Value::Num(x), Value::Num(y)]) => Value::Bool(self.d.compare(*op, x, y)?),
+            // Booleans compare by VALUE, not by node id.
+            (Op::Cmp(Cmp::Eq), [Value::Bool(x), Value::Bool(y)]) => {
+                let both = self.d.and(x, y);
+                let (nx, ny) = (self.d.not(x), self.d.not(y));
+                let neither = self.d.and(&nx, &ny);
+                Value::Bool(self.d.or(&both, &neither))
+            }
+            // Distinct closures may be one object in PICO-8, so refuse; the
+            // cart compares functions only against nil.
+            (Op::Cmp(Cmp::Eq), [Value::Func(x), Value::Func(y)]) if x != y => bail!(
+                "comparing two closures: PICO-8 caches them on (prototype, \
+                 upvalue cells) and this model approximates the cells by the \
+                 enclosing scope, so it cannot tell whether these are one object"
+            ),
+            (Op::Cmp(Cmp::Eq), [a, b]) => Value::Bool(self.d.boolean(a == b)),
+            (Op::Cmp(_), [a, b]) => {
+                self.poison(st, e, format!("comparison of {} and {}", kind_of(a), kind_of(b)));
+                Value::Bool(self.d.boolean(false))
+            }
+            (Op::Table(keys), vs) => {
+                let t = st.heap.new_table();
+                let table = st.heap.tables.get_mut(&t).expect("just made");
+                for (k, v) in keys.iter().zip(vs.iter().cloned()) {
+                    match k {
+                        Some(k) => {
+                            table.hash.insert(*k, v);
+                        }
+                        None => table.arr.push(v),
+                    }
+                }
+                Value::Table(t)
+            }
+            (Op::Function(body), _) => Value::Func(st.heap.new_closure(body, st.scope)),
+            (Op::Declare(slot), [v]) => {
+                st.heap.declare(st.scope, *slot, v.clone());
+                Value::Nil
+            }
+            (Op::Set(Var::Local(l)), [v]) => {
+                st.heap.set_local(st.scope, *l, v.clone());
+                Value::Nil
+            }
+            (Op::Set(Var::Global(g)), [v]) => {
+                st.heap.tables.get_mut(&st.globals).expect("the globals").set_global(*g, v.clone());
+                Value::Nil
+            }
+            (Op::SetField(f), [t, v]) => {
+                set(t, Key::Field(*f), v, st)?;
+                Value::Nil
+            }
+            (Op::SetIndex, [t, k, v]) => {
+                set(t, self.index_key(k)?, v, st)?;
+                Value::Nil
+            }
+            _ => unreachable!("`{}`: not an operation on {} values", e.text, vs.len()),
+        })
+    }
+
     /// A LUA RAISE on this path (e.g. `nil > 0`): these lanes have NO
     /// successor and `guard` is cleared. Not a silent drop: the guard goes to
     /// `raised`, whose OR is the raise row's liveness, so every lane ends in
     /// exactly one row. Counted in `illegal`.
-    fn poison(&mut self, st: &mut State<D>, why: String) {
+    fn poison(&mut self, st: &mut State<D>, e: &Expr<D::A>, why: String) {
+        let why = format!("`{}`: {why}", &e.text[..e.text.len().min(48)]);
         self.raised.push((st.guard.clone(), why.clone()));
         st.guard = self.d.boolean(false);
         *self.illegal.entry(why).or_default() += 1;
     }
 
-    /// The value and, if Lua would raise, why (the caller poisons). An
-    /// undecided comparison is its plain node.
-    fn binop_values(
-        &mut self,
-        binop: &ast::BinOp,
-        a: &Value<D>,
-        b: &Value<D>,
-    ) -> Result<(Value<D>, Option<String>)> {
-        let (num_op, cmp_op) = match binop {
-            ast::BinOp::Plus(_) => (Some(Arith::Add), None),
-            ast::BinOp::Minus(_) => (Some(Arith::Sub), None),
-            ast::BinOp::Star(_) => (Some(Arith::Mul), None),
-            ast::BinOp::Slash(_) => (Some(Arith::Div), None),
-            ast::BinOp::Percent(_) => (Some(Arith::Rem), None),
-            ast::BinOp::LessThan(_) => (None, Some(Cmp::Lt)),
-            ast::BinOp::LessThanEqual(_) => (None, Some(Cmp::Le)),
-            ast::BinOp::GreaterThan(_) => (None, Some(Cmp::Gt)),
-            ast::BinOp::GreaterThanEqual(_) => (None, Some(Cmp::Ge)),
-            ast::BinOp::TwoEqual(_) => (None, Some(Cmp::Eq)),
-            ast::BinOp::TildeEqual(_) => (None, Some(Cmp::Eq)),
-            other => bail!("unsupported binary operator {:?}", other),
-        };
-        if let Some(op) = num_op {
-            let (Value::Num(x), Value::Num(y)) = (a, b) else {
-                // Lua raises.
-                let zero = Value::Num(self.d.int(0));
-                let why = format!("arithmetic on {} and {}", kind_of(a), kind_of(b));
-                return Ok((zero, Some(why)));
-            };
-            return Ok((Value::Num(self.d.arith(op, x, y)?), None));
-        }
-        let op = cmp_op.unwrap();
-        let r = match (a, b) {
-            (Value::Num(x), Value::Num(y)) => self.d.compare(op, x, y)?,
-            // Booleans compare by VALUE, not by node id.
-            (Value::Bool(x), Value::Bool(y)) if op == Cmp::Eq => {
-                let both = self.d.and(x, y);
-                let (nx, ny) = (self.d.not(x), self.d.not(y));
-                let neither = self.d.and(&nx, &ny);
-                self.d.or(&both, &neither)
-            }
-            // Distinct closures may be one object in PICO-8, so refuse; the
-            // cart compares functions only against nil.
-            (Value::Func(x), Value::Func(y)) if op == Cmp::Eq => {
-                if x != y {
-                    bail!(
-                        "comparing two closures: PICO-8 caches them on (prototype, \
-                         upvalue cells) and this model approximates the cells by the \
-                         enclosing scope, so it cannot tell whether these are one object"
-                    );
-                }
-                self.d.boolean(true)
-            }
-            _ if op == Cmp::Eq => {
-                let same = a == b;
-                self.d.boolean(same)
-            }
-            // Lua raises on an ordered comparison of non-numbers.
-            _ => {
-                let why = format!("comparison of {} and {}", kind_of(a), kind_of(b));
-                return Ok((Value::Bool(self.d.boolean(false)), Some(why)));
-            }
-        };
-        let v = Value::Bool(if matches!(binop, ast::BinOp::TildeEqual(_)) {
-            self.d.not(&r)
-        } else {
-            r
-        });
-        Ok((v, None))
-    }
-
-    fn read_name(&mut self, name: &str, st: &State<D>) -> Value<D> {
-        if let Some(v) = st.heap.lookup(st.scope, name) {
-            return v.clone();
-        }
-        st.heap.tables[&st.globals]
-            .hash
-            .get(name)
-            .cloned()
-            .unwrap_or(Value::Nil)
-    }
-
-    fn eval_prefix(
-        &mut self,
-        p: &'a ast::Prefix,
-        st: State<D>,
-    ) -> Result<Multi<D, Value<D>>> {
-        match p {
-            ast::Prefix::Name(t) => {
-                let n = ident(t)?;
-                let v = self.read_name(n, &st);
-                Ok(vec![(st, v)])
-            }
-            ast::Prefix::Expression(e) => self.eval(e, st),
-            other => bail!("unsupported prefix {:?}", other),
-        }
-    }
-
     /// The key a `[..]` index denotes; it must be CONCRETE (the heap is).
-    fn index_key(&mut self, v: &Value<D>) -> Result<Key<'a>> {
+    fn index_key(&mut self, v: &Value<D>) -> Result<Key> {
         Ok(match v {
             Value::Str(s) => {
-                // `cart::check_absent_fields` sees only `.field`, so refuse a
-                // computed key naming an absent-as-zero field here.
-                if let Some((_, f)) = celeste_engine::widening::absent_as_zero().find(|(_, f)| **s == **f) {
-                    bail!("`[\"{f}\"]` indexes an absent-as-zero field (`Stored::AbsentAsZero`) outside what cart::check_absent_fields checks");
-                }
-                Key::Field(std::borrow::Cow::Owned(String::from(&**s)))
+                // The lowering (`ast::refuse_absent`) sees only `.field`, so
+                // refuse a computed key naming an absent-as-zero field here.
+                let absent = celeste_engine::widening::absent_as_zero().any(|(_, f)| **s == *f);
+                ensure!(!absent, "`[\"{s}\"]` indexes an absent-as-zero field (`Stored::AbsentAsZero`)");
+                Key::Field(Name::of(s))
             }
             Value::Num(n) => {
                 let c = self
@@ -1032,7 +625,7 @@ impl<'a, D: Domain> Interp<'a, D> {
         })
     }
 
-    fn get_key(&mut self, tab: &Value<D>, k: &Key<'a>, st: &State<D>) -> Result<Value<D>> {
+    fn get(&mut self, tab: &Value<D>, k: Key, st: &State<D>) -> Result<Value<D>> {
         let Value::Table(t) = tab else {
             bail!("indexing a non-table: {:?}", tab)
         };
@@ -1045,137 +638,17 @@ impl<'a, D: Domain> Interp<'a, D> {
             }
         }
         let table = &st.heap.tables[t];
-        Ok(match k {
-            Key::Field(f) => table.hash.get(f.as_ref()).cloned().unwrap_or(Value::Nil),
-            Key::Index(i) => table.get_index(*i).cloned().unwrap_or(Value::Nil),
-        })
-    }
-
-    fn set_key(&mut self, tab: &Value<D>, k: Key<'a>, v: Value<D>, st: &mut State<D>) -> Result<()> {
-        let Value::Table(t) = tab else {
-            bail!("assigning through a non-table: {:?}", tab)
+        let v = match k {
+            Key::Field(f) => table.hash.get(&f),
+            Key::Index(i) => table.get_index(i),
         };
-        let table = st.heap.tables.get_mut(t).unwrap();
-        match k {
-            // A key the table holds is overwritten in place (as `insert`
-            // would: the key stays) - no String made.
-            Key::Field(f) => match table.hash.get_mut(f.as_ref()) {
-                Some(slot) => *slot = v,
-                None => {
-                    table.hash.insert(f.into_owned(), v);
-                }
-            },
-            Key::Index(i) => table.set_index(i, v),
-        }
-        Ok(())
-    }
-
-    fn walk_suffixes(
-        &mut self,
-        p: &'a ast::Prefix,
-        suffixes: &[&'a ast::Suffix],
-        st: State<D>,
-    ) -> Result<Multi<D, Value<D>>> {
-        let mut cur: Multi<D, Value<D>> = self.eval_prefix(p, st)?;
-        for (at, suffix) in suffixes.iter().enumerate() {
-            let mut next: Multi<D, Value<D>> = Vec::new();
-            for (st, val) in cur {
-                match suffix {
-                    ast::Suffix::Index(ast::Index::Dot { name, .. }) => {
-                        let k = Key::Field(ident(name)?.into());
-                        let v = self
-                            .get_key(&val, &k, &st)
-                            .map_err(|e| anyhow!("reading {}: {:#}", path_of(p, &suffixes[..=at]), e))?;
-                        next.push((st, v));
-                    }
-                    ast::Suffix::Index(ast::Index::Brackets { expression, .. }) => {
-                        for (st, iv) in self.eval(expression, st)? {
-                            let k = self.index_key(&iv)?;
-                            let v = self.get_key(&val, &k, &st)?;
-                            next.push((st, v));
-                        }
-                    }
-                    ast::Suffix::Call(ast::Call::AnonymousCall(
-                        ast::FunctionArgs::Parentheses { arguments, .. },
-                    )) => {
-                        let mut argsets: Multi<D, Vec<Value<D>>> = vec![(st, Vec::new())];
-                        for a in arguments {
-                            let mut grown: Multi<D, Vec<Value<D>>> = Vec::new();
-                            for (st, sofar) in argsets {
-                                for (st, v) in self.eval(a, st)? {
-                                    let mut xs = sofar.clone();
-                                    xs.push(v);
-                                    grown.push((st, xs));
-                                }
-                            }
-                            argsets = grown;
-                        }
-                        for (st, args) in argsets {
-                            if self.arc_capture && matches!(val, Value::Builtin("__split_by_flr" | "__split_by_round")) {
-                                self.split_site = Some(self.split_site_of(arguments, &st)?);
-                            }
-                            let got = self
-                                .call_value(val.clone(), args, st)
-                                .map_err(|e| anyhow!("calling {}: {:#}", path_of(p, &suffixes[..at]), e))?;
-                            next.extend(got);
-                        }
-                    }
-                    other => bail!("unsupported suffix {:?}", other),
-                }
-            }
-            cur = next;
-        }
-        Ok(cur)
-    }
-
-    /// WHERE an assignment stores, so the left-hand side evaluates before the
-    /// right, as in Lua.
-    fn resolve_target(
-        &mut self,
-        var: &'a ast::Var,
-        st: State<D>,
-    ) -> Result<Multi<D, Target<'a, D>>> {
-        match var {
-            ast::Var::Name(t) => Ok(vec![(st, Target::Name(ident(t)?))]),
-            ast::Var::Expression(e) => {
-                let suffixes: Vec<_> = e.suffixes().collect();
-                let Some((last, init)) = suffixes.split_last() else {
-                    bail!("assignment target with no suffixes")
-                };
-                let mut out = Vec::new();
-                for (st, target) in self.walk_suffixes(e.prefix(), init, st)? {
-                    match last {
-                        ast::Suffix::Index(ast::Index::Dot { name, .. }) => {
-                            out.push((st, Target::Field(target, Key::Field(ident(name)?.into()))));
-                        }
-                        ast::Suffix::Index(ast::Index::Brackets { expression, .. }) => {
-                            for (st, iv) in self.eval(expression, st)? {
-                                let k = self.index_key(&iv)?;
-                                out.push((st, Target::Field(target.clone(), k)));
-                            }
-                        }
-                        other => bail!("cannot assign through {:?}", other),
-                    }
-                }
-                Ok(out)
-            }
-            other => bail!("unsupported assignment target {:?}", other),
-        }
+        Ok(v.cloned().unwrap_or(Value::Nil))
     }
 
     fn room_has_flag(&mut self, st: &State<D>, flag: i16) -> Result<bool> {
-        let Some(Value::Table(rt)) = st.heap.tables[&st.globals].hash.get(super::game::ROOM).cloned() else {
-            bail!("tile_flag_at: no `room` global to check the flag against");
-        };
-        let coord = |k: &str| -> Result<i16> {
-            match st.heap.tables[&rt].hash.get(k) {
-                Some(Value::Num(n)) => self
-                    .d
-                    .as_const(n)
-                    .and_then(D::A::as_i16)
-                    .ok_or_else(|| anyhow!("tile_flag_at: room.{} is not a known integer", k)),
-                other => bail!("tile_flag_at: room.{} is {:?}", k, other),
-            }
+        let coord = |k: &str| match iface::get(st, &[iface::key(ROOM), iface::key(k)]) {
+            Some(Value::Num(n)) => self.d.as_const(&n).and_then(D::A::as_i16).ok_or_else(|| anyhow!("tile_flag_at: room.{k} is not a known integer")),
+            other => bail!("tile_flag_at: room.{k} is {other:?}"),
         };
         let (rx, ry) = (coord("x")?, coord("y")?);
         if let Some(v) = self.room_flags.get(&(rx, ry, flag)) {
@@ -1196,81 +669,43 @@ impl<'a, D: Domain> Interp<'a, D> {
         Ok(found)
     }
 
-    fn store(&mut self, t: &Target<'a, D>, v: Value<D>, st: &mut State<D>) -> Result<()> {
-        match t {
-            Target::Name(name) => {
-                if !st.heap.assign(st.scope, name, v.clone()) {
-                    let g = st.globals;
-                    st.heap.tables.get_mut(&g).unwrap().set_global((*name).to_owned(), v);
-                }
-            }
-            Target::Field(tab, k) => self.set_key(tab, k.clone(), v, st)?,
-        }
-        Ok(())
-    }
-
-    fn eval_call(
-        &mut self,
-        call: &'a ast::FunctionCall,
-        st: State<D>,
-    ) -> Result<Multi<D, Value<D>>> {
-        let suffixes: Vec<_> = call.suffixes().collect();
-        self.walk_suffixes(call.prefix(), &suffixes, st)
-    }
-
     /// A call is RECURSION: hand the callee the state, get it back.
-    fn call_value(
-        &mut self,
-        f: Value<D>,
-        args: Vec<Value<D>>,
-        st: State<D>,
-    ) -> Result<Multi<D, Value<D>>> {
-        match f {
-            Value::Func(c) => {
-                let mut st = st;
-                let super::heap::Closure { body, env, .. } = *st
-                    .heap
-                    .closures
-                    .get(&c)
-                    .ok_or_else(|| anyhow!("calling a collected closure #{}", c))?;
-                let frame = st.heap.new_scope(Some(env));
-                let b = self.bodies[body as usize];
-                for (i, p) in b.parameters().iter().enumerate() {
-                    let name = match p {
-                        ast::Parameter::Name(t) => ident(t)?,
-                        other => bail!("unsupported parameter {:?}", other),
-                    };
-                    st.heap
-                        .declare(frame, &name, args.get(i).cloned().unwrap_or(Value::Nil));
-                }
-                let outer = st.scope;
-                // The caller's scope stays a GC ROOT (`State::stack`).
-                st.stack.push(outer);
-                st.scope = frame;
-                let atoms_before = self.d.atoms_minted();
-                let mut out = Vec::new();
-                for (mut s, flow) in self.exec_block(b.block(), st)? {
-                    s.stack.pop();
-                    s.scope = outer;
-                    out.push(match flow {
-                        Flow::Return(v) => (s, v),
-                        Flow::Normal => (s, Value::Nil),
-                        Flow::Break => bail!("break outside a loop"),
-                    });
-                }
-                // Literal splits made inside this call rejoin as it returns.
-                if out.iter().any(|(s, _)| s.frag.last().is_some_and(|f| f.0 > s.stack.len())) {
-                    out = self.rejoin_fragments(out)?;
-                }
-                // Atoms made inside this call do not escape it.
-                if self.d.atoms_minted() > atoms_before {
-                    out = out.into_iter().map(|(s, v)| self.fork_escaped_atoms(s, v, atoms_before)).collect();
-                }
-                Ok(out)
-            }
-            Value::Builtin(name) => self.call_builtin(name, args, st),
+    fn call(&mut self, f: &Value<D>, args: &[Value<D>], split: Option<Split>, mut st: State<D>) -> Result<Multi<D, Value<D>>> {
+        let c = match f {
+            Value::Func(c) => c,
+            Value::Builtin(name) => return self.call_builtin(name, args, split, st),
             other => bail!("calling a non-function: {:?}", other),
+        };
+        let closure = st.heap.closures.get(c).ok_or_else(|| anyhow!("calling a collected closure #{}", c))?;
+        let (body, env) = (closure.body, closure.env);
+        let frame = st.heap.new_scope(Some(env), body.locals);
+        for (i, slot) in body.params.iter().enumerate() {
+            st.heap.declare(frame, *slot, args.get(i).cloned().unwrap_or(Value::Nil));
         }
+        let outer = st.scope;
+        // The caller's scope stays a GC ROOT (`State::stack`).
+        st.stack.push(outer);
+        st.scope = frame;
+        let atoms_before = self.d.atoms_minted();
+        let mut out = Vec::new();
+        for (mut s, flow) in self.exec_block(&body.block, st)? {
+            s.stack.pop();
+            s.scope = outer;
+            out.push(match flow {
+                Flow::Return(v) => (s, v),
+                Flow::Normal => (s, Value::Nil),
+                Flow::Break => bail!("break outside a loop"),
+            });
+        }
+        // Literal splits made inside this call rejoin as it returns.
+        if out.iter().any(|(s, _)| s.frag.last().is_some_and(|f| f.0 > s.stack.len())) {
+            out = self.rejoin_fragments(out)?;
+        }
+        // Atoms made inside this call do not escape it.
+        if self.d.atoms_minted() > atoms_before {
+            out = out.into_iter().map(|(s, v)| self.fork_escaped_atoms(s, v, atoms_before)).collect();
+        }
+        Ok(out)
     }
 
     /// Heap booleans and the returned value holding an atom minted at or
@@ -1289,16 +724,17 @@ impl<'a, D: Domain> Interp<'a, D> {
                 }
             }
         };
+        let [px, py] = AXES.map(Name::of);
         for (_, t) in s.heap.tables.iter_mut().filter(|(id, _)| tables.contains(id)) {
-            let num = |k: &str| match t.hash.get(k) {
+            let num = |k: Name| match t.hash.get(&k) {
                 Some(Value::Num(n)) => Some(n.clone()),
                 _ => None,
             };
-            let at = (num("x"), num("y"));
+            let at = (num(px), num(py));
             for (k, x) in t.hash.iter_mut() {
                 swap(&mut *d, x, &|d: &D| match &at {
-                    (Some(px), Some(py)) => format!("{k} at x {} y {}", d.describe(px), d.describe(py)),
-                    _ => k.clone(),
+                    (Some(x), Some(y)) => format!("{k} at x {} y {}", d.describe(x), d.describe(y)),
+                    _ => k.to_string(),
                 });
             }
             for x in t.arr.iter_mut() {
@@ -1309,8 +745,10 @@ impl<'a, D: Domain> Interp<'a, D> {
             }
         }
         for (_, sc) in s.heap.scopes.iter_mut().filter(|(id, _)| scopes.contains(id)) {
-            for (k, x) in sc.vars.iter_mut() {
-                swap(&mut *d, x, &|_: &D| k.to_string());
+            for (k, x) in sc.locals.iter().zip(&mut sc.vars) {
+                if let Some(x) = x {
+                    swap(&mut *d, x, &|_: &D| k.to_string());
+                }
             }
         }
         let mut v = v;
@@ -1343,7 +781,9 @@ impl<'a, D: Domain> Interp<'a, D> {
             let mut acc = states.next().expect("a split has a fragment");
             for (s, v) in states {
                 let cond = self.d.undecided_atom()?;
-                let m = super::state::merge_on(&mut self.d, &acc.0, &s, cond.clone())?
+                let mut held = self.held.clone();
+                push_value(&v, &mut held);
+                let m = super::state::merge_on(&mut self.d, &acc.0, &s, cond.clone(), &held)?
                     .ok_or_else(|| anyhow!("literal split {id}: its fragments end in different shapes"))?;
                 anyhow::ensure!(
                     !m.selects,
@@ -1367,37 +807,30 @@ impl<'a, D: Domain> Interp<'a, D> {
         Ok(rest)
     }
 
-    /// THE ARC CAPTURE: what a split of `obj.rem.x` splits. The argument
-    /// must be spelled `<name>.rem.<x|y>` (the cart's `move`), and `<name>` is
-    /// compared BY IDENTITY with `player`; any other spelling is refused.
-    fn split_site_of(&mut self, arguments: &'a full_moon::ast::punctuated::Punctuated<ast::Expression>, st: &State<D>) -> Result<SplitSite> {
-        let args: Vec<&ast::Expression> = arguments.iter().collect();
-        let spelled = match args.as_slice() {
-            [ast::Expression::Var(v)] => target_hint(v),
-            _ => None,
+    /// THE ARC CAPTURE: the axis of the PLAYER's remainder `split` splits, and
+    /// the move's step on it; `None` for another object's remainder (compared BY
+    /// IDENTITY). A split spelled otherwise than `<obj>.rem.<x|y>` is refused.
+    fn player_split(&mut self, split: Option<Split>, st: &State<D>) -> Result<Option<(usize, D::Num)>> {
+        if !self.arc_capture {
+            return Ok(None);
+        }
+        let Some(Split { obj, axis, step }) = split else {
+            bail!("arc capture: a split whose argument is not `<obj>.rem.<x|y>`: no way to tell whose remainder it splits")
         };
-        let parts: Vec<String> = spelled.as_deref().unwrap_or("").split('.').map(str::to_string).collect();
-        let site = match parts.as_slice() {
-            [obj, rem, axis] if rem == super::game::REM => super::game::AXES.iter().position(|a| a == axis).map(|k| (obj.clone(), k)),
-            _ => None,
-        };
-        let Some((obj, axis)) = site else {
-            bail!("arc capture: a split whose argument is not `<obj>.rem.<x|y>` ({spelled:?}): no way to tell whose remainder it splits")
-        };
-        let Value::Table(t) = self.read_name(&obj, st) else { bail!("arc capture: `{obj}` in a split of `{obj}.rem..` is not a table") };
-        let players = super::widen::objects_of_type(st, super::game::PLAYER);
-        anyhow::ensure!(players.len() <= 1, "arc capture: {} player objects", players.len());
-        let is_player = players.first().is_some_and(|p| super::iface::get(st, p) == Some(Value::Table(t)));
-        Ok(if is_player { SplitSite::Player(axis) } else { SplitSite::Other })
+        let players = super::widen::objects_of_type(st, PLAYER);
+        ensure!(players.len() <= 1, "arc capture: {} player objects", players.len());
+        if players.first().and_then(|p| iface::get(st, p)) != Some(read(obj, st)) {
+            return Ok(None);
+        }
+        let Value::Num(ox) = read(step, st) else { bail!("arc capture: the player's split on axis {axis} has no number `{}` in scope", MOVE_STEP[axis]) };
+        Ok(Some((axis, ox)))
     }
 
-    /// THE ARC CAPTURE: the player's split on `axis` took fragment `v` of `x`;
-    /// record it with the move's `ox`/`oy`. A second on one axis in one path (a
+    /// THE ARC CAPTURE: the player's split took fragment `v` of `x`; record it
+    /// with the move's `ox`/`oy`. A second on one axis in one path (a
     /// platform carrying the player) is refused: an arc edge is one rotation per
     /// axis per frame.
-    fn capture_player_split(&mut self, st: &mut State<D>, axis: usize, x: &D::Num, v: &D::Num) -> Result<()> {
-        let name = super::game::MOVE_STEP[axis];
-        let Value::Num(ox) = self.read_name(name, st) else { bail!("arc capture: the player's split on axis {axis} has no number `{name}` in scope") };
+    fn capture_player_split(&mut self, st: &mut State<D>, (axis, ox): (usize, D::Num), x: &D::Num, v: &D::Num) -> Result<()> {
         let Some(arc) = st.arc.as_mut() else { bail!("arc capture: a player split on a path that does not capture") };
         let a = &mut arc[axis];
         anyhow::ensure!(
@@ -1413,9 +846,9 @@ impl<'a, D: Domain> Interp<'a, D> {
 
     /// A split of a value every lane holds alike (`Domain::literal_fragments`):
     /// each fragment its own trace state, rejoined when the call returns.
-    fn literal_split(&mut self, st: State<D>, frags: Vec<D::Num>, player_axis: Option<usize>) -> Result<Multi<D, Value<D>>> {
+    fn literal_split(&mut self, st: State<D>, frags: Vec<D::Num>, player: Option<(usize, D::Num)>) -> Result<Multi<D, Value<D>>> {
         // Its fragments rejoin into one hull: no body keeps the piece.
-        anyhow::ensure!(player_axis.is_none(), "arc capture: the player's remainder split on axis {player_axis:?} is a literal split");
+        ensure!(player.is_none(), "arc capture: the player's remainder split {player:?} is a literal split");
         if frags.len() == 1 {
             return Ok(vec![(st, Value::Num(frags[0].clone()))]);
         }
@@ -1436,9 +869,9 @@ impl<'a, D: Domain> Interp<'a, D> {
     /// cut points): the fork at `flr`, a CHOICE, not a state fan-out (one node
     /// whose value depends on the fragment). Validity goes in the GUARD
     /// (fragments partition the lane); coverage is the fork's own error.
-    fn split_floor(&mut self, st: State<D>, x: D::Num, player_axis: Option<usize>, round: bool) -> Result<Multi<D, Value<D>>> {
+    fn split_floor(&mut self, st: State<D>, x: D::Num, player: Option<(usize, D::Num)>, round: bool) -> Result<Multi<D, Value<D>>> {
         if let Some(frags) = self.d.literal_fragments(&x, round)? {
-            return self.literal_split(st, frags, player_axis);
+            return self.literal_split(st, frags, player);
         }
         let mut st = st;
         let v = if self.d.is_interval(&x) {
@@ -1453,18 +886,13 @@ impl<'a, D: Domain> Interp<'a, D> {
         } else {
             x.clone()
         };
-        if let Some(axis) = player_axis {
-            self.capture_player_split(&mut st, axis, &x, &v)?;
+        if let Some(player) = player {
+            self.capture_player_split(&mut st, player, &x, &v)?;
         }
         Ok(vec![(st, Value::Num(v))])
     }
 
-    fn call_builtin(
-        &mut self,
-        name: &'static str,
-        args: Vec<Value<D>>,
-        st: State<D>,
-    ) -> Result<Multi<D, Value<D>>> {
+    fn call_builtin(&mut self, name: &'static str, args: &[Value<D>], split: Option<Split>, st: State<D>) -> Result<Multi<D, Value<D>>> {
         // A missing argument raises (PICO-8 would coerce nil to 0; the cart
         // always passes them).
         let num = |i: usize| -> Result<D::Num> {
@@ -1589,27 +1017,19 @@ impl<'a, D: Domain> Interp<'a, D> {
             // The forks (`split_floor`; `__split_by_round` below).
             "__split_by_flr" | "__split_by_round" => {
                 let x = num(0)?;
-                let site = match (self.arc_capture, self.split_site.take()) {
-                    (false, _) => None,
-                    (true, Some(site)) => Some(site),
-                    (true, None) => bail!("arc capture: a `{name}` call the tracer did not see the argument of"),
-                };
-                let player_axis = match site {
-                    Some(SplitSite::Player(axis)) => Some(axis),
-                    _ => None,
-                };
+                let player = self.player_split(split, &st)?;
                 // `__split_by_round(v)`: the fragments of `v` on which `flr(v + 1/2)` is
                 // one integer (`move`'s pixel amount). In 16.16 `v + 1/2 - 1/2` is exact,
                 // so they are the floor fork's of `v + 1/2` shifted back, and the arc
                 // capture records the split of `v + 1/2`; doubles fork at the exact cuts.
                 let round = name == "__split_by_round";
                 if !round || !D::A::ROUND_BY_SHIFTED_FLOOR {
-                    return self.split_floor(st, x, player_axis, round);
+                    return self.split_floor(st, x, player, round);
                 }
                 let half = self.d.num(D::A::div(D::A::from_i16(1), D::A::from_i16(2)).expect("1/2"));
                 let t = self.d.arith(Arith::Add, &x, &half)?;
                 return self
-                    .split_floor(st, t, player_axis, false)?
+                    .split_floor(st, t, player, false)?
                     .into_iter()
                     .map(|(s, v)| {
                         let Value::Num(v) = v else { bail!("__split_by_round: a fragment that is not a number") };
@@ -1643,6 +1063,36 @@ impl<'a, D: Domain> Interp<'a, D> {
     }
 }
 
+/// The variable's value in `st`.
+fn read<D: Domain>(v: Var, st: &State<D>) -> Value<D> {
+    match v {
+        Var::Local(l) => st.heap.local(st.scope, l).clone(),
+        Var::Global(g) => st.heap.tables[&st.globals].hash.get(&g).cloned().unwrap_or(Value::Nil),
+    }
+}
+
+fn set<D: Domain>(tab: &Value<D>, k: Key, v: &Value<D>, st: &mut State<D>) -> Result<()> {
+    let Value::Table(t) = tab else {
+        bail!("assigning through a non-table: {:?}", tab)
+    };
+    let table = st.heap.tables.get_mut(t).expect("a live table");
+    match k {
+        Key::Field(f) => {
+            table.hash.insert(f, v.clone());
+        }
+        Key::Index(i) => table.set_index(i, v.clone()),
+    }
+    Ok(())
+}
+
+/// `err`, with the source it happened in.
+fn within<A>(e: &Expr<A>, err: anyhow::Error) -> anyhow::Error {
+    match &e.text[..] {
+        "" => err,
+        text => anyhow!("in `{}`: {err:#}", text.chars().take(60).collect::<String>()),
+    }
+}
+
 /// A loop body's outcomes: a `break` ends the LOOP (its state carries on
 /// after it) and a `return` the function, both `done`; the rest loop again.
 fn leave_loop<D: Domain>(outs: Outcome<D>, done: &mut Outcome<D>, running: &mut Outcome<D>) {
@@ -1655,102 +1105,11 @@ fn leave_loop<D: Domain>(outs: Outcome<D>, done: &mut Outcome<D>, running: &mut 
     }
 }
 
-/// A numeric `for`'s limit: known now, or only at run time.
-enum Bound<D: Domain> {
-    Concrete(Num<D>, Num<D>),
-    Symbolic(D::Num, D::Num),
-}
-
-/// A resolved table key, concrete by construction (`index_key`): a
-/// `.name` borrows the source's.
-#[derive(Clone)]
-enum Key<'a> {
-    Field(std::borrow::Cow<'a, str>),
+/// A resolved table key, concrete by construction (`index_key`).
+#[derive(Clone, Copy)]
+enum Key {
+    Field(Name),
     Index(i16),
-}
-
-/// A resolved assignment TARGET, worked out before the right-hand side runs.
-enum Target<'a, D: Domain> {
-    Name(&'a str),
-    Field(Value<D>, Key<'a>),
-}
-
-/// A readable path of a prefix and its suffixes, so "calling a
-/// non-function: nil" says WHICH nil: its name (`(expr)` for an
-/// expression), then per suffix `.name`, `[..]` or `()`. Made only for an
-/// error's message.
-fn path_of(p: &ast::Prefix, suffixes: &[&ast::Suffix]) -> String {
-    let mut out = match p {
-        ast::Prefix::Name(t) => ident(t).unwrap_or("?").to_owned(),
-        _ => "(expr)".to_string(),
-    };
-    for suffix in suffixes {
-        match suffix {
-            ast::Suffix::Index(ast::Index::Dot { name, .. }) => {
-                out.push('.');
-                out.push_str(ident(name).unwrap_or("?"));
-            }
-            ast::Suffix::Index(ast::Index::Brackets { .. }) => out.push_str("[..]"),
-            _ => out.push_str("()"),
-        }
-    }
-    out
-}
-
-fn declares_local(block: &ast::Block) -> bool {
-    block.stmts().any(|s| matches!(s, ast::Stmt::LocalAssignment(_)))
-}
-
-/// An assignment target spelled as a function name (`obj.is_solid`).
-fn target_hint(var: &ast::Var) -> Option<String> {
-    // A name token's text is its identifier (the token's `Display`, which
-    // this read before, wrote it and nothing else).
-    let name = |t: &full_moon::tokenizer::TokenReference| ident(t).map_or_else(|_| t.token().to_string().trim().to_string(), str::to_owned);
-    match var {
-        ast::Var::Name(t) => Some(name(t)),
-        ast::Var::Expression(ve) => {
-            let mut out = match ve.prefix() {
-                ast::Prefix::Name(t) => name(t),
-                _ => return None,
-            };
-            for suffix in ve.suffixes() {
-                match suffix {
-                    ast::Suffix::Index(ast::Index::Dot { name: n, .. }) => {
-                        out.push('.');
-                        out.push_str(&name(n));
-                    }
-                    _ => return None,
-                }
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
-/// How far to unroll a loop with an unknown limit: the cart's annotation on
-/// the loop, a comment after its `do` (`do --@unroll N`: `move_x`/`move_y`'s
-/// pixel steppers 8, the tile scans 3). Performance only: a lane looping
-/// past it is an error, and an unannotated loop is refused.
-fn unroll_bound(f: &ast::NumericFor) -> Option<u32> {
-    f.do_token().trailing_trivia().find_map(|t| match t.token_type() {
-        TokenType::SingleLineComment { comment } => comment.trim().strip_prefix("@unroll ")?.trim().parse().ok(),
-        _ => None,
-    })
-}
-
-fn source_text(e: &ast::Expression) -> String {
-    let t = e.to_string();
-    t.trim().chars().take(60).collect()
-}
-
-/// An identifier token's name, the source's (no String: a name is read on
-/// every variable access).
-fn ident(t: &full_moon::tokenizer::TokenReference) -> Result<&str> {
-    match t.token_type() {
-        TokenType::Identifier { identifier } => Ok(identifier.as_str()),
-        other => bail!("expected an identifier, got {:?}", other),
-    }
 }
 
 /// Which pairs of a `collapse` frontier to try merging. Different shapes
@@ -1827,17 +1186,17 @@ mod tests {
     use crate::trace::refdomain::RefDomain;
     use crate::transpile::graph::Op;
 
-    fn parse(src: &str) -> full_moon::ast::Ast {
-        full_moon::parse(src).expect("parse")
+    fn parse(src: &str) -> &'static Block<P8> {
+        crate::trace::ast::parse(src).expect("parse")
     }
 
-    fn run<'a, D: Domain>(d: D, ast: &'a full_moon::ast::Ast) -> (Interp<'a, D>, Value<D>) {
+    fn run<D: Domain>(d: D, ast: &Block<D::A>) -> (Interp<D>, Value<D>) {
         let mut it = Interp::new(d);
         let st = State::new(&mut it.d);
-        let out = it.exec_block(ast.nodes(), st).expect("exec");
+        let out = it.exec_block(ast, st).expect("exec");
         assert_eq!(out.len(), 1, "expected one outcome");
         let s = &out[0].0;
-        let v = s.heap.tables[&s.globals].hash.get("result").cloned().unwrap_or(Value::Nil);
+        let v = s.global("result").cloned().unwrap_or(Value::Nil);
         (it, v)
     }
 
@@ -1857,7 +1216,7 @@ mod tests {
             result = hyp2(t) + acc
             "#,
         );
-        let (it, v) = run(RefDomain::<celeste_core::arith::Fixed>::new(), &ast);
+        let (it, v) = run(RefDomain::<celeste_core::arith::Fixed>::new(), ast);
         let Value::Num(n) = v else { panic!("expected a number, got {:?}", v) };
         assert_eq!(it.d.as_const(&n), Some(P8::from_i16(31)));
     }
@@ -1878,7 +1237,7 @@ mod tests {
             result = hyp2(t) + acc
             "#,
         );
-        let (it, v) = run(Symbolic::<celeste_core::arith::Fixed>::default(), &ast);
+        let (it, v) = run(Symbolic::<celeste_core::arith::Fixed>::default(), ast);
         let Value::Num(n) = v else { panic!("expected a number, got {:?}", v) };
         assert_eq!(it.d.as_const(&n), Some(P8::from_i16(31)));
     }
@@ -1897,14 +1256,12 @@ mod tests {
             let (input, other) = (d.graph.leaf(Op::Cell(1)), d.graph.leaf(Op::Cell(2)));
             let mut it = Interp::new(d);
             let mut st = State::new(&mut it.d);
-            let g = st.globals;
-            let globals = &mut st.heap.tables.get_mut(&g).unwrap().hash;
-            globals.insert("input".into(), Value::Num(input));
-            globals.insert("other".into(), Value::Num(other));
-            let out = it.exec_block(ast.nodes(), st).expect("exec");
+            st.set_global("input", Value::Num(input));
+            st.set_global("other", Value::Num(other));
+            let out = it.exec_block(ast, st).expect("exec");
             assert_eq!(out.len(), 1, "the arms merged");
             let s = &out[0].0;
-            let Value::Num(r) = s.heap.tables[&s.globals].hash["result"].clone() else { panic!("expected a number") };
+            let Some(&Value::Num(r)) = s.global("result") else { panic!("expected a number") };
             let roots = [r, s.guard];
             let error = super::super::error::of(&mut it.d, &roots);
             let reads_input = it.d.graph.cone(&roots).contains(&input);
@@ -1931,15 +1288,12 @@ mod tests {
         let sym = d.graph.leaf(Op::Cell(1));
         let mut it = Interp::new(d);
         let mut st = State::new(&mut it.d);
-        let g = st.globals;
-        st.heap.tables.get_mut(&g).unwrap().hash.insert("input".into(), Value::Num(sym));
+        st.set_global("input", Value::Num(sym));
 
-        let out = it.exec_block(ast.nodes(), st).expect("exec");
+        let out = it.exec_block(ast, st).expect("exec");
         assert_eq!(out.len(), 1, "the arms agreed on shape, so they merged");
         let s = &out[0].0;
-        let Value::Num(r) = s.heap.tables[&s.globals].hash["result"].clone() else {
-            panic!("expected a number")
-        };
+        let Some(&Value::Num(r)) = s.global("result") else { panic!("expected a number") };
         let node = it.d.graph.get(r);
         assert_eq!(node.op, Op::Sel);
         assert_eq!(it.d.graph.get(node.args[1]).op, Op::Const(10 << 16, 10 << 16));
@@ -1969,20 +1323,49 @@ mod tests {
         let sym = d.graph.leaf(Op::Cell(1));
         let mut it = Interp::new(d);
         let mut st = State::new(&mut it.d);
-        let g = st.globals;
-        st.heap.tables.get_mut(&g).unwrap().hash.insert("input".into(), Value::Num(sym));
+        st.set_global("input", Value::Num(sym));
 
-        let out = it.exec_block(ast.nodes(), st).expect("exec");
+        let out = it.exec_block(ast, st).expect("exec");
         assert_eq!(out.len(), 1, "the returns merged");
         let s = &out[0].0;
-        let Value::Num(r) = s.heap.tables[&s.globals].hash["result"].clone() else {
-            panic!("expected a number")
-        };
+        let Some(&Value::Num(r)) = s.global("result") else { panic!("expected a number") };
         assert_eq!(it.d.graph.get(r).op, Op::Sel, "the returned value is a select");
         let cond = it.d.graph.get(r).args[0];
         let e = super::super::error::of(&mut it.d, &[r]);
         let known = it.d.graph.fold(Op::Known, vec![cond]);
         assert_eq!(e, it.d.graph.fold(Op::Not, vec![known]), "and its error is the condition undecided");
+    }
+
+    /// AN ID OUTSIDE THE STATE IS ONE OBJECT on both sides of a merge, or the
+    /// merge is refused: one path swaps two objects of one shape, so the
+    /// merge pairs each with the other, and the id both paths return (or an
+    /// unfinished expression holds) is each path's own object no more.
+    #[test]
+    fn a_merge_refuses_an_id_that_is_two_objects() {
+        let traced = |arms: &str, call: &str| {
+            let ast = parse(&format!(
+                "list = {{{{n = 1}}, {{n = 2}}}}
+                 function swap() local t = list[1] list[1] = list[2] list[2] = t end
+                 function add(o, k) return o.n + k end
+                 function f() if input > 0 then {arms} end end
+                 result = {call}"
+            ));
+            let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
+            let input = d.graph.leaf(Op::Cell(1));
+            let mut it = Interp::new(d);
+            let mut st = State::new(&mut it.d);
+            st.set_global("input", Value::Num(input));
+            it.exec_block(ast, st).map(|out| out.len())
+        };
+        // Returned; held for a call whose next argument forks.
+        for (arms, swapped, call) in [
+            ("return list[1] else return list[1]", "return list[1] else swap() return list[2]", "f()"),
+            ("list[1].n = 3 return 0 else return 0", "return 0 else swap() return 0", "add(list[1], f())"),
+        ] {
+            assert_eq!(traced(arms, call).expect("the paths' objects pair"), 1, "{call}: merged");
+            let e = traced(swapped, call).err().unwrap_or_else(|| panic!("{call}: the swapped objects merged"));
+            assert!(format!("{e:#}").contains("is two objects"), "{call}: {e:#}");
+        }
     }
 
     /// Two states of one shape in DIFFERENT rooms stay two successors.
@@ -2004,10 +1387,9 @@ mod tests {
         let sym = d.graph.leaf(Op::Cell(1));
         let mut it = Interp::new(d);
         let mut st = State::new(&mut it.d);
-        let g = st.globals;
-        st.heap.tables.get_mut(&g).unwrap().hash.insert("input".into(), Value::Num(sym));
+        st.set_global("input", Value::Num(sym));
 
-        let out = it.exec_block(ast.nodes(), st).expect("exec");
+        let out = it.exec_block(ast, st).expect("exec");
         assert_eq!(out.len(), 2, "one successor per room");
         let mut rooms: Vec<i16> = out
             .iter()
@@ -2015,7 +1397,7 @@ mod tests {
                 let Some(Value::Num(x)) = crate::trace::iface::get(s, &[crate::trace::iface::key("room"), crate::trace::iface::key("x")]) else {
                     panic!("room.x is not a number")
                 };
-                it.d.as_const(&x).expect("room.x is a constant in every outcome").as_i16_or_err().expect("a whole room")
+                it.d.as_const(&x).expect("room.x is a constant in every outcome").as_i16().expect("a whole room")
             })
             .collect();
         rooms.sort();
@@ -2042,18 +1424,14 @@ mod tests {
         let input = d.graph.leaf(Op::Const(-4 << 16, (1 << 16) - 1));
         let mut it = Interp::new(d);
         let mut st = State::new(&mut it.d);
-        let g = st.globals;
-        let globals = &mut st.heap.tables.get_mut(&g).unwrap().hash;
-        globals.insert("input".into(), Value::Num(input));
+        st.set_global("input", Value::Num(input));
         for b in ["__split_by_flr", "flr"] {
-            globals.insert(b.into(), Value::Builtin(b));
+            st.set_global(b, Value::Builtin(b));
         }
-        let out = it.exec_block(ast.nodes(), st).expect("exec");
+        let out = it.exec_block(ast, st).expect("exec");
         assert_eq!(out.len(), 1, "the fragments rejoined");
         let s = &out[0].0;
-        let Value::Num(r) = s.heap.tables[&s.globals].hash["result"].clone() else {
-            panic!("expected a number")
-        };
+        let Some(&Value::Num(r)) = s.global("result") else { panic!("expected a number") };
         // + 0.5 is [-3.5, 1.5): six fragments hulled back to one literal.
         assert_eq!(it.d.graph.get(r).op, Op::Const(-0x8000, 0x7fff), "the remainder is the literal [-0.5, 0.5)");
         let e = super::super::error::of(&mut it.d, &[r]);
@@ -2069,12 +1447,11 @@ mod tests {
     #[test]
     fn an_overflowing_constant_fold_is_an_error_with_its_source() {
         fn refused<D: Domain>(d: D, src: &str) -> Result<()> {
-            let ast = parse(src);
+            let ast = crate::trace::ast::parse(src)?;
             let mut it = Interp::new(d);
             let mut st = State::new(&mut it.d);
-            let g = st.globals;
-            st.heap.tables.get_mut(&g).unwrap().hash.insert("abs".into(), Value::Builtin("abs"));
-            it.exec_block(ast.nodes(), st).map(|_| ())
+            st.set_global("abs", Value::Builtin("abs"));
+            it.exec_block(ast, st).map(|_| ())
         }
         for (src, what) in [
             ("x = 32767 + 1", "32767 + 1"),
@@ -2101,10 +1478,10 @@ mod tests {
         let ast = parse("x = 32766.99998 + 1\n y = -32767 - 1\n z = 181 * 181");
         let mut it = Interp::new(Symbolic::<celeste_core::arith::Fixed>::default());
         let st = State::new(&mut it.d);
-        let out = it.exec_block(ast.nodes(), st).expect("in range");
+        let out = it.exec_block(ast, st).expect("in range");
         let s = &out[0].0;
-        let num = |k: &str| match s.heap.tables[&s.globals].hash[k].clone() {
-            Value::Num(n) => it.d.as_const(&n).expect("a constant"),
+        let num = |k: &str| match s.global(k) {
+            Some(Value::Num(n)) => it.d.as_const(n).expect("a constant"),
             other => panic!("{k}: {other:?}"),
         };
         assert_eq!((num("x"), num("y"), num("z")), (P8::from_raw(i32::MAX - 1), P8::from_raw(i32::MIN), P8::from_i16(32761)));
@@ -2119,11 +1496,9 @@ mod tests {
         let input = d.graph.leaf(Op::Const(0, (300 << 16) - 1));
         let mut it = Interp::new(d);
         let mut st = State::new(&mut it.d);
-        let g = st.globals;
-        let globals = &mut st.heap.tables.get_mut(&g).unwrap().hash;
-        globals.insert("input".into(), Value::Num(input));
-        globals.insert("__split_by_flr".into(), Value::Builtin("__split_by_flr"));
-        let err = it.exec_block(ast.nodes(), st).err().expect("refused");
+        st.set_global("input", Value::Num(input));
+        st.set_global("__split_by_flr", Value::Builtin("__split_by_flr"));
+        let err = it.exec_block(ast, st).err().expect("refused");
         assert!(format!("{err:#}").contains("more than 255 fragments"), "{err:#}");
     }
 }
@@ -2140,3 +1515,4 @@ fn kind_of<D: Domain>(v: &Value<D>) -> &'static str {
         Value::Builtin(_) => "builtin",
     }
 }
+
