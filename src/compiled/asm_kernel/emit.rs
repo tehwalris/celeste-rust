@@ -55,6 +55,7 @@ enum Read {
 /// planes of 64-bit words, low then high: ORed plane by plane, a body's key
 /// assembly is vector code (as `[u128; 16]` it is scalar).
 #[derive(Clone, Copy, Default)]
+#[repr(align(64))]
 pub(super) struct Placed([[u64; 16]; 2]);
 
 impl Placed {
@@ -100,10 +101,9 @@ impl Placed {
         }
     }
 
-    /// `part` with the bits `reads` placed ORed in, the high words only of
-    /// those that hold any (`high`); and the lanes they missed (`miss`).
+    /// `part` with the bits `reads` placed ORed in; and the lanes they missed.
     #[inline]
-    fn of_reads(part: u128, reads: &[u32], placed: &[Placed], high: &[bool], miss: &[u16]) -> (Placed, u16) {
+    fn of_reads(part: u128, reads: &[u32], cols: &[ReadCol]) -> (Placed, u16) {
         use core::arch::x86_64::{_mm512_loadu_si512, _mm512_or_si512, _mm512_set1_epi64, _mm512_storeu_si512};
         // SAFETY (the blocks below): AVX-512F is compiled in (`lanes`); a
         // plane is 16 words, two registers.
@@ -111,19 +111,19 @@ impl Placed {
         let (mut l, mut h) = ([lo; 2], [hi; 2]);
         let mut m = 0u16;
         for &r in reads {
-            let r = r as usize;
-            let p = &placed[r].0;
+            let c = &cols[r as usize];
+            let p = &c.placed.0;
             unsafe {
                 for (k, x) in l.iter_mut().enumerate() {
                     *x = _mm512_or_si512(*x, _mm512_loadu_si512(p[0].as_ptr().add(8 * k).cast()));
                 }
-                if high[r] {
+                if c.high {
                     for (k, x) in h.iter_mut().enumerate() {
                         *x = _mm512_or_si512(*x, _mm512_loadu_si512(p[1].as_ptr().add(8 * k).cast()));
                     }
                 }
             }
-            m |= miss[r];
+            m |= c.miss;
         }
         let mut out = Placed::default();
         unsafe {
@@ -661,10 +661,7 @@ impl<N: Arithmetic> Plan<N> {
 #[derive(Default)]
 struct Cols {
     read_need: Vec<u16>,
-    read_miss: Vec<u16>,
-    read_placed: Vec<Placed>,
-    /// Does a read's `Placed` hold high-word bits (a key past 64 bits)?
-    read_high: Vec<bool>,
+    reads: Vec<ReadCol>,
     arc_need: Vec<u16>,
     arc_ids: Vec<[u32; 16]>,
     pos_need: Vec<u16>,
@@ -675,6 +672,15 @@ struct Cols {
     arc_of: Unified,
     col_of: Unified,
     merged: Merged,
+}
+
+/// A read's column: its lanes' placed bits (high words, a key's past 64
+/// bits, if `high`) and the lanes whose code its dictionary lacks.
+#[derive(Clone, Copy, Default)]
+struct ReadCol {
+    placed: Placed,
+    miss: u16,
+    high: bool,
 }
 
 /// A slice's columns (or arcs) made ONE where their lanes hold the same:
@@ -801,9 +807,7 @@ fn sized<T: Clone + Default>(v: &mut Vec<T>, n: usize) {
 impl Cols {
     fn reset<N: Arithmetic>(&mut self, plan: &Plan<N>) {
         zeroed(&mut self.read_need, plan.reads.len());
-        sized(&mut self.read_miss, plan.reads.len());
-        sized(&mut self.read_placed, plan.reads.len());
-        sized(&mut self.read_high, plan.reads.len());
+        sized(&mut self.reads, plan.reads.len());
         zeroed(&mut self.arc_need, plan.arcs.len());
         sized(&mut self.arc_ids, plan.arcs.len());
         zeroed(&mut self.pos_need, plan.pos.len());
@@ -914,19 +918,20 @@ impl<N: KernelLanes> AsmKernel<N> {
             if need == 0 {
                 continue;
             }
-            c.read_miss[r] = match sks[*shape as usize] {
+            let col = &mut c.reads[r];
+            col.miss = match sks[*shape as usize] {
                 Some(sk) => {
                     let d = sk.field(f.cell() as usize).unwrap_or_else(|| panic!("key field cell {} is not a field of shape {:#x}", f.cell(), sk.layout().hash()));
-                    f.eval(r as u32, buf, half, d, need, &mut c.read_placed[r], tuples)
+                    f.eval(r as u32, buf, half, d, need, &mut col.placed, tuples)
                 }
                 // A shape the key space lacks: every lane new, its partial
                 // key empty.
                 None => {
-                    c.read_placed[r] = Placed::default();
+                    col.placed = Placed::default();
                     need
                 }
             };
-            c.read_high[r] = c.read_placed[r].high();
+            col.high = col.placed.high();
         }
         // THE TRANSFERS, per root set: lanes of one transfer one lookup
         // (every push needs its edge's).
@@ -967,10 +972,10 @@ impl<N: KernelLanes> AsmKernel<N> {
             }
             let part = &parts[body.outcome].1;
             let reads = &plan.body_reads[b.reads.start as usize..b.reads.end as usize];
-            let (mut keys, miss) = Placed::of_reads(part.key, reads, &c.read_placed, &c.read_high, &c.read_miss);
+            let (mut keys, miss) = Placed::of_reads(part.key, reads, &c.reads);
             let provisional = if part.missing.is_empty() { miss & take } else { take };
             for i in lanes_of(provisional) {
-                let k = sink.provisional_key(|m| self.miss_key(m, bi, buf, half, i, &c.read_miss, tuples, shape, keys.get(i), part));
+                let k = sink.provisional_key(|m| self.miss_key(m, bi, buf, half, i, &c.reads, tuples, shape, keys.get(i), part));
                 (keys.0[1][i], keys.0[0][i]) = k;
             }
             let (arc, column) = (c.arc_of.of[b.arc as usize], c.col_of.of[b.column as usize]);
@@ -996,7 +1001,7 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// Body `bi`'s lane `i`'s exact content where a code is missing, into
     /// `m`: its fields that hit packed (`partial`), and by cell the codes
     /// missing - the outcome's uniform ones (`part`) and those of the body's
-    /// fields whose read missed the lane (`read_miss`; a joint field's tuple
+    /// fields whose read missed the lane (`reads`; a joint field's tuple
     /// under its cell, copied from the slice's `tuples`) -
     /// `exact::KeySpace::row_keys`' content. The few
     /// per-row fields are put in place among the uniform ones, copied in
@@ -1004,14 +1009,14 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// uniform part's terms summed once).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn miss_key(&self, m: &mut MissKey<N>, bi: usize, buf: &[u8], half: usize, i: usize, read_miss: &[u16], tuples: &Tuples<N>, shape: u64, partial: u128, part: &PartKey<N>) -> u64 {
+    fn miss_key(&self, m: &mut MissKey<N>, bi: usize, buf: &[u8], half: usize, i: usize, reads: &[ReadCol], tuples: &Tuples<N>, shape: u64, partial: u128, part: &PartKey<N>) -> u64 {
         let b = &self.plan.bodies[bi];
         let uniform = &part.missing[..];
         (m.shape, m.partial) = (shape, ((partial >> 64) as u64, partial as u64));
         m.missing.clear();
         let (mut at, mut last, mut h) = (0usize, None, part.missing_terms);
         for &k in &self.plan.body_reads[b.reads.start as usize..b.reads.end as usize] {
-            if read_miss[k as usize] >> i & 1 == 0 {
+            if reads[k as usize].miss >> i & 1 == 0 {
                 continue;
             }
             let f = &self.plan.reads[k as usize].1;
