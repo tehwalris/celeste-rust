@@ -1,16 +1,52 @@
-//! One scoped worker pool: `n` items pulled by index from an atomic cursor,
+//! One worker pool: `n` items pulled by index from an atomic cursor,
 //! each worker with its own state (a reference engine, a scratch buffer),
 //! the results in index order (`map`, `map_with`, `map_on`; `map_mut`
 //! pulls its items heaviest first), or an unordered fold into per-worker
 //! accumulators (`drain`). The first error stops the pulling and is
 //! returned; a worker's panic is resumed in the caller with its own
-//! message. And `collect_freed`: what the exited workers freed, back to
-//! the OS.
+//! message. And `collect_freed`: what the workers freed, back to the OS.
 #![warn(unreachable_pub)]
 
 use anyhow::Result;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
+
+/// THE IDLE WORKERS: a call takes as many as it has work for (more are
+/// started as needed, so a call inside a worker never waits for one), and
+/// puts them back. A frame's end makes ~20 calls; starting and ending 16
+/// threads for each was a third of a small frame.
+static IDLE: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
+
+fn idle() -> std::sync::MutexGuard<'static, Vec<Worker>> {
+    IDLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct Worker(Sender<Job>);
+
+type Job = Box<dyn FnOnce() + Send>;
+
+impl Worker {
+    fn take() -> Worker {
+        let w = idle().pop();
+        w.unwrap_or_else(|| {
+            let (jobs, queue) = channel::<Job>();
+            let start = std::thread::Builder::new().name("pool".into()).spawn(move || queue.into_iter().for_each(|job| job()));
+            // No unwinding past the jobs already sent (`Pool::spawn`).
+            start.unwrap_or_else(|e| {
+                eprintln!("a pool worker could not start: {e}");
+                std::process::abort()
+            });
+            Worker(jobs)
+        })
+    }
+}
+
+/// The idle workers ended: the next calls start new ones (a thread started
+/// now is counted by the hardware counters opened on this one).
+pub fn end_idle() {
+    idle().clear();
+}
 
 /// A pool of `threads` workers (at most one per item, at least one).
 pub struct Pool {
@@ -115,25 +151,45 @@ impl Pool {
         Ok((out, next.into_inner().min(n)))
     }
 
-    /// `work(w)` for each of `per` on its own scoped worker (with this
-    /// pool's stack), results in `per`'s order. Every worker is joined; a
-    /// panic is resumed here with its own message, else the first error
-    /// (in worker order) returned.
+    /// `work(w)` for each of `per` on its own worker (with this pool's
+    /// stack: a thread of its own), results in `per`'s order. Every one is
+    /// waited for; a panic is resumed here with its own message, else the
+    /// first error (in worker order) returned.
     fn spawn<W: Send, R: Send>(&self, per: Vec<W>, work: impl Fn(W) -> Result<R> + Sync) -> Result<Vec<R>> {
         let work = &work;
-        let joined: Vec<std::thread::Result<Result<R>>> = std::thread::scope(|s| {
-            let handles: Vec<_> = per
-                .into_iter()
-                .map(|w| {
-                    let mut b = std::thread::Builder::new();
-                    if let Some(bytes) = self.stack {
-                        b = b.stack_size(bytes);
-                    }
-                    b.spawn_scoped(s, move || work(w)).expect("spawn a pool worker")
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join()).collect()
-        });
+        let joined: Vec<std::thread::Result<Result<R>>> = match self.stack {
+            Some(bytes) => std::thread::scope(|s| {
+                let handles: Vec<_> = per.into_iter().map(|w| std::thread::Builder::new().stack_size(bytes).spawn_scoped(s, move || work(w)).expect("spawn a pool worker")).collect();
+                handles.into_iter().map(|h| h.join()).collect()
+            }),
+            None => {
+                let (done, results) = channel();
+                let workers: Vec<Worker> = per
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, w)| {
+                        let done = done.clone();
+                        let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(w)));
+                            let _ = done.send((k, r));
+                        });
+                        // SAFETY: what the job borrows outlives it: it ends by
+                        // sending its result (a panic's too), and this call
+                        // returns or unwinds only once it has every job's.
+                        let job: Job = unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + '_>, Job>(job) };
+                        let worker = Worker::take();
+                        if worker.0.send(job).is_err() {
+                            std::process::abort();
+                        }
+                        worker
+                    })
+                    .collect();
+                let mut joined: Vec<_> = results.iter().take(workers.len()).collect();
+                idle().extend(workers);
+                joined.sort_unstable_by_key(|r| r.0);
+                joined.into_iter().map(|r| r.1).collect()
+            }
+        };
         let mut out = Vec::with_capacity(joined.len());
         let mut first_err = None;
         for r in joined {
@@ -152,11 +208,25 @@ pub fn map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + 
     Pool::new(threads).map(items.len(), |i| Ok(f(&items[i]))).expect("an infallible map")
 }
 
-/// The pages exited workers freed, back to the OS now: mimalloc reclaims
-/// an exited thread's segments lazily otherwise.
+/// The pages exited and idle workers freed (or had freed for them), back to
+/// the OS now: mimalloc reclaims an exited thread's segments lazily
+/// otherwise, and an idle one's when it next allocates.
 pub fn collect_freed() {
     // SAFETY: mimalloc's documented API, callable from any thread.
-    unsafe { libmimalloc_sys::mi_collect(true) };
+    let collect = || unsafe { libmimalloc_sys::mi_collect(true) };
+    let workers = std::mem::take(&mut *idle());
+    let (done, all) = channel();
+    for w in &workers {
+        let done = done.clone();
+        let _ = w.0.send(Box::new(move || {
+            collect();
+            let _ = done.send(());
+        }));
+    }
+    drop(done);
+    all.iter().for_each(drop);
+    idle().extend(workers);
+    collect();
 }
 
 /// One result slot per item, allocated by the CALLER before any worker

@@ -583,7 +583,7 @@ impl<'a, N: Rem> Backward<'a, N> {
                             let (s_shape, s_key) = sources[r.s as usize];
                             emits.push(Emit { p: Sk::at(s_shape, s_key, s_cell), set, xfer: r.x, layer: (f - 1) as u16 });
                         });
-                    })?;
+                    });
                 }
                 stats.add(A::InEdges, (emits.len() - before) as u64);
                 held.fetch_add(emits.len() - before, Relaxed);

@@ -103,6 +103,36 @@ both ways, all kernels' 78.8 -> 79.2 G (sampled by DSO), the frames'
 fingerprints identical. Its kernel set's build at 16 workers: `llc` 5.02
 -> 3.98 T instructions, assemble 68 -> 40 s.
 
+## The forward outside the kernels, again (2026-12-07, branch `fwd-overhead`, `17cbbdcb` -> `0c9b953a`)
+
+Measured as the section below; each frame's f/h/e lines identical, its b
+lines moved (edges format 8, 1024-lane units: re-pinned). BEFORE ran on
+trees in the old edge format.
+
+| frame | outside the kernels, instructions an emission | frame ms (min) |
+|---|---|---|
+| (3,0) any% `r0sxfn` 8 px, f68 | 768 -> 616 (-20%) | 3484 -> 2719-2759 (-21%) |
+| (2,1) any% `r0sxn`, f60 (1.22 G emissions) | 549 -> 375 (-32%) | 4019 -> 2848 (-29%) |
+| (6,0) any% `r0sxf` split frame, s114 (107 M) | 2551 -> 2144 (-16%) | 1888 -> 1657 (-12%) |
+| r62h57 f56 | 1721 -> 1476 (-14%) | 272 -> 196 (-28%) |
+| r42n f60 | 2239 -> 1944 (-13%) | 52 -> 21-23 (-56%) |
+| r60s s70 | 5225 -> 4424 (-15%) | 35 -> 13-14 (-60%) |
+
+The small frames fell by what a frame paid whatever its size: ~20 pool
+calls starting 16 threads each and six `mi_collect`s.
+
+(3,0) f68 by stage, instructions an emission: emit 312 -> 230, re-push 217
+-> 177, unit end 89 -> 78, regions 75 -> 65, kernel input 8 -> 1, the frame
+end and checkpoint 57 -> 56, the kernels 23.
+
+The edge files in format 8 against 6 (the same edges): (3,0)'s f69 +8%, the
+100% (6,2) tree to f57 +11%, (6,0) to s71 +10%, (4,2) `r0sxn` to f61 +21%.
+
+`rewrite estimate run` (the 49 profiles, this machine, load 10): the forward
+1786.5 -> 1284.1 s (develop `f3be99b7`: 2029.6), the total 4154.0 -> 3646.2
+s, the forward's instructions 233.7 -> 194.7 T, the searches' peak 26.7 ->
+25.7 GB.
+
 ## The forward outside the kernels (2026-12-06, branch `fwd-overhead`, develop `f3be99b7` -> `e82d0f2b`)
 
 `rewrite bench frame --edges --checkpoint --reps 3 --phase-counts`,

@@ -1,7 +1,7 @@
 //! THE EMISSION of a kernel slice (plans/architecture.md, "The forward"): what
 //! a body's `live & !error` lanes become - per lane its state's cell, key and
-//! transfer - computed COLUMN-WISE, then handed to the sink a body at a time
-//! (`unit::BodyEmits`).
+//! transfer - computed COLUMN-WISE, then merged over the slice's bodies
+//! (`Merged`) and handed to the sink.
 //!
 //! Bodies share output slots (one per distinct root node), so a slice's
 //! bodies repeat each other's reads. A kernel's EMISSION PLAN (`Plan`) lists
@@ -11,9 +11,7 @@
 //! level -1's (shape, cell column) - once, each body naming its own by
 //! index. A slice evaluates each read ONCE over the union of the lanes the
 //! bodies that name it take (`Cols`), lanes of equal values in one probe;
-//! each body then ORs its fields' placed bits into its lanes' keys. The sink
-//! still sees body by body, lane by lane, and new transfers get their
-//! global ids by content, so the frame's bytes do not depend on the plan.
+//! each body then ORs its fields' placed bits into its lanes' keys.
 
 use std::collections::HashMap;
 
@@ -29,6 +27,7 @@ use crate::transpile::graph::Ty;
 use crate::transpile::kernel::AxisRoots;
 use crate::search::rem::Capture;
 use crate::storage::unit::lanes_of;
+use crate::storage::visited::Key;
 
 /// One per-row field of a key: its cell (the shape's dictionary), output
 /// slot, and how the slot reads as its code (its type and `KeyRole`).
@@ -56,6 +55,7 @@ enum Read {
 /// planes of 64-bit words, low then high: ORed plane by plane, a body's key
 /// assembly is vector code (as `[u128; 16]` it is scalar).
 #[derive(Clone, Copy, Default)]
+#[repr(align(64))]
 pub(super) struct Placed([[u64; 16]; 2]);
 
 impl Placed {
@@ -79,10 +79,31 @@ impl Placed {
         (self.0[1][i] as u128) << 64 | self.0[0][i] as u128
     }
 
-    /// `part` with the bits `reads` placed ORed in, the high words only of
-    /// those that hold any (`high`); and the lanes they missed (`miss`).
+    /// Lane `i`'s key.
     #[inline]
-    fn of_reads(part: u128, reads: &[u32], placed: &[Placed], high: &[bool], miss: &[u16]) -> (Placed, u16) {
+    fn key(&self, i: usize) -> Key {
+        (self.0[1][i], self.0[0][i])
+    }
+
+    /// The lanes whose key is `k`.
+    #[inline]
+    fn same(&self, k: Key) -> u16 {
+        use core::arch::x86_64::{_mm512_cmpeq_epi64_mask, _mm512_loadu_si512, _mm512_mask_cmpeq_epi64_mask, _mm512_set1_epi64};
+        // SAFETY: AVX-512F is compiled in (`lanes`); a plane is 16 words,
+        // two registers.
+        unsafe {
+            let (hi, lo) = (_mm512_set1_epi64(k.0 as i64), _mm512_set1_epi64(k.1 as i64));
+            let half = |j: usize| {
+                let m = _mm512_cmpeq_epi64_mask(lo, _mm512_loadu_si512(self.0[0].as_ptr().add(j).cast()));
+                _mm512_mask_cmpeq_epi64_mask(m, hi, _mm512_loadu_si512(self.0[1].as_ptr().add(j).cast()))
+            };
+            half(0) as u16 | (half(8) as u16) << 8
+        }
+    }
+
+    /// `part` with the bits `reads` placed ORed in; and the lanes they missed.
+    #[inline]
+    fn of_reads(part: u128, reads: &[u32], cols: &[ReadCol]) -> (Placed, u16) {
         use core::arch::x86_64::{_mm512_loadu_si512, _mm512_or_si512, _mm512_set1_epi64, _mm512_storeu_si512};
         // SAFETY (the blocks below): AVX-512F is compiled in (`lanes`); a
         // plane is 16 words, two registers.
@@ -90,19 +111,19 @@ impl Placed {
         let (mut l, mut h) = ([lo; 2], [hi; 2]);
         let mut m = 0u16;
         for &r in reads {
-            let r = r as usize;
-            let p = &placed[r].0;
+            let c = &cols[r as usize];
+            let p = &c.placed.0;
             unsafe {
                 for (k, x) in l.iter_mut().enumerate() {
                     *x = _mm512_or_si512(*x, _mm512_loadu_si512(p[0].as_ptr().add(8 * k).cast()));
                 }
-                if high[r] {
+                if c.high {
                     for (k, x) in h.iter_mut().enumerate() {
                         *x = _mm512_or_si512(*x, _mm512_loadu_si512(p[1].as_ptr().add(8 * k).cast()));
                     }
                 }
             }
-            m |= miss[r];
+            m |= c.miss;
         }
         let mut out = Placed::default();
         unsafe {
@@ -292,6 +313,25 @@ impl<N: KernelLanes> KeyRead<N> {
         }
     }
 
+    /// The lanes of `of` whose field (a joint one's every member) holds lane
+    /// `r`'s value.
+    #[inline]
+    fn same_as(&self, buf: &[u8], half: usize, r: usize, of: u16) -> u16 {
+        match self {
+            KeyRead::One(f) => f.same_as::<N>(buf, half, r, of),
+            KeyRead::Joint { members, .. } => Self::same_tuple(members, buf, half, r, of),
+        }
+    }
+
+    /// The lanes of `of` whose tuple of `members` is lane `r`'s.
+    #[inline]
+    fn same_tuple(members: &[Member<N>], buf: &[u8], half: usize, r: usize, of: u16) -> u16 {
+        members.iter().fold(of, |of, m| match m {
+            Member::Slot(f) => f.same_as::<N>(buf, half, r, of),
+            Member::Konst(_) => of,
+        })
+    }
+
     /// A JOINT field's key read: the lanes of one tuple (equal in every
     /// per-row member) looked up once, each tuple by content; a tuple the
     /// field lacks kept in `tuples` with its lanes (`miss_key` copies it).
@@ -303,12 +343,7 @@ impl<N: KernelLanes> KeyRead<N> {
         let mut left = need;
         while left != 0 {
             let r = left.trailing_zeros() as usize;
-            let mut same = left;
-            for m in members.iter() {
-                if let Member::Slot(f) = m {
-                    same = f.same_as::<N>(buf, half, r, same);
-                }
-            }
+            let same = Self::same_tuple(members, buf, half, r, left);
             left &= !same;
             let at = tuples.codes.len();
             tuples.codes.extend(members.iter().map(|m| m.code(buf, half, r)));
@@ -629,6 +664,7 @@ impl<N: Arithmetic> Plan<N> {
             let column = intern(&mut p.columns, &mut columns, (shape, ps));
             p.bodies.push(BodyPlan { shape, reads: first..p.body_reads.len() as u32, arc, pos: ps, column });
         }
+        assert!(p.arcs.len() < 1 << 16 && p.columns.len() < 1 << 16, "an emission plan past 2^16 arcs or columns");
         p
     }
 }
@@ -638,13 +674,8 @@ impl<N: Arithmetic> Plan<N> {
 /// every kernel (sized to the largest plan run so far).
 #[derive(Default)]
 struct Cols {
-    /// Per body: the lanes it emits (after the dup masks, then level -1).
-    take: Vec<u16>,
     read_need: Vec<u16>,
-    read_miss: Vec<u16>,
-    read_placed: Vec<Placed>,
-    /// Does a read's `Placed` hold high-word bits (a key past 64 bits)?
-    read_high: Vec<bool>,
+    reads: Vec<ReadCol>,
     arc_need: Vec<u16>,
     arc_ids: Vec<[u32; 16]>,
     pos_need: Vec<u16>,
@@ -652,6 +683,124 @@ struct Cols {
     col_need: Vec<u16>,
     drop_mask: Vec<u16>,
     targets: Vec<crate::storage::unit::Targets>,
+    arc_of: Unified,
+    col_of: Unified,
+    merged: Merged,
+}
+
+/// A read's column: its lanes' placed bits (high words, a key's past 64
+/// bits, if `high`) and the lanes whose code its dictionary lacks.
+#[derive(Clone, Copy, Default)]
+struct ReadCol {
+    placed: Placed,
+    miss: u16,
+    high: bool,
+}
+
+/// A slice's columns (or arcs) made ONE where their lanes hold the same:
+/// per column the one it is now.
+#[derive(Default)]
+struct Unified {
+    of: Vec<u32>,
+    list: Vec<u32>,
+}
+
+impl Unified {
+    fn reset(&mut self, n: usize) {
+        self.of.resize(n.max(self.of.len()), 0);
+        self.list.clear();
+    }
+
+    /// Column `k`'s, the first one `same(q)` as it (`k`: none; listed).
+    #[inline]
+    fn add(&mut self, k: u32, same: impl Fn(u32) -> bool) -> u32 {
+        let q = self.list.iter().copied().find(|&q| same(q)).unwrap_or(k);
+        if q == k {
+            self.list.push(k);
+        }
+        self.of[k as usize] = q;
+        q
+    }
+}
+
+/// The lanes where `a` is `b`.
+#[inline]
+fn same_lanes(a: &[u32; 16], b: &[u32; 16]) -> u16 {
+    use core::arch::x86_64::{_mm512_cmpeq_epi32_mask, _mm512_loadu_si512};
+    // SAFETY: AVX-512F is compiled in (`lanes`); 16 words are a register.
+    unsafe { _mm512_cmpeq_epi32_mask(_mm512_loadu_si512(a.as_ptr().cast()), _mm512_loadu_si512(b.as_ptr().cast())) }
+}
+
+/// `a`'s lanes `m` made `b`'s.
+#[inline]
+fn set_lanes(a: &mut [u32; 16], m: u16, b: &[u32; 16]) {
+    use core::arch::x86_64::{_mm512_loadu_si512, _mm512_mask_storeu_epi32};
+    // SAFETY: as `same_lanes`.
+    unsafe { _mm512_mask_storeu_epi32(a.as_mut_ptr().cast(), m, _mm512_loadu_si512(b.as_ptr().cast())) }
+}
+
+/// A slice's emissions MERGED: per (arc, column, key) the lanes reaching it
+/// by any body - a lane's bodies end alike ~2.5 times over, and its source's
+/// other cells with it - before the unit's table sees them.
+#[derive(Default)]
+struct Merged {
+    of: Vec<(Key, u32, u16)>,
+    /// Open addressing, at most half full: `base` + an entry + 1 (others
+    /// are past slices': empty).
+    index: Vec<u32>,
+    base: u32,
+}
+
+impl Merged {
+    fn clear(&mut self) {
+        self.base += self.of.len() as u32;
+        self.of.clear();
+        if self.base > 1 << 31 {
+            self.index.fill(0);
+            self.base = 0;
+        }
+    }
+
+    #[inline]
+    fn slot(&self, k: Key, pair: u32) -> usize {
+        let h = (k.1 ^ k.0.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pair as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        (h >> (64 - self.index.len().trailing_zeros())) as usize
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let n = (self.index.len() * 2).max(1 << 10);
+        self.index.clear();
+        self.index.resize(n, 0);
+        for e in 0..self.of.len() {
+            let (k, pair, _) = self.of[e];
+            let mut i = self.slot(k, pair);
+            while self.index[i] > self.base {
+                i = (i + 1) & (n - 1);
+            }
+            self.index[i] = self.base + e as u32 + 1;
+        }
+    }
+
+    /// `lanes` reach key `k` in pair `pair`.
+    #[inline]
+    fn or(&mut self, k: Key, pair: u32, lanes: u16) {
+        if (self.of.len() + 1) * 2 > self.index.len() {
+            self.grow();
+        }
+        let m = self.index.len() - 1;
+        let mut i = self.slot(k, pair);
+        while let Some(e) = self.index[i].checked_sub(self.base + 1) {
+            let x = &mut self.of[e as usize];
+            if x.0 == k && x.1 == pair {
+                x.2 |= lanes;
+                return;
+            }
+            i = (i + 1) & m;
+        }
+        self.of.push((k, pair, lanes));
+        self.index[i] = self.base + self.of.len() as u32;
+    }
 }
 
 /// `v` at least `n` long, its first `n` zeroed.
@@ -671,20 +820,17 @@ fn sized<T: Clone + Default>(v: &mut Vec<T>, n: usize) {
 
 impl Cols {
     fn reset<N: Arithmetic>(&mut self, plan: &Plan<N>) {
-        zeroed(&mut self.take, plan.bodies.len());
         zeroed(&mut self.read_need, plan.reads.len());
-        sized(&mut self.read_miss, plan.reads.len());
-        sized(&mut self.read_placed, plan.reads.len());
-        sized(&mut self.read_high, plan.reads.len());
+        sized(&mut self.reads, plan.reads.len());
         zeroed(&mut self.arc_need, plan.arcs.len());
         sized(&mut self.arc_ids, plan.arcs.len());
         zeroed(&mut self.pos_need, plan.pos.len());
         sized(&mut self.cells, plan.pos.len());
         zeroed(&mut self.col_need, plan.columns.len());
         zeroed(&mut self.drop_mask, plan.columns.len());
-        if self.targets.len() < plan.columns.len() {
-            self.targets.resize(plan.columns.len(), Default::default());
-        }
+        sized(&mut self.targets, plan.columns.len());
+        self.arc_of.reset(plan.arcs.len());
+        self.col_of.reset(plan.columns.len());
     }
 }
 
@@ -699,8 +845,9 @@ pub(super) struct Slice<'a, N: Arithmetic> {
     pub buf: &'a [u8],
     /// The output buffer's halves' distance (`KernelLanes`).
     pub half: usize,
-    /// Per body, the lanes it emits (`live & !error`, the dup masks applied).
-    pub takes: &'a [u16],
+    /// The bodies that emit, each the lanes it does (`live & !error`, the dup
+    /// masks applied; level -1's drops go, here).
+    pub takes: &'a mut Vec<(u32, u16)>,
     /// Per outcome, its uniform fields keyed (`PartKey`, by key space
     /// generation).
     pub parts: &'a mut [(u64, PartKey<N>)],
@@ -724,11 +871,9 @@ impl<N: KernelLanes> AsmKernel<N> {
         tuples.codes.clear();
         tuples.missed.clear();
         c.reset(plan);
-        c.take[..takes.len()].copy_from_slice(takes);
-        let bodies = || (0..plan.bodies.len()).filter(|&bi| takes[bi] != 0);
         // THE CELLS, per position set.
-        for bi in bodies() {
-            c.pos_need[plan.bodies[bi].pos as usize] |= takes[bi];
+        for &(bi, take) in &*takes {
+            c.pos_need[plan.bodies[bi as usize].pos as usize] |= take;
         }
         let start = (self.room.x, self.room.y);
         for (k, set) in plan.pos.iter().enumerate() {
@@ -739,8 +884,8 @@ impl<N: KernelLanes> AsmKernel<N> {
         // LEVEL -1 first, per column: a dropped cell's row needs no key,
         // transfer or lookup.
         if sink.drops_at_emission() {
-            for bi in bodies() {
-                c.col_need[plan.bodies[bi].column as usize] |= takes[bi];
+            for &(bi, take) in &*takes {
+                c.col_need[plan.bodies[bi as usize].column as usize] |= take;
             }
             for (k, &(shape, pos)) in plan.columns.iter().enumerate() {
                 if c.col_need[k] != 0 {
@@ -748,55 +893,59 @@ impl<N: KernelLanes> AsmKernel<N> {
                     c.col_need[k] = 0;
                 }
             }
-            for bi in bodies() {
-                c.take[bi] &= !c.drop_mask[plan.bodies[bi].column as usize];
-            }
+            takes.retain_mut(|(bi, take)| {
+                *take &= !c.drop_mask[plan.bodies[*bi as usize].column as usize];
+                *take != 0
+            });
         }
-        // The emitted lanes' TARGETS, per column.
-        for (bi, b) in plan.bodies.iter().enumerate() {
-            c.col_need[b.column as usize] |= c.take[bi];
+        if takes.is_empty() {
+            return;
+        }
+        // The emitted lanes' TARGETS, per column, the columns of one shape
+        // and the same cells one.
+        for &(bi, take) in &*takes {
+            c.col_need[plan.bodies[bi as usize].column as usize] |= take;
         }
         for (k, &(shape, pos)) in plan.columns.iter().enumerate() {
-            if c.col_need[k] != 0 {
-                sink.targets(plan.shapes[shape as usize], &c.cells[pos as usize], c.col_need[k], lanes, &mut c.targets[k]);
+            let (need, cells) = (c.col_need[k], &c.cells[pos as usize]);
+            if need != 0 {
+                let q = c.col_of.add(k as u32, |q| plan.columns[q as usize].0 == shape && need & c.col_need[q as usize] & !same_lanes(&c.targets[q as usize].cells, cells) == 0);
+                set_lanes(&mut c.targets[q as usize].cells, need, cells);
+                c.col_need[q as usize] |= need;
             }
+        }
+        for &q in &c.col_of.list {
+            sink.targets(plan.shapes[plan.columns[q as usize].0 as usize], c.col_need[q as usize], lanes, &mut c.targets[q as usize]);
         }
         // THE KEYS' READS, each over the lanes of every body naming it.
         let keys = sink.keys();
         let sks: Vec<Option<&ShapeKeys<N>>> = plan.shapes.iter().map(|&h| keys.shape(h)).collect();
-        let mut any = false;
-        for (bi, b) in plan.bodies.iter().enumerate() {
-            let t = c.take[bi];
-            if t == 0 {
-                continue;
-            }
-            any = true;
+        for &(bi, take) in &*takes {
+            let b = &plan.bodies[bi as usize];
             for &r in &plan.body_reads[b.reads.start as usize..b.reads.end as usize] {
-                c.read_need[r as usize] |= t;
+                c.read_need[r as usize] |= take;
             }
-            c.arc_need[b.arc as usize] |= t;
-        }
-        if !any {
-            return;
+            c.arc_need[b.arc as usize] |= take;
         }
         for (r, (shape, f)) in plan.reads.iter().enumerate() {
             let need = c.read_need[r];
             if need == 0 {
                 continue;
             }
-            c.read_miss[r] = match sks[*shape as usize] {
+            let col = &mut c.reads[r];
+            col.miss = match sks[*shape as usize] {
                 Some(sk) => {
                     let d = sk.field(f.cell() as usize).unwrap_or_else(|| panic!("key field cell {} is not a field of shape {:#x}", f.cell(), sk.layout().hash()));
-                    f.eval(r as u32, buf, half, d, need, &mut c.read_placed[r], tuples)
+                    f.eval(r as u32, buf, half, d, need, &mut col.placed, tuples)
                 }
                 // A shape the key space lacks: every lane new, its partial
                 // key empty.
                 None => {
-                    c.read_placed[r] = Placed::default();
+                    col.placed = Placed::default();
                     need
                 }
             };
-            c.read_high[r] = c.read_placed[r].high();
+            col.high = col.placed.high();
         }
         // THE TRANSFERS, per root set: lanes of one transfer one lookup
         // (every push needs its edge's).
@@ -812,14 +961,21 @@ impl<N: KernelLanes> AsmKernel<N> {
                     c.arc_ids[k][i] = id;
                 }
             }
+            let need = c.arc_need[k];
+            if need != 0 {
+                let q = c.arc_of.add(k as u32, |q| need & c.arc_need[q as usize] & !same_lanes(&c.arc_ids[q as usize], &c.arc_ids[k]) == 0) as usize;
+                if q != k {
+                    let ids = c.arc_ids[k];
+                    set_lanes(&mut c.arc_ids[q], need, &ids);
+                    c.arc_need[q] |= need;
+                }
+            }
         }
         // Each body's emissions: its keys assembled, into the sink.
         let generation = keys.generation();
-        for (bi, (b, body)) in plan.bodies.iter().zip(&self.bodies).enumerate() {
-            let take = c.take[bi];
-            if take == 0 {
-                continue;
-            }
+        for &(bi, take) in &*takes {
+            let bi = bi as usize;
+            let (b, body) = (&plan.bodies[bi], &self.bodies[bi]);
             let template = &self.acc_templates[body.outcome];
             let (shape, sk) = (plan.shapes[b.shape as usize], sks[b.shape as usize]);
             if sk.is_none() {
@@ -830,30 +986,45 @@ impl<N: KernelLanes> AsmKernel<N> {
             }
             let part = &parts[body.outcome].1;
             let reads = &plan.body_reads[b.reads.start as usize..b.reads.end as usize];
-            let (packed, miss) = Placed::of_reads(part.key, reads, &c.read_placed, &c.read_high, &c.read_miss);
-            let miss = miss & take;
-            let provisional = if part.missing.is_empty() { miss } else { take };
-            let mut out_keys = [(0u64, 0u64); 16];
-            for i in lanes_of(take) {
-                out_keys[i] = if provisional >> i & 1 == 0 {
-                    (packed.0[1][i], packed.0[0][i])
-                } else {
-                    sink.provisional_key(|m| self.miss_key(m, bi, buf, half, i, &c.read_miss, tuples, shape, packed.get(i), part))
-                };
+            let (mut keys, miss) = Placed::of_reads(part.key, reads, &c.reads);
+            let provisional = if part.missing.is_empty() { miss & take } else { take };
+            // The lanes of one content (the same codes hit, the same missed)
+            // one key.
+            let mut left = provisional;
+            while left != 0 {
+                let i = left.trailing_zeros() as usize;
+                let alike = reads.iter().fold(left & keys.same(keys.key(i)), |of, &r| match c.reads[r as usize].miss {
+                    miss if miss >> i & 1 == 0 => of & !miss,
+                    miss => plan.reads[r as usize].1.same_as(buf, half, i, of & miss),
+                });
+                let k = sink.provisional_key(|m| self.miss_key(m, bi, buf, half, i, &c.reads, tuples, shape, keys.get(i), part));
+                keys.fill(alike, (k.0 as u128) << 64 | k.1 as u128);
+                left &= !alike;
             }
-            let targets = &c.targets[b.column as usize];
-            let e = crate::storage::unit::BodyEmits { shape, take, keys: &out_keys, targets, xfers: &c.arc_ids[b.arc as usize] };
+            let (arc, column) = (c.arc_of.of[b.arc as usize], c.col_of.of[b.column as usize]);
+            let targets = &c.targets[column as usize];
             let cols = &self.body_cols[bi];
-            if let Err(e) = sink.emit_body(&e, &template.union, |row, i| cols.push_row(row, buf, half, i, out_keys[i], targets.cells[i])) {
-                panic!("frame step: {e:#}");
+            let mut left = match sink.admit(shape, take, targets, |i| keys.key(i), &template.union, |row, i| cols.push_row(row, buf, half, i, keys.key(i), targets.cells[i])) {
+                Ok(lanes) => lanes,
+                Err(e) => panic!("frame step: {e:#}"),
+            };
+            while left != 0 {
+                let k = keys.key(left.trailing_zeros() as usize);
+                let lanes = keys.same(k) & left;
+                c.merged.or(k, arc << 16 | column, lanes);
+                left &= !lanes;
             }
         }
+        for &(key, pair, lanes) in &c.merged.of {
+            sink.bundle(lanes, key, &c.targets[pair as usize & 0xffff], &c.arc_ids[pair as usize >> 16]);
+        }
+        c.merged.clear();
     }
 
     /// Body `bi`'s lane `i`'s exact content where a code is missing, into
     /// `m`: its fields that hit packed (`partial`), and by cell the codes
     /// missing - the outcome's uniform ones (`part`) and those of the body's
-    /// fields whose read missed the lane (`read_miss`; a joint field's tuple
+    /// fields whose read missed the lane (`reads`; a joint field's tuple
     /// under its cell, copied from the slice's `tuples`) -
     /// `exact::KeySpace::row_keys`' content. The few
     /// per-row fields are put in place among the uniform ones, copied in
@@ -861,14 +1032,14 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// uniform part's terms summed once).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn miss_key(&self, m: &mut MissKey<N>, bi: usize, buf: &[u8], half: usize, i: usize, read_miss: &[u16], tuples: &Tuples<N>, shape: u64, partial: u128, part: &PartKey<N>) -> u64 {
+    fn miss_key(&self, m: &mut MissKey<N>, bi: usize, buf: &[u8], half: usize, i: usize, reads: &[ReadCol], tuples: &Tuples<N>, shape: u64, partial: u128, part: &PartKey<N>) -> u64 {
         let b = &self.plan.bodies[bi];
         let uniform = &part.missing[..];
         (m.shape, m.partial) = (shape, ((partial >> 64) as u64, partial as u64));
         m.missing.clear();
         let (mut at, mut last, mut h) = (0usize, None, part.missing_terms);
         for &k in &self.plan.body_reads[b.reads.start as usize..b.reads.end as usize] {
-            if read_miss[k as usize] >> i & 1 == 0 {
+            if reads[k as usize].miss >> i & 1 == 0 {
                 continue;
             }
             let f = &self.plan.reads[k as usize].1;

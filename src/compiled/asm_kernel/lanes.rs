@@ -23,7 +23,8 @@ pub trait KernelLanes: crate::search::rem::Rem + celeste_tracer::recipe::Traced 
     /// distance in this buffer; 16.16 has none).
     fn col(buf: &[u8], half: usize, off: usize) -> [Self::Raw; 16];
     fn lane(buf: &[u8], half: usize, off: usize, l: usize) -> Self::Raw;
-    fn put(buf: &mut [u8], half: usize, off: usize, l: usize, r: Self::Raw);
+    /// Write its 16 lanes.
+    fn put_col(buf: &mut [u8], half: usize, off: usize, c: [Self::Raw; 16]);
     /// A boolean slot's 16-lane `(val, known)` masks.
     fn masks(buf: &[u8], half: usize, off: usize) -> (u16, u16);
     /// Write a boolean slot's masks (`known` only where `ubool`).
@@ -99,8 +100,8 @@ impl KernelLanes for P8 {
         u32::from_le_bytes(buf[off + 4 * l..off + 4 * l + 4].try_into().expect("4 bytes"))
     }
     #[inline]
-    fn put(buf: &mut [u8], _half: usize, off: usize, l: usize, r: u32) {
-        buf[off + 4 * l..off + 4 * l + 4].copy_from_slice(&r.to_le_bytes());
+    fn put_col(buf: &mut [u8], _half: usize, off: usize, c: [u32; 16]) {
+        buf[off..off + 64].chunks_exact_mut(4).zip(c).for_each(|(b, r)| b.copy_from_slice(&r.to_le_bytes()));
     }
     #[inline]
     fn masks(buf: &[u8], _half: usize, o: usize) -> (u16, u16) {
@@ -160,9 +161,11 @@ impl KernelLanes for LuaF64 {
         u64::from_le_bytes(buf[at..at + 8].try_into().expect("8 bytes"))
     }
     #[inline]
-    fn put(buf: &mut [u8], half: usize, off: usize, l: usize, r: u64) {
-        let at = at64(half, off, l);
-        buf[at..at + 8].copy_from_slice(&r.to_le_bytes());
+    fn put_col(buf: &mut [u8], half: usize, off: usize, c: [u64; 16]) {
+        for (h, c) in c.chunks_exact(8).enumerate() {
+            let off = h * half + off;
+            buf[off..off + 64].chunks_exact_mut(8).zip(c).for_each(|(b, r)| b.copy_from_slice(&r.to_le_bytes()));
+        }
     }
     #[inline]
     fn masks(buf: &[u8], half: usize, o: usize) -> (u16, u16) {
@@ -184,7 +187,13 @@ impl KernelLanes for LuaF64 {
     }
     #[inline]
     fn eq_slots(buf: &[u8], half: usize, a: usize, b: usize) -> u16 {
-        (0..16).fold(0u16, |m, l| m | ((Self::lane(buf, half, a, l) == Self::lane(buf, half, b, l)) as u16) << l)
+        use core::arch::x86_64::{_mm512_cmpeq_epi64_mask, _mm512_loadu_si512};
+        let eq8 = |h: usize| {
+            let (a, b) = (&buf[h + a..h + a + 64], &buf[h + b..h + b + 64]);
+            // SAFETY: 64 readable bytes each; AVX-512F is enabled in every build.
+            unsafe { _mm512_cmpeq_epi64_mask(_mm512_loadu_si512(a.as_ptr().cast()), _mm512_loadu_si512(b.as_ptr().cast())) as u16 }
+        };
+        eq8(0) | eq8(half) << 8
     }
     #[inline]
     fn eq_word(lo: &[u64; 16], hi: &[u64; 16], w: u128) -> u16 {

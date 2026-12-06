@@ -94,24 +94,17 @@ impl<C: Circle> Arc<C> {
     }
 }
 
-/// A state's HULL: one arc per axis, the box of its remainders. Never empty.
-#[derive(Clone, Copy, Debug, Hash, PartialOrd, Ord, Default)]
-#[repr(C)]
-pub struct Hull<C: Circle> {
-    pub(crate) x: Arc<C>,
-    pub(crate) y: Arc<C>,
-}
+/// A state's HULL: one arc per axis, the box of its remainders. Never
+/// empty. Its four words (`words`) PACKED (`Word::Four`): 16.16's in one,
+/// so a hull is loaded and compared as one.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Hull<C: Circle>(<C::W as Word>::Four);
 
-/// Equal by `Circle::same4` (16.16's one 8-byte compare: field by field
-/// cost the push cache's lookup 2.6% of a big room's frame).
-impl<C: Circle> PartialEq for Hull<C> {
-    #[inline]
-    fn eq(&self, o: &Self) -> bool {
-        <C::W as Word>::same4(self.words(), o.words())
+impl<C: Circle> std::fmt::Debug for Hull<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hull").field("x", &self.x()).field("y", &self.y()).finish()
     }
 }
-
-impl<C: Circle> Eq for Hull<C> {}
 
 pub(crate) type HullOf<N> = Hull<<N as Rem>::C>;
 
@@ -121,29 +114,52 @@ impl<C: Circle> Hull<C> {
     /// Bytes a hull takes on disk (`to_bytes`).
     pub(crate) const BYTES: usize = 4 * <C::W as Word>::BYTES;
 
+    #[inline]
+    pub(crate) fn new(x: Arc<C>, y: Arc<C>) -> Self {
+        Hull(<C::W as Word>::four([x.start, x.last, y.start, y.last]))
+    }
+
+    /// `x.start, x.last, y.start, y.last`.
+    #[inline]
+    fn words(&self) -> [C::W; 4] {
+        <C::W as Word>::of_four(self.0)
+    }
+
+    #[inline]
+    pub(crate) fn x(&self) -> Arc<C> {
+        let [start, last, ..] = self.words();
+        Arc { start, last }
+    }
+
+    #[inline]
+    pub(crate) fn y(&self) -> Arc<C> {
+        let [.., start, last] = self.words();
+        Arc { start, last }
+    }
+
     /// The point `(x, y)` (a start's exact remainder).
     pub(crate) fn point(x: C::P, y: C::P) -> Self {
-        Hull { x: Arc::point(x), y: Arc::point(y) }
+        Hull::new(Arc::point(x), Arc::point(y))
     }
 
     pub(crate) fn full() -> Self {
-        Hull { x: Arc::full(), y: Arc::full() }
+        Hull::new(Arc::full(), Arc::full())
     }
 
     pub(crate) fn is_full(&self) -> bool {
-        self.x.is_full() && self.y.is_full()
+        self.x().is_full() && self.y().is_full()
     }
 
     #[inline]
     pub(crate) fn contains(&self, x: C::P, y: C::P) -> bool {
-        self.x.contains(x) && self.y.contains(y)
+        self.x().contains(x) && self.y().contains(y)
     }
 
     /// The hull as a set of the torus (`arcs::Region`).
     #[cfg(test)]
     pub(crate) fn to_region(&self) -> Region<C> {
         let mut pieces = Vec::new();
-        self.y.segs(|y| self.x.segs(|x| pieces.push(Piece { y, x })));
+        self.y().segs(|y| self.x().segs(|x| pieces.push(Piece { y, x })));
         Region::from_pieces(&mut pieces, &mut Vec::new())
     }
 
@@ -153,12 +169,12 @@ impl<C: Circle> Hull<C> {
     #[inline]
     pub(crate) fn push(&self, t: &(Transfer<C>, Transfer<C>), acc: &mut HullAcc<C>) -> bool {
         let mut xs = [Seg::default(); 4];
-        let nx = image(self.x, &t.0, &mut xs);
+        let nx = image(self.x(), &t.0, &mut xs);
         if nx == 0 {
             return false;
         }
         let mut ys = [Seg::default(); 4];
-        let ny = image(self.y, &t.1, &mut ys);
+        let ny = image(self.y(), &t.1, &mut ys);
         if ny == 0 {
             return false;
         }
@@ -179,11 +195,11 @@ impl<C: Circle> Hull<C> {
     /// the guard.
     #[inline]
     pub(crate) fn push_grown(&self, was: &Hull<C>, t: &(Transfer<C>, Transfer<C>), acc: &mut HullAcc<C>) -> bool {
-        let (nx, ny) = (meet(self.x, &t.0), meet(self.y, &t.1));
+        let (nx, ny) = (meet(self.x(), &t.0), meet(self.y(), &t.1));
         if nx == 0 || ny == 0 {
             return false;
         }
-        let (ox, oy) = (meet(was.x, &t.0), meet(was.y, &t.1));
+        let (ox, oy) = (meet(was.x(), &t.0), meet(was.y(), &t.1));
         let grows = |a: &Transfer<C>, n: u64, o: u64| a.const_point().is_none() && n != o;
         if ox != 0 && oy != 0 && !grows(&t.0, nx, ox) && !grows(&t.1, ny, oy) {
             return false;
@@ -191,16 +207,10 @@ impl<C: Circle> Hull<C> {
         self.push(t, acc)
     }
 
-    /// `x.start, x.last, y.start, y.last`.
-    #[inline]
-    fn words(&self) -> [C::W; 4] {
-        [self.x.start, self.x.last, self.y.start, self.y.last]
-    }
-
-    /// Its hash (`Circle::hash4`: 16.16's is the four words in one).
+    /// Its hash (`Word::hash4`: 16.16's is itself).
     #[inline]
     pub(crate) fn hash(&self) -> u64 {
-        <C::W as Word>::hash4(self.words())
+        <C::W as Word>::hash4(self.0)
     }
 
     /// Append its `BYTES`: its words, little-endian.
@@ -212,7 +222,7 @@ impl<C: Circle> Hull<C> {
 
     pub(crate) fn from_bytes(b: &[u8]) -> Self {
         let w = |i: usize| <C::W as Word>::read(&b[i * <C::W as Word>::BYTES..]);
-        Hull { x: Arc { start: w(0), last: w(1) }, y: Arc { start: w(2), last: w(3) } }
+        Hull(<C::W as Word>::four([w(0), w(1), w(2), w(3)]))
     }
 }
 
@@ -242,38 +252,41 @@ fn image<C: Circle>(a: Arc<C>, t: &Transfer<C>, out: &mut [Seg<C::P>; 4]) -> usi
 }
 
 /// A direct-mapped cache `(hull, the hull it last pushed, transfer id) ->
-/// the push` (`None`: nothing): sources share hulls and transfers, and a
+/// the push` (empty: nothing): sources share hulls and transfers, and a
 /// push depends on nothing else.
 pub(crate) struct PushCache<N: Rem> {
     slots: Vec<Slot<N::C>>,
 }
 
-/// `(hull, last pushed hull, transfer, push)`.
-type Slot<C> = (Hull<C>, Hull<C>, u32, Option<HullAcc<C>>);
+#[derive(Clone)]
+struct Slot<C: Circle> {
+    hull: Hull<C>,
+    was: Hull<C>,
+    push: HullAcc<C>,
+    x: u32,
+}
 
 /// Entries of a `PushCache` (a power of two).
 const PUSH_CACHE: usize = 1 << 11;
 
 impl<N: Rem> Default for PushCache<N> {
     fn default() -> Self {
-        PushCache { slots: vec![(Hull::default(), Hull::default(), u32::MAX, None); PUSH_CACHE] }
+        PushCache { slots: vec![Slot { hull: Hull::default(), was: Hull::default(), push: HullAcc::default(), x: u32::MAX }; PUSH_CACHE] }
     }
 }
 
 impl<N: Rem> PushCache<N> {
-    /// The push of `h` (`was`: its last pushed hull; itself for a hull
-    /// pushed the first time) along transfer `x`, `f()` on a miss.
-    #[inline]
-    pub(crate) fn get(&mut self, h: &HullOf<N>, was: &HullOf<N>, x: u32, f: impl FnOnce() -> Option<AccOf<N>>) -> Option<AccOf<N>> {
-        let (a, b) = (h.hash(), was.hash());
-        let k = ((a ^ b.rotate_left(29) ^ (x as u64) << 45).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - PUSH_CACHE.trailing_zeros())) as usize;
-        let e = &mut self.slots[k];
-        if (e.0, e.1, e.2) == (*h, *was, x) {
-            return e.3;
+    /// The push of `hull` (`was`: its last pushed hull; itself for a hull
+    /// pushed the first time) along transfer `x`, made by `f` on a miss.
+    #[inline(always)]
+    pub(crate) fn get(&mut self, hull: HullOf<N>, was: HullOf<N>, x: u32, f: impl FnOnce(&mut AccOf<N>)) -> &AccOf<N> {
+        let k = (hull.hash() ^ was.hash().rotate_left(29) ^ (x as u64) << 45).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - PUSH_CACHE.trailing_zeros());
+        let e = &mut self.slots[k as usize];
+        if e.hull != hull || e.was != was || e.x != x {
+            *e = Slot { hull, was, push: HullAcc::default(), x };
+            f(&mut e.push);
         }
-        let r = f();
-        *e = (*h, *was, x, r);
-        r
+        &e.push
     }
 }
 
@@ -331,8 +344,8 @@ impl<C: Circle> HullAcc<C> {
     /// Add every point of `h`.
     #[inline]
     pub(crate) fn add_hull(&mut self, h: &Hull<C>) {
-        h.x.segs(|s| self.add_seg(0, s));
-        h.y.segs(|s| self.add_seg(1, s));
+        h.x().segs(|s| self.add_seg(0, s));
+        h.y().segs(|s| self.add_seg(1, s));
     }
 
     /// Add everything `o` holds.
@@ -365,7 +378,7 @@ impl<C: Circle> HullAcc<C> {
             }
             best.expect("two charts")
         };
-        Some(Hull { x: axis(0), y: axis(1) })
+        Some(Hull::new(axis(0), axis(1)))
     }
 }
 
@@ -431,7 +444,7 @@ mod tests {
     }
 
     fn hull<C: Circle>(s: &mut u64) -> Hull<C> {
-        Hull { x: arc(s), y: arc(s) }
+        Hull::new(arc(s), arc(s))
     }
 
     /// A transfer's image of a point of its guard.
@@ -477,11 +490,11 @@ mod tests {
                     }
                 }
             }
-            for x in probes(h.x, t.0.guard, &mut s) {
-                assert!(got.x.contains(apply(&t.0, x)), "{h:?} {t:?}: x {x:?}");
+            for x in probes(h.x(), t.0.guard, &mut s) {
+                assert!(got.x().contains(apply(&t.0, x)), "{h:?} {t:?}: x {x:?}");
             }
-            for y in probes(h.y, t.1.guard, &mut s) {
-                assert!(got.y.contains(apply(&t.1, y)), "{h:?} {t:?}: y {y:?}");
+            for y in probes(h.y(), t.1.guard, &mut s) {
+                assert!(got.y().contains(apply(&t.1, y)), "{h:?} {t:?}: y {y:?}");
             }
         }
         // A grown hull's push: nothing where the image did not grow; else
@@ -567,7 +580,7 @@ mod tests {
             }
             for p in ps.into_iter().map(C::narrow) {
                 if arcs.iter().any(|a| a.contains(p)) {
-                    assert!(h.x.contains(p) && h.y.contains(p), "{arcs:?}: {p:?} not in {h:?}");
+                    assert!(h.x().contains(p) && h.y().contains(p), "{arcs:?}: {p:?} not in {h:?}");
                 }
             }
             // The smallest arc holding them: the complement of the largest
@@ -581,9 +594,9 @@ mod tests {
                 })
                 .min()
                 .unwrap();
-            assert!(h.x.len() >= smallest);
+            assert!(h.x().len() >= smallest);
             if smallest < n / 2 {
-                assert_eq!(h.x.len(), smallest, "{arcs:?}: {h:?} is not the smallest ({smallest})");
+                assert_eq!(h.x().len(), smallest, "{arcs:?}: {h:?} is not the smallest ({smallest})");
             }
             // Merged with arcs inside it, it stays itself (unless it holds
             // both cuts: then it may become the circle).
@@ -594,10 +607,10 @@ mod tests {
                 a.segs(|g| again.add_seg(1, g));
             }
             let h2 = again.hull().unwrap();
-            if !(h.x.contains(C::narrow(cut::<C>(0))) && h.x.contains(C::narrow(cut::<C>(1)))) {
+            if !(h.x().contains(C::narrow(cut::<C>(0))) && h.x().contains(C::narrow(cut::<C>(1)))) {
                 assert_eq!(h2, h, "{arcs:?}");
             } else {
-                assert!(h2 == h || h2.x.is_full());
+                assert!(h2 == h || h2.x().is_full());
             }
             let mut b = Vec::new();
             h.to_bytes(&mut b);

@@ -11,16 +11,13 @@ use anyhow::{ensure, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::RwLock;
 
-use super::bundle::{self, Bundle};
-use super::edges::Segment;
+use super::bundle::{self, Ub};
+use super::edges::{SegEncoder, Segment};
 use super::set::{PackedTable, PlainTable};
 use super::visited::{Key, StateInfo, VisitedSet};
 use super::Sk;
 use crate::search::rem::Rem;
 use celeste_engine::exact::is_provisional;
-
-/// `JobScratch::e_of`'s mark of a provisional target.
-const PROV: u32 = u32::MAX;
 
 /// Items a chunk of an `Arena` holds (a power of two).
 const CHUNK_BITS: u32 = 10;
@@ -143,16 +140,16 @@ impl<N: Rem> Touched<N> {
         }
     }
 
-    /// Merge `cells` (`(cell, hull)`, ascending) into key `key`'s.
+    /// Merge `cells` (a chunk's pushes of one target, by cell) into key `key`'s.
     #[inline]
-    pub(crate) fn push(&mut self, key: Key, cells: &[(u8, AccOf<N>)]) {
+    pub(crate) fn push(&mut self, key: Key, cells: &[(u32, u8, AccOf<N>)]) {
         let e = self.place(key);
         let TouchedKey { cells: mask, start, .. } = *self.keys.at(e);
-        let add = cells.iter().fold(0u64, |m, x| m | 1u64 << x.0);
+        let add = cells.iter().fold(0u64, |m, x| m | 1u64 << x.1);
         let rank = |m: u64, c: u32| (m & ((1u64 << c) - 1)).count_ones();
         if add & !mask == 0 {
             let run = self.slots.slice_mut(start, mask.count_ones() as usize);
-            for &(c, ref a) in cells {
+            for &(_, c, ref a) in cells {
                 run[rank(mask, c as u32) as usize].merge(a);
             }
             return;
@@ -164,7 +161,7 @@ impl<N: Rem> Touched<N> {
             *self.slots.at_mut(at + rank(next, c)) = *self.slots.at(start + i as u32);
         }
         let run = self.slots.slice_mut(at, next.count_ones() as usize);
-        for &(c, ref a) in cells {
+        for &(_, c, ref a) in cells {
             run[rank(next, c as u32) as usize].merge(a);
         }
         self.states += (add & !mask).count_ones() as usize;
@@ -259,17 +256,6 @@ pub(crate) struct Chunk<N: Rem> {
     pub(crate) src_regions: Vec<u32>,
 }
 
-/// A unit bundle (24 B): its target's and source's index in its chunk, its
-/// transfer (the worker's local id), offset and target cells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Ub {
-    pub(crate) t: u32,
-    pub(crate) s: u32,
-    pub(crate) x: u32,
-    pub(crate) o: u32,
-    pub(crate) mask: u64,
-}
-
 pub(crate) struct RouteState<N: Rem> {
     pub(crate) shape: u64,
     pub(crate) slot: u32,
@@ -304,7 +290,6 @@ impl<N: Rem> RouteState<N> {
 }
 
 pub(crate) struct RegionCtx<'a> {
-    pub(crate) frame: u32,
     pub(crate) record: bool,
     /// Per worker, its local transfer ids' global ones.
     pub(crate) remaps: &'a [Vec<u32>],
@@ -314,227 +299,139 @@ pub(crate) struct RegionCtx<'a> {
     pub(crate) spool: Option<&'a super::scratch::Scratch>,
 }
 
-/// A unit's BUNDLES, ORed IN PLACE as the emissions come: one table over
-/// the unit, an entry a (route, target key, source, transfer, offset), open
-/// addressing at most half full; `drain` groups them by route and target.
+/// A unit's BUNDLES as its slices' emissions come, by ROUTE (one's may come
+/// in parts); `drain` ORs each route's together, in tables of its size: one
+/// table over the unit (~200k bundles on room (3,0), 9 MB) missed the caches
+/// at every bundle.
 #[derive(Default)]
 pub(crate) struct UnitBundles {
-    /// Per slot its entry + 1 (0: empty); a power of two.
-    index: Vec<u32>,
-    entries: Vec<UnitEntry>,
-    /// `drain`'s: the entries by route, a route's place by its id (`MAX`:
-    /// none), a route's targets by key.
-    order: Vec<u32>,
+    /// The routes met (the first `n`), each with its bundles (the buffers
+    /// kept from unit to unit); a route's place by its id (`MAX`: none).
+    routes: Vec<(u32, Vec<Met>)>,
+    n: usize,
     slot_of: Vec<u32>,
-    t_idx: rustc_hash2::FxHashMap<Key, u32>,
+    /// `drain`'s: a route's targets by key, its bundles.
+    by_key: Index,
+    by_bundle: Index,
 }
 
-/// A unit bundle in its table: its route and target key; the source,
-/// transfer, offset and cells (`t` unset).
+/// A bundle, or a part of one, as it comes.
 #[derive(Clone, Copy)]
-struct UnitEntry {
+struct Met {
     t_key: Key,
-    route: u32,
-    b: Ub,
+    mask: u64,
+    s: u32,
+    x: u32,
+    o: u32,
 }
 
-/// Slots `UnitBundles` keeps between units: a bigger index is made anew.
-const INDEX_KEEP: usize = 1 << 20;
+/// Bundles a route's buffer keeps room for between units.
+const MET_KEEP: usize = 1 << 14;
 
-#[inline]
-fn ub_hash(route: u32, t_key: Key, s: u32, x: u32, o: u32) -> u64 {
-    let h = t_key.1.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ t_key.0.wrapping_mul(0xc2b2_ae3d_27d4_eb4f) ^ ((route as u64) << 32 | s as u64).wrapping_mul(0x1656_67b1_9e37_79f9) ^ ((x as u64) << 32 | o as u64).wrapping_mul(0x85eb_ca77_c2b2_ae63);
-    celeste_engine::runtime2::mix64(h)
+/// Open addressing over a list (at most half full): per slot a place in the
+/// list + 1 (0: empty).
+#[derive(Default)]
+struct Index(Vec<u32>);
+
+impl Index {
+    /// Empty, for a list of at most `n`.
+    fn reset(&mut self, n: usize) {
+        self.0.clear();
+        self.0.resize((2 * n).next_power_of_two().max(2), 0);
+    }
+
+    /// The place of what hashes to `h` and `is` so in the list; `n` (its
+    /// length, the place it is now taken to be at) if none does.
+    #[inline]
+    fn place(&mut self, h: u64, n: u32, is: impl Fn(u32) -> bool) -> u32 {
+        let m = self.0.len() - 1;
+        let mut i = (h >> (64 - self.0.len().trailing_zeros())) as usize;
+        loop {
+            match self.0[i] {
+                0 => {
+                    self.0[i] = n + 1;
+                    return n;
+                }
+                e if is(e - 1) => return e - 1,
+                _ => i = (i + 1) & m,
+            }
+        }
+    }
 }
 
 impl UnitBundles {
     pub(crate) fn clear(&mut self) {
-        if self.entries.is_empty() {
-            return;
-        }
-        if self.index.len() > INDEX_KEEP {
-            self.index = Vec::new();
-        } else {
-            self.index.fill(0);
-        }
-        self.entries.clear();
-    }
-
-    /// The index doubled (or made), every entry placed again.
-    #[cold]
-    fn grow(&mut self) {
-        let cap = (self.index.len() * 2).max(1 << 12);
-        self.index.clear();
-        self.index.resize(cap, 0);
-        let m = cap - 1;
-        for (e, x) in self.entries.iter().enumerate() {
-            let mut i = ub_hash(x.route, x.t_key, x.b.s, x.b.x, x.b.o) as usize & m;
-            while self.index[i] != 0 {
-                i = (i + 1) & m;
+        for (route, met) in &mut self.routes[..self.n] {
+            self.slot_of[*route as usize] = u32::MAX;
+            met.clear();
+            if met.capacity() > MET_KEEP {
+                *met = Vec::new();
             }
-            self.index[i] = e as u32 + 1;
         }
+        self.n = 0;
     }
 
-    /// OR `bit` into bundle `(route, t_key; s, x, o)`.
+    /// Bundle `(route, t_key; s, x, o)` reaches the cells `mask`.
     #[inline]
-    pub(crate) fn insert(&mut self, route: u32, t_key: Key, s: u32, x: u32, o: u32, bit: u64) {
-        if (self.entries.len() + 1) * 2 > self.index.len() {
-            self.grow();
-        }
-        let m = self.index.len() - 1;
-        let mut i = ub_hash(route, t_key, s, x, o) as usize & m;
-        loop {
-            match self.index[i] {
-                0 => {
-                    self.entries.push(UnitEntry { t_key, route, b: Ub { t: 0, s, x, o, mask: bit } });
-                    self.index[i] = self.entries.len() as u32;
-                    return;
-                }
-                e => {
-                    let g = &mut self.entries[e as usize - 1];
-                    if g.t_key == t_key && g.route == route && g.b.s == s && g.b.x == x && g.b.o == o {
-                        g.b.mask |= bit;
-                        return;
-                    }
-                }
-            }
-            i = (i + 1) & m;
-        }
+    pub(crate) fn insert(&mut self, route: u32, t_key: Key, s: u32, x: u32, o: u32, mask: u64) {
+        let slot = match self.slot_of.get(route as usize) {
+            Some(&k) if k != u32::MAX => k,
+            _ => self.add_route(route),
+        };
+        self.routes[slot as usize].1.push(Met { t_key, mask, s, x, o });
     }
 
-    /// The bundles as `(route, targets, bundles)`, by route, targets named
-    /// by index, the cells `drop(route, key, cell)` says cleared first
-    /// (refused targets; a bundle left without cells goes).
+    #[cold]
+    fn add_route(&mut self, route: u32) -> u32 {
+        let r = route as usize;
+        self.slot_of.resize(self.slot_of.len().max(r + 1), u32::MAX);
+        if self.routes.len() == self.n {
+            self.routes.push((0, Vec::new()));
+        }
+        self.routes[self.n].0 = route;
+        self.slot_of[r] = self.n as u32;
+        self.n += 1;
+        self.slot_of[r]
+    }
+
+    /// The bundles as `(route, targets, bundles)`, targets named by index,
+    /// the cells `drop(route, key, cell)` says cleared first (refused
+    /// targets; a bundle left without cells goes).
     #[allow(clippy::type_complexity)]
     pub(crate) fn drain(&mut self, drop: Option<&dyn Fn(u32, Key, u32) -> bool>) -> Vec<(u32, Vec<(Key, u64)>, Vec<Ub>)> {
-        // The entries by route, each route's in the order first met.
-        let mut routes: Vec<(u32, u32)> = Vec::new();
-        for x in &self.entries {
-            let r = x.route as usize;
-            if self.slot_of.len() <= r {
-                self.slot_of.resize(r + 1, u32::MAX);
-            }
-            if self.slot_of[r] == u32::MAX {
-                self.slot_of[r] = routes.len() as u32;
-                routes.push((x.route, 0));
-            }
-            routes[self.slot_of[r] as usize].1 += 1;
-        }
-        let mut at = 0u32;
-        for r in &mut routes {
-            (r.1, at) = (at, at + r.1);
-        }
-        self.order.clear();
-        self.order.resize(self.entries.len(), 0);
-        for (e, x) in self.entries.iter().enumerate() {
-            let r = &mut routes[self.slot_of[x.route as usize] as usize];
-            self.order[r.1 as usize] = e as u32;
-            r.1 += 1;
-        }
-        let mut out: Vec<(u32, Vec<(Key, u64)>, Vec<Ub>)> = Vec::with_capacity(routes.len());
-        let mut a = 0usize;
-        for &(route, end) in &routes {
-            self.slot_of[route as usize] = u32::MAX;
-            self.t_idx.clear();
-            let (mut targets, mut bundles): (Vec<(Key, u64)>, Vec<Ub>) = (Vec::new(), Vec::with_capacity(end as usize - a));
-            let mut last: Option<(Key, u32)> = None;
-            for &e in &self.order[a..end as usize] {
-                let UnitEntry { t_key, b: mut u, .. } = self.entries[e as usize];
+        let mut out: Vec<(u32, Vec<(Key, u64)>, Vec<Ub>)> = Vec::with_capacity(self.n);
+        for (route, met) in &self.routes[..self.n] {
+            let (mut targets, mut bundles): (Vec<(Key, u64)>, Vec<Ub>) = (Vec::new(), Vec::with_capacity(met.len()));
+            self.by_key.reset(met.len());
+            self.by_bundle.reset(met.len());
+            for &Met { t_key, mut mask, s, x, o } in met {
                 if let Some(drop) = drop {
-                    for cell in super::layer::bits(u.mask) {
-                        if drop(route, t_key, cell) {
-                            u.mask &= !(1u64 << cell);
-                        }
-                    }
-                    if u.mask == 0 {
+                    mask = super::layer::bits(mask).filter(|&c| !drop(*route, t_key, c)).fold(0, |m, c| m | 1u64 << c);
+                    if mask == 0 {
                         continue;
                     }
                 }
-                let t = match last {
-                    Some((k, t)) if k == t_key => t,
-                    _ => {
-                        let n = targets.len() as u32;
-                        let t = *self.t_idx.entry(t_key).or_insert(n);
-                        if t == n {
-                            targets.push((t_key, 0));
-                        }
-                        last = Some((t_key, t));
-                        t
-                    }
-                };
-                targets[t as usize].1 |= u.mask;
-                u.t = t;
-                bundles.push(u);
+                let t = self.by_key.place((t_key.1 ^ t_key.0.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15), targets.len() as u32, |t| targets[t as usize].0 == t_key);
+                if t as usize == targets.len() {
+                    targets.push((t_key, 0));
+                }
+                targets[t as usize].1 |= mask;
+                let h = ((t as u64) << 32 | s as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((x as u64) << 32 | o as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+                let b = self.by_bundle.place(h, bundles.len() as u32, |b| {
+                    let b = &bundles[b as usize];
+                    (b.t, b.s, b.x, b.o) == (t, s, x, o)
+                });
+                match bundles.get_mut(b as usize) {
+                    Some(b) => b.mask |= mask,
+                    None => bundles.push(Ub { t, s, x, o, mask }),
+                }
             }
             if !bundles.is_empty() {
-                out.push((route, targets, bundles));
+                out.push((*route, targets, bundles));
             }
-            a = end as usize;
         }
         self.clear();
         out
-    }
-}
-
-pub(crate) struct JobScratch {
-    /// The job's bundles into provisional targets.
-    prov: Vec<Bundle>,
-    /// The job's targets named densely, as met (and their keys): the
-    /// encoder's arrays the job's size, not its region's (up to 24M).
-    t_loc: rustc_hash2::FxHashMap<Key, u32>,
-    t_keys: Vec<Key>,
-    e_of: Vec<u32>,
-    s_of: Vec<u32>,
-    s_idx: rustc_hash2::FxHashMap<(u32, Key), u32>,
-    s_list: Vec<(u32, Key)>,
-    tbs: Vec<bundle::Tb>,
-    enc: bundle::Encoder,
-    raw: Vec<u8>,
-    z: zstd::bulk::Compressor<'static>,
-}
-
-/// Bundles a worker's region scratch keeps room for between jobs (~25 MB):
-/// heavy jobs are millions of bundles; with less, their buffers are remade.
-const SCRATCH_KEEP: usize = 1 << 20;
-
-impl JobScratch {
-    fn bound(&mut self) {
-        if self.prov.capacity() > SCRATCH_KEEP {
-            self.prov = Vec::new();
-        }
-        if self.tbs.capacity() > SCRATCH_KEEP {
-            self.tbs = Vec::with_capacity(SCRATCH_KEEP);
-            self.raw = Vec::new();
-            self.enc.bound(SCRATCH_KEEP);
-        }
-        if self.s_idx.capacity() > SCRATCH_KEEP {
-            self.s_idx = Default::default();
-            self.s_list = Vec::new();
-        }
-        if self.t_loc.capacity() > SCRATCH_KEEP {
-            self.t_loc = Default::default();
-            self.t_keys = Vec::new();
-        }
-    }
-
-}
-
-impl Default for JobScratch {
-    fn default() -> Self {
-        JobScratch {
-            prov: Vec::new(),
-            t_loc: Default::default(),
-            t_keys: Vec::new(),
-            e_of: Vec::new(),
-            s_of: Vec::new(),
-            s_idx: Default::default(),
-            s_list: Vec::new(),
-            tbs: Vec::new(),
-            enc: bundle::Encoder::default(),
-            raw: Vec::new(),
-            z: super::file::compressor().expect("a zstd compressor"),
-        }
     }
 }
 
@@ -542,93 +439,42 @@ impl Default for JobScratch {
 /// its touched states; with `cx.record`, the slice's segment (some bundles
 /// wait: `RouteState::prov`).
 #[inline(never)]
-pub(crate) fn run_route<N: Rem>(st: &mut RouteState<N>, slice: u32, chunks: &[&Chunk<N>], cx: &RegionCtx, sc: &mut JobScratch) -> Result<()> {
-    let record = cx.record;
-    sc.tbs.clear();
-    sc.s_idx.clear();
-    sc.s_list.clear();
-    sc.t_loc.clear();
-    sc.t_keys.clear();
+pub(crate) fn run_route<N: Rem>(st: &mut RouteState<N>, slice: u32, chunks: &[&Chunk<N>], cx: &RegionCtx, enc: &mut SegEncoder) -> Result<()> {
+    let mut waits = false;
     for c in chunks {
-        let mut i = 0usize;
-        let mut cells: Vec<(u8, AccOf<N>)> = Vec::new();
-        while i < c.pushes.len() {
-            let t = c.pushes[i].0;
-            cells.clear();
-            while i < c.pushes.len() && c.pushes[i].0 == t {
-                cells.push((c.pushes[i].1, c.pushes[i].2));
-                i += 1;
-            }
-            let key = c.targets[t as usize].0;
+        for run in c.pushes.chunk_by(|a, b| a.0 == b.0) {
+            let key = c.targets[run[0].0 as usize].0;
             if is_provisional(key) {
                 st.prov_keys.insert(key);
             }
-            st.touched.push(key, &cells);
+            st.touched.push(key, run);
         }
         st.pushes += c.pushes.len() as u64;
-        if !record {
+        if !cx.record {
             continue;
         }
-        let remap: &[u32] = cx.remaps.get(c.worker as usize).map_or(&[], |m| m.as_slice());
         st.sources.extend(c.src_regions.iter().copied());
-        // The targets named in the job (`PROV`: a provisional one).
-        sc.e_of.clear();
-        for &(key, _) in &c.targets {
-            sc.e_of.push(if is_provisional(key) {
-                st.prov_keys.insert(key);
-                PROV
-            } else {
-                let n = sc.t_keys.len() as u32;
-                let l = *sc.t_loc.entry(key).or_insert(n);
-                if l == n {
-                    sc.t_keys.push(key);
-                }
-                l
-            });
-        }
-        sc.s_of.clear();
-        sc.s_of.resize(c.sources.len(), u32::MAX);
-        for b in &c.bundles {
-            // A worker's local id to its global one (`UnitSink::base`).
-            let x = match b.x.checked_sub(cx.new_xfers) {
-                None => b.x,
-                Some(l) => *remap.get(l as usize).ok_or_else(|| anyhow::anyhow!("frame {}: a bundle's transfer {} of worker {} has no global id", cx.frame, b.x, c.worker))?,
-            };
-            let e = sc.e_of[b.t as usize];
-            if e == PROV {
-                let (s_shape, s_key) = c.sources[b.s as usize];
-                sc.prov.push(Bundle { s_shape, s_key, x, o: b.o, t_key: c.targets[b.t as usize].0, mask: b.mask });
-                continue;
-            }
-            let s = match sc.s_of[b.s as usize] {
-                u32::MAX => {
-                    let src = c.sources[b.s as usize];
-                    let n = sc.s_list.len() as u32;
-                    let k = *sc.s_idx.entry(src).or_insert(n);
-                    if k == n {
-                        sc.s_list.push(src);
-                    }
-                    sc.s_of[b.s as usize] = k;
-                    k
-                }
-                k => k,
-            };
-            sc.tbs.push(bundle::Tb { t: e, s, x, o: b.o, mask: b.mask });
+        for &(key, _) in c.targets.iter().filter(|t| is_provisional(t.0)) {
+            st.prov_keys.insert(key);
+            waits = true;
         }
     }
-    if !sc.tbs.is_empty() {
-        let keys = &sc.t_keys;
-        sc.enc.encode(&sc.tbs, keys.len(), |l| keys[l as usize], &sc.s_list, &mut sc.raw);
-        let region = st.region.unwrap_or(u32::MAX);
-        let mut seg = Segment::of_raw(region, &sc.raw, sc.tbs.len() as u32, sc.tbs.iter().map(|t| t.mask.count_ones() as u64).sum(), &mut sc.z)?;
+    if !cx.record {
+        return Ok(());
+    }
+    let parts: Vec<bundle::Part> = chunks
+        .iter()
+        .filter(|c| !c.bundles.is_empty())
+        .map(|c| bundle::Part { targets: &c.targets, sources: &c.sources, bundles: &c.bundles, new_x: cx.new_xfers, x_ids: cx.remaps.get(c.worker as usize).map_or(&[], |m| m.as_slice()) })
+        .collect();
+    if let Some(mut seg) = Segment::encode(st.region.unwrap_or(u32::MAX), &parts, |k| !is_provisional(k), enc)? {
         seg.bytes = seg.bytes.spill(cx.spool)?;
         st.segs.push(((0, slice), seg));
     }
-    if !sc.prov.is_empty() {
-        st.prov.push((slice, Segment::encode(u32::MAX, &sc.prov, &mut sc.enc, &mut sc.raw, &mut sc.z)?));
-        sc.prov.clear();
+    if waits {
+        st.prov.extend(Segment::encode(u32::MAX, &parts, is_provisional, enc)?.map(|seg| (slice, seg)));
     }
-    sc.bound();
+    enc.bound();
     Ok(())
 }
 
@@ -736,25 +582,18 @@ pub(crate) fn sealed<N: Rem>(touch: Touch<N>, parts: Vec<SealPart<N>>) -> Result
 }
 
 /// A WAITED segment re-encoded for `region` with final keys.
-pub(crate) fn reencode(seg: &Segment, region: u32, finals: &FxHashMap<Key, Key>, enc: &mut bundle::Encoder, z: &mut zstd::bulk::Compressor<'static>) -> Result<Segment> {
+pub(crate) fn reencode(seg: &Segment, region: u32, finals: &FxHashMap<Key, Key>) -> Result<Segment> {
     let (mut dz, mut raw) = (zstd::bulk::Decompressor::new()?, Vec::new());
     let super::scratch::Body::Mem(bytes) = &seg.bytes else { anyhow::bail!("a waiting segment spooled") };
     super::file::decompress(bytes, seg.raw as usize, &mut dz, &mut raw)?;
-    let mut v: Vec<Bundle> = Vec::with_capacity(seg.bundles as usize);
-    let mut missing = false;
-    bundle::Block::open(&raw)?.bundles(|mut b| {
-        if is_provisional(b.t_key) {
-            match finals.get(&b.t_key) {
-                Some(&k) => b.t_key = k,
-                None => missing = true,
-            }
-        }
-        v.push(b);
-    })?;
-    ensure!(!missing, "a provisional target key without its final key");
-    ensure!(v.len() == seg.bundles as usize, "a waiting segment of {} bundles decoded to {}", seg.bundles, v.len());
-    let mut out = Vec::new();
-    Segment::encode(region, &v, enc, &mut out, z)
+    let blk = bundle::Block::open(&raw)?;
+    let final_key = |k: &Key| finals.get(k).map(|&k| (k, 0)).ok_or_else(|| anyhow::anyhow!("a provisional target key without its final key"));
+    let targets = blk.t_keys.iter().map(final_key).collect::<Result<Vec<_>>>()?;
+    let mut bundles: Vec<Ub> = Vec::with_capacity(blk.records_len());
+    blk.records(|r| bundles.push(*r));
+    let part = bundle::Part { targets: &targets, sources: &blk.sources, bundles: &bundles, new_x: u32::MAX, x_ids: &[] };
+    let again = Segment::encode(region, &[part], |_| true, &mut SegEncoder::default())?;
+    again.filter(|a| a.bundles == seg.bundles).ok_or_else(|| anyhow::anyhow!("a waiting segment of {} bundles not made again whole", seg.bundles))
 }
 
 #[cfg(test)]
@@ -780,9 +619,9 @@ mod tests {
                     ((next() % 64) as u8, a)
                 })
                 .collect();
-            let cells: Vec<(u8, AccOf<Fixed>)> = cells.into_iter().collect();
+            let cells: Vec<(u32, u8, AccOf<Fixed>)> = cells.into_iter().map(|(c, a)| (0, c, a)).collect();
             touched.push(key, &cells);
-            for (c, a) in cells {
+            for (_, c, a) in cells {
                 want.entry((key, c)).or_default().merge(&a);
             }
         }

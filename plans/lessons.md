@@ -146,6 +146,26 @@ sounds like one of these. The full write-ups are in git history.
   against 5), FxHash 1.x on packed keys (long probe chains), a barrier
   between slices, re-hashing every worker's transfer table each slice
   (quadratic), relative masks (6% larger on room (1,0)).
+- **The edge blocks as a trie** (until 2026-12-07, format 6): sorted by mask,
+  offset, transfer, source, target, the smallest of 48 orders, but the
+  forward sorted every bundle to write it and a re-push met another source at
+  every record. By source (format 8): 8-23% bigger, the re-push 217 -> 177
+  instructions an emission of room (3,0). Dropped on the way: the records in
+  the order emitted (+57-65% in three trees of four: a source's records must
+  be in their groups' order), masks in the records (+51-86%), zstd at a
+  negative level for the segments (1 instruction an emission, the frame's
+  files +7-23%).
+- **What the forward's overhead did NOT come from** (2026-12-06/07, room (3,0)
+  unless said): the emission's keys ORed down a trie of their fields (the
+  emission +14%: 256-byte copies); every dup-ref pair compared up front (the
+  emission +8%; most are never asked); no dup refs, the slice's merge instead
+  (3.8x the emissions, the frame's instructions +21%);
+  more dup refs (a remaining duplicate costs ~51 instructions: under 4.5%);
+  software prefetch of the touched tables (0); the visited set's blocks at a
+  faster zstd (room (6,0): absorbing -19 to -45% of its instructions, at most
+  -8% of its wall: memory-bound) or
+  with their infos in a dictionary (-6%, 20% bigger); smaller slices in small
+  frames (0).
 - **Unified per-region state sets** (storage-unify study, 2026-10-10):
   region-scoped blocks 4-9% bigger than per-unit ones (wider transfer
   ranks), no record saved by persistence, 37% of persistent translations

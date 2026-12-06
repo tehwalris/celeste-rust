@@ -466,7 +466,11 @@ fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<In<A>>], env: Option<
         let off = c.input_offsets[ci] as usize;
         let (mut val, mut known) = (0u16, 0u16);
         for j in 0..16 {
-            let put = |buf: &mut Vec<u8>, at: usize, v: A| A::put(buf, ib, at, j, v.raw());
+            let put = |buf: &mut Vec<u8>, at: usize, v: A| {
+                let mut c = A::col(buf, ib, at);
+                c[j] = v.raw();
+                A::put_col(buf, ib, at, c);
+            };
             match (c.input_types[ci], row(j)[*cell as usize]) {
                 (Ty::Num, In::N(x)) => put(&mut inbuf, off, x),
                 (Ty::Ival, In::I(lo, hi)) => {
