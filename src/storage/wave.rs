@@ -61,6 +61,14 @@ struct OldEntry {
     first: u32,
 }
 
+impl OldEntry {
+    /// Its (shape, key).
+    #[inline]
+    fn source(&self) -> (u32, Key) {
+        (self.region / crate::storage::cells::SLOTS, self.key)
+    }
+}
+
 impl<N: Rem> OldLayer<N> {
     pub(crate) fn new(layer: u16, states: usize) -> Self {
         OldLayer { layer, entries: Vec::new(), hulls: Vec::with_capacity(states) }
@@ -249,19 +257,49 @@ fn repush_units_of<N: Rem>(by: &ByLayer<N>, files: &super::edges::EdgeFiles) -> 
     out
 }
 
-/// Per layer of old states, its entries by (shape, key): their regions and
-/// entry numbers (what a re-push unit looks its bundles' sources up in).
-fn grown_index<N: Rem>(by: &ByLayer<N>) -> Vec<rustc_hash2::FxHashMap<(u32, Key), Vec<(u32, u32)>>> {
-    let slots = crate::storage::cells::SLOTS;
-    by.iter()
-        .map(|old| {
-            let mut m: rustc_hash2::FxHashMap<(u32, Key), Vec<(u32, u32)>> = Default::default();
-            for (i, e) in old.entries.iter().enumerate() {
-                m.entry((e.region / slots, e.key)).or_default().push((e.region, i as u32));
+/// A layer's old entries by (shape, key) - what a re-push unit looks its
+/// bundles' sources up in: open addressing at most half full, per slot the
+/// first entry + 1 (0: empty), per entry its source's next (`u32::MAX`: none).
+struct GrownIndex {
+    index: Vec<u32>,
+    next: Vec<u32>,
+}
+
+impl GrownIndex {
+    fn of<N: Rem>(layer: &OldLayer<N>) -> GrownIndex {
+        let n = layer.entries.len();
+        let mut g = GrownIndex { index: vec![0; (2 * n).next_power_of_two().max(2)], next: vec![u32::MAX; n] };
+        // Backwards: a source's entries are then in order.
+        for i in (0..n).rev() {
+            let slot = g.slot(layer, layer.entries[i].source());
+            g.next[i] = g.index[slot].wrapping_sub(1);
+            g.index[slot] = i as u32 + 1;
+        }
+        g
+    }
+
+    /// The slot of `source`'s first entry (empty: it has none).
+    #[inline]
+    fn slot<N: Rem>(&self, layer: &OldLayer<N>, source: (u32, Key)) -> usize {
+        let (shape, key) = source;
+        let h = celeste_engine::runtime2::mix64(key.1 ^ key.0.rotate_left(32) ^ (shape as u64) << 48);
+        let m = self.index.len() - 1;
+        let mut i = h as usize & m;
+        while let Some(e) = self.index[i].checked_sub(1) {
+            if layer.entries[e as usize].source() == source {
+                break;
             }
-            m
-        })
-        .collect()
+            i = (i + 1) & m;
+        }
+        i
+    }
+
+    /// The entries of `source` in `layer`.
+    #[inline]
+    fn entries<'a, N: Rem>(&'a self, layer: &'a OldLayer<N>, source: (u32, Key)) -> impl Iterator<Item = &'a OldEntry> + Clone + 'a {
+        let first = self.index[self.slot(layer, source)].checked_sub(1);
+        std::iter::successors(first, |&e| Some(self.next[e as usize]).filter(|&e| e != u32::MAX)).map(|e| &layer.entries[e as usize])
+    }
 }
 
 /// Input lanes per SLICE (slices cut the segments): units run at most two
@@ -402,8 +440,8 @@ struct Shared<'a, N: Rem> {
     routes: &'a Routes,
     /// The tree's shapes by index (the frontier's).
     shapes: &'a [u64],
-    /// The old states by key (`grown_index`: the re-pushes').
-    index: &'a [rustc_hash2::FxHashMap<(u32, Key), Vec<(u32, u32)>>],
+    /// The old layers' entries by key (the re-pushes').
+    index: &'a [GrownIndex],
     spool: Option<&'a super::scratch::Scratch>,
     /// The tree's transfers before the frame (new ones from here).
     xfers_before: u32,
@@ -536,7 +574,7 @@ fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier
         failed: std::sync::atomic::AtomicBool::new(false),
     };
     let shapes: Vec<u64> = visited.shapes().to_vec();
-    let index = grown_index(&front.old);
+    let index = crate::par::map(&front.old, workers, GrownIndex::of);
     let sh = Shared { engine, cx, plan, front, pipe: &pipe, routes: &routes, shapes: &shapes, index: &index, spool, xfers_before: xfers_before as u32 };
     std::thread::scope(|scope| -> Result<()> {
         let handles: Vec<_> = sinks
@@ -1018,7 +1056,7 @@ impl<N: Rem> Default for RepushScratch<N> {
 /// source would. Returns the edges looked at.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &rustc_hash2::FxHashMap<(u32, Key), Vec<(u32, u32)>>, files: &super::edges::EdgeFiles, frame: u32, segs: &[(u32, u32)], visited: &VisitedSet<N>, base: &XferTable<N>, sink: &mut UnitSink<'_, N>, sc: &mut RepushScratch<N>) -> Result<u64> {
+fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &GrownIndex, files: &super::edges::EdgeFiles, frame: u32, segs: &[(u32, u32)], visited: &VisitedSet<N>, base: &XferTable<N>, sink: &mut UnitSink<'_, N>, sc: &mut RepushScratch<N>) -> Result<u64> {
     use crate::storage::cells::{NO_CELL_SLOT, SLOTS};
     sink.begin(u);
     sc.accs.clear();
@@ -1042,15 +1080,17 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &rustc_hash2::FxHashMa
         // layer's (a route is one pushed into).
         let (mut route, mut dropped) = (None, None);
         for (s, source) in blk.sources.iter().enumerate() {
-            let Some(cands) = index.get(source) else { continue };
+            let mut entries = index.entries(layer, *source).peekable();
+            if entries.peek().is_none() {
+                continue;
+            }
             let dropped = *dropped.get_or_insert_with(|| (0..64u32).filter(|&c| (t_slot != NO_CELL_SLOT || c == 0) && sink.minus_one_drop(t_shape, crate::storage::cells::cell(t_slot, c))).fold(0u64, |a, c| a | 1u64 << c));
             // Its entries in the nine regions around the target slot: their
             // grown cells, their first state.
-            let grown = |e: u32| (layer.entries[e as usize].cells, layer.entries[e as usize].first);
             let mut near = [(0u64, 0u32); 9];
-            for &(r, e) in cands {
-                if let Some(at) = around(t_slot, r % SLOTS) {
-                    near[at] = grown(e);
+            for e in entries.clone() {
+                if let Some(at) = around(t_slot, e.region % SLOTS) {
+                    near[at] = (e.cells, e.first);
                 }
             }
             let run = blk.run(s as u32);
@@ -1077,7 +1117,7 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &rustc_hash2::FxHashMa
                 for x in &leaves[of.start as usize..of.end as usize] {
                     let (grown, first) = match near.get(x.at as usize) {
                         Some(&n) => n,
-                        None => cands.binary_search_by_key(&super::region_of(source.0, x.slot), |c| c.0).map_or((0, 0), |i| grown(cands[i].1)),
+                        None => entries.clone().find(|e| e.region % SLOTS == x.slot).map_or((0, 0), |e| (e.cells, e.first)),
                     };
                     // Each grown cell's hull along the transfer.
                     for s_local in bits(x.cells & grown) {
