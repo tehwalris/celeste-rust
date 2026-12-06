@@ -660,8 +660,6 @@ impl<N: Arithmetic> Plan<N> {
 /// every kernel (sized to the largest plan run so far).
 #[derive(Default)]
 struct Cols {
-    /// Per body: the lanes it emits (after the dup masks, then level -1).
-    take: Vec<u16>,
     read_need: Vec<u16>,
     read_miss: Vec<u16>,
     read_placed: Vec<Placed>,
@@ -802,7 +800,6 @@ fn sized<T: Clone + Default>(v: &mut Vec<T>, n: usize) {
 
 impl Cols {
     fn reset<N: Arithmetic>(&mut self, plan: &Plan<N>) {
-        zeroed(&mut self.take, plan.bodies.len());
         zeroed(&mut self.read_need, plan.reads.len());
         sized(&mut self.read_miss, plan.reads.len());
         sized(&mut self.read_placed, plan.reads.len());
@@ -830,8 +827,9 @@ pub(super) struct Slice<'a, N: Arithmetic> {
     pub buf: &'a [u8],
     /// The output buffer's halves' distance (`KernelLanes`).
     pub half: usize,
-    /// Per body, the lanes it emits (`live & !error`, the dup masks applied).
-    pub takes: &'a [u16],
+    /// The bodies that emit, each the lanes it does (`live & !error`, the dup
+    /// masks applied; level -1's drops go, here).
+    pub takes: &'a mut Vec<(u32, u16)>,
     /// Per outcome, its uniform fields keyed (`PartKey`, by key space
     /// generation).
     pub parts: &'a mut [(u64, PartKey<N>)],
@@ -855,11 +853,9 @@ impl<N: KernelLanes> AsmKernel<N> {
         tuples.codes.clear();
         tuples.missed.clear();
         c.reset(plan);
-        c.take[..takes.len()].copy_from_slice(takes);
-        let bodies = || (0..plan.bodies.len()).filter(|&bi| takes[bi] != 0);
         // THE CELLS, per position set.
-        for bi in bodies() {
-            c.pos_need[plan.bodies[bi].pos as usize] |= takes[bi];
+        for &(bi, take) in &*takes {
+            c.pos_need[plan.bodies[bi as usize].pos as usize] |= take;
         }
         let start = (self.room.x, self.room.y);
         for (k, set) in plan.pos.iter().enumerate() {
@@ -870,8 +866,8 @@ impl<N: KernelLanes> AsmKernel<N> {
         // LEVEL -1 first, per column: a dropped cell's row needs no key,
         // transfer or lookup.
         if sink.drops_at_emission() {
-            for bi in bodies() {
-                c.col_need[plan.bodies[bi].column as usize] |= takes[bi];
+            for &(bi, take) in &*takes {
+                c.col_need[plan.bodies[bi as usize].column as usize] |= take;
             }
             for (k, &(shape, pos)) in plan.columns.iter().enumerate() {
                 if c.col_need[k] != 0 {
@@ -879,14 +875,18 @@ impl<N: KernelLanes> AsmKernel<N> {
                     c.col_need[k] = 0;
                 }
             }
-            for bi in bodies() {
-                c.take[bi] &= !c.drop_mask[plan.bodies[bi].column as usize];
-            }
+            takes.retain_mut(|(bi, take)| {
+                *take &= !c.drop_mask[plan.bodies[*bi as usize].column as usize];
+                *take != 0
+            });
+        }
+        if takes.is_empty() {
+            return;
         }
         // The emitted lanes' TARGETS, per column, the columns of one shape
         // and the same cells one.
-        for (bi, b) in plan.bodies.iter().enumerate() {
-            c.col_need[b.column as usize] |= c.take[bi];
+        for &(bi, take) in &*takes {
+            c.col_need[plan.bodies[bi as usize].column as usize] |= take;
         }
         for (k, &(shape, pos)) in plan.columns.iter().enumerate() {
             let (need, cells) = (c.col_need[k], &c.cells[pos as usize]);
@@ -902,20 +902,12 @@ impl<N: KernelLanes> AsmKernel<N> {
         // THE KEYS' READS, each over the lanes of every body naming it.
         let keys = sink.keys();
         let sks: Vec<Option<&ShapeKeys<N>>> = plan.shapes.iter().map(|&h| keys.shape(h)).collect();
-        let mut any = false;
-        for (bi, b) in plan.bodies.iter().enumerate() {
-            let t = c.take[bi];
-            if t == 0 {
-                continue;
-            }
-            any = true;
+        for &(bi, take) in &*takes {
+            let b = &plan.bodies[bi as usize];
             for &r in &plan.body_reads[b.reads.start as usize..b.reads.end as usize] {
-                c.read_need[r as usize] |= t;
+                c.read_need[r as usize] |= take;
             }
-            c.arc_need[b.arc as usize] |= t;
-        }
-        if !any {
-            return;
+            c.arc_need[b.arc as usize] |= take;
         }
         for (r, (shape, f)) in plan.reads.iter().enumerate() {
             let need = c.read_need[r];
@@ -962,11 +954,9 @@ impl<N: KernelLanes> AsmKernel<N> {
         }
         // Each body's emissions: its keys assembled, into the sink.
         let generation = keys.generation();
-        for (bi, (b, body)) in plan.bodies.iter().zip(&self.bodies).enumerate() {
-            let take = c.take[bi];
-            if take == 0 {
-                continue;
-            }
+        for &(bi, take) in &*takes {
+            let bi = bi as usize;
+            let (b, body) = (&plan.bodies[bi], &self.bodies[bi]);
             let template = &self.acc_templates[body.outcome];
             let (shape, sk) = (plan.shapes[b.shape as usize], sks[b.shape as usize]);
             if sk.is_none() {

@@ -203,10 +203,8 @@ impl<N: KernelLanes> AsmKernel<N> {
         // Per-thread reused buffers: a fresh allocation faults every page.
         let mut sc = Scratch::take(self);
         let Scratch { inbuf, outbuf, took, takes, parts, dups, tuples, .. } = &mut sc;
-        dups.next(self.dups.slots.len());
-
         // Utilization tallies, into the sink's stats at the end.
-        let (mut n_bodies, mut n_bodies_taken, mut n_lanes) = (0u64, 0u64, 0u64);
+        let mut n_lanes = 0u64;
         let t_ph = sink.stats.tick(S::PhSetup, t_setup);
         let ((ihalf, ohalf), _) = self.halves();
         self.pack_input(views, lanes, inbuf, ihalf);
@@ -230,6 +228,8 @@ impl<N: KernelLanes> AsmKernel<N> {
         }
         let t_emit = sink.stats.tick(S::PhKernel, t_ph);
         let valid = ((1u32 << n) - 1) as u16;
+        dups.next(self.dups.slots.len());
+        takes.clear();
         for (bi, body) in self.bodies.iter().enumerate() {
             // Tri-state masks, each read where it MAY hold.
             let error = read_zb_may::<N>(outbuf, ohalf, body.error_off);
@@ -258,19 +258,18 @@ impl<N: KernelLanes> AsmKernel<N> {
                     }
                 }
             }
-            takes[bi] = take;
-            n_bodies += 1;
             if take != 0 {
-                n_bodies_taken += 1;
+                takes.push((bi as u32, take));
                 n_lanes += take.count_ones() as u64;
             }
         }
+        let n_taken = takes.len() as u64;
         self.emit(emit::Slice { chunk, lanes, buf: outbuf, half: ohalf, takes, parts, tuples }, sink);
         if t_emit.on() {
             sink.stats.tick(S::PhEmit, t_emit);
         }
         sc.put_back();
-        for (k, v) in [(S::KernelRows, n as u64), (S::KernelSlices, 1), (S::KernelBodies, n_bodies), (S::KernelBodiesTaken, n_bodies_taken), (S::KernelTakes, n_lanes)] {
+        for (k, v) in [(S::KernelRows, n as u64), (S::KernelSlices, 1), (S::KernelBodies, self.bodies.len() as u64), (S::KernelBodiesTaken, n_taken), (S::KernelTakes, n_lanes)] {
             sink.stats.add(k, v);
         }
         true
@@ -411,10 +410,10 @@ pub struct Scratch<N: KernelLanes> {
     kernel: usize,
     inbuf: Vec<u8>,
     outbuf: Vec<u8>,
-    /// Per body, the lanes it took this slice before `dup_refs` masking,
-    /// and after.
+    /// Per body, the lanes it took this slice before `dup_refs` masking;
+    /// the bodies taking any after it.
     took: Vec<u16>,
-    takes: Vec<u16>,
+    takes: Vec<(u32, u16)>,
     dups: DupMemo,
     /// Per outcome, its uniform fields keyed in the key space of generation
     /// `.0` (`PartKey`).
@@ -437,7 +436,7 @@ impl<N: KernelLanes> Scratch<N> {
                     inbuf: vec![0u8; ib],
                     outbuf: vec![0u8; ob],
                     took: vec![0u16; k.bodies.len()],
-                    takes: vec![0u16; k.bodies.len()],
+                    takes: Vec::new(),
                     dups: DupMemo::default(),
                     parts: (0..k.acc_templates.len()).map(|_| (0, PartKey::default())).collect(),
                     tuples: emit::Tuples::default(),

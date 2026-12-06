@@ -184,7 +184,13 @@ impl KernelLanes for LuaF64 {
     }
     #[inline]
     fn eq_slots(buf: &[u8], half: usize, a: usize, b: usize) -> u16 {
-        (0..16).fold(0u16, |m, l| m | ((Self::lane(buf, half, a, l) == Self::lane(buf, half, b, l)) as u16) << l)
+        use core::arch::x86_64::{_mm512_cmpeq_epi64_mask, _mm512_loadu_si512};
+        let eq8 = |h: usize| {
+            let (a, b) = (&buf[h + a..h + a + 64], &buf[h + b..h + b + 64]);
+            // SAFETY: 64 readable bytes each; AVX-512F is enabled in every build.
+            unsafe { _mm512_cmpeq_epi64_mask(_mm512_loadu_si512(a.as_ptr().cast()), _mm512_loadu_si512(b.as_ptr().cast())) as u16 }
+        };
+        eq8(0) | eq8(half) << 8
     }
     #[inline]
     fn eq_word(lo: &[u64; 16], hi: &[u64; 16], w: u128) -> u16 {
