@@ -103,6 +103,29 @@ both ways, all kernels' 78.8 -> 79.2 G (sampled by DSO), the frames'
 fingerprints identical. Its kernel set's build at 16 workers: `llc` 5.02
 -> 3.98 T instructions, assemble 68 -> 40 s.
 
+## The forward outside the kernels (2026-12-06, branch `fwd-overhead`, develop `f3be99b7` -> `e82d0f2b`)
+
+`rewrite bench frame --edges --checkpoint --reps 3 --phase-counts`,
+release, 16 threads: the step's user instructions less the kernels' phase,
+per emission, and the frame's wall (min-max of the reps; the machine shared,
+timed under its lock). Every frame's f/h/e/b lines identical. r62h57,
+r42n and r60s at `c3750fea` (the last commit, the dup refs, moved no wall
+there and their instructions by under 0.3%).
+
+| frame | emissions | outside the kernels, before -> after | frame ms, before -> after |
+|---|---|---|---|
+| (3,0) any% `r0sxfn` 8 px, f68 (the estimate's fixture) | 625.7 M | 852 -> 768 (-10%) | 4319-4404 -> 3484-3492 (-20%) |
+| r62h57 f56 | 18.6 M | 1816 -> 1717 (-5%) | 293-309 -> 275-280 |
+| r42n f60 | 0.9 M | 2347 -> 2237 (-5%) | 56-58 -> 54-58 |
+| r60s step 70 (platforms, split frame) | 192 k | 5957 -> 5204 (-13%) | 37-40 -> 36-38 |
+
+(3,0) f68 by stage, instructions an emission: emit 340 -> 312 (the dup
+refs' lanes filtered, keys and bundles made), unit end 115 -> 89, re-push
+239 -> 217, regions 71 -> 75, decode and kernel input 22 -> 17, the frame
+end and checkpoint 64 -> 57, the kernels 23. Its walls fall twice as fast
+as its instructions: what moved is memory (the in-place unit bundles, the
+touched tables' copies, the dup refs' layout).
+
 ## Room (6,0)'s platforms as one joint key field (2026-12-06, branch `platform-key` against develop `0acc0f5e`)
 
 Any% (6,0) as the profile runs it (`--room 6,0 --split-frame

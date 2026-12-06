@@ -1,9 +1,10 @@
 # ./check.sh perf: each bench frame's STEP in user-space instructions of the
 # RELEASE binary (`bench frame`'s own count around the step, every thread:
 # no kernel build, load or fingerprint; the least of --reps 3; 16 threads).
-# Pinned 2026-11-29 (fwd-one-pass) when the count left the fingerprints. More
+# Pinned 2026-11-29 (fwd-one-pass) when the count left the fingerprints;
+# re-pinned 2026-12-06 (fwd-overhead e82d0f2b, an intended speedup). More
 # than 2% over its pin FAILS. Re-pin (./check.sh perf --pin) only on evidence
 # - an intended speedup, or a change that has to cost - and say why in the commit.
-r62h 13256995934
-r62h57 33199745826
-f42n 5746861641
+r62h 12737573527
+r62h57 31457987016
+f42n 5495816687

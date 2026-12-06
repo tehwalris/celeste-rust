@@ -111,6 +111,33 @@ pub fn wins_of<N: Arithmetic>(rt2: &Rt2<N>, s: &crate::settings::Settings) -> Re
     Ok(wins)
 }
 
+/// The cells `wins_of` reads in a block of `skel`'s shape (by cell): what
+/// the frame end decodes of a new state to test its win (`decode_cells`;
+/// `wave::layer_wins` checks each shape's first piece against a full decode).
+pub(crate) fn win_cells<N: Arithmetic>(skel: &celeste_engine::Template<N>, s: &crate::settings::Settings) -> Vec<bool> {
+    use celeste_engine::runtime2::NONE;
+    use celeste_engine::shape::Cell;
+    let b = skel.empty();
+    let globals = b.shape.globals();
+    let mut want = vec![false; skel.cols.len()];
+    let mut cells: Vec<u32> = vec![globals[celeste_names::global("will_restart") as usize]];
+    cells.extend(celeste_engine::shape::Anchors::room_of(&b).into_iter().flatten());
+    cells.extend(celeste_engine::shape::Anchors::of(&b).pos().into_iter().flat_map(|(x, y)| [x, y]));
+    if s.category.hundred() {
+        let (x, y) = s.room;
+        if let Some(Cell::Arr(items)) = b.global_target(celeste_names::global("got_fruit")).map(|a| &b.cells()[a as usize]) {
+            cells.extend(items.get(crate::game_runner::level_index(x, y) as usize).copied());
+        }
+    }
+    if orb_required(s) {
+        cells.push(globals[crate::compiled::ids().g_max_djump as usize]);
+    }
+    for c in cells.into_iter().filter(|&c| c != NONE) {
+        want[c as usize] = true;
+    }
+    want
+}
+
 /// Per lane: is a room restart PENDING (`will_restart`)? Only `kill_player`
 /// sets it (`restart_room`), and it holds until the reload 15 updates later,
 /// during which no player exists to leave the room: so a row that left the

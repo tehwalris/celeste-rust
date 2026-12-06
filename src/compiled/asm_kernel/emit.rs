@@ -59,21 +59,17 @@ enum Read {
 pub(super) struct Placed([[u64; 16]; 2]);
 
 impl Placed {
-    #[inline]
-    fn splat(v: u128) -> Placed {
-        Placed([[v as u64; 16], [(v >> 64) as u64; 16]])
-    }
-
-    /// `v` in the lanes of `m` (a masked blend).
+    /// `v` in the lanes of `m` (a masked store).
     #[inline]
     fn fill(&mut self, m: u16, v: u128) {
-        if m == 0 {
-            return;
-        }
-        let w = [v as u64, (v >> 64) as u64];
-        for p in 0..2 {
-            for (j, x) in self.0[p].iter_mut().enumerate() {
-                *x = if m >> j & 1 == 1 { w[p] } else { *x };
+        use core::arch::x86_64::{_mm512_mask_storeu_epi64, _mm512_set1_epi64};
+        for (plane, w) in self.0.iter_mut().zip([v as u64, (v >> 64) as u64]) {
+            // SAFETY: AVX-512F is compiled in (`lanes` refuses to build
+            // without); a plane is 16 words, two registers.
+            unsafe {
+                let (at, x) = (plane.as_mut_ptr() as *mut i64, _mm512_set1_epi64(w as i64));
+                _mm512_mask_storeu_epi64(at, m as u8, x);
+                _mm512_mask_storeu_epi64(at.add(8), (m >> 8) as u8, x);
             }
         }
     }
@@ -83,12 +79,41 @@ impl Placed {
         (self.0[1][i] as u128) << 64 | self.0[0][i] as u128
     }
 
-    /// OR `o`'s plane `p` in.
+    /// `part` with the bits `reads` placed ORed in, the high words only of
+    /// those that hold any (`high`); and the lanes they missed (`miss`).
     #[inline]
-    fn or(&mut self, o: &Placed, p: usize) {
-        for (a, b) in self.0[p].iter_mut().zip(&o.0[p]) {
-            *a |= b;
+    fn of_reads(part: u128, reads: &[u32], placed: &[Placed], high: &[bool], miss: &[u16]) -> (Placed, u16) {
+        use core::arch::x86_64::{_mm512_loadu_si512, _mm512_or_si512, _mm512_set1_epi64, _mm512_storeu_si512};
+        // SAFETY (the blocks below): AVX-512F is compiled in (`lanes`); a
+        // plane is 16 words, two registers.
+        let (lo, hi) = unsafe { (_mm512_set1_epi64(part as u64 as i64), _mm512_set1_epi64((part >> 64) as u64 as i64)) };
+        let (mut l, mut h) = ([lo; 2], [hi; 2]);
+        let mut m = 0u16;
+        for &r in reads {
+            let r = r as usize;
+            let p = &placed[r].0;
+            unsafe {
+                for (k, x) in l.iter_mut().enumerate() {
+                    *x = _mm512_or_si512(*x, _mm512_loadu_si512(p[0].as_ptr().add(8 * k).cast()));
+                }
+                if high[r] {
+                    for (k, x) in h.iter_mut().enumerate() {
+                        *x = _mm512_or_si512(*x, _mm512_loadu_si512(p[1].as_ptr().add(8 * k).cast()));
+                    }
+                }
+            }
+            m |= miss[r];
         }
+        let mut out = Placed::default();
+        unsafe {
+            for (k, x) in l.into_iter().enumerate() {
+                _mm512_storeu_si512(out.0[0].as_mut_ptr().add(8 * k).cast(), x);
+            }
+            for (k, x) in h.into_iter().enumerate() {
+                _mm512_storeu_si512(out.0[1].as_mut_ptr().add(8 * k).cast(), x);
+            }
+        }
+        (out, m)
     }
 
     /// Does any lane hold bits past the low word?
@@ -804,17 +829,9 @@ impl<N: KernelLanes> AsmKernel<N> {
                 parts[body.outcome] = (generation, PartKey::of(template, sk));
             }
             let part = &parts[body.outcome].1;
-            let mut packed = Placed::splat(part.key);
-            let mut miss = 0u16;
-            for &r in &plan.body_reads[b.reads.start as usize..b.reads.end as usize] {
-                let p = &c.read_placed[r as usize];
-                packed.or(p, 0);
-                if c.read_high[r as usize] {
-                    packed.or(p, 1);
-                }
-                miss |= c.read_miss[r as usize];
-            }
-            miss &= take;
+            let reads = &plan.body_reads[b.reads.start as usize..b.reads.end as usize];
+            let (packed, miss) = Placed::of_reads(part.key, reads, &c.read_placed, &c.read_high, &c.read_miss);
+            let miss = miss & take;
             let provisional = if part.missing.is_empty() { miss } else { take };
             let mut out_keys = [(0u64, 0u64); 16];
             for i in lanes_of(take) {

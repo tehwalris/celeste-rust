@@ -323,10 +323,17 @@ runs step F -> F+1 of a tree (`ForwardState::at`). It prints the pins: the
 Every rep must agree. Its stderr renders the frame's statistics
 (`storage::stats`, one registry: the `[fwd]` line's and `forward.tsv`'s
 too): per rep a `[bench] rep` line, and the `[cost]` report: per time
-(walls, worker times, and with `--phases` the wave's worker-seconds by
-phase) its min and max over the reps, its share of the wave's budget, its
-hardware counts and its cost per element; the counts, the bytes written
-and the resident sets.
+(walls, worker times, and the wave's worker-seconds by phase: `bench frame`
+times them always) its min and max over the reps, its share of the wave's
+budget, its hardware counts and its cost per element, in time and in
+instructions; the counts, the bytes written and the resident sets. A
+frame end step's instructions are every thread's (the step counters); with
+`--phase-counts` a phase's are its workers' own (each thread's counters
+read with `rdpmc` at the phase timers: ~0.2-0.5% more instructions, so the
+perf tier counts without), and `outside the kernels` is the step's
+instructions less the kernels' phase, per emission: the number the
+forward's overhead work tracks. `--perf-control CTL,ACK` profiles the
+steps alone (`perf record -D -1 --control fifo:CTL,ACK ...`).
 
 `--phases`' `[mem]` lines sample the anonymous resident set and the live
 heap at the phases' boundaries.

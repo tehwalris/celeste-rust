@@ -1,6 +1,6 @@
 //! THE UNIT SINK (`UnitSink`, one per worker, reset per unit): emissions
-//! ORed into BUNDLES by their target's route, nothing looked up or copied;
-//! at the unit's end the chunks of their routes, each with its PUSHES
+//! ORed into BUNDLES in place (one table over the unit, `UnitBundles`); at
+//! the unit's end the chunks of their routes, each with its PUSHES
 //! (plans/architecture.md "The forward: hulls and storage").
 
 use crate::search::hull::{AccOf, HullOf};
@@ -127,8 +127,6 @@ const VERDICT_BATCH: usize = 1024;
 
 /// Entries of `UnitSink::xfer_id_raw`'s cache.
 const XFER_CACHE: usize = 1 << 12;
-/// Entries of `UnitSink::src_seen` (a power of two).
-const SRC_SEEN: usize = 1 << 8;
 
 /// The lanes of a slice mask, lowest first (`layer::bits`).
 #[inline]
@@ -137,7 +135,7 @@ pub(crate) fn lanes_of(m: u16) -> impl Iterator<Item = usize> {
 }
 
 /// A slice's TARGETS in one cell column of one shape (once per column, not
-/// per body): per lane cell, route, bit, source (index, region), offset.
+/// per body): per lane cell, route, bit, source, offset.
 #[derive(Clone, Copy)]
 pub(crate) struct Targets {
     pub(crate) cells: [u32; 16],
@@ -145,12 +143,11 @@ pub(crate) struct Targets {
     local: [u8; 16],
     offset: [u32; 16],
     src: [u32; 16],
-    s_region: [u32; 16],
 }
 
 impl Default for Targets {
     fn default() -> Self {
-        Targets { cells: [0; 16], route: [0; 16], local: [0; 16], offset: [0; 16], src: [0; 16], s_region: [0; 16] }
+        Targets { cells: [0; 16], route: [0; 16], local: [0; 16], offset: [0; 16], src: [0; 16] }
     }
 }
 
@@ -240,55 +237,21 @@ impl<N: Rem> Sources<N> {
         }
     }
 
-    /// The lane of source `s` at `cell` (of unit `unit`).
+    /// The lane of source `s` at `cell` (of unit `unit`), and its entry.
     #[inline]
-    fn lane(&self, unit: u32, s: u32, cell: u32) -> usize {
+    fn lane(&self, unit: u32, s: u32, cell: u32) -> (u32, u32) {
         let (slot, local) = crate::storage::cells::slot_local(cell);
         let mut e = self.src_first[s as usize];
         while e != u32::MAX {
             let (next, sl, mask, lane) = self.entry_next[e as usize];
             if sl == slot && mask >> local & 1 == 1 {
-                return (lane + (mask & ((1u64 << local) - 1)).count_ones()) as usize;
+                return (lane + (mask & ((1u64 << local) - 1)).count_ones(), e);
             }
             e = next;
         }
         panic!("unit {unit}: a bundle's source cell {cell} of source {s} is no lane of the unit")
     }
 
-    /// The EDGES of bundle `b` (target slot `slot`) by the unit ENTRY they
-    /// leave: `f(entry, target cells, shift to their sources)`; into or out
-    /// of `NO_CELL`, one cell at a time and no shift (`lane`).
-    #[inline]
-    fn by_entry(&self, unit: u32, slot: u32, b: &super::route::Ub, mut f: impl FnMut(u32, u64, Option<i32>)) {
-        use super::bundle::{shift_into, source_cell, TO_NONE};
-        let none = crate::storage::cells::NO_CELL_SLOT;
-        if b.o < TO_NONE && slot != none {
-            let mut left = b.mask;
-            let mut e = self.src_first[b.s as usize];
-            while e != u32::MAX && left != 0 {
-                let (next, sl, _, _) = self.entry_next[e as usize];
-                if let Some((inside, k)) = (sl != none).then(|| shift_into(slot, sl, b.o)).flatten() {
-                    let part = left & inside;
-                    if part != 0 {
-                        left &= !part;
-                        f(e, part, Some(k));
-                    }
-                }
-                e = next;
-            }
-            assert!(left == 0, "unit {unit}: a bundle's source cells in no entry of the unit");
-            return;
-        }
-        for c in super::layer::bits(b.mask) {
-            let s_slot = crate::storage::cells::slot_local(source_cell(crate::storage::cells::cell(slot, c), b.o)).0;
-            let mut e = self.src_first[b.s as usize];
-            while e != u32::MAX && self.entry_next[e as usize].1 != s_slot {
-                e = self.entry_next[e as usize].0;
-            }
-            assert!(e != u32::MAX, "unit {unit}: a bundle's source cell in no entry of the unit");
-            f(e, 1u64 << c, None);
-        }
-    }
 }
 
 /// TRANSFER IDS: a pair in the tree's table (`base`, read only) is its
@@ -490,9 +453,13 @@ impl<N: Rem> Default for Pusher<N> {
 impl<N: Rem> Pusher<N> {
     /// The PUSHES of a route's bundles (the route at `slot`): per target
     /// cell the merged `Hull::push`es of its source cells, `(target, cell,
-    /// hull)`, the cells nothing reached left out.
+    /// hull)`, the cells nothing reached left out; and the source regions
+    /// the bundles' edges leave (sorted, distinct).
     #[inline(never)]
-    fn pushes(&mut self, src: &Sources<N>, xfers: &Xfers<N>, unit: u32, slot: u32, targets: &[(Key, u64)], bundles: &[super::route::Ub]) -> Vec<(u32, u8, AccOf<N>)> {
+    fn pushes(&mut self, src: &Sources<N>, xfers: &Xfers<N>, unit: u32, slot: u32, targets: &[(Key, u64)], bundles: &[super::route::Ub]) -> (Vec<(u32, u8, AccOf<N>)>, Vec<u32>) {
+        let mut regions: Vec<u32> = Vec::new();
+        use super::bundle::{shift, shift_into, source_cell, TO_NONE};
+        let none = crate::storage::cells::NO_CELL_SLOT;
         // A slot per target cell reached (a bundle's cells are its target's).
         let (mut slots, mut offs) = (std::mem::take(&mut self.slots), std::mem::take(&mut self.offs));
         offs.clear();
@@ -503,38 +470,55 @@ impl<N: Rem> Pusher<N> {
         }
         slots.clear();
         slots.resize(n as usize, AccOf::<N>::default());
-        // A bundle's edges: (source lane, target cell).
-        let mut edges: Vec<(u32, u8)> = Vec::with_capacity(64);
+        let cache = &mut self.cache;
         for b in bundles {
             let (off, tm) = (offs[b.t as usize], targets[b.t as usize].1);
             debug_assert_eq!(b.mask & !tm, 0, "a bundle's cells outside its target's");
-            let at = |c: u32| (off + (tm & ((1u64 << c) - 1)).count_ones()) as usize;
-            edges.clear();
-            src.by_entry(unit, slot, b, |e, part, k| {
-                let (_, _, lanes, lane) = src.entry_next[e as usize];
-                match k {
-                    Some(k) => {
-                        let s = super::bundle::shift(part, k);
-                        assert!(s & !lanes == 0, "unit {unit}: a bundle's source cell is no lane of the unit");
-                        edges.extend(super::layer::bits(s).map(|s| (lane + (lanes & ((1u64 << s) - 1)).count_ones(), (s as i32 - k) as u8)));
-                    }
-                    None => {
-                        let c = part.trailing_zeros();
-                        let s = super::bundle::source_cell(crate::storage::cells::cell(slot, c), b.o);
-                        edges.push((src.lane(unit, b.s, s) as u32, c as u8));
-                    }
-                }
-            });
             // The bundle's transfer, read at the first push the cache misses.
             let mut xfer = None;
-            for &(lane, c) in &edges {
+            // The edge into target cell `c` from unit lane `lane`.
+            let mut edge = |lane: u32, c: u32| {
                 let h = src.hulls[lane as usize];
-                let pushed = self.cache.get(&h, &h, b.x, || {
+                let pushed = cache.get(&h, &h, b.x, || {
                     let mut a = AccOf::<N>::default();
                     h.push(xfer.get_or_insert_with(|| xfers.get(b.x)), &mut a).then_some(a)
                 });
                 if let Some(a) = pushed {
-                    slots[at(c as u32)].merge(&a);
+                    slots[(off + (tm & ((1u64 << c) - 1)).count_ones()) as usize].merge(&a);
+                }
+            };
+            // Between grid regions, an entry's source cells are one shift of
+            // the target cells (`shift_into`); into or out of `NO_CELL`, cell
+            // by cell.
+            if b.o < TO_NONE && slot != none {
+                let mut left = b.mask;
+                let mut e = src.src_first[b.s as usize];
+                while e != u32::MAX && left != 0 {
+                    let (next, sl, lanes, lane0) = src.entry_next[e as usize];
+                    if let Some((inside, k)) = (sl != none).then(|| shift_into(slot, sl, b.o)).flatten() {
+                        let part = left & inside;
+                        if part != 0 {
+                            left &= !part;
+                            if regions.last() != Some(&src.srcs[e as usize].0) {
+                                regions.push(src.srcs[e as usize].0);
+                            }
+                            let s = shift(part, k);
+                            assert!(s & !lanes == 0, "unit {unit}: a bundle's source cell is no lane of the unit");
+                            for s_local in super::layer::bits(s) {
+                                edge(lane0 + (lanes & ((1u64 << s_local) - 1)).count_ones(), (s_local as i32 - k) as u32);
+                            }
+                        }
+                    }
+                    e = next;
+                }
+                assert!(left == 0, "unit {unit}: a bundle's source cells in no entry of the unit");
+            } else {
+                for c in super::layer::bits(b.mask) {
+                    let (lane, e) = src.lane(unit, b.s, source_cell(crate::storage::cells::cell(slot, c), b.o));
+                    if regions.last() != Some(&src.srcs[e as usize].0) {
+                        regions.push(src.srcs[e as usize].0);
+                    }
+                    edge(lane, c);
                 }
             }
         }
@@ -552,7 +536,9 @@ impl<N: Rem> Pusher<N> {
             (slots, offs) = (Vec::new(), Vec::new());
         }
         (self.slots, self.offs) = (slots, offs);
-        out
+        regions.sort_unstable();
+        regions.dedup();
+        (out, regions)
     }
 }
 
@@ -573,11 +559,8 @@ pub struct UnitSink<'a, N: Rem> {
     drops: Drops,
     verdicts: Verdicts<'a, N>,
     guards: Guards<'a, N>,
-    /// The unit's bundles by route, and its (route, source region) pairs
-    /// (`src_seen`: the ones met, direct mapped, `pair + 1`).
+    /// The unit's bundles.
     bundles: UnitBundles,
-    src_regions: Vec<(u32, u32)>,
-    src_seen: Vec<u64>,
     pub(crate) outbox: Vec<Chunk<N>>,
     /// The worker's statistics (merged at the frame's end).
     pub(crate) stats: super::stats::Stats,
@@ -613,8 +596,6 @@ impl<'a, N: Rem> UnitSink<'a, N> {
             verdicts: Verdicts { marks: prunes.ladder, of: Default::default(), bufs: Vec::new(), at: Vec::new(), disallowed: false },
             guards: Guards { observer: None, observed: Vec::new(), noted: Default::default(), registered: Default::default(), guarded: Default::default(), reference: false, last_shape: 0 },
             bundles: UnitBundles::default(),
-            src_regions: Vec::new(),
-            src_seen: Vec::new(),
             outbox: Vec::new(),
             stats: super::stats::Stats::new(s.phases),
         }
@@ -652,9 +633,6 @@ impl<'a, N: Rem> UnitSink<'a, N> {
     pub(crate) fn begin(&mut self, unit: u32) {
         self.unit = unit;
         self.bundles.clear();
-        self.src_regions.clear();
-        self.src_seen.clear();
-        self.src_seen.resize(SRC_SEEN, 0);
         self.verdicts.clear();
         self.src.clear();
     }
@@ -751,7 +729,6 @@ impl<'a, N: Rem> UnitSink<'a, N> {
             t.local[i] = local as u8;
             let (entry, s_cell) = self.src.lanes[lanes[i]];
             t.src[i] = self.src.src_local[entry as usize];
-            t.s_region[i] = self.src.srcs[entry as usize].0;
             t.offset[i] = super::bundle::offset(s_cell, cell);
         }
     }
@@ -824,16 +801,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         let xfers = e.xfers;
         let mut pending: Option<(u32, Key, u32, u32, u32, u64)> = None;
         for i in lanes_of(take) {
-            let route = t.route[i];
-            // A (route, source region) pair once a unit, mostly: a direct
-            // mapped table of the pairs met (`end` sorts and dedups the rest).
-            let pair = (route as u64) << 32 | t.s_region[i] as u64;
-            let slot = (pair.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SRC_SEEN.trailing_zeros())) as usize;
-            if self.src_seen[slot] != pair + 1 {
-                self.src_seen[slot] = pair + 1;
-                self.src_regions.push((route, t.s_region[i]));
-            }
-            let b = (route, e.keys[i], t.src[i], xfers[i], t.offset[i]);
+            let b = (t.route[i], e.keys[i], t.src[i], xfers[i], t.offset[i]);
             match &mut pending {
                 Some(p) if (p.0, p.1, p.2, p.3, p.4) == b => p.5 |= 1u64 << t.local[i],
                 _ => {
@@ -926,25 +894,12 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         let v = &self.verdicts.of;
         let drop = |route: u32, key: Key, c: u32| v.get(&(route, key, c as u8)) == Some(&VERDICT_NO);
         let buckets = self.bundles.drain(if self.verdicts.disallowed { Some(&drop) } else { None });
-        self.src_regions.sort_unstable();
-        self.src_regions.dedup();
         let sources: std::sync::Arc<[(u32, Key)]> = self.src.unit_sources.as_slice().into();
         let mut buckets = buckets;
         buckets.sort_unstable_by_key(|b| b.0);
-        let mut at = 0usize;
         for (route, targets, bundles) in buckets {
-            let mut src_regions = Vec::new();
-            while let Some(&(r, region)) = self.src_regions.get(at) {
-                if r > route {
-                    break;
-                }
-                if r == route {
-                    src_regions.push(region);
-                }
-                at += 1;
-            }
             let (_, slot) = self.routes.slot(route);
-            let pushes = self.pusher.pushes(&self.src, &self.xfers, self.unit, slot, &targets, &bundles);
+            let (pushes, src_regions) = self.pusher.pushes(&self.src, &self.xfers, self.unit, slot, &targets, &bundles);
             self.outbox.push(Chunk { route, unit: self.unit, worker: self.worker, targets, pushes, sources: sources.clone(), bundles, src_regions });
         }
         self.stats.tick(super::stats::S::PhUnitEnd, t);

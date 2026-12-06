@@ -398,8 +398,9 @@ wave.
   orb's deadline) are decided there;
 - per emission the unit's sink drops level -1's rows (and the ladder's,
   per batch), keys the row and ORs
-  it into a BUNDLE (source key, transfer, offset, target key -> target
-  cells) keyed by the target's ROUTE (shape, region slot);
+  it into its BUNDLE (source key, transfer, offset, target key -> target
+  cells) in place, one table over the unit, keyed by the target's ROUTE
+  (shape, region slot) too;
 - a unit ends as per-route CHUNKS with their pushes. Re-push units make
   pushes only;
 - a finished slice is GATHERED: the transfers first met in it get their
