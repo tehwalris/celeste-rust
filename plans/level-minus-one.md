@@ -178,6 +178,7 @@ same bounds and optima without the filter and with it, its table cold):
 | any% (2,1) f81, `r0sxn` | 196.9 s, 8.9 GB | 56.9 s, 4.4 GB | 3.2 s (2.0 s; 567) |
 | any% (6,0) f69, split, `r0sxf` | 135.7 s, 16.7 GB | 53.2 s, 3.4 GB | 15.8 s (11.4 s; 6,888) |
 | 100% (6,0) f98 (optimum 87), split, `r0sx` | 727 s, 41.5 GB (12-05's) | 242.3 s, 21.0 GB | 26.0 s (11.4 s; 40,575) |
+| 100% (6,0) f87, its optimum, split, `r0sx` | - | 129.0 s, 12.5 GB | 16.3 s (7.6 s; 22,995) |
 
 ## Limits
 
