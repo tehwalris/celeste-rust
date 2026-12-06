@@ -17,9 +17,9 @@
 #     fixtures   every fixture rebuilt against its pinned fingerprint
 #     premerge   the pre-merge tests
 #     estimate   the estimate (`rewrite estimate run`, release): peak memory
-#                and total runtime across the profiled rooms
+#                and total runtime across every room
 #     estimate-check  its correctness pass (the samples by content)
-#     kernels    NIGHTLY (~16 min): the generated code of every profiled
+#     kernels    NIGHTLY (~16 min): the generated code of every
 #                room's every level, by digest
 #     all        every tier above but `estimate` (a timing) and `kernels`
 #
@@ -562,13 +562,13 @@ fixtures() {
 }
 
 # THE ESTIMATE (plans/devloop.md "The estimate"): `estimate` builds the
-# RELEASE binary (the profiles' own) and runs `rewrite estimate run`, every
-# sample timed and the report printed (~40 s with a warm kernel cache);
+# RELEASE binary (the truth's own) and runs `rewrite estimate run`, every
+# sample timed and the report printed (~30 s with a warm kernel cache; it
+# reads the machine-local truth, /var/tmp/celeste-truth);
 # `estimate-check` is its correctness pass, outside every timer: every
 # sample's frames, backward steps and concrete steps again, fingerprinted by
 # content against gates/estimate/ (`--pin` writes them). Both build the
-# samples' fixtures where missing (`rewrite estimate fixtures`) and read the
-# profile store (/var/tmp/celeste-profiles).
+# samples' fixtures where missing (`rewrite estimate fixtures`).
 estimate() {
     must build-release ./safe-run.sh --memory 20G -- ./one-cargo.sh cargo build --release --bins $FULL
     step estimate-fixtures ./safe-run.sh --memory 40G -- "$RB" estimate fixtures
@@ -583,7 +583,7 @@ estimatecheck() {
 }
 
 # THE KERNELS' DIGESTS (gates/estimate/kernels.txt): the code the tracer and
-# the emitter make of every profiled room's every level, traced and emitted but
+# the emitter make of every room's every level (as the truth ran it), traced and emitted but
 # not built. The strongest evidence that a tracer refactor changed nothing;
 # too slow for `all`.
 kernels() {

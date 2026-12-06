@@ -127,11 +127,8 @@ Against the forks' table it replaced (`git show 12d621bc` has the study):
 - the kernel cache does not key on level -1: a filtered search's kernels
   are the unfiltered one's ((3,0)'s three sets, the same kernel text either
   way), and keyed on it they were built again (118 s in (3,0));
-- the estimate: the profiles' level -1 phase, as measured, is 1,061.5 s over
-  31 rooms (the forks' table); this table, cold, 185.5 s. A forward
-  sample's frames are checked against its profile's counts, so the store's
-  100/6_1 is this table's search (its places f137, f138 keep 13% more
-  states);
+- every room's table, cold: 185.5 s, against the forks' table's 1,061.5 s
+  over 31 rooms;
 - the forks' table's code: 2,363 lines and the tracer's level -1 mode
   (uncapped move forks, selects kept, configurations counted).
 

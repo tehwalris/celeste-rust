@@ -156,11 +156,10 @@ wrapper took the whole session down).
   estimate, benchmarks) whenever another session or agent may be timing
   something. A wall time measured beside another multi-core job is not a
   measurement.
-- The profile store (`/var/tmp/celeste-profiles`: one search per room, the
-  estimate's ground truth) and the estimate's fixtures
+- The estimate's truth (`/var/tmp/celeste-truth`: every room's search, as the
+  nightly last ran it) and its fixtures
   (`/var/tmp/celeste-fixtures/estimate`) are machine-local and never
-  committed. A profile's `prefer.txt` is the public community file only;
-  our witnesses live in `~/celeste-private`, never in the repo.
+  committed. Our witnesses live in `~/celeste-private`, never in the repo.
 - Background anything over ~30 s and wait with a Monitor until-loop; do
   not poll.
 - Trees go on DISK (`/var/tmp/celeste-checkpoints`, the default
@@ -190,7 +189,7 @@ budget): a change keeps them byte-identical, or re-pins them on evidence.
 | `big` | the reference and platform frames | ~40 s |
 | `real` | what a change does to whole searches: seven rooms to their real exits | ~3 min |
 | `perf` | milestones and pre-merge: the instruction budget of the RELEASE build (0.5% over a pin, or 1% over the frozen baseline, fails) | ~4 min after an edit (the release build ~3.5 min, the frames 33 s) |
-| `estimate` | what a change does to total runtime and peak memory over every any%/100% room (release `rewrite estimate run`) | ~40 s warm; a commit's first run builds its samples' kernels, ~3.5 min |
+| `estimate` | what a change does to total runtime and peak memory over every any%/100% room (release `rewrite estimate run`) | ~30 s warm; a commit's first run builds its samples' kernels, ~3.5 min |
 | `estimate-check` | the estimate's samples by content against `gates/estimate/` (outside every timer) | ~4 min |
 | `all` | before a merge: every tier, the local goldens, every fixture rebuilt, the pre-merge tests, `estimate-check` (not `estimate`: a timing; nor `kernels`: nightly) | ~18 min after an edit |
 
@@ -252,7 +251,7 @@ kernel registry, the `rewrite` binary in `src/bin/rewrite/`).
 The checks and diagnostics are TOOLS, not core: `src/check/` (the
 differential harness, check arcs, check replay, check reference, check keys through the one
 observer seam `frame::RowCheck`, the gate's fingerprints,
-explain), `src/estimate/` (the estimate: profiles, samples, cost model,
+explain), `src/estimate/` (the estimate: the truth, the samples, the
 report), `src/site/` (the new UI's data) and `src/ui_export.rs` (the old
 UI's); the core names none of them (a conventions test).
 Details: plans/architecture.md.
@@ -310,12 +309,11 @@ frame under `--split-frame`: `settings::Clock`). The most common:
 ./safe-run.sh -- ./target/quick/rewrite gate --search-dir DIR
 ./safe-run.sh -- ./target/quick/rewrite check keys --tree DIR --step F
 ./safe-run.sh -- ./target/quick/rewrite explain --tree DIR --step F --state S
-# THE ESTIMATE: total runtime and peak memory over every profiled room from
-# sampled frames (--detail any/3_0: one room's lines; --startup: model the
-# start-up too, ~3 min more); its correctness pass; the profiles' breakdown.
+# THE ESTIMATE: total runtime and peak memory over every room, last night's
+# searches scaled by sampled frames (--startup: the kernel builds too, ~3
+# min more); its correctness pass.
 flock /var/tmp/celeste-heavy.lock ./safe-run.sh --memory 40G -- ./target/release/rewrite estimate run
 ./safe-run.sh --memory 40G -- ./target/quick/rewrite estimate check [--pin]
-./safe-run.sh -- ./target/quick/rewrite estimate profiles
 # On a real PICO-8, headless (--original: the game as released, celeste_ocaml's celeste.lua).
 ./safe-run.sh -- ./target/quick/rewrite pico8 replay --room 1,0 --inputs tas/room_1_0_exit_frame_99.txt
 ```

@@ -788,7 +788,6 @@ impl<N: KernelLanes> Registry<N> {
                 }
                 let t_made = t0.elapsed().as_secs_f64();
                 unify(&mut kernels, run.settings.threads())?;
-                let fused = kernels.values().map(|k| k.fused_nodes as u64).sum();
                 eprintln!(
                     "[asm build] {} kernels: kernel cache HIT {}, {:.2}s (read and checked {:.2} s, loaded {:.2} s, unified {:.2} s); kernel text {:016x}",
                     kernels.len(),
@@ -799,7 +798,7 @@ impl<N: KernelLanes> Registry<N> {
                     t0.elapsed().as_secs_f64() - t_made,
                     text_digest(&kernels)
                 );
-                let set = KernelSet { hit: true, load_s: t0.elapsed().as_secs_f64(), kernels: kernels.len() as u64, fused, ..Default::default() };
+                let set = KernelSet { hit: true, load_s: t0.elapsed().as_secs_f64(), kernels: kernels.len() as u64, ..Default::default() };
                 crate::search::events::record(crate::search::events::Event::Kernels(set.clone()));
                 return Ok(Registry { kernels, grid: run.settings.region_grid(), set });
             }
@@ -814,27 +813,20 @@ impl<N: KernelLanes> Registry<N> {
         let pool = crate::par::Pool::new(run.settings.threads()).stack(128 * 1024 * 1024);
         let n_workers = pool.workers(refs.len());
         let built = pool.map_mut(&mut refs, |(_, r)| r.lowered.fused.len() as u64, |si, (region, r)| {
-            let t = std::time::Instant::now();
             let (recipe, loaded, llc) = N::build(r, (r.frame.in_rt2.shape_hash(), *region), si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
             let stored = store.is_some().then(|| Ok::<_, anyhow::Error>((recipe.clone(), loaded.bytes()?))).transpose()?;
-            let (key, fused) = ((recipe.shape, recipe.region), recipe.fused_nodes);
-            let kernel = AsmKernel::of(recipe, loaded, room)?;
-            // The kernel's whole job, its `AsmKernel` made.
-            Ok((key, kernel, stored, llc, (fused, t.elapsed().as_secs_f64())))
+            Ok(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded, room)?, stored, llc))
         })?;
-        let pool_s = t_asm.elapsed().as_secs_f64();
         let mut kernels = HashMap::new();
         let mut first: HashMap<(u64, Option<Region>), usize> = HashMap::new();
         let mut entry: Vec<(Recipe<N>, Vec<u8>)> = Vec::new();
         // The slowest `llc` (its seconds and kernel).
         let mut slowest = (0f64, 0usize);
-        let mut walls = Vec::with_capacity(built.len());
-        for (si, ((shape, key), kernel, stored, llc, wall)) in built.into_iter().enumerate() {
+        for (si, ((shape, key), kernel, stored, llc)) in built.into_iter().enumerate() {
             if llc > slowest.0 {
                 slowest = (llc, si);
             }
             entry.extend(stored);
-            walls.push(wall);
             if kernels.insert((shape, key), kernel).is_some() {
                 let slots = |i: usize| refs[i].1.frame.iface.slots.iter().map(crate::trace::iface::show).filter(|p| p.starts_with("__")).collect::<Vec<_>>();
                 anyhow::bail!(
@@ -865,20 +857,7 @@ impl<N: KernelLanes> Registry<N> {
             refs.get(slowest.1).map_or(0, |(_, r)| r.lowered.fused.len()),
             text_digest(&kernels),
         );
-        let mut largest: Vec<u64> = walls.iter().map(|w| w.0 as u64).collect();
-        largest.sort_unstable_by(|a, b| b.cmp(a));
-        let set = KernelSet {
-            trace_s,
-            assemble_s: t_asm.elapsed().as_secs_f64(),
-            pool_s,
-            wall_s: t0.elapsed().as_secs_f64(),
-            workers: n_workers,
-            kernels: kernels.len() as u64,
-            fused: largest.iter().sum(),
-            largest,
-            walls,
-            ..Default::default()
-        };
+        let set = KernelSet { trace_s, assemble_s: t_asm.elapsed().as_secs_f64(), kernels: kernels.len() as u64, ..Default::default() };
         crate::search::events::record(crate::search::events::Event::Kernels(set.clone()));
         Ok(Registry { kernels, grid: run.settings.region_grid(), set })
     }
@@ -1330,48 +1309,25 @@ impl Drop for BuildPurgeDelay {
 
 /// A KERNEL SET'S START-UP (the `[asm build]` lines'): a cache hit's load,
 /// or a build's tracing (the lattice walk, tracing and lowering every
-/// start-room shape) and assembly (`pool_s` its kernels' pool on
-/// `workers`, each kernel's LLVM IR through `llc`, `as` and `ld` and its
-/// `AsmKernel` made; then `unify` and the cache's store); its kernels,
-/// their fused nodes summed, the largest kernels' (a log lists the largest
-/// by bodies, a build every one), and a build's per kernel fused nodes and
-/// wall. `wall_s`: the whole, a sample's to its build thread's end.
+/// start-room shape) and assembly (each kernel's LLVM IR through `llc`, `as`
+/// and `ld`, then `unify` and the cache's store); its kernels.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KernelSet {
     pub hit: bool,
     pub load_s: f64,
     pub trace_s: f64,
     pub assemble_s: f64,
-    pub pool_s: f64,
-    pub wall_s: f64,
-    pub workers: usize,
     pub kernels: u64,
-    pub fused: u64,
-    pub largest: Vec<u64>,
-    pub walls: Vec<(usize, f64)>,
 }
 
-/// THE START-UP OF `run`'S KERNEL SET as a search pays it (`estimate run
-/// --startup`'s sample): built cold into a scratch kernel cache, as a miss
-/// builds and stores it, then loaded back from it, as a hit; each timed
-/// whole, its build thread's end (the purge after it) included.
-pub(crate) fn startup_sample<N: KernelLanes>(run: &crate::settings::Run) -> Result<(KernelSet, KernelSet)> {
-    let root = std::path::PathBuf::from(format!("/var/tmp/celeste-estimate-kernels-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let timed = || -> Result<KernelSet> {
-        let t = std::time::Instant::now();
-        let mut set = build_on_thread::<N>(run, Some(super::cache::Store::at(&root)))?.set;
-        set.wall_s = t.elapsed().as_secs_f64();
-        if set.hit {
-            set.load_s = set.wall_s;
-        }
-        Ok(set)
-    };
-    let (cold, hit) = (timed(), timed());
-    let _ = std::fs::remove_dir_all(&root);
-    let (cold, hit) = (cold?, hit?);
-    anyhow::ensure!(!cold.hit && hit.hit, "the start-up sample: a build then a load from {}, not {} then {}", root.display(), cold.hit, hit.hit);
-    Ok((cold, hit))
+/// `run`'s kernel set BUILT COLD, as a search that misses the kernel cache
+/// builds and stores it, into a scratch cache (`estimate run --startup`):
+/// its seconds, the build thread's end (the purge after it) included.
+pub(crate) fn cold_build_s<N: KernelLanes>(run: &crate::settings::Run) -> Result<f64> {
+    let root = crate::storage::bench::Scratch::new("estimate-kernels")?;
+    let t = std::time::Instant::now();
+    build_on_thread::<N>(run, Some(super::cache::Store::at(root.path())))?;
+    Ok(t.elapsed().as_secs_f64())
 }
 
 /// A registry built on its own big-stack thread under the build's purge
