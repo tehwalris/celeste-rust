@@ -280,7 +280,7 @@ fn apply_loading_frame(game: &str, j: usize, (rx, ry): (i16, i16)) -> Result<Str
 /// The minimal cart's index of room `(rx, ry)`'s first object updated by the
 /// loading frame, the original's J-th: one past the minimal cart's objects
 /// the original creates before it.
-fn minimal_index(room: (i16, i16), j: usize) -> usize {
+pub fn minimal_index(room: (i16, i16), j: usize) -> usize {
     1 + room_objects(room).iter().take(j.saturating_sub(1)).filter(|o| o.minimal).count()
 }
 

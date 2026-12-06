@@ -836,6 +836,7 @@ impl<'a, N: Rem> Backward<'a, N> {
         crate::par::collect_freed();
         st.lap(A::Merge, &mut lap);
         self.stats.merge(&st);
+        super::events::record(super::events::Event::Arc { t, stats: st });
         eprintln!(
             "[arc] f{t:03}: {}; {} changed | anon {:.2} GB: frame {:.2}, runs {:.2}, {} sets {:.2} ({:.2} mapped), the step's {step_sets} sets {:.2} ({step_kept} kept)",
             st.line(),
@@ -943,6 +944,7 @@ impl<'a, N: Rem> Backward<'a, N> {
         }
         let opens: Vec<u32> = self.opens.values().copied().collect();
         let (o_mean, o_max) = (opens.iter().map(|&o| o as f64).sum::<f64>() / opens.len().max(1) as f64, opens.iter().copied().max().unwrap_or(0));
+        super::events::record(super::events::Event::W { nodes: w.len() as u64, spans: w.spans as u64 });
         eprintln!(
             "[arc] backward: {} ({:.3} GB the store); {} target regions read on {o_mean:.1} steps each (at most {o_max}); {} nodes, {} spans, {} distinct sets: W {:.2} GB (nodes and spans {:.2}, sets {:.2}, {:.2} of them mapped)",
             self.stats.line(),

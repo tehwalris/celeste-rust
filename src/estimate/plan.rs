@@ -668,8 +668,9 @@ mod tests {
     fn places_are_where_the_time_is() {
         use crate::settings::Clock;
         let mut l = LevelProfile::default();
-        for (frame, ms) in [(1, 5000.0), (2, 1.0), (3, 1.0), (4, 8.0), (5, 40.0), (6, 50.0)] {
-            let stats = crate::storage::stats::Stats::parse_line(&format!("total_ms {ms}"), false).unwrap();
+        for (frame, ms) in [(1, 5000), (2, 1), (3, 1), (4, 8), (5, 40), (6, 50)] {
+            let mut stats = crate::storage::stats::Stats::default();
+            stats.set(S::Total, ms * 1_000_000);
             l.frames.push(super::super::profile::FrameRow { frame, stats });
         }
         // Frame 1 (the engine's build) aside: 100 ms over frames 2-6.

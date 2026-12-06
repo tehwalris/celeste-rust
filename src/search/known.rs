@@ -184,6 +184,7 @@ fn check<N: KernelLanes>(route: &Route<N>, p: &Pruning<N>) -> anyhow::Result<Opt
             .join(", "),
             t0.elapsed().as_secs_f64()
         );
+        super::events::record(super::events::Event::Known(t0.elapsed().as_secs_f64()));
         return Ok(Some(frame));
     }
     // Per winning lineage (at most 3): where the FORWARD lost the route (the

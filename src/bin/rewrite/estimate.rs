@@ -137,7 +137,7 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
 /// `estimate profiles`.
 fn profiles(a: &ProfilesArgs) -> Result<()> {
     let ps = read_profiles(&a.profiles)?;
-    anyhow::ensure!(!ps.is_empty(), "{}: no profile (a directory with a search's log)", a.profiles.display());
+    anyhow::ensure!(!ps.is_empty(), "{}: no profile (a directory with a finished search)", a.profiles.display());
     if a.pin {
         std::fs::write("gates/estimate/profiles.txt", celeste_rust::estimate::plan::frozen_text(&ps)?)?;
         println!("frozen: gates/estimate/profiles.txt (built in: rebuild, then `rewrite estimate fixtures`)");

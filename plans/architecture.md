@@ -68,8 +68,7 @@ celeste-rust (src/)
                         hull, rem (the decode, the transfer records),
                         tree (a finished tree opened), result, ui_export,
                         inspect, level_minus_one
-                        (the cost-to-go table, its one builder), robust (a
-                        float witness against the libm)
+                        (the cost-to-go table, its one builder)
   engines/              the reference engine (`reference`: the interpreter
                         over RefDomain as a frame step); the tracer's tests
                         that run an engine (oracle, probe)

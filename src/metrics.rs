@@ -173,11 +173,7 @@ pub fn mem_phase(tag: &str) {
     start_sampler();
     let (now, live) = (current_rss_gb(), live_heap_gb());
     let (peak, peak_live) = PHASE.reset(now, live);
-    eprintln!(
-        "[mem] {tag}: anon {now:.2} GB (phase peak {:.2}) live heap {live:.2} GB (phase peak {:.2}) file {:.2} GB, peak {:.2} GB",
-        peak,
-        peak_live,
-        current_file_rss_gb(),
-        peak_rss_gb()
-    );
+    let file = current_file_rss_gb();
+    eprintln!("[mem] {tag}: anon {now:.2} GB (phase peak {peak:.2}) live heap {live:.2} GB (phase peak {peak_live:.2}) file {file:.2} GB, peak {:.2} GB", peak_rss_gb());
+    crate::search::events::record(crate::search::events::Event::Mem { tag: tag.to_string(), anon_gb: now, phase_peak_gb: peak, file_gb: file });
 }

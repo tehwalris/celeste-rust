@@ -336,7 +336,7 @@ impl<R: Registry, const K: usize> Stats<R, K> {
     pub fn shown(&self, s: R) -> f64 {
         self.get(s) as f64 / Self::scale(s)
     }
-    /// What a shown value is multiplied by to be stored.
+    /// A stat's stored value over its shown one.
     fn scale(s: R) -> f64 {
         match s.unit() {
             Unit::Count | Unit::Max => 1.0,
@@ -344,20 +344,6 @@ impl<R: Registry, const K: usize> Stats<R, K> {
             Unit::Wall | Unit::Work => 1e6,
             Unit::Ticks => tsc_hz(),
         }
-    }
-    /// `line`'s fields read back (to its rounding; absent: 0; an unknown
-    /// stat refused). `phases`: whether the ticks were timed.
-    pub fn parse_line(text: &str, phases: bool) -> anyhow::Result<Self> {
-        use anyhow::Context;
-        let mut st = Stats::new(phases);
-        let words: Vec<&str> = text.split_whitespace().collect();
-        anyhow::ensure!(words.len() % 2 == 0, "an odd stats line: {text}");
-        for p in words.chunks(2) {
-            let s = R::by_name(p[0]).with_context(|| format!("an unknown stat `{}`", p[0]))?;
-            let v: f64 = p[1].parse().with_context(|| format!("stat {}: {}", p[0], p[1]))?;
-            st.v[s.index()] = (v * Self::scale(s)).round() as u64;
-        }
-        Ok(st)
     }
     /// The `forward.tsv` row: every stat, `(name, shown)`.
     pub fn row(&self) -> Vec<(&'static str, String)> {

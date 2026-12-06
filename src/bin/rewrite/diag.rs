@@ -1,14 +1,13 @@
 //! THE DIAGNOSTICS of a finished tree and of concrete runs: a tree's
 //! fingerprints (`ckhash`) and its states counted (`census`), a concrete
-//! route that follows given positions (`trajectory`), a float witness
-//! against the host libm (`robust`).
+//! route that follows given positions (`trajectory`).
 
 use anyhow::Result;
 use celeste_core::arith::Fixed;
 use celeste_engine::runtime2::Rt2;
 use celeste_rust::frame::wins_of;
 use celeste_rust::search::inspect::cell_names;
-use celeste_rust::settings::{Arith, Settings};
+use celeste_rust::settings::Settings;
 use celeste_rust::storage::layer::Tree;
 use celeste_rust::storage::Sk;
 use celeste_rust::engines::reference::ReferenceEngine;
@@ -61,14 +60,6 @@ pub struct TrajectoryArgs {
     /// One line per frame: `x,y`, or `-` (any).
     #[arg(long)]
     trajectory: String,
-}
-
-#[derive(clap::Args)]
-pub struct RobustArgs {
-    #[arg(long)]
-    inputs: String,
-    #[arg(long, default_value_t = 8)]
-    random: u64,
 }
 
 pub fn ckhash(run: &Settings, a: CkhashArgs) -> Result<()> {
@@ -316,23 +307,5 @@ pub fn trajectory(cfg: &Settings, a: TrajectoryArgs) -> Result<()> {
     }
     println!("[trajectory] followed to the end: {} states; one input sequence:", layer.len());
     println!("{}", layer[0].1.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","));
-    Ok(())
-}
-
-/// `robust`, under the run's settings `cfg`.
-pub fn robust(cfg: &Settings, a: RobustArgs) -> Result<()> {
-    anyhow::ensure!(matches!(cfg.arith, Arith::Float(_)), "rewrite robust: a float witness (--arith float)");
-    let bytes = celeste_rust::concrete::read_inputs(&a.inputs)?;
-    let rows = celeste_rust::search::robust::report(&bytes, cfg, a.random)?;
-    let base = rows[0].1;
-    let fragile: Vec<&str> = rows.iter().filter(|r| r.1 != base).map(|r| r.0.as_str()).collect();
-    for (name, w) in &rows {
-        println!("[robust] {name}: first win {w:?}{}", if *w == base { "" } else { "  <- DIFFERS" });
-    }
-    if fragile.is_empty() {
-        println!("[robust] ROBUST: every variant wins on glibc's frame ({} variants)", rows.len() - 1);
-    } else {
-        println!("[robust] FRAGILE: {} of {} variants differ ({})", fragile.len(), rows.len() - 1, fragile.join(", "));
-    }
     Ok(())
 }

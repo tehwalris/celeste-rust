@@ -213,7 +213,7 @@ pub fn cart(spec: &Spec) -> Result<String> {
         ]);
     }
     if seeds.is_some() {
-        prelude.push(seed_table(&spec.play));
+        prelude.push(seed_table(&spec.play)?);
     }
 
     let dump_globals = DUMP_GLOBALS.iter().map(|g| format!("' {g} '..tostr({g})")).collect::<Vec<_>>().join("..");
@@ -251,7 +251,7 @@ pub fn cart(spec: &Spec) -> Result<String> {
     if let Some(j) = spec.jank {
         ensure!(j >= 1, "a loading frame's J is an object index >= 1, not {j}");
         let j = match spec.cart {
-            Cart::Minimal => minimal_index(room, j),
+            Cart::Minimal => crate::trace::cart::minimal_index(room, j),
             Cart::Original(_) => j,
         };
         // The jank model: the loading frame of a real transition. The rest
@@ -390,8 +390,14 @@ _init = nil _update = nil _draw = nil";
 /// THE SEEDS' ORDER (plans/correctness.md C11): `__seed_at(x, y)`, the seed
 /// of the seeded object created at pixel (x, y) of the current room, by its
 /// place in the room's creation order (`trace::cart::room_objects`), as the
-/// TAS tools hand them out; 0 where none is given.
-fn seed_table(play: &Play) -> String {
+/// TAS tools hand them out; 0 where none is given. A seed must be a finite
+/// number (it is written into the cart as a literal).
+fn seed_table(play: &Play) -> Result<String> {
+    let literal = |text: &str| -> Result<String> {
+        let v: f64 = text.trim().parse().with_context(|| format!("a seed {text:?} is not a number"))?;
+        ensure!(v.is_finite(), "a seed {text:?} is not finite");
+        Ok(v.to_string())
+    };
     let rooms: Vec<((i16, i16), &[String])> = match play {
         Play::Room { room, seeds, .. } => vec![(*room, seeds.as_deref().unwrap_or(&[]))],
         Play::Chain(segs) => segs.iter().map(|s| (s.room, &s.seeds[..])).collect(),
@@ -400,20 +406,14 @@ fn seed_table(play: &Play) -> String {
         .iter()
         .map(|&(r, seeds)| {
             let seeded = crate::trace::cart::room_objects(r).into_iter().filter(|o| o.seeded);
-            let at: Vec<String> = seeded.enumerate().map(|(i, o)| format!("[\"{},{}\"]={}", o.tx * 8, o.ty * 8, seeds.get(i).map_or("0", |s| s.as_str()))).collect();
-            format!("[{}]={{{}}}", crate::game_runner::level_index(r.0, r.1), at.join(","))
+            let at: Vec<String> = seeded.enumerate().map(|(i, o)| Ok(format!("[\"{},{}\"]={}", o.tx * 8, o.ty * 8, seeds.get(i).map_or(Ok("0".into()), |s| literal(s))?))).collect::<Result<_>>()?;
+            Ok(format!("[{}]={{{}}}", crate::game_runner::level_index(r.0, r.1), at.join(",")))
         })
-        .collect();
-    format!(
+        .collect::<Result<_>>()?;
+    Ok(format!(
         "__seeds_at = {{{}}}\nfunction __seed_at(x, y) local q = __seeds_at[room.x % 8 + room.y * 8] return q and q[x..','..y] or 0 end",
         per_room.join(",")
-    )
-}
-
-/// The minimal cart's index of room `room`'s object the ORIGINAL cart
-/// numbers `j`: one past the minimal cart's objects before it.
-fn minimal_index(room: (i16, i16), j: usize) -> usize {
-    1 + crate::trace::cart::room_objects(room).iter().take(j - 1).filter(|o| o.minimal).count()
+    ))
 }
 
 /// `__gfx__`, `__gff__` and `__map__`: the map's rows 0-31 as 32 lines of
@@ -433,31 +433,6 @@ fn data_sections() -> String {
     }
     let map_lines: Vec<String> = (0..32).map(|r| hex(&map[r * 128..(r + 1) * 128])).collect();
     format!("__gfx__\n{}\n__gff__\n{}\n{}\n__map__\n{}\n", gfx.join("\n"), hex(&flags[..128]), hex(&flags[128..]), map_lines.join("\n"))
-}
-
-/// A Lua number literal as Python's `str(float(text))` writes it: how this
-/// replay has always written a single room's seeds (`0` as `0.0`).
-pub fn py_float(text: &str) -> Result<String> {
-    let v: f64 = text.trim().parse().with_context(|| format!("a seed {text:?} is not a number"))?;
-    ensure!(v.is_finite(), "a seed {text:?} is not finite");
-    // The shortest digits that round-trip, and the decimal point's place.
-    let e = format!("{:e}", v.abs());
-    let (mantissa, exp) = e.split_once('e').expect("an exponent");
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let point = exp.parse::<i32>().expect("an exponent") + 1;
-    let n = digits.len() as i32;
-    let body = if point <= -4 || point > 16 {
-        let m = if n == 1 { digits.clone() } else { format!("{}.{}", &digits[..1], &digits[1..]) };
-        let x = point - 1;
-        format!("{m}e{}{:02}", if x < 0 { '-' } else { '+' }, x.abs())
-    } else if point <= 0 {
-        format!("0.{}{digits}", "0".repeat(-point as usize))
-    } else if point < n {
-        format!("{}.{}", &digits[..point as usize], &digits[point as usize..])
-    } else {
-        format!("{digits}{}.0", "0".repeat((point - n) as usize))
-    };
-    Ok(if v.is_sign_negative() { format!("-{body}") } else { body })
 }
 
 /// The PICO-8 binary's usual place.
@@ -628,15 +603,6 @@ pub fn probe_goldens(pico8: &Path, root: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Python's `str(float(s))`, as this replay wrote single-room seeds.
-    #[test]
-    fn seeds_are_written_as_python_wrote_them() {
-        for (text, py) in [("0", "0.0"), ("0.5", "0.5"), ("-1", "-1.0"), ("0.0001", "0.0001"), ("0.00001", "1e-05"), ("1e16", "1e+16"), ("123.25", "123.25"), ("0.1", "0.1"), ("1e15", "1000000000000000.0"), ("0.3333", "0.3333"), (" 0.25", "0.25")] {
-            assert_eq!(py_float(text).expect("a number"), py, "{text:?}");
-        }
-        assert!(py_float("x").is_err() && py_float("inf").is_err());
-    }
 
     /// The frame lines as the driver prints them.
     #[test]

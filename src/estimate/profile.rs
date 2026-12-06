@@ -1,22 +1,22 @@
-//! A ROOM'S PROFILE: what one `rewrite search` did, read back from its log
-//! (stderr and stdout together) and `result.json` - per forward frame the
-//! `[fwd]` line's statistics, per backward step the `[arc] f` line's, the
+//! A ROOM'S PROFILE: what one `rewrite search` did, read back from its
+//! statistics (`search::events`, `stats.jsonl`) and `result.json` - per
+//! forward frame its statistics, per backward step the arc phase's, the
 //! concrete search's depth-first try and layers, the start-up's walls and
-//! the `[mem]` lines. These are the COUNTS the estimate multiplies by the
-//! samples' costs, and the measured walls and peaks it is validated
-//! against. A search's counts are a function of the search (plans/
-//! architecture.md: every file is byte-identical at any thread count), so a
-//! profile stays valid until a deliberate semantic change; its walls and
-//! peaks are the code's that ran it.
+//! the memory at the phase boundaries. These are the COUNTS the estimate
+//! multiplies by the samples' costs, and the measured walls and peaks it is
+//! validated against. A search's counts are a function of the search
+//! (plans/architecture.md: every file is byte-identical at any thread
+//! count), so a profile stays valid until a deliberate semantic change; its
+//! walls and peaks are the code's that ran it.
 
 use anyhow::{bail, Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::search::backward::A;
+use crate::search::events::Event;
 use crate::storage::stats::{Stats, S};
 
-/// One forward frame: the `[fwd]` line's stats (`Stats::parse_line`), read
-/// in their shown units (`_ms` milliseconds, `_gb` GB, counts).
+/// One forward frame's statistics.
 #[derive(Clone, Copy)]
 pub struct FrameRow {
     pub frame: u32,
@@ -29,13 +29,10 @@ impl FrameRow {
     }
 }
 
-/// One backward step (`[arc] fNNN:`): the arc registry's stats, and the
-/// anonymous resident set after it.
+/// One backward step's statistics.
 #[derive(Clone, Copy)]
 pub struct ArcRow {
-    pub t: u32,
     pub stats: crate::search::backward::ArcStats,
-    pub anon_gb: f64,
 }
 
 impl ArcRow {
@@ -50,19 +47,17 @@ pub struct LevelProfile {
     /// The level's spec (`r0sxn`).
     pub spec: String,
     pub frames: Vec<FrameRow>,
-    /// `[search] level i (...): forward to fF in X s`.
+    /// The forward's wall.
     pub forward_s: f64,
-    /// The engine's build before frame 1 (`[warm] f1`), inside frame 1's
-    /// `total_ms`.
+    /// The engine's builds before its waves, inside those frames' `total_ms`.
     pub warm_s: f64,
     pub arc: Vec<ArcRow>,
-    /// `[arc] backward X s` (the steps and `finish`).
+    /// The backward's wall (the steps and its finish), the reach's, the
+    /// known route's check's.
     pub backward_s: f64,
-    /// `[arc] reach X s`.
     pub reach_s: f64,
-    /// `[known] ...; X s`.
     pub known_s: f64,
-    /// W at the arc phase's end (`[arc] backward:`): its nodes and spans.
+    /// W at the arc phase's end: its nodes and spans.
     pub w_nodes: u64,
     pub w_spans: u64,
 }
@@ -70,10 +65,8 @@ pub struct LevelProfile {
 /// One breadth-first layer of the concrete search.
 #[derive(Clone, Debug)]
 pub struct LayerRow {
-    pub k: u32,
     pub before: u64,
-    pub after: u64,
-    /// The layer's own steps (the log's running total, differenced).
+    /// The layer's own steps.
     pub steps: u64,
     pub s: f64,
     pub rss_gb: f64,
@@ -82,35 +75,28 @@ pub struct LayerRow {
 /// The concrete search (the last level).
 #[derive(Clone, Debug, Default)]
 pub struct ConcreteProfile {
-    pub nodes: u64,
     pub dfs_steps: u64,
     pub dfs_s: f64,
     pub layers: Vec<LayerRow>,
-    /// From the depth-first try's start to the win (`a win at fF after N
-    /// steps, X s`): the breadth-first layers' and the try's.
-    pub total_s: Option<f64>,
 }
 
-/// One `[mem]` line.
+/// The memory at a phase boundary (`metrics::mem_phase`).
 #[derive(Clone, Debug)]
 pub struct MemRow {
     pub tag: String,
     pub anon_gb: f64,
     pub phase_peak_gb: f64,
     pub file_gb: f64,
-    pub peak_gb: f64,
 }
 
 pub use crate::compiled::KernelSet;
 
-/// The start-up's walls: the lattice walks (one for level -1's table, one
-/// for the kernels), the kernel sets (built or loaded), the level -1 table
-/// (built or read).
+/// The start-up: the kernel sets (built or loaded), the level -1 table.
 #[derive(Clone, Debug, Default)]
 pub struct Startup {
-    pub walk_s: Vec<f64>,
     pub kernels: Vec<KernelSet>,
-    /// The level -1 table's build (`None`: read from its cache, or none).
+    /// The level -1 table's wall (`None`: no table), and whether it was
+    /// read from its cache.
     pub l1_build_s: Option<f64>,
     pub l1_read: bool,
 }
@@ -125,15 +111,11 @@ pub struct Profile {
     pub concrete: Option<ConcreteProfile>,
     pub startup: Startup,
     pub mem: Vec<MemRow>,
-    /// `result.json`'s wall and peak (`VmHWM`), or the log's `OPTIMAL ...
-    /// (X s)` line.
+    /// `result.json`'s wall and peak (`VmHWM`).
     pub wall_s: Option<f64>,
-    /// The profile store's `profile.json` totals, where it has one: the
-    /// process's wall (its start and end included), its CPU time, the
-    /// memory cgroup's peak (page cache included).
+    /// The profile store's `profile.json` total, where it has one: the
+    /// process's wall (its start and end included).
     pub process_wall_s: Option<f64>,
-    pub cpu_s: Option<f64>,
-    pub cgroup_peak_gb: Option<f64>,
     /// The 1-minute load averaged over the search (`timeline.tsv`): above
     /// its own workers, other work ran beside it and its walls are
     /// inflated.
@@ -143,9 +125,8 @@ pub struct Profile {
     /// samples), where it has one.
     pub contaminated: Option<bool>,
     pub peak_gb: Option<f64>,
-    /// The log's `[settings]` line (the flags not at their defaults:
-    /// `settings::from_logged`), and its clock (`result.json`'s steps a
-    /// frame).
+    /// The run's flags not at their defaults (`settings::from_logged`), and
+    /// its clock (`result.json`'s steps a frame).
     pub settings: Option<String>,
     pub clock: crate::settings::Clock,
     /// `result.json`'s levels (`--level`) and horizon (frames).
@@ -155,174 +136,81 @@ pub struct Profile {
     /// community TAS the search preferred (`prefer.txt` beside the log),
     /// never our own witness (an unsubmitted route stays private).
     pub route: Option<Vec<u8>>,
-    /// The kernel set whose `N kernels:` line is still to come.
-    pending: Option<KernelSet>,
-}
-
-/// The number after `pre` in `line` (up to a space, `s` or a comma).
-fn num_after(line: &str, pre: &str) -> Option<f64> {
-    let at = line.find(pre)? + pre.len();
-    let tail = &line[at..];
-    let end = tail.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).unwrap_or(tail.len());
-    tail[..end].parse().ok()
 }
 
 impl Profile {
-    /// A search's log (stderr and stdout, in any order of files) and its
-    /// `result.json` (optional), under the name `name`.
-    pub fn parse(name: &str, logs: &[PathBuf], result: Option<&crate::search::result::SearchResult>) -> Result<Profile> {
-        let mut p = Profile { name: name.to_string(), ..Default::default() };
+    /// A search's events (`search::events`) and its record, under the name
+    /// `name`.
+    pub fn of(name: &str, events: Vec<Event>, r: &crate::search::result::SearchResult) -> Result<Profile> {
+        let mut p = Profile {
+            name: name.to_string(),
+            wall_s: Some(r.wall_s),
+            peak_gb: Some(r.peak_gb),
+            clock: crate::settings::Clock { per_frame: r.steps_per_frame },
+            level: r.level.clone(),
+            horizon: r.horizon,
+            ..Default::default()
+        };
         let mut cur = LevelProfile::default();
-        let mut concrete: Option<ConcreteProfile> = None;
-        let mut steps_so_far = 0u64;
-        for path in logs {
-            let text = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
-            for line in text.lines() {
-                p.line(line, &mut cur, &mut concrete, &mut steps_so_far).with_context(|| format!("{}: {line}", path.display()))?;
+        // The concrete search's steps so far (its layers count their own).
+        let mut so_far = 0u64;
+        for e in events {
+            match e {
+                Event::Settings(flags) => {
+                    p.settings.get_or_insert(flags);
+                }
+                Event::Kernels(k) => p.startup.kernels.push(k),
+                Event::LevelMinusOne(s) => p.startup.l1_build_s = Some(s),
+                Event::LevelMinusOneRead => p.startup.l1_read = true,
+                Event::Warm(s) => cur.warm_s += s,
+                Event::Frame { frame, stats } => cur.frames.push(FrameRow { frame, stats }),
+                Event::Level { spec, forward_s } => p.levels.push(LevelProfile { spec, forward_s, ..std::mem::take(&mut cur) }),
+                Event::Arc { stats, .. } => p.last_level()?.arc.push(ArcRow { stats }),
+                Event::Backward(s) => p.last_level()?.backward_s = s,
+                Event::W { nodes, spans } => {
+                    let l = p.last_level()?;
+                    (l.w_nodes, l.w_spans) = (nodes, spans);
+                }
+                Event::Reach(s) => p.last_level()?.reach_s = s,
+                Event::Known(s) => p.last_level()?.known_s = s,
+                Event::Concrete => {
+                    p.concrete.get_or_insert_with(ConcreteProfile::default);
+                }
+                Event::DepthFirst { steps, s } => {
+                    let c = p.concrete.get_or_insert_with(ConcreteProfile::default);
+                    (c.dfs_steps, c.dfs_s) = (steps, s);
+                }
+                Event::Layer { before, steps_so_far, s, rss_gb, .. } => {
+                    p.concrete.get_or_insert_with(ConcreteProfile::default).layers.push(LayerRow { before, steps: steps_so_far.saturating_sub(so_far), s, rss_gb });
+                    so_far = steps_so_far;
+                }
+                Event::Mem { tag, anon_gb, phase_peak_gb, file_gb } => p.mem.push(MemRow { tag, anon_gb, phase_peak_gb, file_gb }),
             }
         }
-        anyhow::ensure!(cur.frames.is_empty(), "{name}: a level's frames after its last `[search] level` line (a log cut short?)");
-        p.concrete = concrete;
-        if let Some(r) = result {
-            p.wall_s = Some(r.wall_s);
-            p.peak_gb = Some(r.peak_gb);
-            p.clock = crate::settings::Clock { per_frame: r.steps_per_frame };
-            p.level = r.level.clone();
-            p.horizon = r.horizon;
-        }
+        anyhow::ensure!(cur.frames.is_empty(), "{name}: a level's frames after its last level's end (a search cut short?)");
         Ok(p)
-    }
-
-    fn line(&mut self, line: &str, cur: &mut LevelProfile, concrete: &mut Option<ConcreteProfile>, steps_so_far: &mut u64) -> Result<()> {
-        if let Some(rest) = line.strip_prefix("[fwd] f") {
-            // `[fwd] f012 name value ...` (not `[fwd] first win`).
-            let Some((f, stats)) = rest.split_once(' ') else { return Ok(()) };
-            let Ok(frame) = f.parse::<u32>() else { return Ok(()) };
-            cur.frames.push(FrameRow { frame, stats: Stats::parse_line(stats, true)? });
-        } else if let Some(rest) = line.strip_prefix("[arc] f") {
-            let Some((t, rest)) = rest.split_once(": ") else { return Ok(()) };
-            let Ok(t) = t.parse::<u32>() else { return Ok(()) };
-            let stats = rest.split(';').next().unwrap_or("");
-            let row = ArcRow { t, stats: crate::search::backward::ArcStats::parse_line(stats, false)?, anon_gb: num_after(rest, "anon ").unwrap_or(0.0) };
-            // After its level's `[search] level` line.
-            self.last_level()?.arc.push(row);
-        } else if line.starts_with("[warm] f1: engine built in ") {
-            cur.warm_s += num_after(line, "built in ").unwrap_or(0.0);
-        } else if line.starts_with("[search] level ") {
-            // The level's forward is done: `[search] level 0 (r0sxn): forward to f79 in 16.0 s`.
-            let spec = line.split_once('(').and_then(|x| x.1.split_once(')')).map(|x| x.0.to_string()).unwrap_or_default();
-            cur.spec = spec;
-            cur.forward_s = num_after(line, " in ").unwrap_or(0.0);
-            self.levels.push(std::mem::take(cur));
-        } else if line.starts_with("[arc] backward ") && line.contains("; optimum") {
-            self.last_level()?.backward_s = num_after(line, "[arc] backward ").unwrap_or(0.0);
-        } else if line.starts_with("[arc] backward: ") {
-            // `...; 805 nodes, 831 spans, 590 distinct sets: W ...`.
-            let tail = line.rsplit_once(" steps each").map_or(line, |x| x.1);
-            let l = self.last_level()?;
-            l.w_nodes = tail.split("; ").nth(1).and_then(|x| x.split(' ').next()?.parse().ok()).unwrap_or(0);
-            l.w_spans = num_after(tail, " nodes, ").unwrap_or(0.0) as u64;
-        } else if line.starts_with("[arc] reach ") && line.contains(" s (") {
-            self.last_level()?.reach_s = num_after(line, "[arc] reach ").unwrap_or(0.0);
-        } else if line.starts_with("[known] level ") {
-            if let Some(at) = line.rfind("; ") {
-                self.last_level()?.known_s = num_after(&line[at..], "; ").unwrap_or(0.0);
-            }
-        } else if line.starts_with("[concrete] ") {
-            let c = concrete.get_or_insert_with(ConcreteProfile::default);
-            if line.contains(" nodes; ") {
-                c.nodes = num_after(line, "[concrete] ").unwrap_or(0.0) as u64;
-            } else if line.starts_with("[concrete] depth-first") {
-                c.dfs_steps = num_after(line, " after ").unwrap_or(0.0) as u64;
-                c.dfs_s = num_after(line, "steps, ").unwrap_or(0.0);
-            } else if line.starts_with("[concrete] layer") {
-                let k = num_after(line, "layer").or_else(|| line["[concrete] layer".len()..].trim_start().split(':').next()?.parse().ok()).unwrap_or(0.0) as u32;
-                let before = num_after(line, ": ").unwrap_or(0.0) as u64;
-                let after = num_after(line, "-> ").unwrap_or(0.0) as u64;
-                let so_far = line.split("; ").nth(1).and_then(|x| x.split(' ').next()?.parse::<u64>().ok()).unwrap_or(0);
-                let s = line.split("steps so far, ").nth(1).and_then(|x| x.split(' ').next()?.parse::<f64>().ok()).unwrap_or(0.0);
-                c.layers.push(LayerRow { k, before, after, steps: so_far.saturating_sub(*steps_so_far), s, rss_gb: num_after(line, "rss ").unwrap_or(0.0) });
-                *steps_so_far = so_far;
-            } else if line.starts_with("[concrete] a win at") {
-                c.total_s = line.rsplit_once(", ").and_then(|x| x.1.trim_end_matches(" s").parse().ok());
-            }
-        } else if line.starts_with("[walk] reached ") {
-            if let Some(s) = line.rsplit_once(" rounds, ").and_then(|x| x.1.split(' ').next()?.parse().ok()) {
-                self.startup.walk_s.push(s);
-            }
-        } else if line.starts_with("[asm build] ") && line.contains(" fused nodes over ") {
-            // Before its set's `N kernels:` line: the fused nodes, the
-            // largest kernels `(bodies, forks, enumerated, fused nodes, ...)`.
-            let fused = line.split(" fused nodes over ").next().and_then(|x| x.rsplit(' ').next()?.parse().ok()).unwrap_or(0);
-            let largest = line.split("): [").nth(1).map_or(Vec::new(), |l| l.split("), (").filter_map(|k| k.trim_start_matches('(').split(", ").nth(3)?.parse().ok()).collect());
-            self.pending = Some(KernelSet { fused, largest, ..Default::default() });
-        } else if line.starts_with("[asm build] ") && line.contains(" kernels: ") {
-            let mut k = self.pending.take().unwrap_or_default();
-            k.kernels = num_after(line, "[asm build] ").unwrap_or(0.0) as u64;
-            if line.contains("kernel cache HIT") {
-                k.hit = true;
-                k.load_s = line.split("HIT ").nth(1).and_then(|x| x.split(", ").nth(1)?.split('s').next()?.parse().ok()).unwrap_or(0.0);
-            } else {
-                k.trace_s = num_after(line, "trace ").unwrap_or(0.0);
-                k.assemble_s = num_after(line, "assemble ").unwrap_or(0.0);
-                k.workers = num_after(line, "s (").unwrap_or(0.0) as usize;
-            }
-            self.startup.kernels.push(k);
-        } else if line.starts_with("[level -1] table ready in ") {
-            self.startup.l1_build_s = num_after(line, "ready in ");
-        } else if line.starts_with("[level -1] table read from ") {
-            self.startup.l1_read = true;
-        } else if let Some(rest) = line.strip_prefix("[mem] ") {
-            let Some((tag, nums)) = rest.split_once(": anon ") else { return Ok(()) };
-            self.mem.push(MemRow {
-                tag: tag.to_string(),
-                anon_gb: num_after(nums, "").unwrap_or(0.0),
-                phase_peak_gb: num_after(nums, "phase peak ").unwrap_or(0.0),
-                file_gb: num_after(nums, "file ").unwrap_or(0.0),
-                peak_gb: num_after(nums, ", peak ").unwrap_or(0.0),
-            });
-        } else if line.starts_with("OPTIMAL ") || line.starts_with("REFUTED") || line.starts_with("no concrete") {
-            // `... (155.2 s); witness ...`, `REFUTED: ... (at; 12.3 s)`.
-            self.wall_s = line.rsplit_once(" s)").and_then(|x| x.0.rsplit(|c| c == '(' || c == ' ').next()?.parse().ok());
-        } else if let Some(flags) = line.strip_prefix("[settings] ") {
-            // The first: the search's own (a tool it runs logs none).
-            if self.settings.is_none() {
-                self.settings = Some(flags.to_string());
-            }
-        }
-        Ok(())
     }
 
     fn last_level(&mut self) -> Result<&mut LevelProfile> {
         match self.levels.last_mut() {
             Some(l) => Ok(l),
-            None => bail!("an arc phase's line before any level's forward"),
+            None => bail!("an arc phase's event before any level's forward"),
         }
     }
 
-    /// The profile of room directory `dir` (named `name`): its logs (every
-    /// `*.log`, `*.err`, `*.out` file) and its `result.json`
-    /// (`SearchResult::read`).
+    /// The profile of room directory `dir` (named `name`): its statistics
+    /// and its `result.json`, the profile store's `profile.json` and
+    /// `timeline.tsv` where it has them, its route (`prefer.txt`).
     pub fn read_dir(name: &str, dir: &Path) -> Result<Profile> {
-        let mut logs: Vec<PathBuf> = std::fs::read_dir(dir)
-            .with_context(|| dir.display().to_string())?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "log" || x == "err" || x == "out"))
-            .collect();
-        logs.sort();
-        anyhow::ensure!(!logs.is_empty(), "{}: no log (`*.log`, `*.err`, `*.out`)", dir.display());
-        let result = [dir.to_path_buf(), dir.join("search")].into_iter().find(|d| d.join("result.json").exists()).map(|d| crate::search::result::SearchResult::read(&d)).transpose()?;
-        let mut p = Profile::parse(name, &logs, result.as_ref())?;
+        let result = crate::search::result::SearchResult::read(dir)?;
+        let mut p = Profile::of(name, crate::search::events::read(dir)?, &result)?;
         if dir.join("prefer.txt").exists() {
             p.route = Some(crate::concrete::read_inputs(&dir.join("prefer.txt").display().to_string())?);
         }
         let pj = dir.join("profile.json");
         if pj.exists() {
             let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pj)?).with_context(|| pj.display().to_string())?;
-            let t = &v["totals"];
-            p.process_wall_s = t["wall_s"].as_f64();
-            p.cpu_s = t["cpu_s"].as_f64();
-            p.cgroup_peak_gb = t["cgroup_peak_gb"].as_f64();
+            p.process_wall_s = v["totals"]["wall_s"].as_f64();
             p.contaminated = v["load"]["contaminated"].as_bool();
         }
         let tl = dir.join("timeline.tsv");
@@ -338,7 +226,7 @@ impl Profile {
     }
 
     /// The forward's time: every level's frames' `total_ms`, less the
-    /// engine's build inside frame 1 (start-up's).
+    /// engines' builds inside them (start-up's).
     pub fn forward_s(&self) -> f64 {
         self.levels.iter().map(|l| l.frames.iter().map(|f| f.get(S::Total)).sum::<f64>() / 1e3 - l.warm_s).sum()
     }
@@ -347,49 +235,57 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::result::{SearchResult, Verdict};
 
-    /// A search's log read back: the levels' frames and arc steps, the
-    /// concrete search, the start-up, the walls.
+    /// A search's statistics read back with its record: the levels' frames
+    /// and arc steps, the concrete search (its layers' own steps), the
+    /// start-up, the memory.
     #[test]
-    fn a_search_log_reads_back() {
-        let dir = std::env::temp_dir().join(format!("estimate-profile-{}", std::process::id()));
+    fn a_search_reads_back() {
+        let dir = crate::testutil::TestDir::new("estimate-profile");
         std::fs::create_dir_all(&dir).unwrap();
-        let log = "\
-[settings] --room 5,3 --level-minus-one 79,5
-[search] room 5,3, levels r0sxn, horizon 79
-[level -1] table ready in 123.4 s (S = 5): the start state's d = 47
-[asm build] 12 output shapes over 2081 outcome templates; 67202 template cells widened uniform -> typed by the union (32.29 per template); 105832 bodies, 1547633 fused nodes over 407 input shapes; largest kernels (bodies, forks, forks enumerated, fused nodes, frame, region): [(480, 12, 9, 3800, \"0.1 MB\", \"(2,0)\", \"kernel_a_31\"), (160, 10, 8, 2549, \"0.0 MB\", \"(3,0)\", \"kernel_b_41\")]
-[asm build] 407 kernels: trace 8.14s, assemble 5.09s (16 workers); kernel cache MISS 2f13, stored; kernel text 1cf8
-[warm] f1: engine built in 13.6 s, before the wave
-[fwd] f001 lanes_in 1 lanes_raw 1 wave_ms 2 total_ms 13600
-[fwd] first win at f78
-[fwd] f002 lanes_in 491 lanes_raw 17010 repush_edges 1264 wave_ms 5 total_ms 12
-[search] level 0 (r0sxn): forward to f2 in 16.0 s; first win Some(78)
-[mem] forward: anon 1.05 GB (phase peak 1.05) live heap 0.61 GB (phase peak 0.61) file 0.02 GB, peak 5.21 GB
-[arc] f001: changed 19 in_edges 31 emissions 31 nodes 16 read_ms 1; 13 changed | anon 0.17 GB: frame 0.00
-[arc] backward 0.08 s; optimum Some(78) (steps)
-[concrete] 2651 nodes; 16 workers; the arc bound f78
-[concrete] depth-first at the bound f78: no win (exhaustive) after 4085 steps, 3.3 s
-[concrete] layer  32: 1 states -> 7 inside W; 55 steps so far, 0.0 s, rss 1.2 GB
-[concrete] layer  33: 7 states -> 9 inside W; 131 steps so far, 0.1 s, rss 1.2 GB
-[concrete] a win at f79 after 105673 steps, 15.2 s
-OPTIMAL win frame: 79 (155.2 s); witness w.txt
-";
-        std::fs::write(dir.join("search.log"), log).unwrap();
+        // `total_ms` in ns.
+        let frame = |frame, stats: &[(S, u64)]| {
+            let mut st = Stats::default();
+            for &(s, v) in stats {
+                st.set(s, v);
+            }
+            Event::Frame { frame, stats: st }
+        };
+        let mut arc = crate::search::backward::ArcStats::default();
+        arc.set(A::InEdges, 31);
+        let events = vec![
+            Event::Settings("--room 5,3 --level-minus-one 79,5".into()),
+            Event::LevelMinusOne(123.4),
+            Event::Kernels(KernelSet { kernels: 407, fused: 1547633, ..Default::default() }),
+            Event::Warm(13.6),
+            frame(1, &[(S::Emissions, 1), (S::Total, 13_600_000_000)]),
+            frame(2, &[(S::Emissions, 17010), (S::RepushEdges, 1264), (S::Total, 12_000_000)]),
+            Event::Level { spec: "r0sxn".into(), forward_s: 16.0 },
+            Event::Mem { tag: "forward".into(), anon_gb: 1.05, phase_peak_gb: 1.05, file_gb: 0.02 },
+            Event::Arc { t: 1, stats: arc },
+            Event::Backward(0.08),
+            Event::W { nodes: 805, spans: 831 },
+            Event::Concrete,
+            Event::DepthFirst { steps: 4085, s: 3.3 },
+            Event::Layer { k: 32, before: 1, steps_so_far: 55, s: 0.0, rss_gb: 1.2 },
+            Event::Layer { k: 33, before: 7, steps_so_far: 131, s: 0.1, rss_gb: 1.2 },
+        ];
+        crate::search::events::write_events(&dir, &events).unwrap();
+        let r = SearchResult { format: crate::search::result::FORMAT, room: (5, 3), level: "r0sxn".into(), horizon: 79, ceiling: true, steps_per_frame: 1, levels: Vec::new(), verdict: Verdict::Optimal, optimal: Some(79), witness: None, witness_file: None, witness_path: None, marks: None, wall_s: 155.2, peak_gb: 5.21, error: None, dual: None };
+        r.write(&dir).unwrap();
         let p = Profile::read_dir("any/5_3", &dir).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(p.settings.as_deref(), Some("--room 5,3 --level-minus-one 79,5"));
         assert_eq!((p.levels.len(), p.levels[0].spec.as_str(), p.levels[0].frames.len()), (1, "r0sxn", 2));
         let f2 = &p.levels[0].frames[1];
         assert_eq!((f2.frame, f2.get(S::Emissions), f2.get(S::RepushEdges), f2.get(S::Grown)), (2, 17010.0, 1264.0, 0.0));
         assert_eq!((p.levels[0].warm_s, p.levels[0].forward_s, p.levels[0].backward_s), (13.6, 16.0, 0.08));
         assert!((p.forward_s() - 0.012).abs() < 1e-9, "the frames less the engine's build: {}", p.forward_s());
-        assert_eq!((p.levels[0].arc.len(), p.levels[0].arc[0].get(A::InEdges), p.levels[0].arc[0].anon_gb), (1, 31.0, 0.17));
+        assert_eq!((p.levels[0].arc.len(), p.levels[0].arc[0].get(A::InEdges), p.levels[0].w_nodes, p.levels[0].w_spans), (1, 31.0, 805, 831));
         let c = p.concrete.as_ref().unwrap();
-        assert_eq!((c.nodes, c.dfs_steps, c.dfs_s, c.total_s), (2651, 4085, 3.3, Some(15.2)));
-        assert_eq!(c.layers.iter().map(|l| (l.k, l.before, l.after, l.steps)).collect::<Vec<_>>(), [(32, 1, 7, 55), (33, 7, 9, 76)]);
-        let k = KernelSet { trace_s: 8.14, assemble_s: 5.09, workers: 16, kernels: 407, fused: 1547633, largest: vec![3800, 2549], ..Default::default() };
-        assert_eq!((p.startup.l1_build_s, p.startup.kernels.clone()), (Some(123.4), vec![k]));
-        assert_eq!((p.wall_s, p.mem.len(), p.mem[0].peak_gb), (Some(155.2), 1, 5.21));
+        assert_eq!((c.dfs_steps, c.dfs_s), (4085, 3.3));
+        assert_eq!(c.layers.iter().map(|l| (l.before, l.steps)).collect::<Vec<_>>(), [(1, 55), (7, 76)]);
+        assert_eq!((p.startup.l1_build_s, p.startup.l1_read, p.startup.kernels[0].fused), (Some(123.4), false, 1547633));
+        assert_eq!((p.wall_s, p.peak_gb, p.mem[0].file_gb, p.horizon), (Some(155.2), Some(5.21), 0.02, 79));
     }
 }
