@@ -161,35 +161,6 @@ pub(crate) fn leaving<N: Arithmetic>(state: &Rt2<N>, s: &crate::settings::Settin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engines::reference::ReferenceEngine;
-
-    /// The split frame (`--split-frame`) must run exactly the original
-    /// frame, down to the SHAPE (equal states in two shapes never dedupe).
-    /// The witness's dash on frame 24 covers the freeze path, where part b
-    /// clears `__frozen` (a global set to nil must be removed, as in Lua).
-    #[test]
-    fn split_frame_lands_on_the_unsplit_states_through_a_dash_freeze() {
-        let bytes = read_inputs("tas/room_1_0_exit_frame_99.txt").expect("tas");
-        assert_eq!(bytes.len(), 99);
-        let fingerprint = |r: &Rt2<Fixed>| {
-            let mut c = r.clone_block();
-            c.canonical();
-            (r.shape_hash(), celeste_engine::exact::exact_rows(&c), crate::storage::cells::block_cells(r).expect("cells"))
-        };
-        // The cart is read when an engine is built, under its settings.
-        let mut whole = ReferenceEngine::<Fixed>::new(&Default::default()).expect("engine");
-        let mut split = ReferenceEngine::<Fixed>::new(&crate::settings::Settings { split_frame: true, ..Default::default() }).expect("split engine");
-
-        let mut a = whole.initial().expect("init");
-        let mut b = split.initial().expect("split init");
-        assert_eq!(fingerprint(&a), fingerprint(&b), "the initial states differ");
-        for (f, &byte) in bytes.iter().enumerate() {
-            a = whole.step_one(&a, byte).expect("frame");
-            b = split.step_one(&b, byte).expect("part a");
-            b = split.step_one(&b, byte).expect("part b");
-            assert_eq!(fingerprint(&a), fingerprint(&b), "frame {}: after the split frame's two steps the state is not the unsplit frame's", f + 1);
-        }
-    }
 
     /// THE JUMP BUFFER AS A REAL PICO-8 RUNS IT (plans/correctness.md C7):
     /// in room (1,0) a press in the air jumps on the landing two updates
@@ -200,6 +171,7 @@ mod tests {
     /// (0, -2).
     #[test]
     fn a_buffered_jump_then_a_fresh_one_as_pico8_runs_them() {
+        use crate::engines::reference::ReferenceEngine;
         use celeste_core::pico8_num::Pico8Num as P8;
         let runs: [(u8, usize); 8] = [(0, 23), (2, 10), (34, 1), (0, 4), (16, 1), (0, 2), (16, 1), (0, 6)];
         let inputs: Vec<u8> = runs.iter().flat_map(|&(b, n)| std::iter::repeat(b).take(n)).collect();

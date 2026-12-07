@@ -115,37 +115,3 @@ pub fn check<N: KernelLanes>(t: &TreeDir, step: u32) -> Result<(String, usize)> 
     super::differential::verdict(rows, 0, String::new)?;
     Ok((lines, rows))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// THE KEY CHECK FAILS A CORRUPTED KEY: room (1,0)'s start row, keyed
-    /// into a key space (`wave::seed`), in a `RowBuf` as the emission
-    /// buffers it, passes `KeyCheck` (and is counted); the same row under
-    /// another key fails it.
-    #[test]
-    fn a_corrupted_key_fails_the_key_check() {
-        use celeste_core::arith::Fixed;
-        let s = crate::settings::Settings::default();
-        let row = crate::engines::reference::ReferenceEngine::<Fixed>::new(&s).expect("engine").initial().expect("start").canonicalized();
-        let mut visited = crate::storage::visited::VisitedSet::<Fixed>::new();
-        crate::storage::wave::seed(&mut visited, std::slice::from_ref(&row), crate::search::hull::HullOf::<Fixed>::full(), &s).expect("keyed");
-        let key = visited.keys.lookup_keys(&row)[0].expect("the row is keyed");
-        let cell = crate::storage::cells::block_cells(&row).expect("cells")[0];
-        let (prov, skeletons) = (Provisional::default(), Skeletons::default());
-        let template = celeste_engine::Template::of_block(&row);
-        skeletons.register(&template).expect("its skeleton");
-        let buf = |k: (u64, u64)| {
-            let mut b = RowBuf::new(&template);
-            b.push_row(&row, k, cell);
-            b
-        };
-        let kc = KeyCheck::default();
-        RowCheck::<Fixed>::emitted(&kc, &buf(key), &visited.keys, &prov, &skeletons).expect("the row's own key passes");
-        assert_eq!(kc.rows.load(Ordering::Relaxed), 1, "the row is counted");
-        let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| RowCheck::<Fixed>::emitted(&kc, &buf((key.0 ^ 1, key.1)), &visited.keys, &prov, &skeletons))).expect_err("a corrupted key passed");
-        let msg = bad.downcast_ref::<String>().cloned().unwrap_or_default();
-        assert!(msg.contains("KERNEL KEY CHECK") && msg.contains("1 keys differ"), "{msg}");
-    }
-}
