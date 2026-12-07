@@ -33,7 +33,8 @@ pub(crate) fn decode_rows<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>,
 
 /// `decode_rows` for a reader of some cells (`want`): the position and the
 /// cells every row of the shape holds alike are decoded, a value cell whose
-/// rows may differ only where wanted (NIL where not).
+/// rows may differ only where wanted; where not, a column WITHOUT ROWS, which
+/// a reader cannot take for values.
 pub(crate) fn decode_cells<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>, rows: &[(Key, u32)], want: impl Fn(usize) -> bool) -> Result<Rt2<N>> {
     let s = keys.shape(skel.shape_hash()).ok_or_else(|| anyhow!("decode: shape {:016x} is not in the key space", skel.shape_hash()))?;
     let n = rows.len();
@@ -75,7 +76,7 @@ pub(crate) fn decode_cells<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>
                 let f = s.field(c).ok_or_else(|| anyhow!("decode: shape {shape:016x} cell {c} has no dictionary"))?;
                 match f.bits() {
                     0 => one(f, f.code(0)),
-                    _ if !want(c) => Ok(Col::U(AV::Nil)),
+                    _ if !want(c) => Ok(Col::V(Vec::new())),
                     _ => column(skel.cols[c], runs.len(), end, |r| code_in(f, c, runs[r].0)),
                 }
             }
@@ -84,7 +85,7 @@ pub(crate) fn decode_cells<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>
                 let member = |i: u32| f.row(i)[slot as usize];
                 match f.bits() {
                     0 => one(f, member(0)),
-                    _ if !want(c) => Ok(Col::U(AV::Nil)),
+                    _ if !want(c) => Ok(Col::V(Vec::new())),
                     _ => {
                         if tuples.is_empty() {
                             tuples = runs.iter().map(|r| index_in(f, c, r.0)).collect::<Result<_>>()?;

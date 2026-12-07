@@ -1245,15 +1245,17 @@ fn layer_wins<N: Rem>(visited: &VisitedSet<N>, next: &Layer<N>, frame: u32, s: &
             chunks.push((ti, a..t.len() as u32));
         }
     }
-    // Per shape the cells a win reads, and its first chunk (decoded whole
-    // and compared).
+    // Per shape the cells a win reads (from its first row), and its first
+    // chunk (decoded whole and compared).
     let mut reads: FxHashMap<u64, Vec<bool>> = FxHashMap::default();
     let mut firsts: rustc_hash::FxHashSet<usize> = Default::default();
-    for (k, (ti, _)) in chunks.iter().enumerate() {
-        let shape = visited.shape_hash(tables[*ti].0 / crate::storage::cells::SLOTS);
+    for (k, (ti, rg)) in chunks.iter().enumerate() {
+        let (region, t) = (tables[*ti].0, &tables[*ti].1);
+        let shape = visited.shape_hash(region / crate::storage::cells::SLOTS);
         if let std::collections::hash_map::Entry::Vacant(v) = reads.entry(shape) {
             let skel = next.skeletons.get(&shape).ok_or_else(|| anyhow!("no skeleton of shape {shape:016x}"))?;
-            v.insert(crate::frame::win_cells(skel, s));
+            let first = (t.key(rg.start), crate::storage::cells::cell(region % crate::storage::cells::SLOTS, t.mask(rg.start).trailing_zeros()));
+            v.insert(crate::frame::win_cells(&super::decode::decode_rows(&visited.keys, skel, &[first])?, s));
             firsts.insert(k);
         }
     }
@@ -1736,5 +1738,60 @@ mod tests {
         let mut alone = KeySpace::<Fixed>::new();
         alone.absorb(&refs);
         assert_eq!(alone.shape(start.shape_hash()).and_then(|k| k.joint()).map(|j| j.len()), Some(tuples));
+    }
+
+    /// A WIN IS DECIDED ON EVERY CELL IT READS, where a shape's rows differ
+    /// in it too: in the room and out of it (room (6,2) any%, step 73), out of
+    /// it with the berry and without it (100%; the cart's `got_fruit` grows
+    /// as it is taken, so its rows have other shapes: made up here).
+    /// `layer_wins`, which decodes those cells alone, decides as `seed` does
+    /// on the whole rows, in a shape's first chunk (compared with a full
+    /// decode) and after it.
+    #[test]
+    fn a_win_is_decided_where_a_shapes_rows_differ() {
+        use crate::settings::Category;
+        use celeste_engine::runtime2::{Col, AV};
+        use celeste_engine::shape::{Anchors, Cell, Shape};
+        // Rows (out of the room, the berry taken), each in a region of its own.
+        let cases: [(Category, &[(bool, bool)]); 5] = [
+            (Category::Any, &[(false, false), (true, false)]),
+            (Category::Any, &[(true, false), (false, false)]),
+            (Category::Hundred, &[(true, false), (true, true)]),
+            (Category::Hundred, &[(true, true), (true, false)]),
+            (Category::Hundred, &[(false, false), (false, true), (true, false), (true, true)]),
+        ];
+        for (category, rows) in cases {
+            let s = Settings { room: (0, 0), category, ..Default::default() };
+            let mut start = start_of(&s);
+            // `got_fruit = {false}`, the room's berry its one item.
+            let (list, mut cells) = (start.global_target(celeste_names::global("got_fruit")).expect("a list"), start.cells().to_vec());
+            let berry_cell = cells.len();
+            cells[list as usize] = Cell::Arr(Box::new([berry_cell as u32]));
+            cells.push(Cell::Val);
+            start.cols.push(Col::U(AV::Bool(false)));
+            start.shape = Shape::intern(cells, start.shape.globals().to_vec());
+            let pos = Anchors::of(&start).pos().expect("the spawning player");
+            let [rx, ry] = Anchors::room_of(&start).expect("the room");
+            let blocks: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, &(out, berry))| {
+                    let mut b = start.clone_block();
+                    let num = |v: i16| Col::U(AV::Num(Fixed::from_i16(v)));
+                    let (x, y) = if out { s.win_room() } else { s.room };
+                    (b.cols[rx as usize], b.cols[ry as usize]) = (num(x), num(y));
+                    b.cols[pos.0 as usize] = num(32 * i as i16);
+                    b.cols[berry_cell] = Col::U(AV::Bool(berry));
+                    b
+                })
+                .collect();
+            let what = format!("{category:?} {rows:?}");
+            let mut visited = VisitedSet::new();
+            let wave = seed(&mut visited, &blocks, Hull::full(), &s).unwrap_or_else(|e| panic!("{what}: {e:#}"));
+            let next = &wave.frontier.new;
+            assert_eq!((visited.shapes().len(), next.set.tables().len()), (1, rows.len()), "{what}: one shape, a region a row");
+            assert_eq!(wave.wins.len(), 1, "{what}: one row wins");
+            assert_eq!(layer_wins(&visited, next, 0, &s, None).unwrap_or_else(|e| panic!("{what}: {e:#}")), wave.wins, "{what}");
+        }
     }
 }
