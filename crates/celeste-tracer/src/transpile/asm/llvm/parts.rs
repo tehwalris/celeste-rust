@@ -1,14 +1,13 @@
-//! A LARGE KERNEL IN PARTS. `llc`'s cost grows faster than linearly with one
-//! function's size where thousands of values are live at once, each with
-//! thousands of uses, in ONE basic block: the greedy register allocator's
-//! interference and local splitting, the machine scheduler's per-register use
-//! lists and pressure tracking, stack-slot colouring (measured 2026-11-28 on
-//! room (3,0)'s kernels, `jit::LLC_FLAGS`' doc). So a body past `CUT_ABOVE`
+//! A KERNEL IN PARTS. `llc`'s cost grows faster than linearly with one
+//! function's size where hundreds of values are live at once, each with
+//! hundreds of uses, in ONE basic block: the greedy register allocator's
+//! interference and local splitting, the machine scheduler's use lists and
+//! pressure tracking, stack-slot colouring. So a body past `CUT_ABOVE`
 //! live instructions is emitted as functions of about `PART` each, called in
-//! order by the kernel; a value one part defines and a later one reads goes
+//! order by the kernel. A value one part defines and a later one reads goes
 //! through the output buffer past the roots (`Compiled::out_bytes` holds
-//! them). Each part is straight-line with its values its own: to `llc`, a
-//! kernel of `PART` instructions. A body past `BUDGET` is refused.
+//! them), for the spill it would have been; one that is loaded (an input, a
+//! call-out's result) is loaded again. A body past `BUDGET` is refused.
 //!
 //! The body is read back from the emitter's own text (`Line::parse`, every
 //! form it writes; anything else is an error), so what crosses a cut is
@@ -16,29 +15,26 @@
 //! reaches are dropped first, from a whole kernel too (the emitter writes
 //! both planes of every boolean, and a `live` is read by one).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
 use anyhow::{bail, Result};
 
 /// Live instructions a part holds (a cut falls at the first allowed point
-/// past it). Measured on room (3,0)'s kernel of 126k fused nodes (260k live
-/// instructions; whole, 283 G instructions of `llc`, 45 s): parts of 4k /
-/// 8k / 16k cost 107 / 111 / 117 G and emit 403k / 394k / 390k
-/// instructions against the whole kernel's 365k (with fewer spills: the
-/// crossing values' loads and stores are the difference).
-const PART: usize = 8192;
+/// past it). Measured 2026-12-07, `llc`'s CPU-s on room (3,0) `r0sxfn`'s 354
+/// functions, and their instructions: parts of 8192 (past 32768) 189 s and
+/// 5.64 M, 2048 136 and 5.81, 1024 118 and 5.86, 512 96 and 5.91, 256 93 and
+/// 6.10. The kernels' speed did not move (a crossing value's store and load
+/// were a spill and a reload).
+const PART: usize = 512;
 
 /// A body of more live instructions than this is cut into parts; one of at
-/// most this many is emitted whole, as written. Cut at 47k and 154k live
-/// instructions, `llc` costs 22% less for 2-8% more code; the perf tier's
-/// kernels are all far below.
-const CUT_ABOVE: usize = 4 * PART;
+/// most this many is emitted whole, as written.
+const CUT_ABOVE: usize = PART * 3 / 2;
 
-/// THE BUDGET: a body of more live instructions is refused. Cut into parts,
-/// `llc` takes about 0.5 G instructions per thousand (0.05 s), so this many
-/// cost it ~25 s; and a kernel is branch-free, so EVERY lane its rows send
-/// it computes all of it.
+/// THE BUDGET: a body of more live instructions is refused. `llc` takes about
+/// 20 ms per thousand, so this many cost it ~10 s; and a kernel is
+/// branch-free, so EVERY lane its rows send it computes all of it.
 const BUDGET: usize = 500_000;
 
 /// A kernel REFUSED for its size (`BUDGET`): its live instructions.
@@ -53,7 +49,7 @@ impl std::fmt::Display for OverBudget {
             f,
             "{} live LLVM instructions, past the kernels' budget of {BUDGET}: `llc` would take about {:.0} s on it, and every lane sent to this (shape, region) would compute all of it (a finer `--region` grid makes smaller kernels)",
             self.live,
-            self.live as f64 * 5e-5
+            self.live as f64 * 2e-5
         )
     }
 }
@@ -69,6 +65,7 @@ struct Line<'a> {
     uses: Vec<&'a str>,
     /// A store or a call-out: what the kernel exists for.
     effect: bool,
+    loads: bool,
 }
 
 /// The names a line references: `%` and `[A-Za-z0-9_.]`.
@@ -96,7 +93,7 @@ impl<'a> Line<'a> {
         let t = text.trim_start();
         let bad = || anyhow::anyhow!("a kernel instruction of no known form: `{t}`");
         if t.starts_with("store ") || t.starts_with("call void ") {
-            return Ok(Line { text, def: None, uses: names(t).collect(), effect: true });
+            return Ok(Line { text, def: None, uses: names(t).collect(), effect: true, loads: false });
         }
         let (d, rhs) = t.split_once(" = ").filter(|(d, _)| d.starts_with('%')).ok_or_else(bad)?;
         let op = rhs.split(' ').next().ok_or_else(bad)?;
@@ -118,28 +115,17 @@ impl<'a> Line<'a> {
             "add" | "sub" | "mul" | "and" | "or" | "xor" | "shl" | "ashr" | "lshr" | "fadd" | "fsub" | "fmul" | "fdiv" | "fneg" => first_type(rest).ok_or_else(bad)?,
             _ => return Err(bad()),
         };
-        Ok(Line { text, def: Some((d, ty)), uses: names(rhs).collect(), effect: false })
+        Ok(Line { text, def: Some((d, ty)), uses: names(rhs).collect(), effect: false, loads: op == "load" })
     }
 }
 
-/// How a value of type `ty` crosses a cut: its bytes, and for a lane mask
-/// `<N x i1>` the integer it is stored as.
-fn crossing(ty: &str) -> Result<(u32, Option<&'static str>)> {
-    // An element's bits: `iB` or `double`.
-    fn bits(e: &str) -> Option<u32> {
-        match e {
-            "double" => Some(64),
-            e => e.strip_prefix('i')?.parse().ok(),
-        }
-    }
-    let (lanes, elem) = match ty.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
-        Some(v) => v.split_once(" x ").and_then(|(n, e)| Some((n.parse::<u32>().ok()?, e))).ok_or_else(|| anyhow::anyhow!("a vector type `{ty}`"))?,
-        None => (1, ty),
-    };
-    match (lanes, elem, bits(elem)) {
-        (16, "i1", _) => Ok((2, Some("i16"))),
-        (8, "i1", _) => Ok((1, Some("i8"))),
-        (n, _, Some(b)) if b % 8 == 0 => Ok((n * b / 8, None)),
+/// The bytes a value of type `ty` crosses a cut in (a lane mask's a bit a lane).
+fn crossing(ty: &str) -> Result<u32> {
+    let vector = ty.strip_prefix('<').and_then(|t| t.strip_suffix('>'));
+    let (lanes, elem) = vector.map_or(Some((1, ty)), |v| v.split_once(" x ").and_then(|(n, e)| Some((n.parse::<u32>().ok()?, e)))).unwrap_or((0, ty));
+    let bits = if elem == "double" { Some(64) } else { elem.strip_prefix('i').and_then(|b| b.parse::<u32>().ok()) };
+    match bits.map(|b| b * lanes) {
+        Some(b) if b > 0 && b % 8 == 0 => Ok(b / 8),
         _ => bail!("a value of type `{ty}` cannot cross a kernel part"),
     }
 }
@@ -216,19 +202,16 @@ pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, size: PartSize) -> Resu
         n += 1;
     }
     let n_parts = p + 1;
-    // Each value's part and type; each value a later part reads gets a slot
-    // from `out_bytes` on: the wide ones 64-aligned, then the masks packed.
+    // Each value's part and type; the loads, their pointer the line before:
+    // a later part makes them again; of the other values, the last part that
+    // reads each one a later part does.
     let mut def_of: HashMap<&str, (usize, &str)> = HashMap::new();
-    let mut crosses: Vec<&str> = Vec::new();
-    let mut crossing_set: std::collections::HashSet<&str> = Default::default();
+    let mut loads: HashMap<&str, usize> = HashMap::new();
+    let mut last_read: HashMap<&str, usize> = HashMap::new();
     for (i, l) in live.iter().enumerate() {
         for u in &l.uses {
             match def_of.get(u) {
-                Some(&(q, _)) if q != part[i] => {
-                    if crossing_set.insert(u) {
-                        crosses.push(u);
-                    }
-                }
+                Some(&(q, _)) if q != part[i] && !loads.contains_key(u) => drop(last_read.insert(u, part[i])),
                 Some(_) => {}
                 None if outside(u) => {}
                 None => bail!("kernel line `{}` reads {u} before any line defines it", l.text.trim()),
@@ -236,21 +219,35 @@ pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, size: PartSize) -> Resu
         }
         if let Some((d, t)) = l.def {
             def_of.insert(d, (part[i], t));
-        }
-    }
-    let mut slot: HashMap<&str, (u32, &str, Option<&str>)> = HashMap::new();
-    let mut off = out_bytes.div_ceil(64) * 64;
-    for wide in [true, false] {
-        for &u in &crosses {
-            let ty = def_of[u].1;
-            let (bytes, as_int) = crossing(ty)?;
-            if (bytes >= 64) == wide {
-                off = if wide { off.div_ceil(64) * 64 } else { off };
-                slot.insert(u, (off, ty, as_int));
-                off += bytes;
+            // (Not from the output buffer: what it loads may be stored after.)
+            let from = |g: &Line| g.def.is_some_and(|(p, _)| l.uses == [p]) && g.uses.iter().any(|b| matches!(*b, "%inp" | "%buf"));
+            if l.loads && i > 0 && from(live[i - 1]) {
+                loads.insert(d, i);
             }
         }
     }
+    // Each value that crosses gets a slot of its size, free again in the part
+    // after the last that reads it; the slots from `out_bytes` on, the widest
+    // (64-aligned) first.
+    let mut slots: BTreeMap<std::cmp::Reverse<u32>, Vec<usize>> = BTreeMap::new();
+    let mut slot: HashMap<&str, (u32, usize)> = HashMap::new();
+    for (i, l) in live.iter().enumerate() {
+        let Some((d, ty)) = l.def else { continue };
+        let Some(&last) = last_read.get(d) else { continue };
+        let bytes = crossing(ty)?;
+        let of_size = slots.entry(std::cmp::Reverse(bytes)).or_default();
+        let at = of_size.iter().position(|busy| *busy < part[i]).unwrap_or(of_size.len());
+        of_size.resize(of_size.len().max(at + 1), 0);
+        of_size[at] = last;
+        slot.insert(d, (bytes, at));
+    }
+    let mut off = out_bytes.div_ceil(64) * 64;
+    let mut first: HashMap<u32, u32> = HashMap::new();
+    for (std::cmp::Reverse(bytes), of_size) in slots {
+        first.insert(bytes, off);
+        off += bytes * of_size.len() as u32;
+    }
+    let slot = |v: &str| slot.get(v).map(|(bytes, at)| first[bytes] + bytes * *at as u32);
     // The parts: each value another part defined loaded just before its
     // first use here (loaded at the top, hundreds a part were spilled again),
     // each value a later part reads stored right after its definition.
@@ -264,31 +261,24 @@ pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, size: PartSize) -> Resu
         }
         let f = &mut fns[p];
         for &u in &l.uses {
-            if def_of.get(u).is_some_and(|&(q, _)| q != p) && loaded.insert(u) {
-                let (o, ty, as_int) = slot[u];
-                let _ = writeln!(f, "  {u}.i = getelementptr inbounds i8, ptr %outp, i64 {o}");
-                match as_int {
-                    Some(it) => {
-                        let _ = writeln!(f, "  {u}.ib = load {it}, ptr {u}.i, align 1\n  {u} = bitcast {it} {u}.ib to {ty}");
-                    }
-                    None => {
-                        let _ = writeln!(f, "  {u} = load {ty}, ptr {u}.i, align 1");
-                    }
+            let Some(&(q, ty)) = def_of.get(u) else { continue };
+            if q == p || !loaded.insert(u) {
+                continue;
+            }
+            match (loads.get(u), slot(u)) {
+                (Some(&i), _) => {
+                    let _ = writeln!(f, "{}\n{}", live[i - 1].text, live[i].text);
                 }
+                (None, Some(o)) => {
+                    let _ = writeln!(f, "  {u}.i = getelementptr inbounds i8, ptr %outp, i64 {o}\n  {u} = load {ty}, ptr {u}.i, align 1");
+                }
+                (None, None) => bail!("{u} crosses a kernel part without a slot"),
             }
         }
         f.push_str(l.text);
         f.push('\n');
-        if let Some((d, &(o, ty, as_int))) = l.def.and_then(|(d, _)| slot.get(d).map(|s| (d, s))) {
-            let _ = writeln!(f, "  {d}.o = getelementptr inbounds i8, ptr %outp, i64 {o}");
-            match as_int {
-                Some(it) => {
-                    let _ = writeln!(f, "  {d}.ob = bitcast {ty} {d} to {it}\n  store {it} {d}.ob, ptr {d}.o, align 1");
-                }
-                None => {
-                    let _ = writeln!(f, "  store {ty} {d}, ptr {d}.o, align 1");
-                }
-            }
+        if let Some(((d, ty), o)) = l.def.and_then(|d| Some((d, slot(d.0)?))) {
+            let _ = writeln!(f, "  {d}.o = getelementptr inbounds i8, ptr %outp, i64 {o}\n  store {ty} {d}, ptr {d}.o, align 1");
         }
     }
     let mut parts = String::new();
@@ -304,13 +294,13 @@ pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, size: PartSize) -> Resu
 mod tests {
     use super::*;
 
-    /// A straight-line body of `n` live additions and one store.
+    /// A straight-line body of `n + 1` live lines: an input, additions, a store.
     fn chain(n: usize) -> String {
-        let mut b = String::from("  %v0 = load <16 x i32>, ptr %inp, align 1, !invariant.load !0\n");
-        for i in 1..n {
+        let mut b = String::from("  %p = getelementptr inbounds i8, ptr %inp, i64 64\n  %v0 = load <16 x i32>, ptr %p, align 1, !invariant.load !0\n");
+        for i in 1..n - 1 {
             let _ = writeln!(b, "  %v{i} = add <16 x i32> %v{}, %v0", i - 1);
         }
-        let _ = writeln!(b, "  store <16 x i32> %v{}, ptr %outp, align 1", n - 1);
+        let _ = writeln!(b, "  store <16 x i32> %v{}, ptr %outp, align 1", n - 2);
         b
     }
 
@@ -322,20 +312,21 @@ mod tests {
         assert!(matches!(cut("k", &chain(BUDGET - 1), 64, PartSize::KERNELS), Ok(Body::Parts(_))));
     }
 
-    /// Below `CUT_ABOVE` a body is emitted whole; past it, in parts of about
-    /// `PART` live instructions, dead lines dropped, each crossing value one
-    /// slot past the roots.
+    /// Up to `CUT_ABOVE` a body is emitted whole; past it, in parts of about
+    /// `PART` live instructions, dead lines dropped: an input loaded by every
+    /// part that reads it, a crossing value stored past the roots, in a slot
+    /// another has once it is read.
     #[test]
     fn a_large_body_is_cut_into_parts() {
-        // `chain(n)` is n + 1 live lines.
         let dead = "  %dead = add <16 x i32> %v0, %v0\n";
         let Ok(Body::Whole(w)) = cut("k", &(chain(CUT_ABOVE - 1) + dead), 64, PartSize::KERNELS) else { panic!("whole") };
         assert_eq!(w, chain(CUT_ABOVE - 1), "whole, but for its dead line");
-        let Ok(Body::Parts(p)) = cut("k", &(chain(CUT_ABOVE) + dead), 64, PartSize::KERNELS) else { panic!("in parts") };
-        assert_eq!(p.calls.lines().count(), (CUT_ABOVE + 1).div_ceil(PART), "parts");
+        let Ok(Body::Parts(p)) = cut("k", &(chain(5 * PART - 1) + dead), 64, PartSize::KERNELS) else { panic!("in parts") };
+        assert_eq!(p.calls.lines().count(), 5, "parts");
         assert!(!p.parts.contains("%dead"), "a dead line is dropped");
-        // A chain crosses each cut with its last value (and %v0, read by all).
-        assert_eq!(p.out_bytes, 64 + 64 * p.calls.lines().count() as u32, "the slots");
+        assert_eq!(p.parts.matches("%v0 = load").count(), 5, "the input");
+        // Each part's last value is read by the next: two slots, in turn.
+        assert_eq!((p.parts.matches(".o = getelementptr").count(), p.parts.matches(".i = getelementptr").count(), p.out_bytes), (4, 4, 64 + 2 * 64), "the slots");
     }
 
     /// An instruction of a form the cut does not know is an error, not a guess.

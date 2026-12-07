@@ -168,28 +168,12 @@ fn output_layout(kinds: &[Ty]) -> (Vec<u32>, u32) {
     (offsets, next.max(64))
 }
 
-/// THE EMISSION ORDER. First the call-outs, in ROUNDS: each round what its
-/// calls read, then the calls, every one whose arguments no later call
-/// computes (a kernel's hundred tile tests are three rounds), so that nothing
-/// but the rounds' ends is live across a call. Then BATCHES of roots, each
-/// one's unplaced cone depth-major while only ~`batch` roots' temporaries are
-/// live (`llc`'s instruction selection keeps the block's order where it is
-/// free to).
-fn schedule<A: LlArith>(g: &Graph<A>, live: &[bool], roots: &[NodeId], batch: usize) -> Vec<NodeId> {
-    // ALAP depth (consumers have larger ids; operands are strictly shallower,
-    // so depth-major is a valid order) keeps shared live ranges short.
-    let maxd = g.len() as u32;
-    let mut depth = vec![maxd; g.len()];
-    for id in (0..g.len() as NodeId).rev() {
-        if !live[id as usize] {
-            continue;
-        }
-        let d = depth[id as usize];
-        for a in g.get(id).args.iter() {
-            let e = &mut depth[*a as usize];
-            *e = (*e).min(d.saturating_sub(1));
-        }
-    }
+/// THE EMISSION ORDER (`llc`'s instruction selection keeps the block's where it
+/// is free to). First the call-outs, in ROUNDS: each round what its calls
+/// read, then the calls, every one whose arguments no later call computes (a
+/// kernel's hundred tile tests are three rounds), so that little is live across
+/// a call. Then the roots, each DEPTH FIRST: what it alone reads right before it.
+fn schedule<A: LlArith>(g: &Graph<A>, live: &[bool], roots: &[NodeId]) -> Vec<NodeId> {
     // Per node, the rounds of calls it waits for; each round's calls.
     let mut after = vec![0usize; g.len()];
     let mut rounds: Vec<Vec<NodeId>> = Vec::new();
@@ -202,28 +186,30 @@ fn schedule<A: LlArith>(g: &Graph<A>, live: &[bool], roots: &[NodeId], batch: us
             after[id as usize] = round + 1;
         }
     }
-    let mut seen = vec![false; g.len()];
+    let mut placed = vec![false; g.len()];
     let mut order: Vec<NodeId> = Vec::new();
-    let mut place = |of: &mut dyn Iterator<Item = NodeId>| {
-        let mut mine: Vec<NodeId> = Vec::new();
-        let mut stack: Vec<NodeId> = of.collect();
-        while let Some(n) = stack.pop() {
-            // (One seen is placed, by this batch or an earlier.)
-            if !std::mem::replace(&mut seen[n as usize], true) {
-                mine.push(n);
-                stack.extend(g.get(n).args.iter());
+    // `n` after its operands, each with how many of its own are placed.
+    let mut place = |n: NodeId| {
+        let mut stack = vec![(n, 0)];
+        while let Some((n, k)) = stack.last_mut() {
+            match g.get(*n).args.get(*k) {
+                _ if placed[*n as usize] => drop(stack.pop()),
+                Some(a) => {
+                    *k += 1;
+                    stack.push((*a, 0));
+                }
+                None => {
+                    placed[*n as usize] = true;
+                    order.push(*n);
+                }
             }
         }
-        mine.sort_unstable_by_key(|id| (depth[*id as usize], *id));
-        order.extend(mine);
     };
     for calls in &rounds {
-        place(&mut calls.iter().flat_map(|c| g.get(*c).args.iter().copied()));
-        calls.iter().for_each(|c| place(&mut std::iter::once(*c)));
+        calls.iter().flat_map(|c| g.get(*c).args.iter()).for_each(|a| place(*a));
+        calls.iter().for_each(|c| place(*c));
     }
-    for chunk in roots.chunks(batch) {
-        place(&mut chunk.iter().copied());
-    }
+    roots.iter().for_each(|r| place(*r));
     order
 }
 
@@ -390,10 +376,7 @@ impl<A: LlArith> Emit<'_, A> {
         let Value::Called(at, mask) = v else { return Some(v) };
         let reg = self.loaded.get(&at).copied().unwrap_or_else(|| {
             let p = self.at("%buf", at);
-            let mut r = ins!(self, "load {}, ptr %v{p}, align 64", if mask { A::MASK_INT } else { A::NUM });
-            if mask {
-                r = ins!(self, "bitcast {} %v{r} to {}", A::MASK_INT, A::MASK);
-            }
+            let r = ins!(self, "load {}, ptr %v{p}, align 64", if mask { A::MASK } else { A::NUM });
             self.loaded.insert(at, r);
             r
         });
@@ -459,22 +442,21 @@ impl<A: LlArith> Emit<'_, A> {
     /// The lane mask at input byte `off`.
     fn load_mask(&mut self, off: u32) -> Mask {
         let p = self.at("%inp", off);
-        let bits = ins!(self, "load {}, ptr %v{p}, align 1, !invariant.load !0", A::MASK_INT);
-        Mask::Reg(ins!(self, "bitcast {} %v{bits} to {}", A::MASK_INT, A::MASK))
+        Mask::Reg(ins!(self, "load {}, ptr %v{p}, align 1, !invariant.load !0", A::MASK))
     }
 
-    /// A boolean plane as an integer operand.
-    fn mask_bits(&mut self, m: Mask) -> String {
-        match m {
-            Mask::Const(b) => format!("{}", -(b as i32)),
-            Mask::Reg(r) => format!("%v{}", ins!(self, "bitcast {} %v{r} to {}", A::MASK, A::MASK_INT)),
-        }
-    }
-
-    /// Store the operand `v` of type `ty` at output byte `off`.
-    fn store(&mut self, ty: &str, v: &str, off: u32) {
+    /// Store the operand `v` (with its type) at output byte `off`.
+    fn store(&mut self, v: String, off: u32) {
         let p = self.at("%outp", off);
-        let _ = writeln!(self.body, "  store {ty} {v}, ptr %v{p}, align 1");
+        let _ = writeln!(self.body, "  store {v}, ptr %v{p}, align 1");
+    }
+
+    /// A boolean plane as an operand, with its type (a constant as bits).
+    fn mask(m: Mask) -> String {
+        match m {
+            Mask::Const(b) => format!("{} {}", A::MASK_INT, -(b as i32)),
+            Mask::Reg(r) => format!("{} %v{r}", A::MASK),
+        }
     }
 
     /// A boolean op of two planes.
@@ -1117,7 +1099,7 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: boo
     for (ri, n) in nodes.iter().enumerate() {
         root_at.entry(*n).or_default().push(ri);
     }
-    for id in schedule(g, &live, &nodes, 4) {
+    for id in schedule(g, &live, &nodes) {
         lower(&mut e, id)?;
         // Each root's store goes right after its node.
         for &ri in root_at.get(&id).map(Vec::as_slice).unwrap_or(&[]) {
@@ -1125,22 +1107,20 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: boo
             match root_kinds[ri] {
                 Ty::Num => {
                     let v = e.as_num(id)?;
-                    e.store(A::NUM, &n(v), off);
+                    e.store(format!("{} {}", A::NUM, n(v)), off);
                 }
                 Ty::Ival => {
                     let [lo, hi] = e.as_ival(id)?;
-                    e.store(A::NUM, &n(lo), off);
-                    e.store(A::NUM, &n(hi), off + 64);
+                    e.store(format!("{} {}", A::NUM, n(lo)), off);
+                    e.store(format!("{} {}", A::NUM, n(hi)), off + 64);
                 }
                 Ty::Bool | Ty::UBool => {
                     let [must, may] = e.as_bool(id)?;
                     decided[ri] = must == may;
                     if roots[ri].read == Read::Row || roots[ri].read == Read::Logic && !decided[ri] {
-                        let must = e.mask_bits(must);
-                        e.store(A::MASK_INT, &must, off);
+                        e.store(Emit::<A>::mask(must), off);
                     }
-                    let may = e.mask_bits(may);
-                    e.store(A::MASK_INT, &may, off + 2);
+                    e.store(Emit::<A>::mask(may), off + 2);
                 }
             }
         }
