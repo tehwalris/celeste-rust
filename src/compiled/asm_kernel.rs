@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::os::raw::c_void;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
@@ -11,10 +12,11 @@ use celeste_core::arith::Arithmetic;
 use celeste_engine::exact::Code;
 use celeste_engine::shape::{KeyRole, Layout};
 use celeste_engine::runtime2::{Col, ColRepr, Rt2, Template, AV};
-use celeste_tracer::recipe::{kernel_name, root_slots, Recipe};
+use celeste_tracer::recipe::Recipe;
+use celeste_tracer::trace::lower::LoweredFrame;
 
 use crate::storage::stats::S;
-use crate::transpile::asm::{AsmCtx, CollisionEnv, Compiled, Loaded, SYM};
+use crate::transpile::asm::{AsmCtx, CollisionEnv, Compiled, Loaded, OverBudget, PartSize, SYM};
 use celeste_core::room::Room;
 use crate::transpile::graph::Ty;
 
@@ -153,7 +155,8 @@ fn thread_stack() -> usize {
 /// One shape's assembled kernel and the metadata the append needs, in the
 /// lanes of `N` (`KernelLanes`).
 struct AsmKernel<N: KernelLanes> {
-    loaded: Loaded,
+    /// Its function: maybe other kernels' too (`transpile::share`).
+    loaded: Arc<Loaded>,
     compiled: Compiled,
     bodies: Vec<AsmBody>,
     dups: DupRefs,
@@ -566,51 +569,59 @@ impl<N: KernelLanes> Registry<N> {
             return Ok(registry(kernels, KernelSet { hit: true, load_s, ..Default::default() }));
         }
         let walked = super::cache::walk(&start, threads, store).context("tracing the start room for ASM kernels")?;
-        let mut refs = N::lower(walked, threads)?;
+        let refs = N::lower(walked, threads)?;
+        let mut functions = crate::transpile::share::functions(&refs, threads)?;
         let trace_s = t0.elapsed().as_secs_f64();
         let t_asm = std::time::Instant::now();
         // The largest first (the set's critical path); a build recurses deeply.
         let pool = crate::par::Pool::new(threads).stack(128 * 1024 * 1024);
-        let n_workers = pool.workers(refs.len());
-        let built = pool.map_mut(&mut refs, |r| r.fused.len() as u64, |si, r| {
+        let n_workers = pool.workers(functions.len());
+        let size = |f: &Vec<usize>| f.iter().map(|si| refs[*si].fused.len()).max().unwrap_or(0);
+        let built = pool.map_mut(&mut functions, |f| size(f) as u64, |_, f| {
             let t = std::time::Instant::now();
-            let (mut recipe, ll) = N::emit(r, si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
+            let (recipes, ll) = N::emit(&members(&refs, f), PartSize::KERNELS).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
             let emit_s = t.elapsed().as_secs_f64();
-            let name = recipe.compiled.name.clone();
-            let (file, code, secs) = store.code(&ll, &name).with_context(|| format!("building shape {si} ({name}, region {:?})", r.node.1))?;
-            recipe.compiled.built(&code);
-            let stored = store.recipe(&recipe, file)?;
-            let loaded = Loaded::of(&code, &name, SYM)?;
-            Ok(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded, room)?, stored, emit_s, secs))
+            let name = recipes[0].compiled.name.clone();
+            let (file, code, secs) = store.code(&ll, &name).with_context(|| format!("building shape {} ({name}, region {:?})", f[0], recipes[0].region))?;
+            let loaded = Arc::new(Loaded::of(&code, &name, SYM)?);
+            let kernels = recipes.into_iter().map(|mut recipe| {
+                recipe.compiled.built(&code);
+                let stored = store.recipe(&recipe, file.clone())?;
+                Ok(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded.clone(), room)?, stored))
+            });
+            Ok((kernels.collect::<Result<Vec<_>>>()?, emit_s, secs))
         })?;
         let mut kernels = HashMap::new();
         let mut entry: Vec<super::cache::Stored> = Vec::new();
         // The workers' seconds emitting IR, in `llc`, in `as` and `ld`; the
-        // kernels compiled; the slowest `llc` (its seconds and kernel).
+        // functions compiled; the slowest `llc` (its seconds and function).
         let (mut emit_s, mut spent, mut compiled, mut slowest) = (0f64, crate::transpile::asm::BuildSecs::default(), 0u64, (0f64, 0usize));
-        for (si, ((shape, key), kernel, stored, emit, secs)) in built.into_iter().enumerate() {
+        for (fi, (made, emit, secs)) in built.into_iter().enumerate() {
             emit_s += emit;
             if let Some(s) = secs {
                 compiled += 1;
                 spent.llc += s.llc;
                 spent.link += s.link;
                 if s.llc > slowest.0 {
-                    slowest = (s.llc, si);
+                    slowest = (s.llc, fi);
                 }
             }
-            entry.push(stored);
-            anyhow::ensure!(kernels.insert((shape, key), kernel).is_none(), "two start-room frames of shape {shape:#x}, region {key:?}");
+            for ((shape, key), kernel, stored) in made {
+                entry.push(stored);
+                anyhow::ensure!(kernels.insert((shape, key), kernel).is_none(), "two start-room frames of shape {shape:#x}, region {key:?}");
+            }
         }
         unify(&mut kernels, threads)?;
         store.store(&key, &entry)?;
         let assemble_s = t_asm.elapsed().as_secs_f64();
         let slowest = match compiled {
             0 => String::new(),
-            _ => format!(" (slowest llc {:.2}s, shape {} of {} fused nodes)", slowest.0, slowest.1, refs[slowest.1].fused.len()),
+            _ => format!(" (slowest llc {:.2}s, shape {} of {} fused nodes)", slowest.0, functions[slowest.1][0], size(&functions[slowest.1])),
         };
         eprintln!(
-            "[asm build] {} kernels: trace {trace_s:.2}s, assemble {assemble_s:.2}s ({n_workers} workers' seconds: IR {emit_s:.1}, llc {:.1}, as and ld {:.1}), {compiled} compiled{slowest}, the others' code cached; kernel cache MISS {}, stored; kernel text {:016x}",
+            "[asm build] {} kernels in {} functions: trace {trace_s:.2}s, assemble {assemble_s:.2}s ({n_workers} workers' seconds: IR {emit_s:.1}, llc {:.1}, as and ld {:.1}), {compiled} compiled{slowest}, the others' code cached; kernel cache MISS {}, stored; kernel text {:016x}",
             kernels.len(),
+            functions.len(),
             spent.llc,
             spent.link,
             key.name,
@@ -620,18 +631,33 @@ impl<N: KernelLanes> Registry<N> {
     }
 }
 
+/// The frames `f` of `refs`, with their places.
+pub(crate) fn members<'r, N: KernelLanes>(refs: &'r [LoweredFrame<N>], f: &[usize]) -> Vec<(usize, &'r LoweredFrame<N>)> {
+    f.iter().map(|si| (*si, &refs[*si])).collect()
+}
+
 /// A start room's kernels, by shape and region.
 type Set<N> = HashMap<(u64, Option<Region>), AsmKernel<N>>;
 
-/// `key`'s set as `store` holds it, if it holds all of it: each kernel's files
-/// read, its code loaded and its kernel made on `threads` workers, as a build
-/// makes them, the largest first.
+/// `key`'s set as `store` holds it, if it holds all of it: each function's code
+/// loaded, then each kernel's recipe read and its kernel made, as a build
+/// makes them, on `threads` workers, the largest first.
 fn loaded_set<N: KernelLanes>(store: &super::cache::Store, key: &super::cache::Key, room: &'static Room, threads: usize) -> Result<Option<Set<N>>> {
     let Some(mut set) = store.load(key)? else { return Ok(None) };
-    let made = crate::par::Pool::new(threads).map_mut(&mut set, |k| k.bytes, |_, k| {
-        let Some((recipe, code)) = store.kernel::<N>(k)? else { return Ok(None) };
-        let loaded = Loaded::of(&code, &recipe.compiled.name, SYM)?;
-        Ok(Some(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded, room)?)))
+    let pool = crate::par::Pool::new(threads);
+    let mut names: Vec<String> = set.iter().map(|k| k.code.clone()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let codes = pool.map(names.len(), |i| {
+        let code = store.stored_code(&names[i])?;
+        code.map(|c| Ok((c.text_digest, Arc::new(Loaded::of(&c, &names[i], SYM)?)))).transpose()
+    })?;
+    let Some(codes) = codes.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let codes: HashMap<String, (u64, Arc<Loaded>)> = names.into_iter().zip(codes).collect();
+    let made = pool.map_mut(&mut set, |k| k.bytes, |_, k| {
+        let (text, loaded) = &codes[&k.code];
+        let Some(recipe) = store.stored_recipe::<N>(k, *text)? else { return Ok(None) };
+        Ok(Some(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded.clone(), room)?)))
     })?;
     let n = made.len();
     let Some(kernels) = made.into_iter().collect::<Option<Set<N>>>() else { return Ok(None) };
@@ -643,7 +669,7 @@ fn loaded_set<N: KernelLanes>(store: &super::cache::Store, key: &super::cache::K
 /// run avoids it: a finer region grid (a multiple of 8 px) quarters a
 /// kernel's area. Any other error as it is.
 fn over_budget_advice(e: anyhow::Error, grid: Option<crate::trace::walk::RegionGrid>) -> anyhow::Error {
-    if e.downcast_ref::<crate::transpile::asm::OverBudget>().is_none() {
+    if e.downcast_ref::<OverBudget>().is_none() {
         return e;
     }
     match grid {
@@ -654,23 +680,23 @@ fn over_budget_advice(e: anyhow::Error, grid: Option<crate::trace::walk::RegionG
 }
 
 /// `run`'s start-room set traced and lowered, whatever is cached.
-pub(crate) fn lowered<N: KernelLanes>(run: &crate::settings::Run) -> Result<Vec<crate::trace::lower::LoweredFrame<N>>> {
+pub(crate) fn lowered<N: KernelLanes>(run: &crate::settings::Run) -> Result<Vec<LoweredFrame<N>>> {
     let threads = run.settings.threads();
     N::lower(N::walk(&N::start(run)?, threads).context("tracing the start room")?, threads)
 }
 
-/// One kernel of a start room's set and what building it costs (`bench`).
+/// One function of a start room's set and what building it costs (`bench`).
 pub struct KernelCost {
+    /// Its first kernel's name and region; the kernels it is.
     pub sym: String,
     pub region: Option<Region>,
-    /// The fused graph's nodes, and those the kernel's roots reach.
+    pub kernels: usize,
+    /// Its kernels' fused graphs' nodes, the bodies and the roots they read.
     pub fused_nodes: usize,
-    pub live_nodes: usize,
     pub bodies: usize,
-    /// The distinct roots (the output slots).
     pub roots: usize,
     pub ir_bytes: usize,
-    /// The functions it is cut into (`transpile::asm::PartSize`; 0: whole).
+    /// The parts it is cut into (`transpile::asm::PartSize`; 0: whole).
     pub parts: usize,
     /// Over the budget (`transpile::asm::OverBudget`): its live instructions;
     /// its IR the whole one, not built.
@@ -680,56 +706,57 @@ pub struct KernelCost {
 }
 
 /// THE KERNEL BUILD, measured (`rewrite bench kernels`): `run`'s start-room set
-/// as a build without the cache makes it, each kernel's IR written to `ir`
+/// as a build without the cache makes it, each function's IR written to `ir`
 /// (`<sym>.ll`; one cut into parts also whole, `<sym>.whole.ll`; one over the
 /// budget only whole) and, with `build`, built ONE AT A TIME (`llc`'s wall time
-/// its own); `each` sees every kernel.
+/// its own); `each` sees every function.
 pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::path::Path>, build: bool, mut each: impl FnMut(&KernelCost) -> Result<()>) -> Result<()> {
     let refs = lowered::<N>(run)?;
     if let Some(dir) = ir {
         std::fs::create_dir_all(dir)?;
     }
-    for (si, r) in refs.iter().enumerate() {
-        let ((shape, region), fused, bodies) = (r.node, &r.fused, &r.bodies);
-        let (flat_roots, _) = root_slots(bodies);
-        let sym = kernel_name(shape, si);
-        let whole = || crate::transpile::asm::compile_cut(fused, &flat_roots, SYM, crate::transpile::asm::PartSize::WHOLE).map(|(_, ll)| ll);
-        // As built; a kernel over the budget whole (it is refused).
-        let (ll, refused) = match crate::transpile::asm::compile(fused, &flat_roots, SYM) {
-            Ok((_, ll)) => (ll, None),
-            Err(e) => match e.downcast_ref::<crate::transpile::asm::OverBudget>() {
+    for f in crate::transpile::share::functions(&refs, run.settings.threads())? {
+        let frames = members(&refs, &f);
+        let whole = || N::emit(&frames, PartSize::WHOLE);
+        // As built; a function over the budget whole (it is refused).
+        let ((recipes, ll), refused) = match N::emit(&frames, PartSize::KERNELS) {
+            Ok(built) => (built, None),
+            Err(e) => match e.downcast_ref::<OverBudget>() {
                 Some(o) => (whole()?, Some(o.live)),
-                None => return Err(e.context(format!("emitting shape {si} (region {region:?})"))),
+                None => return Err(e.context(format!("emitting shape {}", f[0]))),
             },
         };
+        let sym = recipes[0].compiled.name.clone();
         let parts = ll.matches(&format!("define internal void @{SYM}.p")).count();
         if let Some(dir) = ir {
             std::fs::write(dir.join(format!("{sym}{}.ll", if refused.is_some() { ".whole" } else { "" })), &ll)?;
             if parts > 0 {
-                std::fs::write(dir.join(format!("{sym}.whole.ll")), whole()?)?;
+                std::fs::write(dir.join(format!("{sym}.whole.ll")), whole()?.1)?;
             }
         }
-        let llc = (build && refused.is_none()).then(|| crate::transpile::asm::build(&ll, &sym).map(|(_, secs)| secs.llc).with_context(|| format!("building shape {si}"))).transpose()?;
-        let live_nodes = fused.reachable(&flat_roots.iter().map(|r| r.node).collect::<Vec<_>>()).iter().filter(|x| **x).count();
-        each(&KernelCost { sym, region, fused_nodes: fused.len(), live_nodes, bodies: bodies.len(), roots: flat_roots.len(), ir_bytes: ll.len(), parts, refused, llc })?;
+        let llc = (build && refused.is_none()).then(|| crate::transpile::asm::build(&ll, &sym).map(|(_, secs)| secs.llc).with_context(|| format!("building {sym}"))).transpose()?;
+        let sum = |of: fn(&Recipe<N>) -> usize| recipes.iter().map(of).sum();
+        let (fused_nodes, bodies, roots) = (sum(|r| r.fused_nodes), sum(|r| r.bodies.len()), sum(|r| r.compiled.n_roots));
+        each(&KernelCost { sym, region: recipes[0].region, kernels: f.len(), fused_nodes, bodies, roots, ir_bytes: ll.len(), parts, refused, llc })?;
     }
     Ok(())
 }
 
 /// THE KERNELS' CODE, fingerprinted (`rewrite estimate kernels`): `run`'s
-/// start-room set traced, lowered and emitted as a build does (but each under
-/// its own name), not built (so no toolchain in it): its kernels, and their
-/// IR's digest in key order.
+/// start-room set traced, lowered and emitted as a build does, not built (so
+/// no toolchain in it): its kernels, and a digest of its functions, each its
+/// kernels' places in the set and its IR.
 pub(crate) fn ir_digest<N: KernelLanes>(run: &crate::settings::Run) -> Result<(usize, u64)> {
     use crate::storage::bench::bytes_hash;
-    let mut refs = lowered::<N>(run)?;
+    let refs = lowered::<N>(run)?;
+    let mut functions = crate::transpile::share::functions(&refs, run.settings.threads())?;
     let pool = crate::par::Pool::new(run.settings.threads()).stack(128 * 1024 * 1024);
-    let mut irs = pool.map_mut(&mut refs, |r| r.fused.len() as u64, |si, r| {
-        let (_, ll) = crate::transpile::asm::compile(&r.fused, &root_slots(&r.bodies).0, &kernel_name(r.node.0, si))?;
-        Ok((r.node, bytes_hash(ll.len() as u64, ll.as_bytes())))
+    let irs = pool.map_mut(&mut functions, |f| refs[f[0]].fused.len() as u64, |_, f| {
+        let (recipes, ll) = N::emit(&members(&refs, f), PartSize::KERNELS)?;
+        let names: String = recipes.iter().map(|r| format!("{} {:?}\n", r.compiled.name, r.region)).collect();
+        Ok(bytes_hash(bytes_hash(ll.len() as u64, ll.as_bytes()), names.as_bytes()))
     })?;
-    irs.sort_unstable();
-    Ok((irs.len(), irs.iter().fold(0, |h, (_, ir)| bytes_hash(h, &ir.to_le_bytes()))))
+    Ok((refs.len(), irs.iter().fold(0, |h, ir| bytes_hash(h, &ir.to_le_bytes()))))
 }
 
 /// A kernel set's text, fingerprinted: each kernel's (shape, region) and
@@ -817,7 +844,7 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// The kernel of `recipe`, its code `loaded`, in `room`: its
     /// accumulator templates, its bodies on their slots with what each reads
     /// at emission (`emit::Plan`), the earlier bodies each repeats.
-    fn of(recipe: Recipe<N>, loaded: Loaded, room: &'static Room) -> Result<AsmKernel<N>> {
+    fn of(recipe: Recipe<N>, loaded: Arc<Loaded>, room: &'static Room) -> Result<AsmKernel<N>> {
         let Recipe { shape: recipe_shape, compiled, fused_nodes, may_unknown, bodies, outcomes, .. } = recipe;
         let acc_templates: Vec<AccTemplate<N>> = outcomes.iter().map(|o| AccTemplate::of(o.template(room))).collect();
         let off = |s: u32| compiled.root_offsets[s as usize] as usize;

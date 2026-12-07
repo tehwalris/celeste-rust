@@ -118,10 +118,10 @@ pub struct KernelsArgs {
     /// The level (`Level::parse`, e.g. `r0sxn`).
     #[arg(long, value_parser = celeste_rust::abstraction::Level::parse, default_value = "r0sx")]
     level: celeste_rust::abstraction::Level,
-    /// Write each kernel's IR to this directory.
+    /// Write each function's IR to this directory.
     #[arg(long)]
     ir: Option<PathBuf>,
-    /// Build each kernel (`llc`, `as`, `ld`), timed.
+    /// Build each function (`llc`, `as`, `ld`), timed.
     #[arg(long)]
     llc: bool,
 }
@@ -147,7 +147,7 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
 
 /// `bench kernels` in the arithmetic of `N`.
 fn bench_kernels<N: celeste_rust::compiled::KernelLanes>(run: &celeste_rust::settings::Run, a: &KernelsArgs) -> Result<()> {
-    println!("sym\tregion\tfused\tlive\tbodies\troots\tir_bytes\tparts\tllc_s");
+    println!("sym\tregion\tkernels\tfused\tbodies\troots\tir_bytes\tparts\tllc_s");
     let (mut n, mut ir, mut secs, mut refused) = (0usize, 0usize, 0f64, 0usize);
     let mut largest: Option<(usize, String)> = None;
     let mut slowest: Option<(f64, String)> = None;
@@ -155,7 +155,7 @@ fn bench_kernels<N: celeste_rust::compiled::KernelLanes>(run: &celeste_rust::set
         let region = k.region.map_or("-".to_string(), |r| format!("{},{}", r.ix, r.iy));
         let s = k.llc.map_or("-".to_string(), |s| format!("{s:.3}"));
         let parts = k.refused.map_or(k.parts.to_string(), |live| format!("REFUSED ({live} live)"));
-        println!("{}\t{region}\t{}\t{}\t{}\t{}\t{}\t{parts}\t{s}", k.sym, k.fused_nodes, k.live_nodes, k.bodies, k.roots, k.ir_bytes);
+        println!("{}\t{region}\t{}\t{}\t{}\t{}\t{}\t{parts}\t{s}", k.sym, k.kernels, k.fused_nodes, k.bodies, k.roots, k.ir_bytes);
         n += 1;
         refused += k.refused.is_some() as usize;
         ir += k.ir_bytes;
@@ -171,7 +171,7 @@ fn bench_kernels<N: celeste_rust::compiled::KernelLanes>(run: &celeste_rust::set
         Ok(())
     })?;
     let (lb, ls) = largest.unwrap_or_default();
-    print!("# {n} kernels ({refused} over the budget), IR {:.1} MB, largest {:.1} MB ({ls})", ir as f64 / 1e6, lb as f64 / 1e6);
+    print!("# {n} functions ({refused} over the budget), IR {:.1} MB, largest {:.1} MB ({ls})", ir as f64 / 1e6, lb as f64 / 1e6);
     match slowest {
         Some((t, s)) => println!("; llc {secs:.1} s, slowest {t:.1} s ({s})"),
         None => println!(),

@@ -3,7 +3,7 @@
 //! `graph` is the value graph the tracer (`src/trace`) builds, `eval` the
 //! one abstract evaluation every decision and fold reads, `lower` specializes it
 //! into the fused fork-free frame, `kernel` holds the lowering's records,
-//! `asm` builds the result into AVX-512 kernels (LLVM IR, `llc`), and `why`
+//! `share` says which kernels are one function, `asm` builds the result into AVX-512 kernels (LLVM IR, `llc`), and `why`
 //! explains a graph for diagnostics.
 
 pub mod eval;
@@ -11,6 +11,7 @@ pub mod garith;
 pub mod graph;
 pub mod kernel;
 pub mod lower;
+pub mod share;
 pub mod why;
 
 /// The AVX-512 backend: graph -> LLVM IR -> llc + as + ld -> dlopen.
