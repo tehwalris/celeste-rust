@@ -426,7 +426,7 @@ mod tests {
             // The last frame the collection's freeze holds, and the update after.
             let frozen = first(taken, &|b| global(b, "freeze") == P8::from_i16(0)) + 1 - taken;
             let exit = first(taken, &|b| crate::frame::exits_of(b, &s).expect("exits")[0]);
-            let (mut st, mut still) = (run[opened].clone_block(), 0);
+            let (mut st, mut still) = (run[opened].clone(), 0);
             while !orb_still(&st) {
                 st = frame(&st, 0);
                 still += 1;

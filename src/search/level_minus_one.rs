@@ -35,12 +35,11 @@ use std::path::{Path as FsPath, PathBuf};
 
 use anyhow::{anyhow, ensure, Result};
 use celeste_core::arith::Interval;
+use celeste_engine::runtime2::AV;
 
 use crate::settings::Settings;
-use crate::trace::iface::{self, Conc};
 use crate::trace::lower::Walked;
 use crate::trace::walk::{Region, ShapeKey};
-use crate::trace::widen::field;
 use crate::transpile::eval::{eval, eval_forcing, fold, Lanes, Val};
 use crate::transpile::garith::GraphArith;
 use crate::transpile::graph::{Graph, NodeId, Op};
@@ -258,32 +257,34 @@ fn flows<A: GraphArith>(w: &Walked<A>, pool: &crate::par::Pool, keeps: impl Fn(&
 /// The start state's input cells: its constants, its `rnd` draws their
 /// literals.
 fn start_cells<A: GraphArith>(w: &Walked<A>) -> Vec<(u32, Val<A>)> {
-    let slots = w.shapes[&w.start].slots.iter();
-    slots
-        .map(|(p, c, cell)| {
-            let v = match (w.start_ivals.iter().find(|i| i.0 == *p), c) {
-                (Some((_, Some((lo, hi)))), _) => Val::Num(Interval::new(A::from_lit(*lo), A::from_lit(*hi))),
-                (Some((_, None)), _) => Val::Num(A::unknown()),
-                (None, Conc::Num(v)) => Val::exact_num(*v),
-                (None, Conc::Bool(b)) => Val::Bool(Some(*b)),
+    w.shapes[&w.start]
+        .cells
+        .iter()
+        .map(|(cell, v)| {
+            let v = match (w.start_ivals.get(cell), v) {
+                (Some(Some((lo, hi))), _) => Val::Num(Interval::new(A::from_lit(*lo), A::from_lit(*hi))),
+                (Some(None), _) => Val::Num(A::unknown()),
+                (None, AV::Num(v)) => Val::exact_num(*v),
+                (None, AV::Bool(b)) => Val::Bool(Some(*b)),
+                // (A button, which no frame reads before it is reset.)
+                (None, _) => Val::Bool(None),
             };
             (*cell, v)
         })
         .collect()
 }
 
-/// THE CLOCK's gate: the global that stops the platforms (a frame that
+/// Per shape its CLOCK's input cells - where it has moving platforms, their
+/// JOINT cells (`shape::JOINT`: every platform's `x`, `last`, `spd.x`,
+/// `rem.x`) and its GATE last, else none - and its player's x and y, if it has
+/// one. Which cells are the clock's is a choice of precision: whatever they
+/// do, every tuple a state holds is enumerated.
+///
+/// THE GATE is the global `freeze`, which stops the platforms (a frame that
 /// starts with `freeze > 0` updates no object). A player past the screen's
 /// edge at a frame's start is a frozen frame's (its `_draw` returned before
 /// the clamp to x [-1, 121]), so it rides no platform: a relation the ranges
 /// cannot hold, whose joins take a freeze's arms to any number.
-const GATE: &str = "freeze";
-
-/// Per shape its CLOCK's input cells - where it has moving platforms, their
-/// JOINT cells (`shape::JOINT`: every platform's `x`, `last`, `spd.x`,
-/// `rem.x`) and GATE last, else none - and its player's x and y, if it has
-/// one. Which cells are the clock's is a choice of precision: whatever they
-/// do, every tuple a state holds is enumerated.
 #[derive(Default)]
 struct Slots {
     clock: BTreeMap<ShapeKey, Vec<u32>>,
@@ -294,15 +295,12 @@ impl Slots {
     fn of<A: GraphArith>(w: &Walked<A>) -> Result<Slots> {
         let mut s = Slots::default();
         for (k, i) in &w.shapes {
-            let slot = |p: iface::Path| i.slots.iter().find(|q| q.0 == p).map(|q| q.2).ok_or_else(|| anyhow!("shape {k:#x}: {} is no input", iface::show(&p)));
             let mut clock = i.joint.clone();
             if !clock.is_empty() {
-                clock.push(slot(vec![iface::key(GATE)])?);
+                clock.push(i.freeze.ok_or_else(|| anyhow!("shape {k:#x}: no `freeze`"))?);
             }
             s.clock.insert(*k, clock);
-            if let Some(p) = &i.player {
-                s.xy.insert(*k, [slot(field(p, &["x"]))?, slot(field(p, &["y"]))?]);
-            }
+            s.xy.extend(i.player.map(|xy| (*k, xy)));
         }
         Ok(s)
     }
@@ -547,7 +545,7 @@ fn frames<'a, A: GraphArith>(w: &'a Walked<A>, slots: &Slots, s: &Settings) -> R
     Ok(frames)
 }
 
-/// A cell's tuples in parts (`reach`): by `GATE`'s value, a clock's last
+/// A cell's tuples in parts (`reach`): by the gate's value, a clock's last
 /// member, or where they share it each alone.
 fn parts<A: GraphArith>(ts: Vec<&Tuple<A>>) -> Vec<Vec<&Tuple<A>>> {
     let mut parts: Vec<Vec<&Tuple<A>>> = Vec::new();

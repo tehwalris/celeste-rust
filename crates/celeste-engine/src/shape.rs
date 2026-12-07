@@ -352,12 +352,11 @@ impl Joint {
     /// Block `b`'s joint cells, sorted (none without an instance). An
     /// instance without one of the fields is FATAL.
     pub fn cells<N: Arithmetic>(&self, b: &Rt2<N>) -> Vec<u32> {
-        let path = |field: &[&str]| -> Vec<u32> { field.iter().map(|n| celeste_names::field(n)).collect() };
         let mut out: Vec<u32> = b
             .objects_of_type(celeste_names::global(self.objects))
             .into_iter()
             .flat_map(|o| self.fields.iter().map(move |f| (o, f)))
-            .map(|(o, f)| b.slot_cell(Some(o), &path(f)).unwrap_or_else(|| panic!("the joint field: a `{}` without `{}`", self.objects, f.join("."))))
+            .map(|(o, f)| b.slot(Some(o), f).unwrap_or_else(|| panic!("the joint field: a `{}` without `{}`", self.objects, f.join("."))))
             .collect();
         out.sort_unstable();
         out.dedup();

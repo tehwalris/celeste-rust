@@ -36,7 +36,7 @@ impl<N: Rem> RowCheck<N> for KeyCheck {
         // A packed row's key and cell decode to it.
         let keep: Vec<u32> = (0..block.width as u32).filter(|&r| !is_provisional(block.row_keys[r as usize])).collect();
         if !keep.is_empty() {
-            let mut r = block.clone_block();
+            let mut r = block.clone();
             r.retain_lanes(&keep);
             let cells: Vec<u32> = keep.iter().map(|&k| rows.cells[k as usize]).collect();
             crate::storage::decode::check_decodes(keys, &*skeletons.get(r.shape_hash())?, &r, &cells)?;
@@ -57,7 +57,7 @@ impl<N: Rem> RowCheck<N> for KeyCheck {
 
 /// `b` at THE BOUNDARY: level 0's widenings (`level`'s: an exact bob stays).
 fn at_boundary<N: Arithmetic>(b: &Rt2<N>, level: Level) -> Rt2<N> {
-    let mut b = b.clone_block();
+    let mut b = b.clone();
     b.widen_to(Level { bob_exact: level.bob_exact, ..Level::EXACT });
     b
 }

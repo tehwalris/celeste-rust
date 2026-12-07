@@ -206,6 +206,7 @@ pub fn names() -> &'static Names {
     })
 }
 
+#[derive(Clone)]
 pub struct Rt2<N> {
     pub width: usize,
     /// The structure every lane shares (its hash the block's shape key).
@@ -307,10 +308,52 @@ impl<N: Arithmetic> Rt2<N> {
 
     /// Instances in `objects` whose `type` is global `type_global`'s table.
     pub fn objects_of_type(&self, type_global: u32) -> Vec<u32> {
-        let (Some(arr), Some(table)) = (self.global_target(names().objects), self.global_target(type_global)) else { return Vec::new() };
-        let Cell::Arr(items) = &self.cells()[arr as usize] else { return Vec::new() };
+        let Some(table) = self.global_target(type_global) else { return Vec::new() };
         let of_type = |o: &u32| self.obj_field_cell(*o, names().type_).and_then(|c| self.target(c)) == Some(table);
-        items.iter().filter_map(|&i| self.target(i)).filter(of_type).collect()
+        self.objects().filter(of_type).collect()
+    }
+
+    /// The objects in `objects`, in order.
+    pub fn objects(&self) -> impl Iterator<Item = u32> + '_ {
+        let items = match self.global_target(names().objects).map(|t| &self.cells()[t as usize]) {
+            Some(Cell::Arr(items)) => &items[..],
+            _ => &[],
+        };
+        items.iter().filter_map(|&i| self.target(i))
+    }
+
+    /// The cell of a slot: `fields` below the object `base`, else from the
+    /// globals.
+    pub(crate) fn slot_cell(&self, base: Option<u32>, fields: &[u32]) -> Option<u32> {
+        let (first, rest) = fields.split_first()?;
+        let mut cell = match base {
+            Some(obj) => self.obj_field_cell(obj, *first)?,
+            None => Some(self.shape.globals()[*first as usize]).filter(|c| *c != NONE)?,
+        };
+        for f in rest {
+            cell = self.obj_field_cell(self.target(cell)?, *f)?;
+        }
+        Some(cell)
+    }
+
+    /// `slot_cell` by name.
+    pub fn slot(&self, base: Option<u32>, fields: &[&str]) -> Option<u32> {
+        let id = |(i, n): (usize, &&str)| if i == 0 && base.is_none() { celeste_names::global_id(n) } else { celeste_names::field_id(n) };
+        self.slot_cell(base, &fields.iter().enumerate().map(id).collect::<Option<Vec<u32>>>()?)
+    }
+
+    /// Cell `c`'s name from the globals (`objects[0].spd.x`), for messages.
+    pub fn name_of(&self, c: u32) -> String {
+        if let Some(g) = self.shape.globals().iter().position(|g| *g == c) {
+            return celeste_names::GLOBAL_NAMES[g].to_string();
+        }
+        let key = |(up, cell): (usize, &Cell)| match cell {
+            Cell::Obj(fields) => fields.iter().find(|f| f.1 == c).map(|f| format!(".{}", celeste_names::FIELD_NAMES[f.0 as usize])),
+            Cell::Arr(items) => items.iter().position(|i| *i == c).map(|i| format!("[{i}]")),
+            _ => (self.target(up as u32) == Some(c) && up as u32 != c).then(String::new),
+        }
+        .map(|key| self.name_of(up as u32) + &key);
+        self.cells().iter().enumerate().find_map(key).unwrap_or_else(|| format!("cell {c}"))
     }
 
     /// The `x`/`y` cells of the table at `obj`'s field `f` (`rem`, `spd`).
@@ -336,10 +379,5 @@ impl<N: Arithmetic> Rt2<N> {
             pick(&mut self.row_keys, keep);
         }
         self.width = keep.len();
-    }
-
-    /// A clone (its shape, strings and room shared).
-    pub fn clone_block(&self) -> Rt2<N> {
-        Rt2 { width: self.width, shape: self.shape.clone(), cols: self.cols.clone(), strings: self.strings.clone(), room: self.room, row_keys: self.row_keys.clone() }
     }
 }

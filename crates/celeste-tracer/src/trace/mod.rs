@@ -4,7 +4,9 @@
 //! syntactic (the end of an `if`), so "trace both arms and merge" is
 //! ordinary recursion, and calls are recursion too. The cart uses no
 //! `while`, `repeat`, generic `for`, `goto`, varargs or metatables. The heap
-//! stays concrete (`heap`); only game DATA is symbolic.
+//! stays concrete (`heap`); only game DATA is symbolic. A heap is a frame's
+//! working memory: the state a frame starts from and ends in is a block
+//! (`block`).
 //!
 //! One interpreter, two domains: `domain::Symbolic` (the tracer) and
 //! `refdomain::RefDomain` (the reference engine, the independent oracle)
@@ -15,13 +17,11 @@
 
 pub mod refdomain;
 pub mod ast;
-pub mod bind;
 pub mod block;
 pub mod cart;
 pub mod domain;
 pub mod error;
 pub mod heap;
-pub mod iface;
 pub mod lower;
 pub mod split;
 pub mod walk;

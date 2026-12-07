@@ -45,7 +45,7 @@ crates/celeste-tracer   the tracer, from the Lua to a kernel set's recipes   dep
                         (which runs it), state, heap, domain (Symbolic) and
                         refdomain (RefDomain), frame (one frame traced), split (the
                         split pass), widen, error, walk (the lattice walk),
-                        lower, bind, block (states <-> blocks), cart
+                        shapes, lower, block (blocks <-> the heap), cart
   transpile/            graph IR, eval (the one abstract evaluation), garith,
                         lowering, asm (the LLVM IR emitter and its doubles,
                         call-outs, jit)
@@ -105,11 +105,17 @@ reference for semantics only.
    with its cell (player position), widened for the level. Two impls: the
    compiled `compiled::FrameEngine` and the reference `engines::reference`
    (`ReferenceEngine`: the tracer's interpreter over `RefDomain`, one lane and
-   one fork path at a time). Both convert states to blocks through one
-   converter (`trace::block`), so their rows key alike.
-2. **The block** (`Rt2`): columnar; key and cell exposed, fields opaque.
+   one fork path at a time).
+2. **The block** (`Rt2`): THE STATE, everywhere but inside the interpreter:
+   columnar; key and cell exposed, fields opaque.
    A transient: the forward holds states as keys, a block exists only
    inside a wave's unit (decoded right before the kernels) and in readers.
+   A slot of a state is named by its cell. The interpreter's heap
+   (`trace::heap`: scopes, a call stack, half-built tables, the two sides of
+   a fork) is the working memory of one frame: a trace and a reference step
+   start from a block (`block::Base::load`) and end in one (`block::to_rt2`,
+   which numbers the cells in the canonical order), through the one
+   converter, so their rows key alike.
 3. **The kernel set** (`compiled::asm_kernel::Registry`): one assembled
    kernel per (shape, region), built at startup (LLVM IR, `llc`, `as`,
    `ld`) and loaded with dlopen. Nothing is checked in; what runs is what
@@ -207,9 +213,7 @@ fallback to the interpreter.
 region) nodes from the start in parallel rounds, traced against the
 round's lattice snapshot. A shape is its block's shape hash, the kernels'
 key; its representative is a one-lane block (its own scalars blanked, every
-other one a constant), and a trace starts from its `from_block`: the heap
-the reference engine reads. A frame's outcomes hold integer keys as a
-block does (`block::dense_ints`). A trace under a constant that drops later is
+other one a constant), which a trace starts from. A trace under a constant that drops later is
 made again, so the ORDER of the rounds is most of the walk's cost, and none of
 its result (`WalkState::frontier`). A region (`--region px,S`, default 16 px, S <= 7
 because `move`'s loop is unrolled for `|amount| <= 8`) bounds the player's
@@ -290,8 +294,7 @@ globals PRESENT, so appending a name to a table moves nothing.
 GLOBAL_NAMES' order is the cell numbering (the walk from the globals): a
 reordering is a different search. The signature names a value cell, never
 what it points at, nor a closure capture's target, yet a kernel is bound
-to the cells of one representative of its shape (each traced slot to the
-cell the converter made for it, `block::skeleton_bound`): THE POINTER TOPOLOGY IS
+to the cells of one representative of its shape: THE POINTER TOPOLOGY IS
 THE SHAPE'S, a premise guarded twice, FATAL - a key field holding a
 pointer holds exactly one code (`exact::check_pointer`), and every block
 `block::to_rt2` makes under one hash has one signature and one topology,

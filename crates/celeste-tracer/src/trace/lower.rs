@@ -1,25 +1,23 @@
-//! Binding a TRACED frame to the engine's numbering (`bind`: paths to the
-//! canonical cell ids an `Rt2` has), the walk's frames as plain data
-//! (`Walked`), and lowering them as the kernel registry takes them (`lower`).
+//! A TRACED frame on its own (`bind`: the graph of what it computes, over its
+//! input block's cells), the walk's frames as plain data (`Walked`), and
+//! lowering them as the kernel registry takes them (`lower`).
 //!
 //! Inputs and outputs are two numbering spaces: an outcome that allocates
-//! or frees an object shifts every canonical id after the change, so its
-//! output cells are ids in ITS structure, not the input block's.
+//! or frees an object shifts every cell after the change, so its output cells
+//! are ITS block's, not the input block's.
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
-use celeste_engine::runtime2::AV;
+use anyhow::{anyhow, Result};
+use celeste_engine::runtime2::{Rt2, AV};
+use celeste_engine::shape::{Anchors, Cell};
 
 use crate::recipe::Outcome;
 use crate::transpile::garith::GraphArith;
-use crate::transpile::graph::{Graph, NodeId, Op};
+use crate::transpile::graph::{Graph, NodeId, Op, Ty};
 use crate::transpile::kernel::{Body, OutField, Roots};
 
 use super::frame::Frame;
-use super::heap::Value;
-use super::iface::{self, Conc, Path, Step};
-use super::state::State;
 use super::walk::{LatticeWalk, ShapeKey, WalkNode};
 
 /// One output shape of a traced frame: its stored fields, and what it
@@ -31,7 +29,7 @@ pub struct FrameOutcome<A: GraphArith> {
     pub shape: ShapeKey,
     pub fields: Vec<OutField<A>>,
     pub roots: Roots,
-    /// The cells it leaves an unknown boolean in (`FrameOut::ubool`).
+    /// The cells it leaves an unknown boolean in (`End::unknown`).
     pub unknown: Vec<u32>,
     /// Which of `fields` are `room`'s x and y, and its player's, if any.
     pub room: Option<[usize; 2]>,
@@ -59,7 +57,7 @@ pub struct Walked<A: GraphArith> {
     room: (i16, i16),
     pub start: ShapeKey,
     /// The start's own intervals (`LatticeWalk::start_ivals`).
-    pub start_ivals: Vec<(Path, Option<(A::Lit, A::Lit)>)>,
+    pub start_ivals: BTreeMap<u32, Option<(A::Lit, A::Lit)>>,
     /// The shapes a frame starts in.
     pub shapes: BTreeMap<ShapeKey, Input<A>>,
     /// The shapes an outcome has: its rows' template but for its fields.
@@ -71,35 +69,46 @@ pub struct Walked<A: GraphArith> {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(bound = "")]
 pub struct Input<A: GraphArith> {
-    /// Each input slot: its path, what its representative holds, its cell.
-    pub slots: Vec<(Path, Conc<A>, u32)>,
-    /// The JOINT field's cells (`shape::JOINT`).
+    /// Each input cell, and what its representative holds there.
+    pub cells: Vec<(u32, AV<A>)>,
+    /// The JOINT field's cells (`shape::JOINT`), and the global `freeze`'s.
     pub joint: Vec<u32>,
-    pub player: Option<Path>,
+    pub freeze: Option<u32>,
+    /// Its player's x and y, if any.
+    pub player: Option<[u32; 2]>,
     pub berries: Vec<usize>,
 }
 
-/// The rooms whose berry is taken in `st` (by level index): where `got_fruit`
+impl<A: GraphArith> Input<A> {
+    fn of(rep: &Rt2<A>, cells: &[u32]) -> Result<Input<A>> {
+        Ok(Input {
+            cells: cells.iter().map(|&c| (c, rep.cols[c as usize].at(0))).collect(),
+            joint: celeste_engine::shape::JOINT.cells(rep),
+            freeze: rep.slot(None, &["freeze"]),
+            player: super::shapes::player_xy(rep)?,
+            berries: berries(rep),
+        })
+    }
+}
+
+/// The rooms whose berry is taken in `b` (by level index): where `got_fruit`
 /// has a boolean.
-fn berries<A: GraphArith>(st: &State<super::domain::Symbolic<A>>) -> Vec<usize> {
-    let Some(Value::Table(t)) = st.global("got_fruit") else { return Vec::new() };
-    let taken = st.heap.tables[t].arr.iter().enumerate().filter(|(_, v)| matches!(v, Value::Bool(_)));
-    taken.map(|(i, _)| i).collect()
+fn berries<A: GraphArith>(b: &Rt2<A>) -> Vec<usize> {
+    let Some(Cell::Arr(items)) = b.global_target(celeste_names::global("got_fruit")).map(|t| &b.cells()[t as usize]) else { return Vec::new() };
+    (0..items.len()).filter(|i| matches!(b.cols[items[*i] as usize].at(0), AV::Bool(_))).collect()
 }
 
 impl<A: GraphArith> Walked<A> {
     /// A walk's; an error where a frame did not bind.
     pub fn of(lw: LatticeWalk<A>) -> Result<Walked<A>> {
-        let mut w = Walked { room: lw.room, start: lw.start_key, start_ivals: lw.start_ivals.into_iter().collect(), shapes: BTreeMap::new(), outcomes: BTreeMap::new(), frames: Vec::new() };
+        let mut w = Walked { room: lw.room, start: lw.start_key, start_ivals: lw.start_ivals, shapes: BTreeMap::new(), outcomes: BTreeMap::new(), frames: Vec::new() };
         for (node, f) in lw.frames {
-            let bound = f.bound.map_err(|e| anyhow::anyhow!("the walk's frame of shape {} region {:?} did not bind: {e}", node.0, node.1))?;
-            w.shapes.entry(node.0).or_insert_with(|| {
-                let rep = &lw.reps[&node.0];
-                let slots = f.frame.iface.slots.into_iter().zip(f.frame.iface.init).zip(f.frame.in_cells).map(|((p, c), cell)| (p, c, cell)).collect();
-                Input { slots, joint: celeste_engine::shape::JOINT.cells(&f.frame.in_rt2), player: super::shapes::player_path(rep), berries: berries(rep) }
-            });
+            let bound = f.bound.map_err(|e| anyhow!("the walk's frame of shape {} region {:?} did not bind: {e}", node.0, node.1))?;
+            if !w.shapes.contains_key(&node.0) {
+                w.shapes.insert(node.0, Input::of(&lw.reps[&node.0], &f.frame.inputs)?);
+            }
             for o in &f.frame.outs {
-                w.outcomes.entry(o.rt2.shape_hash()).or_insert_with(|| Outcome::of(&o.rt2));
+                w.outcomes.entry(o.end.block.shape_hash()).or_insert_with(|| Outcome::of(&o.end.block));
             }
             w.frames.push((node, bound));
         }
@@ -112,12 +121,20 @@ impl<A: GraphArith> Walked<A> {
     }
 }
 
-/// Resolve a traced frame against the engine's numbering: the whole arena
-/// `g` (frames traced through one interpreter share it) renumbered and the
-/// frame's roots remapped.
+/// A traced frame on its own: what its outcomes compute of the arena `g`
+/// (frames traced through one interpreter share it), its leaves the cells of
+/// its input block.
 pub fn bind<A: GraphArith>(f: &Frame<A>, g: &Graph<A>) -> Result<Bound<A>> {
     let flat: Vec<NodeId> = f.outs.iter().flat_map(|o| o.roots().flat()).collect();
-    let (mut graph, map) = super::bind::renumber_cells(g, &f.in_cells, &flat)?;
+    // Only what the outcomes reach: an `Op::Cell` off it is another frame's.
+    let live = g.reachable(&flat);
+    let mut graph = g.like();
+    let kinds: Vec<(u32, Ty)> = g.cell_kinds().filter_map(|(i, k)| Some((*f.inputs.get(i as usize)?, k))).collect();
+    graph.set_cell_kinds(kinds);
+    let map = g.rebuild_into(Some(&live), &mut graph, |_, node, _, out| match node.op {
+        Op::Cell(i) => Some(out.leaf(Op::Cell(f.inputs[i as usize]))),
+        _ => None,
+    });
     graph.reset_forks();
     for (d, w) in (0..).zip(&f.fork_ways) {
         graph.set_fork_ways(d, *w);
@@ -131,7 +148,8 @@ pub fn bind<A: GraphArith>(f: &Frame<A>, g: &Graph<A>) -> Result<Bound<A>> {
     let mut outcomes = Vec::with_capacity(f.outs.len());
     for o in &f.outs {
         let mut roots = o.roots().map(|n| map[n as usize]);
-        let mut fields: Vec<OutField<A>> = o.fields.iter().zip(&o.cells).map(|((_, _, ty), cell)| OutField { cell: *cell, ty: *ty, uniform: None }).collect();
+        let end = &o.end;
+        let mut fields: Vec<OutField<A>> = end.fields.iter().map(|(cell, _, ty)| OutField { cell: *cell, ty: *ty, uniform: None }).collect();
         for (r, f) in roots.fields.iter_mut().zip(&mut fields) {
             if unknown(&graph, *r) {
                 *r = placeholder;
@@ -141,21 +159,23 @@ pub fn bind<A: GraphArith>(f: &Frame<A>, g: &Graph<A>) -> Result<Bound<A>> {
                 f.uniform = Some(AV::UNum);
             }
         }
-        let at = |p: &[Step]| o.fields.iter().position(|(q, _, _)| q == p);
-        let xy = |p: &[Step]| Some([at(&[p, &[iface::key(super::game::AXES[0])]].concat())?, at(&[p, &[iface::key(super::game::AXES[1])]].concat())?]);
+        let at = |cells: [u32; 2]| match cells.map(|c| end.fields.iter().position(|f| f.0 == c)) {
+            [Some(x), Some(y)] => Some([x, y]),
+            _ => None,
+        };
         outcomes.push(FrameOutcome {
-            shape: o.rt2.shape_hash(),
+            shape: end.block.shape_hash(),
             fields,
             roots,
-            unknown: o.ubool_cells.clone(),
-            room: xy(&[iface::key(super::game::ROOM)]),
-            player: super::shapes::player_path(&o.st).map(|p| xy(&p).ok_or_else(|| anyhow::anyhow!("an outcome's player has no x and y"))).transpose()?,
-            berries: berries(&o.st),
+            unknown: end.unknown.clone(),
+            room: Anchors::room_of(&end.block).and_then(at),
+            player: super::shapes::player_xy(&end.block)?.map(|xy| at(xy).ok_or_else(|| anyhow!("an outcome's player has no x and y"))).transpose()?,
+            berries: berries(&end.block),
         });
     }
     let roots: Vec<NodeId> = outcomes.iter().flat_map(|o| o.roots.flat()).collect();
     if graph.cone(&roots).iter().any(|n| unknown(&graph, *n)) {
-        let names = f.outs.iter().flat_map(|o| o.fields.iter().map(|(p, _, _)| iface::show(p)).chain(["error".into(), "guard".into()]).chain(o.arc.iter().flat_map(|a| a.nodes().map(|_| "transfer".into()))));
+        let names = f.outs.iter().flat_map(|o| o.end.fields.iter().map(|f| o.end.block.name_of(f.0)).chain(["error".into(), "guard".into()]).chain(o.arc.iter().flat_map(|a| a.nodes().map(|_| "transfer".into()))));
         let reads: Vec<String> = names.zip(&roots).filter(|(_, r)| graph.cone(&[**r]).iter().any(|n| unknown(&graph, *n))).map(|(what, r)| format!("{what}: {}", crate::transpile::why::Explain::of(&graph).tree(*r, 4))).collect();
         anyhow::bail!("an unknown number reaches the kernel, read by its outcomes'\n{}", reads.join("\n"))
     }

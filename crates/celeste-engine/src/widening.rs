@@ -20,7 +20,7 @@
 
 use celeste_core::arith::Arithmetic;
 
-use crate::runtime2::{collapse_uniform, names, Col, Rt2, AV, NONE};
+use crate::runtime2::{collapse_uniform, names, Col, Rt2, AV};
 
 /// A LEVEL: which objects the forward widens (plans/abstractions.md), on
 /// top of what every level widens (`Flag::Always`: the remainder, and the
@@ -82,9 +82,10 @@ impl Level {
         }
     }
 
-    /// The table's entries this level applies, in table order.
-    pub fn entries(self) -> impl Iterator<Item = &'static Entry> {
-        TABLE.iter().filter(move |e| self.has(e.flag))
+    /// The table's entries this level applies, in table order, each with its
+    /// index.
+    pub fn entries(self) -> impl Iterator<Item = (usize, &'static Entry)> {
+        TABLE.iter().enumerate().filter(move |(_, e)| self.has(e.flag))
     }
 }
 
@@ -719,34 +720,29 @@ pub enum Lit<N> {
 /// interpreter decides what each `Stored` checks, owes and writes, and in
 /// which order (the tracer's node order follows it); a target says what a
 /// value, a check and an obligation are in its terms. `ei` is the entry's
-/// index in `TABLE`. An `Err` is a modelling surprise (the tracer refuses;
-/// the block side panics).
+/// index in `TABLE`, `c` a slot's cell of the target's block. An `Err` is a
+/// modelling surprise (the tracer refuses; the block side panics).
 pub trait Widener {
-    /// An instance of an entry's target (an object; the globals).
-    type Instance;
-    /// Where a slot lives.
-    type Place;
     type Val;
     type N: Arithmetic;
 
-    fn instances(&mut self, ei: usize) -> anyhow::Result<Vec<Self::Instance>>;
-    /// Slot `k` of the instance (`None`: absent).
-    fn slot(&mut self, ei: usize, at: &Self::Instance, k: usize) -> anyhow::Result<Option<Self::Place>>;
-    fn write(&mut self, p: &Self::Place, v: Self::Val) -> anyhow::Result<()>;
-    fn check(&mut self, ei: usize, p: &Self::Place, holds: Holds) -> anyhow::Result<()>;
+    /// The block whose slots are widened.
+    fn block(&self) -> &Rt2<Self::N>;
+    fn write(&mut self, c: u32, v: Self::Val);
+    fn check(&mut self, ei: usize, c: u32, holds: Holds) -> anyhow::Result<()>;
     fn value(&mut self, v: Lit<Self::N>) -> Self::Val;
     /// `max(v, m)` of the slot's number, the cart's (a double's tie, `-0`
     /// against `0`, gives `m`).
-    fn at_least(&mut self, ei: usize, p: &Self::Place, m: Self::N) -> anyhow::Result<Self::Val>;
+    fn at_least(&mut self, ei: usize, c: u32, m: Self::N) -> anyhow::Result<Self::Val>;
     /// Owe the slot's number inside `[lo, hi]` (nothing where proved).
-    fn owe_inside(&mut self, ei: usize, p: &Self::Place, lo: Self::N, hi: Self::N) -> anyhow::Result<()>;
-    /// Slot `k`'s `Band` (`radius` around the instance's constant field
-    /// `around`), owed as `owe_inside`; the band.
-    fn band(&mut self, ei: usize, k: usize, at: &Self::Instance, p: &Self::Place, radius: Self::N) -> anyhow::Result<Self::Val>;
+    fn owe_inside(&mut self, ei: usize, c: u32, lo: Self::N, hi: Self::N) -> anyhow::Result<()>;
+    /// The slot's `Band` (`radius` around the constant at the cell
+    /// `around`), owed as `owe_inside`.
+    fn band(&mut self, ei: usize, c: u32, around: u32, radius: Self::N) -> anyhow::Result<Self::Val>;
     /// Is the slot's number a point on every lane?
-    fn exact(&mut self, ei: usize, p: &Self::Place) -> anyhow::Result<bool>;
+    fn exact(&mut self, ei: usize, c: u32) -> anyhow::Result<bool>;
     /// Owe the slot's width at least `period`.
-    fn owe_width(&mut self, ei: usize, p: &Self::Place, period: Self::N) -> anyhow::Result<()>;
+    fn owe_width(&mut self, ei: usize, c: u32, period: Self::N) -> anyhow::Result<()>;
     /// `Hook::NearFloor`, per side (they differ mid split frame; their
     /// comments).
     fn near_floors(&mut self, ei: usize) -> anyhow::Result<()>;
@@ -756,44 +752,47 @@ pub trait Widener {
 /// applied to `w`, per instance, per slot in order.
 pub fn widen_level<W: Widener>(w: &mut W, level: Level) -> anyhow::Result<()> {
     /// A slot checked, then overwritten by a literal.
-    fn checked<W: Widener>(w: &mut W, ei: usize, p: &W::Place, holds: Holds, v: Lit<W::N>) -> anyhow::Result<Option<W::Val>> {
-        w.check(ei, p, holds)?;
+    fn checked<W: Widener>(w: &mut W, ei: usize, c: u32, holds: Holds, v: Lit<W::N>) -> anyhow::Result<Option<W::Val>> {
+        w.check(ei, c, holds)?;
         Ok(Some(w.value(v)))
     }
-    for (ei, e) in TABLE.iter().enumerate().filter(|(_, e)| level.has(e.flag)) {
+    for (ei, e) in level.entries() {
         if e.hook == Some(Hook::NearFloor) {
             w.near_floors(ei)?;
             continue;
         }
-        for at in w.instances(ei)? {
-            let places: Vec<Option<W::Place>> = (0..e.slots.len()).map(|k| w.slot(ei, &at, k)).collect::<anyhow::Result<_>>()?;
-            for (k, s) in e.slots.iter().enumerate() {
-                let Some(p) = &places[k] else {
+        for (at, cells) in w.block().entry_cells(ei) {
+            for (k, (s, c)) in e.slots.iter().zip(cells).enumerate() {
+                let Some(c) = c else {
                     anyhow::ensure!(s.optional, "widening {:?}: no `{}`", e.name, s.field.join("."));
                     continue;
                 };
                 let new = match s.stored {
                     Stored::Range { lo, hi } => {
                         let (lo, hi) = range::<W::N>(lo, hi);
-                        w.owe_inside(ei, p, lo, hi)?;
+                        w.owe_inside(ei, c, lo, hi)?;
                         Some(w.value(Lit::Ival(lo, hi)))
                     }
-                    Stored::Band { radius, .. } => Some(w.band(ei, k, &at, p, constant(radius))?),
-                    Stored::AtLeast(m) => Some(w.at_least(ei, p, constant(m))?),
-                    Stored::FullPeriod(_) if w.exact(ei, p)? => None,
+                    Stored::Band { around, radius } => {
+                        let centre = resolved()[ei].around[k].and_then(|f| w.block().slot_cell(at, &[f]));
+                        let centre = centre.ok_or_else(|| anyhow::anyhow!("widening {:?}: no `{around}` to band around", e.name))?;
+                        Some(w.band(ei, c, centre, constant(radius))?)
+                    }
+                    Stored::AtLeast(m) => Some(w.at_least(ei, c, constant(m))?),
+                    Stored::FullPeriod(_) if w.exact(ei, c)? => None,
                     Stored::FullPeriod(period) => {
-                        w.owe_width(ei, p, constant(period))?;
+                        w.owe_width(ei, c, constant(period))?;
                         Some(w.value(Lit::Ival(constant(0), constant(period))))
                     }
                     Stored::AbsentAsZero => None,
-                    Stored::Phase { lo, hi } => checked(w, ei, p, Holds::Number, Lit::Ival(constant(lo), constant(hi)))?,
-                    Stored::UnknownNum { countdown } => checked(w, ei, p, Holds::NumberOrUnknown, Lit::UnknownNum { countdown })?,
-                    Stored::UnknownBool => checked(w, ei, p, Holds::Boolean, Lit::UnknownBool)?,
-                    Stored::Num(n) => checked(w, ei, p, Holds::Number, Lit::Num(constant(n)))?,
-                    Stored::Bool(b) => checked(w, ei, p, Holds::Boolean, Lit::Bool(b))?,
+                    Stored::Phase { lo, hi } => checked(w, ei, c, Holds::Number, Lit::Ival(constant(lo), constant(hi)))?,
+                    Stored::UnknownNum { countdown } => checked(w, ei, c, Holds::NumberOrUnknown, Lit::UnknownNum { countdown })?,
+                    Stored::UnknownBool => checked(w, ei, c, Holds::Boolean, Lit::UnknownBool)?,
+                    Stored::Num(n) => checked(w, ei, c, Holds::Number, Lit::Num(constant(n)))?,
+                    Stored::Bool(b) => checked(w, ei, c, Holds::Boolean, Lit::Bool(b))?,
                 };
                 if let Some(v) = new {
-                    w.write(p, v)?;
+                    w.write(c, v);
                 }
             }
         }
@@ -809,24 +808,26 @@ impl<N: Arithmetic> Rt2<N> {
         widen_level(self, level).unwrap_or_else(|e| panic!("{e:#}"));
     }
 
-    /// The cell of a slot: `field` below the object `base`, else from the
-    /// globals.
-    pub(crate) fn slot_cell(&self, base: Option<u32>, field: &[u32]) -> Option<u32> {
-        let (mut cell, rest) = match base {
-            Some(obj) => (self.obj_field_cell(obj, field[0])?, &field[1..]),
-            None => {
-                let c = self.shape.globals()[field[0] as usize];
-                (c, &field[1..])
-            }
+    /// Entry `ei`'s slots: per instance (an object's cell; `None`: the
+    /// globals), each slot's cell, if it has it.
+    pub fn entry_cells(&self, ei: usize) -> Vec<(Option<u32>, Vec<Option<u32>>)> {
+        let r = &resolved()[ei];
+        let instances = match r.ty {
+            Some(ty) => self.objects_of_type(ty).into_iter().map(Some).collect(),
+            None => vec![None],
         };
-        if cell == NONE {
-            return None;
+        instances.into_iter().map(|at| (at, r.fields.iter().map(|f| self.slot_cell(at, f)).collect())).collect()
+    }
+
+    /// The cells of the slots of `level`'s entries that `pred` picks.
+    pub fn slots_where(&self, level: Level, pred: impl Fn(&Slot) -> bool) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (ei, e) in level.entries() {
+            for (_, cells) in self.entry_cells(ei) {
+                out.extend(e.slots.iter().zip(cells).filter(|(s, _)| pred(s)).filter_map(|(_, c)| c));
+            }
         }
-        for f in rest {
-            let Col::U(AV::Ptr(sub)) = self.cols[cell as usize] else { return None };
-            cell = self.obj_field_cell(sub, *f)?;
-        }
-        Some(cell)
+        out
     }
 
     /// Every lane of cell `c` satisfies `ok`, or an error naming the entry.
@@ -839,32 +840,22 @@ impl<N: Arithmetic> Rt2<N> {
     }
 }
 
-/// The block side: a slot is a cell, a value a column; what is owed is
-/// asserted per lane.
+/// The block side: a value is a column; what is owed is asserted per lane.
 impl<N: Arithmetic> Widener for Rt2<N> {
-    type Instance = Option<u32>;
-    type Place = u32;
     type Val = Col<N>;
     type N = N;
 
-    fn instances(&mut self, ei: usize) -> anyhow::Result<Vec<Option<u32>>> {
-        Ok(match resolved()[ei].ty {
-            Some(ty) => self.objects_of_type(ty).into_iter().map(Some).collect(),
-            None => vec![None],
-        })
+    fn block(&self) -> &Rt2<N> {
+        self
     }
-    fn slot(&mut self, ei: usize, at: &Option<u32>, k: usize) -> anyhow::Result<Option<u32>> {
-        Ok(self.slot_cell(*at, &resolved()[ei].fields[k]))
+    fn write(&mut self, c: u32, v: Col<N>) {
+        self.cols[c as usize] = v;
     }
-    fn write(&mut self, c: &u32, v: Col<N>) -> anyhow::Result<()> {
-        self.cols[*c as usize] = v;
-        Ok(())
-    }
-    fn check(&mut self, ei: usize, c: &u32, holds: Holds) -> anyhow::Result<()> {
+    fn check(&mut self, ei: usize, c: u32, holds: Holds) -> anyhow::Result<()> {
         match holds {
-            Holds::Number => self.check_lanes(ei, *c, "not a number", |v| span(v).is_some()),
-            Holds::NumberOrUnknown => self.check_lanes(ei, *c, "not a number", |v| span(v).is_some() || v == AV::UNum),
-            Holds::Boolean => self.check_lanes(ei, *c, "not a boolean", |v| matches!(v, AV::Bool(_) | AV::UBool)),
+            Holds::Number => self.check_lanes(ei, c, "not a number", |v| span(v).is_some()),
+            Holds::NumberOrUnknown => self.check_lanes(ei, c, "not a number", |v| span(v).is_some() || v == AV::UNum),
+            Holds::Boolean => self.check_lanes(ei, c, "not a boolean", |v| matches!(v, AV::Bool(_) | AV::UBool)),
         }
     }
     fn value(&mut self, v: Lit<N>) -> Col<N> {
@@ -876,53 +867,50 @@ impl<N: Arithmetic> Widener for Rt2<N> {
             Lit::UnknownBool => AV::UBool,
         })
     }
-    fn at_least(&mut self, ei: usize, c: &u32, m: N) -> anyhow::Result<Col<N>> {
+    fn at_least(&mut self, ei: usize, c: u32, m: N) -> anyhow::Result<Col<N>> {
         let max = |n: N| N::max(n, m);
         let at_least = |v: AV<N>| match v {
             AV::Num(n) => Ok(AV::Num(max(n))),
             AV::Ival(a, b) => Ok(AV::Ival(max(a), max(b))),
             other => Err(anyhow::anyhow!("widening {:?}: {other:?} is not a number", TABLE[ei].name)),
         };
-        Ok(match &self.cols[*c as usize] {
+        Ok(match &self.cols[c as usize] {
             Col::U(v) => Col::U(at_least(*v)?),
             Col::N(vs) => Col::N(vs.iter().map(|n| max(*n)).collect()),
             col => collapse_uniform(crate::runtime2::col_of((0..self.width).map(|l| at_least(col.at(l))).collect::<anyhow::Result<_>>()?)),
         })
     }
-    fn owe_inside(&mut self, ei: usize, c: &u32, lo: N, hi: N) -> anyhow::Result<()> {
+    fn owe_inside(&mut self, ei: usize, c: u32, lo: N, hi: N) -> anyhow::Result<()> {
         let le = N::le;
-        self.check_lanes(ei, *c, "outside the widening", |v| span(v).is_some_and(|(a, b)| le(lo, a) && le(b, hi)))
+        self.check_lanes(ei, c, "outside the widening", |v| span(v).is_some_and(|(a, b)| le(lo, a) && le(b, hi)))
     }
-    fn band(&mut self, ei: usize, k: usize, at: &Option<u32>, c: &u32, r: N) -> anyhow::Result<Col<N>> {
+    fn band(&mut self, ei: usize, c: u32, around: u32, r: N) -> anyhow::Result<Col<N>> {
         let name = TABLE[ei].name;
         let le = N::le;
-        let f = resolved()[ei].around[k].expect("a band's centre field");
-        let obj = at.ok_or_else(|| anyhow::anyhow!("widening {name:?}: a band is around an object's field"))?;
-        let centre = self.obj_field_cell(obj, f).ok_or_else(|| anyhow::anyhow!("widening {name:?}: no band centre"))?;
         let mut band = Vec::with_capacity(self.width);
         for lane in 0..self.width {
-            let (lo, hi) = match self.cols[centre as usize].at(lane) {
+            let (lo, hi) = match self.cols[around as usize].at(lane) {
                 AV::Num(s) => match (N::sub(s, r), N::add(s, r)) {
                     (Some(lo), Some(hi)) => (lo, hi),
                     _ => anyhow::bail!("widening {name:?}: lane {lane}'s band {s:?} +- {r:?} leaves the arithmetic's range"),
                 },
                 other => anyhow::bail!("widening {name:?}: the band's centre is {other:?}"),
             };
-            let v = self.cols[*c as usize].at(lane);
+            let v = self.cols[c as usize].at(lane);
             anyhow::ensure!(span(v).is_some_and(|(a, b)| le(lo, a) && le(b, hi)), "widening {name:?}: lane {lane} holds {v:?}, outside the band [{lo:?}, {hi:?}]");
             band.push((lo, hi));
         }
         Ok(collapse_uniform(Col::I(band)))
     }
-    fn exact(&mut self, _ei: usize, c: &u32) -> anyhow::Result<bool> {
-        Ok((0..self.width).all(|lane| matches!(self.cols[*c as usize].at(lane), AV::Num(_))))
+    fn exact(&mut self, _ei: usize, c: u32) -> anyhow::Result<bool> {
+        Ok((0..self.width).all(|lane| matches!(self.cols[c as usize].at(lane), AV::Num(_))))
     }
-    fn owe_width(&mut self, ei: usize, c: &u32, period: N) -> anyhow::Result<()> {
+    fn owe_width(&mut self, ei: usize, c: u32, period: N) -> anyhow::Result<()> {
         let le = N::le;
-        self.check_lanes(ei, *c, "not a full period", |v| matches!(v, AV::Ival(lo, hi) if N::sub(hi, lo).is_some_and(|w| le(period, w))))
+        self.check_lanes(ei, c, "not a full period", |v| matches!(v, AV::Ival(lo, hi) if N::sub(hi, lo).is_some_and(|w| le(period, w))))
     }
     fn near_floors(&mut self, ei: usize) -> anyhow::Result<()> {
-        self.widen_near_floors(&resolved()[ei]);
+        self.widen_near_floors(ei);
         Ok(())
     }
 }
@@ -932,7 +920,7 @@ impl<N: Arithmetic> Rt2<N> {
     /// and `collideable` widened except where a player certainly overlaps the
     /// floor (kept as they are: the kernels store the cart's invariant there,
     /// which is what a concrete row holds).
-    fn widen_near_floors(&mut self, r: &Resolved) {
+    fn widen_near_floors(&mut self, ei: usize) {
         let le = N::le;
         let (slo, shi) = range::<N>(FLOOR_STATE_RANGE.0, FLOOR_STATE_RANGE.1);
         let span_of = |v: AV<N>, what: &str| span(v).unwrap_or_else(|| panic!("near floor widening: {what} is {v:?}"));
@@ -944,8 +932,8 @@ impl<N: Arithmetic> Rt2<N> {
                 (cell(names().x, "x"), cell(names().y, "y"))
             })
             .collect();
-        let ty = r.ty.expect("the near floors are objects");
-        for obj in self.objects_of_type(ty) {
+        for (obj, cells) in self.entry_cells(ei) {
+            let (Some(obj), &[Some(cs), Some(cc)]) = (obj, &cells[..]) else { panic!("near floor widening: a fall floor without `state` and `collideable`") };
             // Floors never move: one position in every lane.
             let at = |f: u32| {
                 let col = self.obj_field_cell(obj, f).map(|c| &self.cols[c as usize]);
@@ -960,8 +948,6 @@ impl<N: Arithmetic> Rt2<N> {
                     })
                 })
                 .collect();
-            let field = |k: usize| self.slot_cell(Some(obj), &r.fields[k]).unwrap_or_else(|| panic!("near floor widening: the fall floor has no `{:?}`", r.fields[k]));
-            let (cs, cc) = (field(0), field(1));
             let state: Vec<(N, N)> = (0..self.width)
                 .map(|lane| {
                     let (a, b) = span_of(self.cols[cs as usize].at(lane), "a fall floor's `state`");
@@ -1005,7 +991,7 @@ mod tests {
         assert!(n.floors_near && !n.fruit);
         // `o`: the bob alone exact, every other widening as in `r0sx`.
         let (exact, o) = (Level::EXACT, Level::parse("r0sxo").unwrap());
-        assert_eq!(exact.entries().filter(|e| !o.has(e.flag)).map(|e| e.name).collect::<Vec<_>>(), ["strawberry bob"]);
+        assert_eq!(exact.entries().filter(|(_, e)| !o.has(e.flag)).map(|(_, e)| e.name).collect::<Vec<_>>(), ["strawberry bob"]);
         // `h` is gone: the buttons are widened at every level.
         for spec in ["r0sxh", "r0sxhn", "r0sxnh", "r0sxfhn"] {
             let e = Level::parse(spec).expect_err("`h`");

@@ -1,11 +1,11 @@
-//! An interpreter state and a block: ONE converter each way, for every
-//! domain. `to_rt2` makes the engine's block of a state - the tracer's output
-//! skeletons (over `Symbolic`) and the reference engine's rows (over
-//! `RefDomain`) - so a kernel row and a reference row of one state have one
-//! structure and one key; the domain supplies only what a number and a
-//! boolean become. `from_block` is the inverse, one lane as a state. A
-//! traced slot binds to the cell the converter made for it
-//! (`skeleton_bound`).
+//! A STATE IS A BLOCK (`Rt2`); the interpreter's heap is the working memory of
+//! one frame. ONE converter each way, for every domain: `Base::load` makes a
+//! heap of a block's lane (a frame's start), `to_rt2` a block of a heap (a
+//! frame's end) - the tracer's outcomes (over `Symbolic`) and the reference
+//! engine's rows (over `RefDomain`), so a kernel row and a reference row of
+//! one state have one structure and one key; the domain supplies only what a
+//! number and a boolean become. Both say which slot of the heap each cell is
+//! (`Slots`).
 //!
 //! A block BOXES every slot: each global, field and array element is a `Val`
 //! cell. A table or a closure is ONE cell (every slot holding it points at
@@ -18,13 +18,12 @@
 //! block's structure is made here, so every block is canonical.
 //!
 //! What a block keeps of a state: the `GLOBAL_NAMES` globals and the
-//! `FIELD_NAMES` fields (`from_block` restores the dropped builtins from its
-//! base state); integer keys past an array part as a dense array with
-//! explicit nils (a frame's outcomes hold them so, `dense_ints`); a closure's captures, tables only. The buttons are
-//! written `UBool`, as the kernels write them; `from_block` reads every
-//! `UBool` as a placeholder `false`: a button is reset before it is read,
-//! and any other is a slot the widening table widens, which the level's
-//! input side reads (`widen::read_inputs`).
+//! `FIELD_NAMES` fields (the dropped builtins are the `Base`'s); integer keys
+//! past an array part as a dense array with explicit nils; a closure's
+//! captures, tables only. The buttons are written `UBool`, as the kernels
+//! write them; `load` reads every `UBool` as a placeholder `false`: a button
+//! is reset before it is read, and any other is a slot the widening table
+//! widens, which the level's input side reads (`widen::read_inputs`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -39,8 +38,7 @@ use celeste_names as gen;
 use crate::builtins::BUILTIN_NAMES;
 use crate::trace::ast::Body;
 use crate::trace::domain::Domain;
-use crate::trace::heap::{ClosureId, Heap, TableId, Value};
-use crate::trace::iface::{self, show, Path, Step};
+use crate::trace::heap::{ClosureId, Heap, SlotKey, Table, TableId, Value};
 use crate::trace::name::Name;
 use crate::trace::state::State;
 
@@ -54,41 +52,92 @@ static FIELD_OF: LazyLock<Vec<Option<u32>>> = LazyLock::new(|| {
     of
 });
 
+/// WHERE A STATE HOLDS ITS BLOCK: per cell, the slot of the heap it is
+/// (`None`: a table's, a closure's). A table's integer keys are the items of
+/// its dense array, wherever the heap has them.
+pub struct Slots<'b, N> {
+    pub block: &'b Rt2<N>,
+    at: Vec<Option<(TableId, SlotKey)>>,
+}
+
+impl<'b, N: Arithmetic> Slots<'b, N> {
+    pub fn new(block: &'b Rt2<N>, at: Vec<Option<(TableId, SlotKey)>>) -> Self {
+        Slots { block, at }
+    }
+
+    /// What `st` holds at cell `c`.
+    pub fn get<'s, D: Domain>(&self, st: &'s State<D>, c: u32) -> Option<&'s Value<D>> {
+        let (t, key) = self.at[c as usize]?;
+        held(&st.heap.tables[&t], key)
+    }
+
+    pub fn set<D: Domain>(&self, st: &mut State<D>, c: u32, v: Value<D>) {
+        let (t, key) = self.at[c as usize].expect("a slot's cell");
+        let table = st.heap.tables.get_mut(&t).expect("a live table");
+        match key {
+            SlotKey::Arr(i) => table.set_index(i as i16 + 1, v),
+            SlotKey::Hash(k) => drop(table.hash.insert(k, v)),
+            _ => unreachable!("a block's slot is a field or an item"),
+        }
+    }
+
+    pub fn num<D: Domain>(&self, st: &State<D>, c: u32) -> Result<D::Num> {
+        match self.get(st, c) {
+            Some(Value::Num(n)) => Ok(n.clone()),
+            other => bail!("{}: {other:?}, not a number", self.name(c)),
+        }
+    }
+
+    pub fn boolean<D: Domain>(&self, st: &State<D>, c: u32) -> Result<D::Bool> {
+        match self.get(st, c) {
+            Some(Value::Bool(b)) => Ok(b.clone()),
+            other => bail!("{}: {other:?}, not a boolean", self.name(c)),
+        }
+    }
+
+    /// The cell of the slot `fields` below the object `obj`.
+    pub fn below(&self, obj: u32, fields: &[&str]) -> Result<u32> {
+        self.block.slot(Some(obj), fields).ok_or_else(|| anyhow!("{}: no `{}`", self.name(obj), fields.join(".")))
+    }
+
+    pub fn name(&self, c: u32) -> String {
+        self.block.name_of(c)
+    }
+}
+
+fn held<D: Domain>(table: &Table<D>, key: SlotKey) -> Option<&Value<D>> {
+    match key {
+        SlotKey::Arr(i) => table.get_index(i as i16 + 1),
+        SlotKey::Hash(k) => table.hash.get(&k),
+        _ => unreachable!("a block's slot is a field or an item"),
+    }
+}
+
+/// What a cell is OF.
+#[derive(Clone, Copy)]
+enum Of {
+    Slot(TableId, SlotKey),
+    Table(TableId),
+    Closure(ClosureId),
+}
+
 /// The block of `st`, one lane: its structure, and its values by `num` and
-/// `boolean` (the domain's part). Its shape interned, no row keys.
+/// `boolean` (the domain's part); and where `st` holds it (`Slots::new`). Its
+/// shape interned, no row keys.
 pub fn to_rt2<D: Domain, N: Arithmetic>(
     st: &State<D>,
     room: &'static Room,
     num: impl Fn(&D::Num) -> Result<AV<N>>,
     boolean: impl Fn(&D::Bool) -> Result<AV<N>>,
-) -> Result<Rt2<N>> {
-    Ok(converted(st, room, num, boolean)?.0)
-}
-
-/// What a cell is OF: a slot of a table (its key there, an array item's
-/// `Step::Idx`), a table, a closure.
-#[derive(Clone, Copy)]
-enum Of {
-    Slot(TableId, Step),
-    Table(TableId),
-    Closure(ClosureId),
-}
-
-/// `to_rt2`, and what each of its cells is of.
-fn converted<D: Domain, N: Arithmetic>(
-    st: &State<D>,
-    room: &'static Room,
-    num: impl Fn(&D::Num) -> Result<AV<N>>,
-    boolean: impl Fn(&D::Bool) -> Result<AV<N>>,
-) -> Result<(Rt2<N>, Vec<Of>)> {
+) -> Result<(Rt2<N>, Vec<Option<(TableId, SlotKey)>>)> {
     use celeste_engine::stages::{time, St};
     let buttons = match st.global(super::game::BUTTONS) {
         Some(Value::Table(t)) => Some(*t),
         _ => None,
     };
     let mut cx = ToRt2 { st, of: Vec::new(), objects: vec![NONE; st.heap.mark() as usize] };
-    let held = &st.heap.tables[&st.globals].hash;
-    let globals = GLOBALS.iter().map(|g| if held.contains_key(g) { cx.met(Of::Slot(st.globals, Step::Key(*g))) } else { NONE }).collect();
+    let present = &st.heap.tables[&st.globals].hash;
+    let globals = GLOBALS.iter().map(|g| if present.contains_key(g) { cx.met(Of::Slot(st.globals, SlotKey::Hash(*g))) } else { NONE }).collect();
     let (mut cells, mut cols): (Vec<Cell>, Vec<AV<N>>) = (Vec::new(), Vec::new());
     let mut strings = gen::STRINGS.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     // (Each cell as the walk meets it, in order: `of` is its queue.)
@@ -96,23 +145,23 @@ fn converted<D: Domain, N: Arithmetic>(
         let (cell, value) = match of {
             Of::Table(t) => (cx.table(t)?, AV::Nil),
             Of::Closure(c) => (cx.function(c)?, AV::Nil),
-            Of::Slot(t, key) => match held_at(st, t, key) {
-                Value::Builtin(name) => {
-                    let i = BUILTIN_NAMES.iter().position(|n| *n == name).ok_or_else(|| anyhow!("unknown builtin {name:?}"))?;
+            Of::Slot(t, key) => match held(&st.heap.tables[&t], key) {
+                Some(Value::Builtin(name)) => {
+                    let i = BUILTIN_NAMES.iter().position(|n| n == name).ok_or_else(|| anyhow!("unknown builtin {name:?}"))?;
                     (Cell::Bi(i as u32), AV::Nil)
                 }
                 v => {
                     let value = match v {
-                        Value::Num(n) => num(&n)?,
-                        Value::Bool(_) if Some(t) == buttons => AV::UBool,
-                        Value::Bool(b) => boolean(&b)?,
-                        Value::Str(s) => {
+                        Some(Value::Num(n)) => num(n)?,
+                        Some(Value::Bool(_)) if Some(t) == buttons => AV::UBool,
+                        Some(Value::Bool(b)) => boolean(b)?,
+                        Some(Value::Str(s)) => {
                             strings.push(s.to_string());
                             AV::Str((strings.len() - 1) as u32)
                         }
-                        Value::Table(u) => AV::Ptr(cx.object(u, Of::Table(u))),
-                        Value::Func(c) => AV::Ptr(cx.closure(c, t)?),
-                        Value::Nil | Value::Builtin(_) => AV::Nil,
+                        Some(Value::Table(u)) => AV::Ptr(cx.object(*u, Of::Table(*u))),
+                        Some(Value::Func(c)) => AV::Ptr(cx.closure(*c, t)?),
+                        _ => AV::Nil,
                     };
                     (Cell::Val, value)
                 }
@@ -123,84 +172,8 @@ fn converted<D: Domain, N: Arithmetic>(
     }
     let shape = time(St::to_block_intern, || Shape::intern(cells, globals));
     shape.points_as(cols.iter().map(|v| if let AV::Ptr(t) = v { *t } else { NONE }));
-    Ok((Rt2::new(1, shape, cols.into_iter().map(Col::U).collect(), strings.into(), room), cx.of))
-}
-
-/// The tracer's block of `st`: its shape, every number and boolean `Nil`
-/// (the kernels compute them). What a traced frame's input and outcomes bind
-/// against.
-pub fn skeleton<D: Domain, N: Arithmetic>(st: &State<D>, room: &'static Room) -> Result<Rt2<N>> {
-    to_rt2(st, room, |_| Ok(AV::Nil), |_| Ok(AV::Nil))
-}
-
-/// `skeleton`, and the cell each of `paths` (scalar slots of `st`, by
-/// path) lands on: the one the converter made for the slot, so a kernel
-/// binds where its block holds the slot (`Op::Cell(i)` of `paths[i]`). A
-/// path to no slot the block holds (a name the boundary drops, an absent
-/// one), one landing on a cell that is not a value's, and two landing on
-/// one cell (two outputs in one column: a silently well-formed wrong
-/// block) are REFUSED.
-pub fn skeleton_bound<D: Domain, N: Arithmetic>(st: &State<D>, room: &'static Room, paths: &[Path]) -> Result<(Rt2<N>, Vec<u32>)> {
-    let (rt2, of) = converted(st, room, |_| Ok(AV::Nil), |_| Ok(AV::Nil))?;
-    let slots: HashMap<(TableId, Step), u32> = of.into_iter().zip(0..).filter_map(|(of, c)| if let Of::Slot(t, key) = of { Some(((t, key), c)) } else { None }).collect();
-    let mut seen: HashMap<u32, usize> = HashMap::new();
-    let mut cells = Vec::with_capacity(paths.len());
-    for (i, p) in paths.iter().enumerate() {
-        let (last, init) = p.split_last().ok_or_else(|| anyhow!("_G is no slot"))?;
-        let t = match iface::get(st, init) {
-            Some(Value::Table(t)) => t,
-            _ => bail!("{}: not a slot of a table", show(p)),
-        };
-        // A block holds an integer key in its dense array part.
-        let key = match last {
-            Step::Int(k) if *k >= 1 => Step::Idx(*k as usize - 1),
-            s => *s,
-        };
-        let c = *slots.get(&(t, key)).ok_or_else(|| anyhow!("{}: no slot of the block (absent, or a name the boundary drops)", show(p)))?;
-        ensure!(rt2.cells()[c as usize] == Cell::Val, "{} lands on {:?}, not a value cell", show(p), rt2.cells()[c as usize]);
-        if let Some(j) = seen.insert(c, i) {
-            bail!("{} and {} both land on cell {c} - the structure merged two slots", show(&paths[j]), show(p));
-        }
-        cells.push(c);
-    }
-    Ok((rt2, cells))
-}
-
-/// What the slot `key` of table `t` holds, an integer key at its place in the
-/// dense array a block makes of them (`dense_len`).
-fn held_at<D: Domain>(st: &State<D>, t: TableId, key: Step) -> Value<D> {
-    let table = &st.heap.tables[&t];
-    let v = match key {
-        Step::Key(k) => table.hash.get(&k),
-        Step::Idx(i) => table.get_index(i as i16 + 1),
-        Step::Int(i) => table.get_index(i),
-    };
-    v.cloned().unwrap_or(Value::Nil)
-}
-
-/// The length of table `t`'s array part as a block holds it: integer keys
-/// past it (`got_fruit[1 + level_index()]` on an empty table) at their places
-/// in a dense array with explicit nils.
-fn dense_len<D: Domain>(st: &State<D>, t: TableId) -> Result<usize> {
-    let table = &st.heap.tables[&t];
-    ensure!(table.ints.keys().all(|k| *k >= 1), "table #{t} has a non-positive integer key: it has no place in a dense array part");
-    let len = table.ints.keys().next_back().map_or(0, |k| *k as usize).max(table.arr.len());
-    ensure!(len == 0 || table.hash.is_empty(), "table #{t} has both named fields and integer keys");
-    Ok(len)
-}
-
-/// Every table of `st` with integer keys past its array part made the dense
-/// array a block holds (`dense_len`): a frame's outcome, so a state traced from
-/// its block (`from_block`) names every slot as the state itself does.
-pub fn dense_ints<D: Domain>(st: &mut State<D>) -> Result<()> {
-    let sparse: Vec<TableId> = st.heap.tables.iter().filter(|(_, t)| !t.ints.is_empty()).map(|(id, _)| id).collect();
-    for t in sparse {
-        let arr = (0..dense_len(st, t)?).map(|i| held_at(st, t, Step::Idx(i))).collect();
-        let table = st.heap.tables.get_mut(&t).expect("a live table");
-        table.arr = arr;
-        table.ints.clear();
-    }
-    Ok(())
+    let at = cx.of.into_iter().map(|of| if let Of::Slot(t, key) = of { Some((t, key)) } else { None }).collect();
+    Ok((Rt2::new(1, shape, cols.into_iter().map(Col::U).collect(), strings.into(), room), at))
 }
 
 struct ToRt2<'a, D: Domain> {
@@ -226,18 +199,22 @@ impl<D: Domain> ToRt2<'_, D> {
         self.objects[id as usize]
     }
 
+    /// A table is an object OR an array to the engine, never both; an EMPTY one
+    /// has no kind yet: `Unk`, not an object with no fields (a different cell
+    /// to the shape hash). Integer keys past the array part
+    /// (`got_fruit[1 + level_index()]` on an empty table) are at their places
+    /// in a dense array with explicit nils.
     fn table(&mut self, t: TableId) -> Result<Cell> {
-        // A table is an object OR an array to the engine, never both; an EMPTY
-        // one has no kind yet: `Unk`, not an object with no fields (a
-        // different cell to the shape hash).
-        let len = dense_len(self.st, t)?;
         let st = self.st;
-        let fields = &st.heap.tables[&t].hash;
-        Ok(if !fields.is_empty() {
-            let kept = fields.keys().filter_map(|k| Some(((*FIELD_OF.get(k.id() as usize)?)?, *k)));
-            Cell::Obj(kept.map(|(f, k)| (f, self.met(Of::Slot(t, Step::Key(k))))).collect())
+        let table = &st.heap.tables[&t];
+        ensure!(table.ints.keys().all(|k| *k >= 1), "table #{t} has a non-positive integer key: it has no place in a dense array part");
+        let len = table.ints.keys().next_back().map_or(0, |k| *k as usize).max(table.arr.len());
+        ensure!(len == 0 || table.hash.is_empty(), "table #{t} has both named fields and integer keys");
+        Ok(if !table.hash.is_empty() {
+            let kept = table.hash.keys().filter_map(|k| Some(((*FIELD_OF.get(k.id() as usize)?)?, *k)));
+            Cell::Obj(kept.map(|(f, k)| (f, self.met(Of::Slot(t, SlotKey::Hash(k))))).collect())
         } else if len > 0 {
-            Cell::Arr((0..len).map(|i| self.met(Of::Slot(t, Step::Idx(i)))).collect())
+            Cell::Arr((0..len).map(|i| self.met(Of::Slot(t, SlotKey::Arr(i)))).collect())
         } else {
             Cell::Unk
         })
@@ -270,140 +247,123 @@ impl<D: Domain> ToRt2<'_, D> {
     }
 }
 
-/// Per function (`gen::FN_NAMES` index): its body, which a block does not
-/// record.
-pub type FnInfo<A> = HashMap<u32, &'static Body<A>>;
-
-/// `FnInfo` off a state the interpreter built (the cart toplevel + `_init`).
-/// Every closure of one function has one body; a disagreement is a bug.
-pub fn fn_info_of<D: Domain>(base: &State<D>) -> Result<FnInfo<D::A>> {
-    let mut map = FnInfo::new();
-    for (_, cl) in base.heap.closures.iter() {
-        let Some(f) = cl.body.fn_id else { continue };
-        ensure!(std::ptr::eq(*map.entry(f).or_insert(cl.body), cl.body), "fn {} has two bodies", gen::FN_NAMES[f as usize]);
-    }
-    Ok(map)
+/// What a block does not hold of a program's states: per function
+/// (`gen::FN_NAMES` index) its body, and the globals that are builtins.
+pub struct Base<A: Arithmetic> {
+    bodies: HashMap<u32, &'static Body<A>>,
+    builtins: Vec<(Name, &'static str)>,
 }
 
-/// Lane `lane` of a block as a state in domain `d` (plus the builtins of
-/// `base`'s globals, which a block drops).
-pub fn from_block<N: Arithmetic, D: Domain<A = N>, E: Domain>(d: &mut D, rt2: &Rt2<N>, lane: usize, fn_info: &FnInfo<N>, base: &State<E>) -> Result<State<D>> {
-    ensure!(lane < rt2.width, "lane {lane} of a {}-lane block", rt2.width);
-    let mut cx = FromBlock { d, rt2, lane, fn_info, heap: Heap::default(), memo: HashMap::new() };
-    let globals = cx.heap.new_table();
-    let scope = cx.heap.new_scope(None, &[]);
-    let mut named: Vec<(Name, u32)> = GLOBALS.iter().zip(rt2.shape.globals()).filter(|(_, &c)| c != NONE).map(|(n, &c)| (*n, c)).collect();
-    named.sort();
-    for (name, c) in named {
-        let v = cx.slot(c)?;
-        cx.heap.tables.get_mut(&globals).expect("just made").hash.insert(name, v);
-    }
-    for (k, v) in &base.heap.tables[&base.globals].hash {
-        if let Value::Builtin(n) = v {
-            cx.heap.tables.get_mut(&globals).expect("just made").hash.entry(*k).or_insert(Value::Builtin(n));
+impl<A: Arithmetic> Base<A> {
+    /// Off a state the interpreter built (the cart toplevel + `_init`). Every
+    /// closure of one function has one body; a disagreement is a bug.
+    pub fn of<D: Domain<A = A>>(st: &State<D>) -> Result<Self> {
+        let mut bodies = HashMap::new();
+        for (_, cl) in st.heap.closures.iter() {
+            let Some(f) = cl.body.fn_id else { continue };
+            ensure!(std::ptr::eq(*bodies.entry(f).or_insert(cl.body), cl.body), "fn {} has two bodies", gen::FN_NAMES[f as usize]);
         }
+        let globals = &st.heap.tables[&st.globals].hash;
+        Ok(Base { bodies, builtins: globals.iter().filter_map(|(k, v)| if let Value::Builtin(n) = v { Some((*k, *n)) } else { None }).collect() })
     }
-    let (guard, ended) = (cx.d.boolean(true), cx.d.boolean(false));
-    let st = State {
-        heap: cx.heap,
-        globals,
-        scope,
-        stack: Vec::new(),
-        guard,
-        ended,
-        path: Vec::new(),
-        frag: Vec::new(),
-        arc: None,
-    };
-    Ok(st)
+
+    /// Lane `lane` of block `rt2` as a state in domain `d`, and where it holds
+    /// the block.
+    pub fn load<'b, D: Domain<A = A>>(&self, d: &mut D, rt2: &'b Rt2<A>, lane: usize) -> Result<(State<D>, Slots<'b, A>)> {
+        ensure!(lane < rt2.width, "lane {lane} of a {}-lane block", rt2.width);
+        let mut st = State::new(d);
+        let mut cx = Load { base: self, d, rt2, lane, heap: std::mem::take(&mut st.heap), objects: vec![None; rt2.cols.len()], at: vec![None; rt2.cols.len()] };
+        // By name (the order the heap's ids are in, which a trace's numbering follows).
+        let mut named: Vec<(Name, u32)> = GLOBALS.iter().copied().zip(rt2.shape.globals().iter().copied()).filter(|g| g.1 != NONE).collect();
+        named.sort();
+        let mut globals = Table::default();
+        for (name, c) in named {
+            globals.hash.insert(name, cx.slot(st.globals, SlotKey::Hash(name), c)?);
+        }
+        for (k, n) in &self.builtins {
+            globals.hash.entry(*k).or_insert(Value::Builtin(n));
+        }
+        *cx.heap.tables.get_mut(&st.globals).expect("the globals") = globals;
+        st.heap = cx.heap;
+        Ok((st, Slots { block: rt2, at: cx.at }))
+    }
 }
 
-struct FromBlock<'a, N: Arithmetic, D: Domain> {
+struct Load<'a, A: Arithmetic, D: Domain> {
+    base: &'a Base<A>,
     d: &'a mut D,
-    rt2: &'a Rt2<N>,
+    rt2: &'a Rt2<A>,
     lane: usize,
-    fn_info: &'a FnInfo<N>,
     heap: Heap<D>,
-    memo: HashMap<u32, Value<D>>,
+    /// Per cell, the table or closure made of it.
+    objects: Vec<Option<Value<D>>>,
+    at: Vec<Option<(TableId, SlotKey)>>,
 }
 
-impl<N: Arithmetic, D: Domain<A = N>> FromBlock<'_, N, D> {
-    fn slot(&mut self, cell: u32) -> Result<Value<D>> {
-        match self.rt2.cells()[cell as usize] {
-            Cell::Val => self.value(self.rt2.cols[cell as usize].at(self.lane)),
-            _ => self.target(cell),
+impl<A: Arithmetic, D: Domain<A = A>> Load<'_, A, D> {
+    /// What the slot at cell `c`, `key` of the table `t`, holds.
+    fn slot(&mut self, t: TableId, key: SlotKey, c: u32) -> Result<Value<D>> {
+        self.at[c as usize] = Some((t, key));
+        if let Cell::Bi(b) = self.rt2.cells()[c as usize] {
+            return Ok(Value::Builtin(BUILTIN_NAMES[b as usize]));
         }
-    }
-
-    fn value(&mut self, v: AV<N>) -> Result<Value<D>> {
-        Ok(match v {
+        Ok(match self.rt2.cols[c as usize].at(self.lane) {
             AV::Num(n) => Value::Num(self.d.num(n)),
             AV::Ival(lo, hi) => Value::Num(self.d.range_num(lo, hi)),
             // The whole range; a straddling comparison forks.
             AV::UNum => {
-                let all = N::unknown();
+                let all = A::unknown();
                 Value::Num(self.d.range_num(all.lo, all.hi))
             }
             AV::Bool(b) => Value::Bool(self.d.boolean(b)),
             AV::UBool => Value::Bool(self.d.boolean(false)),
             AV::Str(s) => Value::Str(Arc::from(self.rt2.strings[s as usize].as_str())),
             AV::Nil => Value::Nil,
-            AV::Ptr(p) => self.target(p)?,
+            AV::Ptr(p) => self.object(p)?,
         })
     }
 
-    fn target(&mut self, cell: u32) -> Result<Value<D>> {
-        if let Some(v) = self.memo.get(&cell) {
+    /// The table or closure at cell `c`.
+    fn object(&mut self, c: u32) -> Result<Value<D>> {
+        if let Some(v) = &self.objects[c as usize] {
             return Ok(v.clone());
         }
         let rt2 = self.rt2;
-        Ok(match &rt2.cells()[cell as usize] {
+        let cell = &rt2.cells()[c as usize];
+        if let Cell::Clo { f, caps } = cell {
+            let name = gen::FN_NAMES[*f as usize];
+            let body = *self.base.bodies.get(f).ok_or_else(|| anyhow!("no registered body for {name}"))?;
+            ensure!(body.captures.len() == caps.len(), "{name}: {} captures in the block, {} in its body", caps.len(), body.captures.len());
+            let env = self.heap.new_scope(None, body.env);
+            for (local, &cap) in body.captures.iter().zip(caps.iter()) {
+                ensure!(local.hops == 0, "{name} captures {} from outside the scope it is made in", local.name);
+                let v = self.object(cap)?;
+                self.heap.declare(env, local.slot, v);
+            }
+            let v = Value::Func(self.heap.new_closure(body, env));
+            self.objects[c as usize] = Some(v.clone());
+            return Ok(v);
+        }
+        let t = self.heap.new_table();
+        self.objects[c as usize] = Some(Value::Table(t));
+        let mut table = Table::default();
+        match cell {
             Cell::Obj(fields) => {
-                let t = self.heap.new_table();
-                self.memo.insert(cell, Value::Table(t));
-                let mut named: Vec<(Name, u32)> = fields.iter().map(|&(f, c)| (FIELDS[f as usize], c)).collect();
-                named.sort();
-                for (name, c) in named {
-                    let v = self.slot(c)?;
-                    self.heap.tables.get_mut(&t).expect("just made").hash.insert(name, v);
+                for &(f, c) in fields {
+                    let k = FIELDS[f as usize];
+                    table.hash.insert(k, self.slot(t, SlotKey::Hash(k), c)?);
                 }
-                Value::Table(t)
             }
             Cell::Arr(items) => {
-                let t = self.heap.new_table();
-                self.memo.insert(cell, Value::Table(t));
-                for &c in items.iter() {
-                    let v = self.slot(c)?;
-                    self.heap.tables.get_mut(&t).expect("just made").arr.push(v);
+                for (i, &c) in items.iter().enumerate() {
+                    table.arr.push(self.slot(t, SlotKey::Arr(i), c)?);
                 }
-                Value::Table(t)
             }
             // A `{}` that never had a field stored.
-            Cell::Unk => {
-                let t = self.heap.new_table();
-                self.memo.insert(cell, Value::Table(t));
-                Value::Table(t)
-            }
-            Cell::Clo { f, caps } => {
-                let name = gen::FN_NAMES[*f as usize];
-                let body = *self.fn_info.get(f).ok_or_else(|| anyhow!("no registered body for {name}"))?;
-                ensure!(body.captures.len() == caps.len(), "{name}: {} captures in the block, {} in its body", caps.len(), body.captures.len());
-                let env = self.heap.new_scope(None, body.env);
-                for (local, &cap) in body.captures.iter().zip(caps.iter()) {
-                    ensure!(local.hops == 0, "{name} captures {} from outside the scope it is made in", local.name);
-                    let v = self.target(cap)?;
-                    self.heap.declare(env, local.slot, v);
-                }
-                let c = self.heap.new_closure(body, env);
-                self.memo.insert(cell, Value::Func(c));
-                Value::Func(c)
-            }
-            Cell::Bi(b) => {
-                let v = Value::Builtin(BUILTIN_NAMES[*b as usize]);
-                self.memo.insert(cell, v.clone());
-                v
-            }
-            Cell::Val => self.value(rt2.cols[cell as usize].at(self.lane))?,
-        })
+            Cell::Unk => {}
+            Cell::Val | Cell::Bi(_) | Cell::Clo { .. } => bail!("a pointer to {cell:?}"),
+        }
+        *self.heap.tables.get_mut(&t).expect("just made") = table;
+        Ok(Value::Table(t))
     }
 }

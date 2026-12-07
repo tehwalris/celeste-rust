@@ -91,7 +91,7 @@ impl<N: Rem> Check<'_, N> {
         let level = self.o.run.level;
         // As the kernels read it: projected onto the level (the start row is
         // stored exact), then the probe's remainder.
-        let mut rt2 = row.clone_block();
+        let mut rt2 = row.clone();
         rt2.widen_to(level);
         if let Some((cx, cy)) = self.rem_cells(&rt2) {
             rt2.cols[cx as usize] = Col::U(AV::Num(N::at_point(rem.0)));

@@ -1,5 +1,5 @@
-//! THE GAME'S NAMES the tracer and the reference engine read off a state by
-//! path: the player and its spawn (objects by `type`), the remainder and
+//! THE GAME'S NAMES the tracer and the reference engine read off a state: the
+//! player and its spawn (objects by `type`), the remainder and
 //! position fields, the room, the button states. The search reads its own
 //! as ids (`compiled::BoundaryIds`), the widening table its own as data.
 

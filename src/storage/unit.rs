@@ -724,7 +724,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
     /// own, the fruit's at `f`). The WIDENED row: a stored row is what its
     /// key decodes to (plans/architecture.md "Keys").
     fn row_key(&mut self, row: &Rt2<N>, level: crate::abstraction::Level) -> (Rt2<N>, Key) {
-        let mut w = row.clone_block();
+        let mut w = row.clone();
         w.widen_to(level);
         if self.keys.shape(w.shape_hash()).is_none() {
             self.note_shape(&std::sync::Arc::new(celeste_engine::shape::Layout::of(&w)));

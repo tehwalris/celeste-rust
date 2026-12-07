@@ -177,7 +177,7 @@ pub(crate) fn widened_keys<N: Arithmetic>(
     coarser: crate::abstraction::Level,
     keys: &KeySpace<N>,
 ) -> Result<(u64, Vec<Option<(u64, u64)>>, Vec<u32>)> {
-    let mut w = rt2.clone_block();
+    let mut w = rt2.clone();
     w.widen_to(coarser);
     Ok((w.shape_hash(), keys.lookup_keys(&w), crate::storage::cells::block_cells(&w)?))
 }
@@ -1022,7 +1022,7 @@ mod tests {
         let ids = crate::compiled::ids();
         let num = |v: i16| Col::U(AV::Num(P8::from_i16(v)));
         let mut rise = |x: i16| {
-            let mut b = st.clone_block();
+            let mut b = st.clone();
             let p = b.player_objects()[0];
             for (f, v) in [(ids.f_x, x), (ids.f_y, -3)] {
                 let c = b.obj_field_cell(p, f).expect("a position field");

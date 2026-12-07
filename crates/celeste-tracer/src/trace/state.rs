@@ -73,11 +73,11 @@ impl<D: Domain> ArcAxis<D> {
 /// are refused (the capture is the one player's).
 pub fn arc_fins<D: Domain>(st: &State<D>) -> Result<Option<[D::Num; 2]>> {
     use super::game::{AXES, PLAYER, REM};
-    let players = super::widen::objects_of_type(st, PLAYER);
+    let players = st.objects_of_type(PLAYER);
     anyhow::ensure!(players.len() <= 1, "arc capture: {} player objects at the frame's end", players.len());
     let Some(pl) = players.first() else { return Ok(None) };
-    let rem = |k: usize| match super::iface::get(st, &super::widen::field(pl, &[REM, AXES[k]])) {
-        Some(Value::Num(n)) => Ok(n),
+    let rem = |k: usize| match st.at(*pl, &[REM, AXES[k]]) {
+        Some(Value::Num(n)) => Ok(n.clone()),
         other => bail!("arc capture: the player's {REM}.{} is {other:?}", AXES[k]),
     };
     Ok(Some([rem(0)?, rem(1)?]))
@@ -138,6 +138,24 @@ impl<D: Domain> State<D> {
         self.heap.tables.get_mut(&self.globals).expect("the globals").set_global(Name::of(name), v);
     }
 
+    /// What is `fields` down from the table `t`.
+    pub fn at(&self, t: TableId, fields: &[&str]) -> Option<&Value<D>> {
+        let (f, rest) = fields.split_first()?;
+        match (self.heap.tables[&t].hash.get(&Name::of(f))?, rest) {
+            (v, []) => Some(v),
+            (Value::Table(t), rest) => self.at(*t, rest),
+            _ => None,
+        }
+    }
+
+    /// The objects whose `type` is the global `ty`'s table (not a list
+    /// position: which object is the player changes).
+    pub fn objects_of_type(&self, ty: &str) -> Vec<TableId> {
+        let (Some(ty @ Value::Table(_)), Some(Value::Table(objects))) = (self.global(ty), self.global("objects")) else { return Vec::new() };
+        let tables = self.heap.tables[objects].arr.iter().filter_map(|o| if let Value::Table(t) = o { Some(*t) } else { None });
+        tables.filter(|t| self.at(*t, &["type"]) == Some(ty)).collect()
+    }
+
     pub fn roots(&self) -> Vec<Root> {
         let mut r = vec![Root::Table(self.globals), Root::Scope(self.scope)];
         r.extend(self.stack.iter().map(|s| Root::Scope(*s)));
@@ -146,9 +164,6 @@ impl<D: Domain> State<D> {
     pub fn gc(&mut self) {
         let r = self.roots();
         self.heap.gc(&r);
-    }
-    pub fn shape(&self) -> Shape {
-        self.heap.shape_and_order(&self.roots()).0
     }
 
     /// The DECISIONS this state's path took, as one condition: where an

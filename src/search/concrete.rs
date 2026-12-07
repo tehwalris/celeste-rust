@@ -340,7 +340,7 @@ impl<N: Rem> Side<'_, N> {
 
     /// `b` as the tree holds it before the level's widening.
     pub(crate) fn view(&self, b: &Rt2<N>) -> Result<Rt2<N>> {
-        if self.seeded { lookup_view(b) } else { Ok(b.clone_block()) }
+        if self.seeded { lookup_view(b) } else { Ok(b.clone()) }
     }
 
     /// `b`'s node: its shape, its key in the tree's key space (`None`: a code
@@ -482,7 +482,7 @@ pub(crate) fn exact_state<N: Arithmetic>(b: &Rt2<N>, cell: u32) -> ExactRow {
 pub(super) fn lookup_view<N: Arithmetic>(row: &Rt2<N>) -> Result<Rt2<N>> {
     use celeste_engine::runtime2::{Col, AV};
     use celeste_engine::widening::{BALLOON_BOB_RAW, BALLOON_PERIOD_RAW};
-    let mut rt2 = row.clone_block();
+    let mut rt2 = row.clone();
     let ids = crate::compiled::ids();
     let num = N::from_fixed_raw;
     for obj in rt2.objects_of_type(ids.g_balloon) {

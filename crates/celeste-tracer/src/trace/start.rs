@@ -11,13 +11,13 @@ use anyhow::Result;
 use celeste_core::room::Room;
 use celeste_engine::runtime2::{Rt2, AV};
 
+use super::block::{to_rt2, Base, Slots};
 use super::cart::{self, Chunks, Program};
 use super::domain::{Domain as _, Symbolic};
+use super::frame::Tracer;
 use super::heap::Value;
-use super::iface::{self, Path};
 use super::interp::Interp;
-use super::state::State;
-use super::walk::{RegionGrid, Tracer};
+use super::walk::RegionGrid;
 use crate::abstraction::Level;
 use crate::transpile::garith::GraphArith;
 use crate::transpile::graph::{Node, NodeId};
@@ -27,14 +27,14 @@ pub struct Start<A: GraphArith> {
     code: String,
     /// The start room, the level every frame is traced at, the kernels'
     /// region grid.
-    room: (i16, i16),
+    pub(super) room: (i16, i16),
     pub(super) level: Level,
     pub(super) grid: Option<RegionGrid>,
     /// The start state (what `cart::Program::start` made), one lane, and its
-    /// slots that hold no constant (an `rnd` draw, what was computed from it:
+    /// cells that hold no constant (an `rnd` draw, what was computed from it:
     /// 0 in the block), each a node of `arena`.
-    block: Rt2<A>,
-    draws: Vec<(Path, NodeId)>,
+    pub(super) block: Rt2<A>,
+    pub(super) draws: Vec<(u32, NodeId)>,
     /// The graph making it left, every node in order. The walk's traces add to
     /// it, so it decides the order of a kernel's instructions (not what they
     /// compute).
@@ -48,17 +48,15 @@ impl<A: GraphArith> Start<A> {
         let mut it = Interp::new(Symbolic::<A>::default());
         it.d.level = run.level;
         let st = cart::boot(&mut it, &Chunks::of(&program)?, s.room)?;
-        let mut draws = Vec::new();
-        for p in iface::scalars(&st, &[])? {
-            if let Some(Value::Num(n)) = iface::get(&st, &p) {
-                if it.d.as_const(&n).is_none() {
-                    draws.push((p, n));
-                }
-            }
-        }
         let num = |n: &NodeId| Ok(AV::Num(it.d.as_const(n).unwrap_or_default()));
         let boolean = |b: &NodeId| it.d.decide(b).map(AV::Bool).ok_or_else(|| anyhow::anyhow!("the start holds a boolean that is no constant"));
-        let block = super::block::to_rt2(&st, Room::of(s.room), num, boolean)?;
+        let (block, at) = to_rt2(&st, Room::of(s.room), num, boolean)?;
+        let slots = Slots::new(&block, at);
+        let draw = |c: u32| match slots.get(&st, c) {
+            Some(Value::Num(n)) if it.d.as_const(n).is_none() => Some((c, *n)),
+            _ => None,
+        };
+        let draws = (0..block.cols.len() as u32).filter_map(draw).collect();
         let arena = (0..it.d.graph.len()).map(|n| it.d.graph.get(n as NodeId).clone()).collect();
         Ok(Start { code: program.code, room: s.room, level: run.level, grid: s.region_grid(), block, draws, arena })
     }
@@ -72,14 +70,11 @@ impl<A: GraphArith> Start<A> {
         let Start { code, room, level, grid, block, draws, arena } = self;
         let Rt2 { width: _, shape, cols, strings, room: _, row_keys: _ } = block;
         let grid = grid.map(|RegionGrid { px, speed }| (px, speed));
-        let draws: Vec<(String, NodeId)> = draws.iter().map(|(p, n)| (iface::show(p), *n)).collect();
         (code, room, level.to_string(), grid, shape.cells(), shape.globals(), cols, &strings[..], draws, format!("{arena:?}"))
     }
 
-    /// The walk's tracer, the start in its arena, and the state the program's
-    /// own `_init()` makes (what a block does not carry: `block::from_block`;
-    /// its numbers are another arena's).
-    pub(super) fn boot(&self) -> Result<(Tracer<A>, State<Symbolic<A>>, State<Symbolic<A>>)> {
+    /// The walk's tracer, the start's graph in its arena.
+    pub(super) fn boot(&self) -> Result<Tracer<A>> {
         let chunks = Chunks::of(&Program { code: self.code.clone(), start: "_init()".to_string() })?;
         let base = cart::boot(&mut Interp::new(Symbolic::<A>::default()), &chunks, self.room)?;
         let mut it = Interp::new(Symbolic::<A>::default());
@@ -88,11 +83,7 @@ impl<A: GraphArith> Start<A> {
         for Node { op, args } in &self.arena {
             it.d.graph.add(op.clone(), args.clone());
         }
-        let mut start = super::block::from_block(&mut it.d, &self.block, 0, &super::block::fn_info_of(&base)?, &base)?;
-        for (p, n) in &self.draws {
-            iface::set(&mut start, p, Value::Num(*n))?;
-        }
-        Ok((Tracer { it, chunks }, start, base))
+        Ok(Tracer { it, chunks, base: std::sync::Arc::new(Base::of(&base)?) })
     }
 }
 

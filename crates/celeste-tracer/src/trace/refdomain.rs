@@ -224,7 +224,7 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
     fn range_num(&mut self, lo: A, hi: A) -> Interval<A> {
         Interval::new(lo, hi)
     }
-    /// As a block's `UNum` reads (`block::from_block`).
+    /// As a block's `UNum` reads (`block::Base::load`).
     fn read_unknown(&mut self, _countdown: bool) -> Interval<A> {
         A::unknown()
     }

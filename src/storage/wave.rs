@@ -1322,7 +1322,7 @@ fn finalize_keys<N: Rem>(visited: &mut VisitedSet<N>, states: &[RouteState<N>], 
 /// (`backward::Seeds::load`, `known::Pruning::start`). Each row must decode
 /// to itself (`check_decodes`).
 pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start: HullOf<N>, s: &crate::settings::Settings) -> Result<Wave<N>> {
-    let mut blocks: Vec<Rt2<N>> = blocks.iter().map(Rt2::clone_block).collect();
+    let mut blocks: Vec<Rt2<N>> = blocks.iter().map(Rt2::clone).collect();
     let keys_added = visited.keys.absorb(&blocks.iter().collect::<Vec<_>>());
     let mut shapes: Vec<u64> = blocks.iter().map(|r| r.shape_hash()).filter(|s| visited.shape_index(*s).is_none()).collect();
     shapes.sort_unstable();
@@ -1416,7 +1416,7 @@ mod tests {
         ];
         for s in cases {
             let start = crate::engines::reference::ReferenceEngine::<Fixed>::new(&s).expect("engine").initial().expect("start");
-            let mut view = start.clone_block();
+            let mut view = start.clone();
             view.widen_to(crate::abstraction::Level::EXACT);
             assert_ne!(celeste_engine::exact::exact_rows(&view), celeste_engine::exact::exact_rows(&start), "room {:?}: the start is its own view", s.room);
             let mut visited = VisitedSet::new();

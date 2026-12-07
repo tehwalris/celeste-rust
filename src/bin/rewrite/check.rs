@@ -314,7 +314,7 @@ where
         agree(reference, &rt2)?;
         // The kernels' successors (with `--row`, printed): ONE forward
         // frame of the row (an empty visited set, no filter).
-        let (next, kstats) = one_frame(&kernels, vec![rt2.clone_block()], frame + 1)?;
+        let (next, kstats) = one_frame(&kernels, vec![rt2.clone()], frame + 1)?;
         let mut kset: std::collections::BTreeSet<Proj> = Default::default();
         let mut shown = String::new();
         let me = project_row(&rt2, &cell_names(&rt2, ids), 0);
@@ -334,7 +334,7 @@ where
             kset.extend(project_onto(&mut b, level));
         }
         // The reference engine's, from the row projected onto the level.
-        let mut input = rt2.clone_block();
+        let mut input = rt2.clone();
         input.widen_to(level);
         let mut rset: std::collections::BTreeSet<Proj> = Default::default();
         let leaves = match reference.run_lane(&input, 0) {
@@ -412,7 +412,7 @@ fn widen_check<N: Rem + KernelLanes>(t: &TreeDir, frame: u32, emitted: usize) ->
     // the lanes it moved (the first few printed, `shown` so far).
     let check = |rt2: &Rt2<N>, what: &str, shown: usize| -> usize {
         let mut moved = 0;
-        let (a, mut b) = (rt2, rt2.clone_block());
+        let (a, mut b) = (rt2, rt2.clone());
         b.widen_to(level);
         let (ea, eb) = (celeste_engine::exact::exact_rows(a), celeste_engine::exact::exact_rows(&b));
         for l in 0..rt2.width {
@@ -440,7 +440,7 @@ fn widen_check<N: Rem + KernelLanes>(t: &TreeDir, frame: u32, emitted: usize) ->
         let all: Vec<(usize, u32)> = blocks.iter().enumerate().flat_map(|(bi, (_, rt2))| (0..rt2.width as u32).map(move |r| (bi, r))).collect();
         for k in differential::spread(all.len(), emitted) {
             let (bi, r) = all[k];
-            let mut rt2 = blocks[bi].1.clone_block();
+            let mut rt2 = blocks[bi].1.clone();
             rt2.retain_lanes(&[r]);
             for b in one_frame(&kernels, vec![rt2], frame + 1)?.0 {
                 emitted_rows += b.width;
