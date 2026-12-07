@@ -40,7 +40,9 @@ pub(crate) trait Flow: Sync {
     /// none).
     fn close(&self, t: u32, m: Self::Node, parts: &[(Self::Node, Self::Part)], sc: &mut Self::Scratch) -> Result<Option<Self::Set>>;
     /// The sets made at frame `t` (a flow that keeps its sets keeps them).
-    fn made(&mut self, _t: u32, _sets: &[(Self::Node, Self::Set)]) {}
+    fn made(&mut self, _t: u32, _sets: &[(Self::Node, Self::Set)]) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Nodes a pushing task takes; targets a closing task takes.
@@ -101,7 +103,7 @@ pub(crate) fn forward<F: Flow>(flow: &mut F, start: Vec<(F::Node, F::Set)>, hori
             .flatten()
             .collect();
         drop(pushed);
-        flow.made(t + 1, &next);
+        flow.made(t + 1, &next)?;
         cur = next;
     }
     Ok(())

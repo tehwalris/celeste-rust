@@ -60,8 +60,6 @@ struct Replay<'a, N: Rem> {
     edges: Vec<u64>,
     dropped: Vec<AtomicU64>,
     frontier: Vec<(u64, u64)>,
-    /// The first fingerprint error (a state of no shape).
-    error: Option<anyhow::Error>,
 }
 
 impl<N: Rem> Flow for Replay<'_, N> {
@@ -118,18 +116,14 @@ impl<N: Rem> Flow for Replay<'_, N> {
     }
 
     /// Frame `t`'s frontier, fingerprinted as the frame file's is.
-    fn made(&mut self, t: u32, sets: &[(Sk, HullOf<N>)]) {
+    fn made(&mut self, t: u32, sets: &[(Sk, HullOf<N>)]) -> Result<()> {
         let hulls = &self.hulls;
         let states = sets.iter().map(|&(sk, hull)| Grown { sk, layer: hulls.get(&sk).map_or(t, |x| x.1) as u16, hull });
-        match crate::storage::hulls::fingerprint(states, &self.tree.space, &self.tree.shapes) {
-            Ok(fp) => self.frontier[t as usize] = fp,
-            Err(e) => {
-                self.error.get_or_insert(e);
-            }
-        }
+        self.frontier[t as usize] = crate::storage::hulls::fingerprint(states, &self.tree.space, &self.tree.shapes)?;
         for &(s, h) in sets {
             self.hulls.entry(s).or_insert((h, t)).0 = h;
         }
+        Ok(())
     }
 }
 
@@ -158,14 +152,10 @@ pub fn replay<N: Rem>(dir: &std::path::Path, to: u32, threads: usize) -> Result<
         edges: vec![0; n],
         dropped: (0..n).map(|_| AtomicU64::new(0)).collect(),
         frontier: vec![(0, 0); n],
-        error: None,
     };
     let starts: Vec<(Sk, HullOf<N>)> = tree.layer(0, None, threads)?.states_iter().map(|s| (s, start)).collect();
-    flow.made(0, &starts);
+    flow.made(0, &starts)?;
     crate::search::reach::forward(&mut flow, starts, to, threads, |_, _| Ok(()))?;
-    if let Some(e) = flow.error.take() {
-        return Err(e);
-    }
     let mut out: Vec<Frame> = (0..=to as usize).map(|f| Frame { edges: flow.edges[f], dropped: flow.dropped[f].load(Relaxed), frontier: flow.frontier[f], ..Frame::default() }).collect();
     for &(_, f) in flow.hulls.values() {
         out[f as usize].states += 1;
