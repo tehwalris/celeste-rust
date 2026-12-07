@@ -407,9 +407,9 @@ impl<A: GraphArith> Symbolic<A> {
         self.frame.facts.range(&self.graph, n)
     }
 
-    /// Does `n` provably lie in `[lo, hi]` (`eval::within`)?
+    /// Does `n`'s static range lie in `[lo, hi]`?
     pub fn within(&mut self, n: NodeId, lo: A, hi: A) -> bool {
-        crate::transpile::eval::within(&mut self.frame.facts, &self.graph, n, Interval::new(lo, hi))
+        self.range_of(n).is_some_and(|r| A::le(lo, r.lo) && A::le(r.hi, hi))
     }
 
     /// Do the static ranges put every value of `n`'s EXACT result inside the

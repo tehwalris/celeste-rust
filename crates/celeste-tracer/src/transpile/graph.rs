@@ -70,7 +70,7 @@ pub enum Op<A: Arithmetic> {
     /// `c`, so the node has no data output and exists for its check (an error
     /// of the whole frame). A shape's lattice constants enter a kernel this way,
     /// and so do inputs read as a literal range so that lanes merge across it (a
-    /// fly fruit's `spd.y`/`rem.y`, a platform's `rem.x`).
+    /// fly fruit's `spd.y`/`rem.y`).
     Pin(Pinned<A>),
     /// THE UNKNOWN NUMBER. Not the full-range interval (interval arithmetic at
     /// the extremes raises): it stays unknown under every operation, a

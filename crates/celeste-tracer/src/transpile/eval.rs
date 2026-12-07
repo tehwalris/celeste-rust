@@ -116,16 +116,12 @@ pub struct Facts<'a, A: GraphArith> {
     ranged: bool,
     room: Option<&'a Room>,
     known: Vec<Option<Known<A>>>,
-    /// `within`'s branch facts: a node narrowed to an interval; the nodes no
-    /// lane reaches under them (contradicting facts, or an operand that is).
-    narrowed: Vec<(NodeId, Interval<A>)>,
-    unreached: rustc_hash::FxHashSet<NodeId>,
 }
 
 /// The tracer's: nothing known of the inputs, no map.
 impl<A: GraphArith> Default for Facts<'_, A> {
     fn default() -> Self {
-        Facts { ranged: false, room: None, known: Vec::new(), narrowed: Vec::new(), unreached: Default::default() }
+        Facts { ranged: false, room: None, known: Vec::new() }
     }
 }
 
@@ -189,58 +185,15 @@ impl<A: GraphArith> Facts<'_, A> {
         no_wrap(Lanes::Over, &node.op, |i| k[i]) == Some(true)
     }
 
-    /// Node `n`, its operands known: `rule`, a cell its input's, and
-    /// `within`'s facts.
-    fn step(&mut self, g: &Graph<A>, n: NodeId) -> Known<A> {
+    /// Node `n`, its operands known: `rule`, a cell its input's.
+    fn step(&self, g: &Graph<A>, n: NodeId) -> Known<A> {
         let node = g.get(n);
-        let facts = !self.narrowed.is_empty();
-        if facts && node.op != Op::Sel && node.args.iter().any(|a| self.unreached.contains(a)) {
-            self.unreached.insert(n);
-            return Known::Num(None);
-        }
-        let known = &self.known;
-        let arg = |i: usize| known[node.args[i] as usize].expect("an operand is known before its reader");
-        let deep = |m: NodeId| known[m as usize].expect("an operand's operand is known");
-        let k = match node.op {
+        let of = |m: NodeId| self.known[m as usize].expect("an operand is known before its reader");
+        match node.op {
             Op::Cell(_) if self.ranged || g.ty(n).is_bool() => Known::weakest(g.ty(n)),
             Op::Cell(_) => Known::Num(None),
-            // An arm no lane reaches is no arm.
-            Op::Sel if facts => {
-                let unreached = |i: usize| self.unreached.contains(&node.args[i]);
-                match (arg(0).boolean(), unreached(1), unreached(2)) {
-                    (Some(true), true, _) | (Some(false), _, true) | (None, true, true) => {
-                        self.unreached.insert(n);
-                        return Known::Num(None);
-                    }
-                    (None, true, false) => arg(2),
-                    (None, false, true) => arg(1),
-                    _ => rule(Lanes::Over, self.room, g, &node.op, &node.args, arg, deep),
-                }
-            }
-            _ => rule(Lanes::Over, self.room, g, &node.op, &node.args, arg, deep),
-        };
-        if facts {
-            return self.narrow(n, k);
+            _ => rule(Lanes::Over, self.room, g, &node.op, &node.args, |i| of(node.args[i]), of),
         }
-        k
-    }
-
-    /// `k` under `within`'s facts on `n`: narrowed (nothing known: the
-    /// fact's interval); disjoint, no lane reaches `n`.
-    fn narrow(&mut self, n: NodeId, mut k: Known<A>) -> Known<A> {
-        for &(_, f) in self.narrowed.iter().filter(|(m, _)| *m == n) {
-            k = match k.num() {
-                None => Known::Num(Some(f)),
-                Some(v) => match intersect(v, f) {
-                    Some(i) => Known::Num(Some(i)),
-                    None => {
-                        self.unreached.insert(n);
-                        return Known::Num(None);
-                    }
-                },
-            };
-        }
-        k
     }
 }
 
@@ -561,63 +514,6 @@ pub fn literal<A: GraphArith>(g: &Graph<A>, op: &Op<A>, args: &[NodeId]) -> Know
         return Known::Num(None);
     }
     rule(lanes, None, g, op, args, arg, known)
-}
-
-/// Does `v` provably lie in `bound`? Its range by `f`, and through select arms
-/// on `x op k` (`k` a literal) with what each answer says about `x` (so a
-/// wrap `x < -16 ? 128 : ...` is bounded). `false` if unsure.
-pub fn within<A: GraphArith>(f: &mut Facts<A>, g: &Graph<A>, v: NodeId, bound: Interval<A>) -> bool {
-    let k = f.of(g, v);
-    if f.unreached.contains(&v) || k.num().is_some_and(|iv| A::le(bound.lo, iv.lo) && A::le(iv.hi, bound.hi)) {
-        return true;
-    }
-    let node = g.get(v);
-    if node.op != Op::Sel {
-        return false;
-    }
-    let (c, t, e) = (node.args[0], node.args[1], node.args[2]);
-    let Some((x, yes, no)) = comparison_facts(g, c) else {
-        return within(f, g, t, bound) && within(f, g, e, bound);
-    };
-    let arm = |n: NodeId, fact: Interval<A>| {
-        let narrowed = [&f.narrowed[..], &[(x, fact)]].concat();
-        within(&mut Facts { narrowed, ..Facts::default() }, g, n, bound)
-    };
-    arm(t, yes) && arm(e, no)
-}
-
-/// `c` as `x op k` (`k` a literal point, either side): `x` and where it lies
-/// `(when true, when false)`; `k`'s neighbours are the arithmetic's
-/// (`Arithmetic::below`, and above as `-below(-k)`).
-fn comparison_facts<A: GraphArith>(g: &Graph<A>, c: NodeId) -> Option<(NodeId, Interval<A>, Interval<A>)> {
-    let node = g.get(c);
-    if !matches!(node.op, Op::Lt | Op::Le | Op::Gt | Op::Ge) {
-        return None;
-    }
-    // `k op x` is `x op' k` with the operator mirrored.
-    let (x, k, op) = match (g.point(node.args[0]), g.point(node.args[1])) {
-        (None, Some(k)) => (node.args[0], k, node.op.clone()),
-        (Some(k), None) => (
-            node.args[1],
-            k,
-            match node.op {
-                Op::Lt => Op::Gt,
-                Op::Le => Op::Ge,
-                Op::Gt => Op::Lt,
-                _ => Op::Le,
-            },
-        ),
-        _ => return None,
-    };
-    let pred = A::below(k)?;
-    let succ = A::below(A::neg(k)?).and_then(A::neg)?;
-    let (min, max) = A::unknown().ends();
-    Some(match op {
-        Op::Lt => (x, Interval::new(min, pred), Interval::new(k, max)),
-        Op::Le => (x, Interval::new(min, k), Interval::new(succ, max)),
-        Op::Gt => (x, Interval::new(succ, max), Interval::new(min, k)),
-        _ => (x, Interval::new(k, max), Interval::new(min, pred)),
-    })
 }
 
 /// `tile_flag_at` over INTERVALS: FALSE if the UNION of the rectangles holds

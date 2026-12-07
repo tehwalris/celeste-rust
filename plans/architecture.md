@@ -693,11 +693,10 @@ forward's row observer (`frame::RowCheck`, `check keys`).
     level re-traces), the split pass replaced. These change behaviour.
   - `--category onlydiag` has no run yet (kept by Philippe).
 - Dropped, with the reason:
-  - `widen::within`'s branch facts in every static range (the audit's
-    T12): a select's `x op k` condition would change `range_of` wherever
-    it is read (comparison folding, `bounded`, fork arity), so the kernels
-    and owed checks would move by construction, not byte-identically
-    (`eval::within` applies them to its own question alone).
+  - Branch facts in the static ranges (the audit's T12; a select's `x op k`
+    condition narrowing `x` in its arms): they would change `range_of`
+    wherever it is read (comparison folding, `bounded`, fork arity), so move
+    the kernels, and no level needs them (the widened platforms' wrap did).
   - `RefDomain` sharing `transpile::eval`'s rules (T10): they agree
     case by case, and that agreement is a check - with one shared rule a
     wrong comparison would pass both the lowering and the oracle `check ref`
