@@ -461,7 +461,7 @@ fn rule<A: GraphArith>(
         // intervals, the tiles the rectangle holds.
         Op::Mget => match (room, num(0), num(1)) {
             (Some(_), Some(x), Some(y)) => match (x.as_point(), y.as_point()) {
-                (Some(xp), Some(yp)) => N(A::as_i16(xp).zip(A::as_i16(yp)).map(|(xi, yi)| Interval::point(A::from_i16(CART.mget_whole(xi, yi) as i16)))),
+                (Some(xp), Some(yp)) => N(A::as_i16(xp).zip(A::as_i16(yp)).map(|(xi, yi)| Interval::point(A::from_i16(CART.mget(xi, yi) as i16)))),
                 _ if over => Known::Tiles(TileSet::over::<A>(x, y)),
                 _ => N(None),
             },
@@ -694,7 +694,7 @@ impl TileSet {
         let mut set = TileSet([0; 4]);
         for x in x0..=x1 {
             for y in y0..=y1 {
-                let t = CART.mget_whole(x as i16, y as i16) as usize;
+                let t = CART.mget(x as i16, y as i16) as usize;
                 set.0[t / 64] |= 1 << (t % 64);
             }
         }

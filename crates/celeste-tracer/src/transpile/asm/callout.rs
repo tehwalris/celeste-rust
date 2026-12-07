@@ -99,7 +99,7 @@ pub unsafe extern "C" fn co_fsin(out: *mut f64, a: *const f64) {
 /// reads there on lanes that do not take the iteration).
 pub unsafe extern "C" fn co_mget<L: CallLanes>(_env: *const c_void, out: *mut L::Lane, x: *const L::Lane, y: *const L::Lane) {
     for i in 0..L::N {
-        *out.add(i) = L::tile(CART.mget_whole(L::whole_lane(x, i, "mget: x"), L::whole_lane(y, i, "mget: y")));
+        *out.add(i) = L::tile(CART.mget(L::whole_lane(x, i, "mget: x"), L::whole_lane(y, i, "mget: y")));
     }
 }
 

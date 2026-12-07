@@ -396,7 +396,7 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
         // The map, on whole-number coordinates.
         Op::Mget => {
             let whole = |v: V<A>| A::as_i16(as_point(v));
-            V::N(A::from_i16(CART.mget_whole(whole(arg(0)?)?, whole(arg(1)?)?) as i16))
+            V::N(A::from_i16(CART.mget(whole(arg(0)?)?, whole(arg(1)?)?) as i16))
         }
         Op::TileFlagAt => {
             let env = env.expect("tile_flag_at needs the map");

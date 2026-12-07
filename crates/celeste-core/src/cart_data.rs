@@ -1,7 +1,5 @@
 use anyhow::Result;
 
-use crate::pico8_num::Pico8Num;
-
 /// The cart's map and tile flags: one table per process, part of the
 /// binary (`CART`).
 pub struct CartData {
@@ -56,17 +54,9 @@ impl CartData {
     }
 
     /// PICO-8's `mget`: the tile at a whole-number map coordinate, 0 outside
-    /// the 128x64 map. A branch-free kernel reads outside on loop iterations a
-    /// lane does not take. A fractional coordinate is refused: the traced
-    /// cart never makes one.
-    pub fn mget(&self, x: Pico8Num, y: Pico8Num) -> Result<u8> {
-        let x = x.as_i16().ok_or_else(|| anyhow!("mget: x is not an integer"))?;
-        let y = y.as_i16().ok_or_else(|| anyhow!("mget: y is not an integer"))?;
-        Ok(self.mget_whole(x, y))
-    }
-
-    /// `mget` on whole numbers: 0 outside the map.
-    pub fn mget_whole(&self, x: i16, y: i16) -> u8 {
+    /// the 128x64 map (a branch-free kernel reads outside on loop iterations
+    /// a lane does not take).
+    pub fn mget(&self, x: i16, y: i16) -> u8 {
         if (0..128).contains(&x) && (0..64).contains(&y) {
             self.map_data[x as usize + y as usize * 128]
         } else {
@@ -74,25 +64,10 @@ impl CartData {
         }
     }
 
-    /// `fget` on whole numbers: tile `i`'s flag `b` (0..8).
-    pub fn fget_whole(&self, i: u8, b: i16) -> Result<bool> {
-        let b = usize::try_from(b).ok().filter(|&b| b < 8).ok_or_else(|| anyhow!("b is out of range"))?;
+    /// PICO-8's `fget`: tile `i`'s flag `b` (0..8).
+    pub fn fget(&self, i: u8, b: i16) -> Result<bool> {
+        let b = usize::try_from(b).ok().filter(|&b| b < 8).ok_or_else(|| anyhow!("fget: flag {b} is out of range"))?;
         Ok(self.flag_data[i as usize] & (1 << b) != 0)
-    }
-
-    pub fn fget(&self, i: Pico8Num, b: Pico8Num) -> Result<bool> {
-        let i = Self::as_usize_below(i, "i", self.flag_data.len())?;
-        let b = Self::as_usize_below(b, "b", 8)?;
-        Ok(self.flag_data[i] & (1 << b) != 0)
-    }
-
-    fn as_usize_below(v: Pico8Num, name: &str, high_exclusive: usize) -> Result<usize> {
-        let v = v.as_i16().ok_or_else(|| anyhow!("{} is not an integer", name))?;
-        if v >= 0 && (v as usize) < high_exclusive {
-            Ok(v as usize)
-        } else {
-            Err(anyhow!("{} is out of range", name))
-        }
     }
 }
 
@@ -113,7 +88,7 @@ mod tests {
                 }
                 let n = (0..16i16)
                     .flat_map(|ty| (0..16i16).map(move |tx| (tx, ty)))
-                    .filter(|&(tx, ty)| cart.mget_whole(rx * 16 + tx, ry * 16 + ty) == 1)
+                    .filter(|&(tx, ty)| cart.mget(rx * 16 + tx, ry * 16 + ty) == 1)
                     .count();
                 assert_eq!(n, 1, "room ({rx},{ry}) has {n} player spawn tiles");
             }

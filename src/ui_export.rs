@@ -499,26 +499,17 @@ fn write_marks_bin(path: &Path, marks: &[(u32, u32, u32)], b: &Box2) -> Result<(
 
 fn room_tiles(room: (i16, i16)) -> Result<Tiles> {
     let cart = &celeste_core::cart_data::CART;
-    let grid = cart.map_grid();
     // The start room and the one to its right (where the exit lands).
-    let (w, h) = (32u32, 16u32);
-    let mut ids = Vec::with_capacity((w * h) as usize);
-    let mut solid = Vec::with_capacity((w * h) as usize);
+    let (w, h) = (32, 16);
+    let (mut ids, mut solid) = (Vec::new(), Vec::new());
     for ty in 0..h {
         for tx in 0..w {
-            let (mx, my) = (room.0 as u32 * 16 + tx, room.1 as u32 * 16 + ty);
-            let id = if mx < 128 && my < 64 { grid[(mx + my * 128) as usize] } else { 0 };
+            let id = cart.mget(room.0 * 16 + tx, room.1 * 16 + ty);
             ids.push(id);
-            solid.push(
-                cart.fget(
-                    celeste_core::pico8_num::Pico8Num::from_i16(id as i16),
-                    celeste_core::pico8_num::Pico8Num::from_i16(0),
-                )
-                .unwrap_or(false),
-            );
+            solid.push(cart.fget(id, 0)?);
         }
     }
-    Ok(Tiles { w, h, ids, solid })
+    Ok(Tiles { w: w as u32, h: h as u32, ids, solid })
 }
 
 /// A path file: `inputs a,b,..`, then `f x y` per frame from 0 (`f - -`
