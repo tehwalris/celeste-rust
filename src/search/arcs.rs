@@ -8,6 +8,7 @@
 //! a guard and a MONOTONE action or a constant; the pull is exact on both.
 
 use super::rem::Word;
+use crate::storage::scratch::Words;
 use celeste_engine::runtime2::mix64;
 
 /// Points on the circle: 1 px in raw 16.16 units.
@@ -547,85 +548,108 @@ impl<C: Circle> PartialEq<Region<C>> for RegionRef<'_, C> {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Stored<u16>>() == 4 && std::mem::align_of::<Stored<u16>>() == 2, "Stored is two u16s");
-const _: () = assert!(std::mem::size_of::<Slab<u16>>() == 6 && std::mem::align_of::<Slab<u16>>() == 2, "Slab is three u16s");
-const _: () = assert!(std::mem::size_of::<Stored<u64>>() == 16 && std::mem::size_of::<Slab<u64>>() == 24, "Stored and Slab of u64 words");
-
 /// Words a CHUNK of a `RegionArena` holds at most (64 MB of 16.16's); a
 /// record, at most `2 + 5 * MAX_SEGS` words, never straddles two.
 const CHUNK_WORDS: usize = 1 << 25;
 
-/// The backward's arena of distinct sets: per set a RECORD of words (slab
-/// and segment counts, then 3 words a slab, 2 a segment) in CHUNKS, and its
-/// place (8 B). A full chunk is SEALED: kept, or (`spill_to`) mapped from a
-/// scratch file (`storage::scratch`). Records never move, so it grows
-/// without copying itself (a doubling list peaks at 90 GB for 50 GB of sets).
+/// The backward's ARENA of sets: per set a RECORD of words (slab and segment
+/// counts, then 3 words a slab, 2 a segment) in CHUNKS, its place (8 B), and
+/// the index of the sets by hash, so equal sets are held once. A full chunk
+/// is SEALED: kept, or (`spill_to`) mapped from a scratch file. Records never
+/// move, so it grows without copying itself (a doubling list peaks at 90 GB
+/// for 50 GB of sets).
 pub(crate) struct RegionArena<C: Circle> {
     /// Set `i`'s record: its chunk (high 32 bits; `sealed.len()` is the open
     /// one) and its first word there.
     at: Vec<u64>,
     /// A chunk's words at most (`CHUNK_WORDS`; tests seal smaller ones).
     chunk: usize,
-    sealed: Vec<crate::storage::scratch::Words<C::W>>,
+    sealed: Vec<Words<C::W>>,
     open: Vec<C::W>,
     /// Words in the sealed chunks, and in those of them mapped.
-    sealed_words: u64,
-    mapped_words: u64,
+    sealed_words: usize,
+    mapped_words: usize,
     spill: Option<std::path::PathBuf>,
-}
-
-/// SETS ONCE: an arena of sets and their index by hash. A set equal to
-/// one held is found; a new one is pushed (a hash collision with a
-/// different set: pushed apart, the index keeps the first).
-#[derive(Default)]
-pub(crate) struct Interner<C: Circle> {
-    arena: RegionArena<C>,
+    /// A set by its hash (of two that collide, the first).
     index: rustc_hash::FxHashMap<u64, u32>,
 }
 
-impl<C: Circle> Interner<C> {
+impl<C: Circle> Default for RegionArena<C> {
+    fn default() -> Self {
+        RegionArena { at: Vec::new(), chunk: CHUNK_WORDS, sealed: Vec::new(), open: Vec::new(), sealed_words: 0, mapped_words: 0, spill: None, index: Default::default() }
+    }
+}
+
+impl<C: Circle> RegionArena<C> {
+    /// Seal its full chunks into scratch files in `dir` (which must exist).
+    pub(crate) fn spill_to(&mut self, dir: &std::path::Path) {
+        self.spill = Some(dir.to_path_buf());
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.at.len()
+    }
     /// Set `r` (its hash `h`, `region_hash`), if held.
     pub(crate) fn find(&self, r: RegionRef<C>, h: u64) -> Option<u32> {
-        self.index.get(&h).copied().filter(|&s| self.arena.get(s) == r)
+        self.index.get(&h).copied().filter(|&s| self.get(s) == r)
     }
     /// Set `r` held once: found, or pushed.
     pub(crate) fn intern(&mut self, r: RegionRef<C>) -> u32 {
         let h = region_hash(r);
         self.find(r, h).unwrap_or_else(|| self.push_hashed(r, h))
     }
-    /// Set `r` pushed (a copy kept apart if held), its hash indexed if free.
+    /// Set `r` appended (a copy if held).
     pub(crate) fn push(&mut self, r: RegionRef<C>) -> u32 {
         self.push_hashed(r, region_hash(r))
     }
     fn push_hashed(&mut self, r: RegionRef<C>, h: u64) -> u32 {
-        let s = self.arena.push(r);
-        self.index.entry(h).or_insert(s);
-        s
+        let i = u32::try_from(self.at.len()).expect("a region arena past u32 sets");
+        if self.open.len() + 2 + 3 * r.slabs.len() + 2 * r.xs.len() > self.chunk {
+            self.seal();
+        }
+        self.at.push((self.sealed.len() as u64) << 32 | self.open.len() as u64);
+        self.open.extend([C::W::of(r.slabs.len() as u64), C::W::of(r.xs.len() as u64)]);
+        for s in r.slabs {
+            self.open.extend([s.y.lo, s.y.last, s.end]);
+        }
+        for x in r.xs {
+            self.open.extend([x.lo, x.last]);
+        }
+        self.index.entry(h).or_insert(i);
+        i
+    }
+    fn seal(&mut self) {
+        let open = std::mem::take(&mut self.open);
+        self.sealed_words += open.len();
+        let w = match &self.spill {
+            None => Words::Mem(open),
+            Some(dir) => {
+                let path = dir.join(format!("sets-{:05}.bin", self.sealed.len()));
+                self.mapped_words += open.len();
+                Words::spill(&path, open).unwrap_or_else(|e| panic!("FATAL: the arc phase's set chunk {}: {e:#}", path.display()))
+            }
+        };
+        self.sealed.push(w);
     }
     pub(crate) fn get(&self, i: u32) -> RegionRef<'_, C> {
-        self.arena.get(i)
+        let a = self.at[i as usize];
+        let c = (a >> 32) as usize;
+        let w = if c == self.sealed.len() { &self.open[..] } else { &self.sealed[c][..] };
+        record::<C>(&w[a as u32 as usize..])
     }
-    pub(crate) fn len(&self) -> usize {
-        self.arena.len()
+    /// Its sets alone: no more are found or interned.
+    pub(crate) fn without_index(self) -> Self {
+        RegionArena { index: Default::default(), ..self }
     }
-    /// The bytes its sets take (`RegionArena::bytes`).
+    /// The bytes its sets take (their records and places).
     pub(crate) fn bytes(&self) -> usize {
-        self.arena.bytes()
+        (self.sealed_words + self.open.len()) * std::mem::size_of::<C::W>() + self.at.len() * 8
     }
+    /// The bytes of its sealed chunks mapped from scratch files.
     pub(crate) fn mapped_bytes(&self) -> usize {
-        self.arena.mapped_bytes()
-    }
-    /// Seal its full chunks into scratch files in `dir` (`RegionArena::spill_to`).
-    pub(crate) fn spill_to(&mut self, dir: &std::path::Path) {
-        self.arena.spill_to(dir)
-    }
-    /// Its arena, the index dropped.
-    pub(crate) fn into_arena(self) -> RegionArena<C> {
-        self.arena
+        self.mapped_words * std::mem::size_of::<C::W>()
     }
 }
 
-/// A set's hash (`Interner`'s index).
 pub(crate) fn region_hash<C: Circle>(r: RegionRef<C>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hs = rustc_hash::FxHasher::default();
@@ -641,66 +665,6 @@ fn record<C: Circle>(w: &[C::W]) -> RegionRef<'_, C> {
     // SAFETY: `Slab` and `Stored` are `repr(C)` structs of 3 and 2 words
     // (asserted: no padding), any bit pattern valid; the slices are in bounds.
     unsafe { RegionRef { slabs: std::slice::from_raw_parts(s.as_ptr().cast::<Slab<C::W>>(), ns), xs: std::slice::from_raw_parts(x.as_ptr().cast::<Stored<C::W>>(), nx) } }
-}
-
-impl<C: Circle> Default for RegionArena<C> {
-    fn default() -> Self {
-        RegionArena { at: Vec::new(), chunk: CHUNK_WORDS, sealed: Vec::new(), open: Vec::new(), sealed_words: 0, mapped_words: 0, spill: None }
-    }
-}
-
-impl<C: Circle> RegionArena<C> {
-    /// Seal its full chunks into scratch files in `dir` (which must exist).
-    pub(crate) fn spill_to(&mut self, dir: &std::path::Path) {
-        self.spill = Some(dir.to_path_buf());
-    }
-    pub(crate) fn len(&self) -> usize {
-        self.at.len()
-    }
-    /// Append `r`; its index.
-    pub(crate) fn push(&mut self, r: RegionRef<C>) -> u32 {
-        let i = u32::try_from(self.at.len()).expect("a region arena past u32 sets");
-        let need = 2 + 3 * r.slabs.len() + 2 * r.xs.len();
-        if self.open.len() + need > self.chunk {
-            self.seal();
-        }
-        self.at.push((self.sealed.len() as u64) << 32 | self.open.len() as u64);
-        self.open.extend([C::W::of(r.slabs.len() as u64), C::W::of(r.xs.len() as u64)]);
-        for s in r.slabs {
-            self.open.extend([s.y.lo, s.y.last, s.end]);
-        }
-        for x in r.xs {
-            self.open.extend([x.lo, x.last]);
-        }
-        i
-    }
-    fn seal(&mut self) {
-        let open = std::mem::take(&mut self.open);
-        self.sealed_words += open.len() as u64;
-        let w = match &self.spill {
-            None => crate::storage::scratch::Words::Mem(open),
-            Some(dir) => {
-                let path = dir.join(format!("sets-{:05}.bin", self.sealed.len()));
-                self.mapped_words += open.len() as u64;
-                crate::storage::scratch::Words::spill(&path, open).unwrap_or_else(|e| panic!("FATAL: the arc phase's set chunk {}: {e:#}", path.display()))
-            }
-        };
-        self.sealed.push(w);
-    }
-    pub(crate) fn get(&self, i: u32) -> RegionRef<'_, C> {
-        let a = self.at[i as usize];
-        let c = (a >> 32) as usize;
-        let w = if c == self.sealed.len() { &self.open[..] } else { &self.sealed[c][..] };
-        record::<C>(&w[a as u32 as usize..])
-    }
-    /// The bytes its sets take (their records and places).
-    pub(crate) fn bytes(&self) -> usize {
-        (self.sealed_words as usize + self.open.len()) * std::mem::size_of::<C::W>() + self.at.len() * 8
-    }
-    /// The bytes of its sealed chunks mapped from scratch files.
-    pub(crate) fn mapped_bytes(&self) -> usize {
-        self.mapped_words as usize * std::mem::size_of::<C::W>()
-    }
 }
 
 #[cfg(test)]

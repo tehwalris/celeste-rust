@@ -18,13 +18,13 @@
 //! base and their pulls (commutative and associative: rounds fold in any
 //! partition). The step's own sets (`local`) are numbered as they are made,
 //! by the scheduling, but a `local` code is only compared by content
-//! (`set_of`, `Interner::find`), and equal codes are equal sets; they enter
-//! the arena by content (`Interner::intern`) in id order (the merge's ranges
+//! (`set_of`, `RegionArena::find`), and equal codes are equal sets; they enter
+//! the arena by content (`RegionArena::intern`) in id order (the merge's ranges
 //! are joined in id order, each in id order), so the arena's codes do not
 //! depend on it either; `finish` numbers the sets by use, ties by arena
 //! code. Only `A::Rounds`, `A::MaxRound` and the walls do (unpinned).
 
-use super::arcs::{region_hash, Circle, Interner, Region, RegionArena, RegionRef};
+use super::arcs::{region_hash, Circle, Region, RegionArena, RegionRef};
 use super::rem::{Pair, Rem};
 use crate::storage::codec::{get_sk, get_varint, put_sk, put_varint};
 use crate::storage::edges::EdgeStore;
@@ -329,8 +329,8 @@ const LOCAL_COMPACT: usize = 1 << 30;
 
 /// A step's own sets cut to those `acc` names (a round replaces its
 /// sources' sets, so the old ones are named by nothing), `acc` renumbered.
-fn compact_local<C: Circle>(acc: &mut [Acc], local: &Interner<C>) -> Interner<C> {
-    let (mut kept, mut to) = (Interner::default(), vec![u32::MAX; local.len()]);
+fn compact_local<C: Circle>(acc: &mut [Acc], local: &RegionArena<C>) -> RegionArena<C> {
+    let (mut kept, mut to) = (RegionArena::default(), vec![u32::MAX; local.len()]);
     for a in acc.iter_mut().filter(|a| a.set & LOCAL != 0) {
         let l = (a.set & !LOCAL) as usize;
         if to[l] == u32::MAX {
@@ -392,7 +392,7 @@ pub struct Backward<'a, N: Rem> {
     horizon: u32,
     threads: usize,
     /// The ARENA of sets, equal sets once. Index 0: the whole torus.
-    sets: Interner<N::C>,
+    sets: RegionArena<N::C>,
     /// The nodes with a set at the frame done last, by id.
     cur: Vec<Cur>,
     /// Their indices whose set changed there (or appeared).
@@ -412,7 +412,7 @@ impl<'a, N: Rem> Backward<'a, N> {
     /// `W_horizon`: the win nodes present by the horizon.
     pub fn new(store: &'a EdgeStore<N>, pairs: &'a [Pair<N>], wins: &[(Sk, u32)], horizon: u32, threads: usize) -> Self {
         assert!(horizon < WIN as u32, "a horizon past {WIN}");
-        let mut sets = Interner::default();
+        let mut sets = RegionArena::default();
         assert_eq!(sets.intern(Region::<N::C>::full().as_ref()), 0, "the whole torus is set 0");
         let mut cur: Vec<Cur> = wins.iter().filter(|w| w.1 <= horizon).map(|&(id, layer)| Cur { id, set: 0, hi: horizon as u16, layer: layer as u16 | WIN }).collect();
         cur.sort_unstable_by_key(|c| c.id);
@@ -568,7 +568,7 @@ impl<'a, N: Rem> Backward<'a, N> {
     }
 
     /// A set code's set (`local`: the step's own sets).
-    fn set_of<'s>(&'s self, code: u32, local: &'s Interner<N::C>) -> RegionRef<'s, N::C> {
+    fn set_of<'s>(&'s self, code: u32, local: &'s RegionArena<N::C>) -> RegionRef<'s, N::C> {
         if code & LOCAL != 0 {
             local.get(code & !LOCAL)
         } else {
@@ -578,7 +578,7 @@ impl<'a, N: Rem> Backward<'a, N> {
 
     /// Fold a round's in-edges into the step's sets so far (`acc`): per
     /// source its set so far (or at `t + 1`) united with the round's pulls.
-    fn fold_round(&self, acc: Vec<Acc>, parts: &[(Vec<Emit>, ArcStats)], local: &mut Interner<N::C>) -> Vec<Acc> {
+    fn fold_round(&self, acc: Vec<Acc>, parts: &[(Vec<Emit>, ArcStats)], local: &mut RegionArena<N::C>) -> Vec<Acc> {
         let n_emits: usize = parts.iter().map(|p| p.0.len()).sum();
         let bounds = id_ranges(parts.iter().flat_map(|p| p.0.iter().step_by(64).map(|e| e.p)).collect(), n_emits, self.threads * 4);
         let (cur, pairs, local_ro) = (&self.cur, self.pairs, &*local);
@@ -636,13 +636,10 @@ impl<'a, N: Rem> Backward<'a, N> {
                     Some(b) if self.set_of(b, local_ro) == r => b,
                     _ => {
                         let h = region_hash(r.as_ref());
-                        match self.sets.find(r.as_ref(), h).or_else(|| local_ro.find(r.as_ref(), h).map(|s| s | LOCAL)) {
-                            Some(s) => s,
-                            None => {
-                                made.push(r);
-                                MADE | (made.len() as u32 - 1)
-                            }
-                        }
+                        self.sets.find(r.as_ref(), h).or_else(|| local_ro.find(r.as_ref(), h).map(|s| s | LOCAL)).unwrap_or_else(|| {
+                            made.push(r);
+                            MADE | (made.len() as u32 - 1)
+                        })
                     }
                 };
                 out.push(Acc { p: ie, set, layer });
@@ -677,7 +674,7 @@ impl<'a, N: Rem> Backward<'a, N> {
         assert!(t < self.horizon, "a step below the horizon");
         let mut st = ArcStats::default();
         st.set(A::Changed, self.changed.len() as u64);
-        let (mut acc, mut local) = (Vec::new(), Interner::default());
+        let (mut acc, mut local) = (Vec::new(), RegionArena::default());
         let items = self.read_items(t);
         let total = items.last().map_or(0, |x| x.0);
         let mut start = 0usize;
@@ -825,7 +822,7 @@ impl<'a, N: Rem> Backward<'a, N> {
         drop(uses);
         // (No shrink: a Vec's unused capacity is never touched, so never
         // resident; shrinking would copy the arena.)
-        let sets = Sets { arena: std::mem::take(&mut self.sets).into_arena(), order };
+        let sets = Sets { arena: std::mem::take(&mut self.sets).without_index(), order };
         crate::metrics::mem_phase("arc: backward swept");
         let spans: usize = runs.iter().map(|r| r.n).sum();
         let mut iters: Vec<_> = runs.iter().map(|r| r.iter(&all)).collect();
