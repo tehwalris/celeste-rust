@@ -788,7 +788,7 @@ impl CostToGo {
     }
 
     /// Its entries `(shape hash, x, y, d)`, sorted.
-    pub(crate) fn entries(&self) -> Vec<(u64, i16, i16, u32)> {
+    fn entries(&self) -> Vec<(u64, i16, i16, u32)> {
         let mut es: Vec<(u64, i16, i16, u32)> = self.d.iter().map(|(&(h, x, y), &v)| (h, x, y, v)).collect();
         es.sort_unstable();
         es
@@ -801,34 +801,16 @@ impl CostToGo {
         if let Some(b) = self.bound {
             assert!(horizon <= b, "level -1: a table built for step {b} judges a row against step {horizon}: its moving platforms' tuples past step {b} were never enumerated");
         }
-        self.admitted_from(shape, cell, frame) > horizon
-    }
-
-    /// The smallest horizon at which a row at `frame` is NOT `too_late`:
-    /// `frame + d`; 0 off the table (never refused), `u32::MAX` with no exit.
-    pub(crate) fn admitted_from(&self, shape: u64, cell: u32, frame: u32) -> u32 {
-        let Some((x, y)) = crate::storage::cells::cell_xy(cell) else { return 0 };
-        if x >= 128 {
-            return 0;
-        }
-        let (x64, y64) = (x as i64, y as i64);
-        assert!(
-            x64 >= WINDOW.0 && y64 >= WINDOW.0 && y64 <= WINDOW.1,
-            "level -1 filter: a row of shape {shape:#x} at ({x}, {y}), frame {frame}, lies outside the window {WINDOW:?} the table assumes a player never leaves"
-        );
-        match self.d_of(shape, cell) {
-            None => 0,
-            Some(d) => frame.saturating_add(d),
-        }
+        let Some((x, y)) = crate::storage::cells::cell_xy(cell).filter(|(x, _)| *x < 128) else { return false };
+        let window = WINDOW.0 as i32..=WINDOW.1 as i32;
+        assert!(window.contains(&x) && window.contains(&y), "level -1 filter: a row of shape {shape:#x} at ({x}, {y}), frame {frame}, lies outside the window {WINDOW:?} the table assumes a player never leaves");
+        self.d_of(shape, cell).is_some_and(|d| frame.saturating_add(d) > horizon)
     }
 
     /// A row's d (`u32::MAX`: no exit), `None` where the table has no node
     /// (no player cell, outside the room, a shape or cell never reached).
     pub fn d_of(&self, shape: u64, cell: u32) -> Option<u32> {
-        let (x, y) = crate::storage::cells::cell_xy(cell)?;
-        if x >= 128 {
-            return None;
-        }
+        let (x, y) = crate::storage::cells::cell_xy(cell).filter(|(x, _)| *x < 128)?;
         self.d.get(&(shape, x as i16, y as i16)).copied()
     }
 }
@@ -846,9 +828,8 @@ pub fn table(s: &crate::settings::Settings) -> Result<&'static CostToGo> {
         "level -1 is built in 16.16 only: in {} the remainder's range is not proven (search without --level-minus-one)",
         s.arith
     );
-    type Key = String;
-    static TABLES: std::sync::Mutex<Vec<(Key, &'static CostToGo)>> = std::sync::Mutex::new(Vec::new());
-    let key: Key = s.cart_key();
+    static TABLES: std::sync::Mutex<Vec<(String, &'static CostToGo)>> = std::sync::Mutex::new(Vec::new());
+    let key = s.cart_key();
     let mut tables = TABLES.lock().unwrap();
     if let Some((_, t)) = tables.iter().find(|(k, t)| *k == key && t.bound.is_none_or(|b| Some(b) == steps(s))) {
         return Ok(t);
@@ -971,7 +952,7 @@ impl CostToGo {
     /// The table at `path`, `None` when there is none; its `bound` the
     /// reader's to set (a file does not record it: its cache name does, a
     /// tree's record its horizon).
-    pub(crate) fn load(path: &FsPath) -> Result<Option<CostToGo>> {
+    fn load(path: &FsPath) -> Result<Option<CostToGo>> {
         if !path.exists() {
             return Ok(None);
         }
@@ -1002,7 +983,6 @@ impl CostToGo {
         self.save(&dir.join(TABLE_FILE))
     }
 }
-
 
 /// A KNOWN SOLUTION against the table (`rewrite l1 check`): `inputs`
 /// replayed (`search::replay`: every `rnd` leaf, the run's seeds), every
@@ -1080,6 +1060,24 @@ mod tests {
         assert_eq!((&back.d, back.start_d), (&t.d, t.start_d));
     }
 
+    /// A graph's root as `cone` reads it, the cells `0..` in `hulls` (raw).
+    fn read(hulls: &[(i32, i32)], root: impl Fn(&mut Graph<Fixed>, &[NodeId]) -> NodeId) -> Val<Fixed> {
+        let mut g: Graph<Fixed> = Graph::default();
+        let cells: Vec<NodeId> = (0..hulls.len() as u32).map(|c| g.leaf(Op::Cell(c))).collect();
+        let root = root(&mut g, &cells);
+        let c = cone(&g, &[vec![root]], celeste_core::room::Room::of((1, 0)));
+        let held = hulls.iter().enumerate().map(|(c, (lo, hi))| (c as u32, Val::Num(Pico8NumInterval::new(P8::from_raw(*lo), P8::from_raw(*hi))))).collect();
+        eval(&c.graph, &held, Lanes::Over, None)[c.outs[0][0] as usize]
+    }
+
+    fn hull(v: Val<Fixed>) -> (i32, i32) {
+        let Val::Num(i) = v else { panic!("a number") };
+        (i.low.to_bits() as i32, i.high.to_bits() as i32)
+    }
+
+    fn lit(g: &mut Graph<Fixed>, raw: i32) -> NodeId {
+        g.leaf(Op::Const(raw, raw))
+    }
 
     /// THE REMAINDER RULE (`cone`, `remainder`), 16.16: the identity holds
     /// for every number it is applied to (every raw value of 16.16 but the
@@ -1088,31 +1086,24 @@ mod tests {
     /// may wrap.
     #[test]
     fn the_remainder_rule_holds_and_applies_to_the_remainder_alone() {
-        let (lo, hi) = (-0x8000i64, 0x7fffi64);
         let mut raw = i32::MIN as i64 + 0x8000;
         while raw <= i32::MAX as i64 {
             // 16.16 is a raw integer: `flr` clears the fraction (two's complement).
             let r = (raw - 0x8000) - (raw & !0xffff);
-            assert!((lo..=hi).contains(&r), "x {raw:#x}: (x - 1/2) - flr(x) = {r:#x}");
+            assert!((-0x8000..=0x7fff).contains(&r), "x {raw:#x}: (x - 1/2) - flr(x) = {r:#x}");
             raw += if (-(20i64 << 16)..20 << 16).contains(&raw) { 1 } else { 0x1235 };
         }
-        let room = celeste_core::room::Room::of((1, 0));
-        let hull = |half: i32, other: bool, from: i32| {
-            let mut g: Graph<Fixed> = Graph::default();
-            let (x, y) = (g.leaf(Op::Cell(0)), g.leaf(Op::Cell(1)));
-            let k = g.leaf(Op::Const(half, half));
-            let a = g.fold(Op::Sub, vec![x, k]);
-            let f = g.fold(Op::Flr, vec![if other { y } else { x }]);
-            let r = g.fold(Op::Sub, vec![a, f]);
-            let c = cone(&g, &[vec![r]], room);
-            let cells: HashMap<u32, Val<Fixed>> = [(0, Val::Num(Pico8NumInterval::new(P8::from_raw(from), P8::from_raw(11 << 16)))), (1, Val::Num(Pico8NumInterval::new(P8::from_raw(-1 << 16), P8::from_raw(1 << 16))))].into_iter().collect();
-            let Val::Num(i) = eval(&c.graph, &cells, Lanes::Over, None)[c.outs[0][0] as usize] else { panic!("a number") };
-            (i.low.to_bits() as i32, i.high.to_bits() as i32)
+        let rem = |half: i32, floored: usize, from: i32| {
+            hull(read(&[(from, 11 << 16), (-1 << 16, 1 << 16)], |g, c| {
+                let k = lit(g, half);
+                let (a, f) = (g.fold(Op::Sub, vec![c[0], k]), g.fold(Op::Flr, vec![c[floored]]));
+                g.fold(Op::Sub, vec![a, f])
+            }))
         };
-        assert_eq!(hull(0x8000, false, -11 << 16), (-0x8000, 0x7fff), "the remainder is in [-1/2, 1/2)");
-        assert!(hull(0x4000, false, -11 << 16).1 > 0x7fff, "x - 1/4 is no remainder");
-        assert!(hull(0x8000, true, -11 << 16).1 > 0x7fff, "another value's floor is no remainder");
-        assert!(hull(0x8000, false, i32::MIN).1 > 0x7fff, "x - 1/2 may wrap");
+        assert_eq!(rem(0x8000, 0, -11 << 16), (-0x8000, 0x7fff), "the remainder is in [-1/2, 1/2)");
+        assert!(rem(0x4000, 0, -11 << 16).1 > 0x7fff, "x - 1/4 is no remainder");
+        assert!(rem(0x8000, 1, -11 << 16).1 > 0x7fff, "another value's floor is no remainder");
+        assert!(rem(0x8000, 0, i32::MIN).1 > 0x7fff, "x - 1/2 may wrap");
     }
 
     /// A SELECT'S ARM (`cone`, `select`) compared with constants in the
@@ -1122,24 +1113,17 @@ mod tests {
     /// is joined as it is.
     #[test]
     fn a_selects_arm_is_held_by_its_own_condition() {
-        let room = celeste_core::room::Room::of((1, 0));
-        let hull = |compared: bool| {
-            let mut g: Graph<Fixed> = Graph::default();
-            let (x, y) = (g.leaf(Op::Cell(0)), g.leaf(Op::Cell(1)));
-            let (lo, hi) = (g.leaf(Op::Const(-1 << 16, -1 << 16)), g.leaf(Op::Const(121 << 16, 121 << 16)));
-            let (below, above) = (g.fold(Op::Lt, vec![x, lo]), g.fold(Op::Gt, vec![x, hi]));
-            let out = g.fold(Op::Or, vec![below, above]);
-            let m = g.fold(Op::Min, vec![hi, x]);
-            let clamp = g.fold(Op::Max, vec![lo, m]);
-            let s = g.fold(Op::Sel, vec![out, clamp, if compared { x } else { y }]);
-            let c = cone(&g, &[vec![s]], room);
-            let wide = Val::Num(Pico8NumInterval::new(P8::from_raw(-16 << 16), P8::from_raw(143 << 16)));
-            let cells: HashMap<u32, Val<Fixed>> = [(0, wide), (1, wide)].into_iter().collect();
-            let Val::Num(i) = eval(&c.graph, &cells, Lanes::Over, None)[c.outs[0][0] as usize] else { panic!("a number") };
-            (i.low.to_bits() as i32 >> 16, i.high.to_bits() as i32 >> 16)
+        let clamped = |arm: usize| {
+            hull(read(&[(-16 << 16, 143 << 16); 2], |g, c| {
+                let (lo, hi) = (lit(g, -1 << 16), lit(g, 121 << 16));
+                let (below, above) = (g.fold(Op::Lt, vec![c[0], lo]), g.fold(Op::Gt, vec![c[0], hi]));
+                let (out, m) = (g.fold(Op::Or, vec![below, above]), g.fold(Op::Min, vec![hi, c[0]]));
+                let clamp = g.fold(Op::Max, vec![lo, m]);
+                g.fold(Op::Sel, vec![out, clamp, c[arm]])
+            }))
         };
-        assert_eq!(hull(true), (-1, 121), "the clamp's other arm is x where -1 <= x <= 121");
-        assert_eq!(hull(false), (-16, 143), "another value's arm is joined as it is");
+        assert_eq!(clamped(0), (-1 << 16, 121 << 16), "the clamp's other arm is x where -1 <= x <= 121");
+        assert_eq!(clamped(1), (-16 << 16, 143 << 16), "another value's arm is joined as it is");
     }
 
     /// THE PHASE'S WIDTH (`cone`): the width a full-period phase owes
@@ -1149,22 +1133,15 @@ mod tests {
     /// evaluated as it is (0 here: both are one point).
     #[test]
     fn the_phase_width_is_owed_by_rows_not_lanes() {
-        let room = celeste_core::room::Room::of((1, 0));
-        let period = celeste_engine::widening::BALLOON_PERIOD_RAW;
-        let short = |same: bool| {
-            let mut g: Graph<Fixed> = Graph::default();
-            let (v, w) = (g.leaf(Op::Cell(0)), g.leaf(Op::Cell(1)));
-            let (hi, lo) = (g.fold(Op::Hi, vec![v]), g.fold(Op::Lo, vec![if same { v } else { w }]));
-            let width = g.fold(Op::Sub, vec![hi, lo]);
-            let k = g.leaf(Op::Const(period, period));
-            let owed = g.fold(Op::Lt, vec![width, k]);
-            let c = cone(&g, &[vec![owed]], room);
-            let phase = Val::Num(Pico8NumInterval::new(P8::from_raw(0x1234), P8::from_raw(0x1234)));
-            let cells: HashMap<u32, Val<Fixed>> = [(0, phase), (1, phase)].into_iter().collect();
-            eval(&c.graph, &cells, Lanes::Over, None)[c.outs[0][0] as usize]
+        let short = |of: usize| {
+            read(&[(0x1234, 0x1234); 2], |g, c| {
+                let (hi, lo) = (g.fold(Op::Hi, vec![c[0]]), g.fold(Op::Lo, vec![c[of]]));
+                let (width, k) = (g.fold(Op::Sub, vec![hi, lo]), lit(g, celeste_engine::widening::BALLOON_PERIOD_RAW));
+                g.fold(Op::Lt, vec![width, k])
+            })
         };
-        assert_eq!(short(true), Val::Bool(Some(false)), "a phase owes no width on a lane");
-        assert_eq!(short(false), Val::Bool(Some(true)), "two values' ends are no width");
+        assert_eq!(short(0), Val::Bool(Some(false)), "a phase owes no width on a lane");
+        assert_eq!(short(1), Val::Bool(Some(true)), "two values' ends are no width");
     }
 
     /// A CLOCK'S CASES (`split`): a select the ranges leave open that moves
@@ -1175,16 +1152,16 @@ mod tests {
         let room = celeste_core::room::Room::of((1, 0));
         let mut g: Graph<Fixed> = Graph::default();
         let (x, rem, freeze) = (g.leaf(Op::Cell(0)), g.leaf(Op::Cell(1)), g.leaf(Op::Cell(2)));
-        let (zero, one) = (g.leaf(Op::Const(0, 0)), g.leaf(Op::Const(1 << 16, 1 << 16)));
+        let (zero, one) = (lit(&mut g, 0), lit(&mut g, 1 << 16));
         let frozen = g.fold(Op::Gt, vec![freeze, zero]);
         let (x1, rem1) = (g.fold(Op::Add, vec![x, one]), g.fold(Op::Sub, vec![rem, one]));
-        let (xs, rems) = (g.fold(Op::Sel, vec![frozen, x, x1]), g.fold(Op::Sel, vec![frozen, rem, rem1]));
+        let members = [g.fold(Op::Sel, vec![frozen, x, x1]), g.fold(Op::Sel, vec![frozen, rem, rem1])];
         let live = g.leaf(Op::ConstBool(true));
         let split_at = |lo: i32, hi: i32| {
             let cells: HashMap<u32, Val<Fixed>> = [(0, Val::exact_num(P8::from_raw(5 << 16))), (1, Val::exact_num(P8::from_raw(0xa666))), (2, Val::Num(Pico8NumInterval::new(P8::from_raw(lo << 16), P8::from_raw(hi << 16))))].into_iter().collect();
             let at = |forced: &[(NodeId, Val<Fixed>)]| eval_forcing(&g, &cells, forced, Lanes::Over, Some(room));
             let mut ts: Vec<Tuple<Fixed>> = Vec::new();
-            split(&g, live, &[xs, rems], &at(&[]), &mut Vec::new(), &at, &mut |vals| ts.push([xs, rems].iter().map(|n| point(vals[*n as usize]).expect("a number")).collect()));
+            split(&g, live, &members, &at(&[]), &mut Vec::new(), &at, &mut |vals| ts.push(members.iter().map(|n| point(vals[*n as usize]).expect("a number")).collect()));
             ts.sort();
             ts
         };
@@ -1249,5 +1226,4 @@ mod tests {
         let t = table(&crate::settings::Settings { level_minus_one: Some(103), ..s }).expect("the process's table");
         assert!(std::panic::catch_unwind(|| t.too_late(0, 0, 0, 104)).is_err(), "a horizon past its tuples");
     }
-
 }
