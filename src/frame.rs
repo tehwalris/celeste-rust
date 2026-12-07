@@ -742,7 +742,7 @@ pub(crate) fn restore_visited<N: Rem>(dir: &std::path::Path, last: u32, room: (i
     visited.keys = tree.space.clone();
     if let Some((k, path)) = base {
         anyhow::ensure!(k < last, "{}: a snapshot at step {k}, not before step {last}", path.display());
-        visited.read_snapshot(path)?;
+        visited.read_snapshot(path, threads)?;
     }
     let merged = base.map(|b| b.0);
     let mut frontier = Frontier::<N>::default();

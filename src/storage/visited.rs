@@ -328,10 +328,10 @@ impl<N: Rem> VisitedSet<N> {
 
     /// The packed tables replaced by the snapshot at `path`, its counts
     /// checked.
-    pub(crate) fn read_snapshot(&mut self, path: &std::path::Path) -> Result<()> {
+    pub(crate) fn read_snapshot(&mut self, path: &std::path::Path, threads: usize) -> Result<()> {
         let file = super::file::Mapped::open(path, super::file::magic::<N>(SNAPSHOT), super::file::FORMAT_VERSION, &format!("a visited-set snapshot of the {} arithmetic", N::NAME))?;
         let (len, infos, tables): (u64, u64, super::set::SnapshotTables) = file.header()?;
-        self.set = super::set::RegionSet::of_snapshot(tables, &file)?;
+        self.set = super::set::RegionSet::of_snapshot(tables, &file, threads)?;
         anyhow::ensure!((self.len() as u64, self.infos()) == (len, infos), "{}: {} states and {} infos read, {len} and {infos} written", path.display(), self.len(), self.infos());
         Ok(())
     }

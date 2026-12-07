@@ -377,7 +377,8 @@ GROWN ones re-push their grown hull along their recorded edges
 unit is whole segments of the edge file of the state's layer + 1, their
 records looked up by source (the file's source index names the target
 regions to read).
-Level -1 acts at every push. A full hull is not stored and grows no more.
+Level -1 acts at every push. A full hull is not stored and grows no more:
+no edge into one is re-pushed (four fifths of room (3,0)'s are).
 
 Sound by induction: a concrete path at state p with remainder r at frame t
 finds p in the tree with layer <= t and r in its hull, and its successor

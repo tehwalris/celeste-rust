@@ -143,6 +143,36 @@ whose one kernel changed would miss whole. Two kernels of one set are rarely
 one code (0 of (3,0)'s 979, 6 of (6,1)'s 1,219). The recipes were 59.9 of the
 cache's 68.7 GB, a copy a source edit.
 
+## The forward's re-push (2026-12-07, branch `fwd-overhead`, `6ff47438` -> `33592dea`)
+
+Measured as the sections below (a quiet machine); every frame's bytes the
+same. The re-push finds its sources by a merge (`38c64dee`) and pushes into no
+full state (`33592dea`).
+
+| frame | outside the kernels, instructions an emission | re-push, the same | frame ms (min) |
+|---|---|---|---|
+| (3,0) any% f68 | 616 -> 551 | 177 -> 114 | 2759 -> 2385 |
+| (3,0) any% f88, its last | 647 -> 552 | 270 -> 177 | 7407 -> 5703 |
+| r62h57 f56 | 1476 -> 1334 | 460 -> 326 | 196 -> 172 |
+| r42n f60 | 1944 -> 1906 | 591 -> 558 | 23 -> 22 |
+| (2,1) any% f60 | 375 -> 370 | 16 -> 12 | 2848 -> 2724 |
+| (6,0) any% s114 | 2144 -> 2163 | 196 -> 214 | 1657 -> 1629 |
+
+(3,0) any% f0 -> f89, whole: 140.3 -> 119.3 s. What a frame of it re-pushes
+[f68 / f88]: 682 M / 3.97 G records read, 351 M / 1.20 G of grown sources; 318
+M / 707 M edges out of grown states, 81% / 85% of them into full ones (79% on
+(2,1), 72% on r62h57, 50% on r42n, 6% on (6,0)).
+
+`rewrite estimate run` (its truth the searches of the night of 2026-12-06;
+load 24): the forward 1750.9 -> 1124.0 s, the total 3285.7 -> 2658.8 s.
+
+MEMORY, the biggest room's whole forward (100% (6,0) `r0sx`, split frame, to
+step 196: 5,145,593,542 states both times): its peak 39.5 GB at `c3fb5cb1`,
+19.0 GB at `f0753fbf`; resident before the last step 31.9 and 10.3 GB (last
+night's search: 40.3 and 32.2). Not isolated, but nothing between the two
+stores less; the likely cause is the pool's threads, kept since `0c9b953a`
+(a step started and ended ~20 x 16), no longer leaving their heaps behind.
+
 ## The forward outside the kernels, again (2026-12-07, branch `fwd-overhead`, `17cbbdcb` -> `0c9b953a`)
 
 Measured as the section below; each frame's f/h/e lines identical, its b

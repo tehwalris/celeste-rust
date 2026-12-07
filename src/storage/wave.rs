@@ -60,14 +60,6 @@ struct OldEntry {
     first: u32,
 }
 
-impl OldEntry {
-    /// Its (shape, key).
-    #[inline]
-    fn source(&self) -> (u32, Key) {
-        (self.region / crate::storage::cells::SLOTS, self.key)
-    }
-}
-
 impl<N: Rem> OldLayer<N> {
     pub(crate) fn new(layer: u16, states: usize) -> Self {
         OldLayer { layer, entries: Vec::new(), hulls: Vec::with_capacity(states) }
@@ -249,49 +241,60 @@ fn repush_units_of<N: Rem>(by: &ByLayer<N>, files: &super::edges::EdgeFiles) -> 
     out
 }
 
-/// A layer's old entries by (shape, key) - what a re-push unit looks its
-/// bundles' sources up in: open addressing at most half full, per slot the
-/// first entry + 1 (0: empty), per entry its source's next (`u32::MAX`: none).
-struct GrownIndex {
-    index: Vec<u32>,
-    next: Vec<u32>,
+/// A layer's old entries by region (both ascending).
+type ByRegion = Vec<(u32, std::ops::Range<u32>)>;
+
+fn by_region<N: Rem>(layer: &OldLayer<N>) -> ByRegion {
+    let mut out: ByRegion = Vec::new();
+    for (i, e) in layer.entries.iter().enumerate() {
+        match out.last_mut() {
+            Some((r, es)) if *r == e.region => es.end = i as u32 + 1,
+            _ => out.push((e.region, i as u32..i as u32 + 1)),
+        }
+    }
+    out
 }
 
-impl GrownIndex {
-    fn of<N: Rem>(layer: &OldLayer<N>) -> GrownIndex {
-        let n = layer.entries.len();
-        let mut g = GrownIndex { index: vec![0; (2 * n).next_power_of_two().max(2)], next: vec![u32::MAX; n] };
-        // Backwards: a source's entries are then in order.
-        for i in (0..n).rev() {
-            let slot = g.slot(layer, layer.entries[i].source());
-            g.next[i] = g.index[slot].wrapping_sub(1);
-            g.index[slot] = i as u32 + 1;
+/// The old entries of `layer` (`by`: by region) that are `sources` of a block
+/// whose edges leave the regions `from`, into `out`: each one's place there,
+/// its own in the layer; sorted. Both sides are by key, and either may be the
+/// short one: each is searched from where the last find was.
+fn join<N: Rem>(layer: &OldLayer<N>, by: &ByRegion, from: &[u32], sources: &[(u32, Key)], out: &mut Vec<(u32, u32)>) {
+    out.clear();
+    // The last region's shape, and its sources (mostly every region's).
+    let (mut shape, mut of_shape) = (u32::MAX, 0usize);
+    for &r in from {
+        let Ok(i) = by.binary_search_by_key(&r, |x| x.0) else { continue };
+        if shape != r / crate::storage::cells::SLOTS {
+            shape = r / crate::storage::cells::SLOTS;
+            of_shape = sources.partition_point(|s| s.0 < shape);
         }
-        g
-    }
-
-    /// The slot of `source`'s first entry (empty: it has none).
-    #[inline]
-    fn slot<N: Rem>(&self, layer: &OldLayer<N>, source: (u32, Key)) -> usize {
-        let (shape, key) = source;
-        let h = celeste_engine::runtime2::mix64(key.1 ^ key.0.rotate_left(32) ^ (shape as u64) << 48);
-        let m = self.index.len() - 1;
-        let mut i = h as usize & m;
-        while let Some(e) = self.index[i].checked_sub(1) {
-            if layer.entries[e as usize].source() == source {
-                break;
+        let (mut s, mut e) = (of_shape, by[i].1.start as usize);
+        let entries = &layer.entries[..by[i].1.end as usize];
+        while let (Some(&source), Some(entry)) = (sources.get(s), entries.get(e)) {
+            match source.cmp(&(shape, entry.key)) {
+                std::cmp::Ordering::Less => s += 1 + ahead(&sources[s + 1..], |x| *x < (shape, entry.key)),
+                std::cmp::Ordering::Greater if source.0 != shape => break,
+                std::cmp::Ordering::Greater => e += 1 + ahead(&entries[e + 1..], |x| x.key < source.1),
+                std::cmp::Ordering::Equal => {
+                    out.push((s as u32, e as u32));
+                    (s, e) = (s + 1, e + 1);
+                }
             }
-            i = (i + 1) & m;
         }
-        i
     }
+    out.sort_unstable();
+}
 
-    /// The entries of `source` in `layer`.
-    #[inline]
-    fn entries<'a, N: Rem>(&'a self, layer: &'a OldLayer<N>, source: (u32, Key)) -> impl Iterator<Item = &'a OldEntry> + Clone + 'a {
-        let first = self.index[self.slot(layer, source)].checked_sub(1);
-        std::iter::successors(first, |&e| Some(self.next[e as usize]).filter(|&e| e != u32::MAX)).map(|e| &layer.entries[e as usize])
+/// How many of `v` are `before` (those first), found near its start: by
+/// doubling steps, then halving.
+#[inline]
+pub(crate) fn ahead<T>(v: &[T], before: impl Fn(&T) -> bool) -> usize {
+    let mut step = 1;
+    while step <= v.len() && before(&v[step - 1]) {
+        step *= 2;
     }
+    step / 2 + v[step / 2..step.min(v.len())].partition_point(before)
 }
 
 /// Input lanes per SLICE (slices cut the segments): units run at most two
@@ -432,8 +435,8 @@ struct Shared<'a, N: Rem> {
     routes: &'a Routes,
     /// The tree's shapes by index (the frontier's).
     shapes: &'a [u64],
-    /// The old layers' entries by key (the re-pushes').
-    index: &'a [GrownIndex],
+    /// The old layers' entries by region (the re-pushes').
+    index: &'a [ByRegion],
     spool: Option<&'a super::scratch::Scratch>,
     /// The tree's transfers before the frame (new ones from here).
     xfers_before: u32,
@@ -541,7 +544,7 @@ struct Piped<N: Rem> {
 /// What the workers freed back to the OS (`par::collect_freed`), where the
 /// peak matters: it costs a small frame a fifth of its wall.
 fn collect() {
-    if crate::metrics::current_rss_gb() > 4.0 {
+    if crate::metrics::current_rss_gb() > 2.0 {
         crate::par::collect_freed();
     }
 }
@@ -574,7 +577,7 @@ fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier
         failed: std::sync::atomic::AtomicBool::new(false),
     };
     let shapes: Vec<u64> = visited.shapes().to_vec();
-    let index = crate::par::map(&front.old, workers, GrownIndex::of);
+    let index = crate::par::map(&front.old, workers, by_region);
     let sh = Shared { engine, cx, plan, front, pipe: &pipe, routes: &routes, shapes: &shapes, index: &index, spool, xfers_before: xfers_before as u32 };
     std::thread::scope(|scope| -> Result<()> {
         let handles: Vec<_> = sinks
@@ -1027,8 +1030,10 @@ struct RepushScratch<N: Rem> {
     /// The segment decoder.
     dec: super::edges::Decoder,
     accs: CellAccs<N>,
-    /// Per segment target its unit target (`u32::MAX`: none yet).
+    /// Per segment target its unit target (`u32::MAX`: none yet), its full
+    /// cells.
     t_of: Vec<u32>,
+    full: Vec<u64>,
     /// Pushes by (hull, last pushed hull, transfer).
     cache: crate::search::hull::PushCache<N>,
     /// The segment's `shifts_of`, per offset its own (from, how many); its
@@ -1037,6 +1042,8 @@ struct RepushScratch<N: Rem> {
     of_offset: rustc_hash2::FxHashMap<u32, (usize, usize)>,
     leaves: Vec<Shift>,
     of_group: Vec<std::ops::Range<u32>>,
+    /// The segment's sources that are old entries (`join`).
+    joined: Vec<(u32, u32)>,
     /// Segments read, their raw bytes, their edge records, the records whose
     /// source (shape, key) is an old state's (`S::RepushSegments` on).
     read: [u64; 4],
@@ -1044,7 +1051,7 @@ struct RepushScratch<N: Rem> {
 
 impl<N: Rem> Default for RepushScratch<N> {
     fn default() -> Self {
-        RepushScratch { dec: Default::default(), accs: CellAccs::default(), t_of: Vec::new(), cache: Default::default(), shifts: Vec::new(), of_offset: Default::default(), leaves: Vec::new(), of_group: Vec::new(), read: [0; 4] }
+        RepushScratch { dec: Default::default(), accs: CellAccs::default(), t_of: Vec::new(), full: Vec::new(), cache: Default::default(), shifts: Vec::new(), of_offset: Default::default(), leaves: Vec::new(), of_group: Vec::new(), joined: Vec::new(), read: [0; 4] }
     }
 }
 
@@ -1053,10 +1060,10 @@ impl<N: Rem> Default for RepushScratch<N> {
 /// from the layer's old states (`index`) push the grown hulls
 /// (`Hull::push_grown`: only where an image grows), level -1 dropping as at
 /// an emission. The pushes merge order-free, so it pushes what a read by
-/// source would. Returns the edges looked at.
+/// source would. Returns the edges re-pushed.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &GrownIndex, files: &super::edges::EdgeFiles, frame: u32, segs: &[(u32, u32)], visited: &VisitedSet<N>, base: &XferTable<N>, sink: &mut UnitSink<'_, N>, sc: &mut RepushScratch<N>) -> Result<u64> {
+fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, by: &ByRegion, files: &super::edges::EdgeFiles, frame: u32, segs: &[(u32, u32)], visited: &VisitedSet<N>, base: &XferTable<N>, sink: &mut UnitSink<'_, N>, sc: &mut RepushScratch<N>) -> Result<u64> {
     use crate::storage::cells::{NO_CELL_SLOT, SLOTS};
     sink.begin(u);
     sc.accs.clear();
@@ -1068,7 +1075,11 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &GrownIndex, files: &s
         sc.read[1] += seg.raw as u64;
         sc.read[2] += blk.records_len() as u64;
         let (t_shape, t_slot) = (visited.shape_hash(region / SLOTS), region % SLOTS);
-        let RepushScratch { accs, cache, t_of, shifts, of_offset, leaves, of_group, .. } = sc;
+        let RepushScratch { accs, cache, t_of, full, shifts, of_offset, leaves, of_group, joined, read, .. } = sc;
+        join(layer, by, files.sources_of(frame, region), &blk.sources, joined);
+        if joined.is_empty() {
+            continue;
+        }
         t_of.clear();
         t_of.resize(blk.t_keys.len(), u32::MAX);
         shifts.clear();
@@ -1076,15 +1087,19 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &GrownIndex, files: &s
         leaves.clear();
         of_group.clear();
         of_group.resize(blk.groups.len(), u32::MAX..u32::MAX);
-        // The route and the cells level -1 drops: asked once a source is the
-        // layer's (a route is one pushed into).
-        let (mut route, mut dropped) = (None, None);
-        for (s, source) in blk.sources.iter().enumerate() {
-            let mut entries = index.entries(layer, *source).peekable();
-            if entries.peek().is_none() {
-                continue;
-            }
-            let dropped = *dropped.get_or_insert_with(|| (0..64u32).filter(|&c| (t_slot != NO_CELL_SLOT || c == 0) && sink.minus_one_drop(t_shape, crate::storage::cells::cell(t_slot, c))).fold(0u64, |a, c| a | 1u64 << c));
+        // The route (asked at the first push: one is made where there are),
+        // the cells level -1 drops.
+        let mut route = None;
+        let dropped = (0..64u32).filter(|&c| (t_slot != NO_CELL_SLOT || c == 0) && sink.minus_one_drop(t_shape, crate::storage::cells::cell(t_slot, c))).fold(0u64, |a, c| a | 1u64 << c);
+        // Per target its FULL cells: pushed into, they grow no more.
+        full.clear();
+        if let Some(table) = visited.table(region) {
+            let mut c = table.full();
+            full.extend(blk.t_keys.iter().map(|&k| c.seek(k)));
+        }
+        full.resize(blk.t_keys.len(), 0);
+        for source in joined.chunk_by(|a, b| a.0 == b.0) {
+            let entries = source.iter().map(|&(_, e)| &layer.entries[e as usize]);
             // Its entries in the nine regions around the target slot: their
             // grown cells, their first state.
             let mut near = [(0u64, 0u32); 9];
@@ -1093,10 +1108,14 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &GrownIndex, files: &s
                     near[at] = (e.cells, e.first);
                 }
             }
-            let run = blk.run(s as u32);
-            sc.read[3] += run.len() as u64;
+            let run = blk.run(source[0].0);
+            read[3] += run.len() as u64;
             for (g, t) in run {
                 let group = blk.groups[g as usize];
+                let grows = !full[t as usize];
+                if group.mask & grows == 0 {
+                    continue;
+                }
                 let of = &mut of_group[g as usize];
                 if of.start == u32::MAX {
                     let (at, n) = *of_offset.entry(group.o).or_insert_with(|| {
@@ -1120,7 +1139,7 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, index: &GrownIndex, files: &s
                         None => entries.clone().find(|e| e.region % SLOTS == x.slot).map_or((0, 0), |e| (e.cells, e.first)),
                     };
                     // Each grown cell's hull along the transfer.
-                    for s_local in bits(x.cells & grown) {
+                    for s_local in bits(x.cells & grown & super::bundle::shift(grows, x.k)) {
                         edges += 1;
                         let [hull, was] = layer.hulls[first as usize + (grown & ((1u64 << s_local) - 1)).count_ones() as usize];
                         let acc = cache.get(hull, was, group.x, |a| {
@@ -1626,6 +1645,38 @@ mod tests {
         assert_eq!(l.iter().collect::<Vec<_>>(), olds);
         for r in [0..0, 0..1, 3..4, 100..2000, 17..olds.len(), olds.len() - 1..olds.len()] {
             assert_eq!(l.range(r.clone()).collect::<Vec<_>>(), olds[r.clone()], "range {r:?}");
+        }
+    }
+
+    /// `join` finds the old entries among a block's sources: what comparing
+    /// every pair does, either side the longer, over shapes and regions on
+    /// one side only.
+    #[test]
+    fn a_join_finds_the_blocks_old_entries() {
+        let mut v = 5u64;
+        let mut next = move || crate::testutil::lcg(&mut v) >> 11;
+        let slots = crate::storage::cells::SLOTS;
+        for (entries, sources) in [(40, 4000), (4000, 40), (900, 900), (1, 1), (0, 5), (5, 0)] {
+            let mut olds: Vec<Sk> = (0..entries).map(|_| Sk { region: (next() % 3) as u32 * slots + (next() % 4) as u32, key: (next() % 2, next() % 600), local: 0 }).collect();
+            olds.sort_unstable();
+            olds.dedup();
+            let mut l = OldLayer::<Fixed>::new(9, olds.len());
+            for &sk in &olds {
+                l.push(&Old { sk, layer: 9, hull: Hull::full(), was: Hull::full() });
+            }
+            let mut srcs: Vec<(u32, Key)> = (0..sources).map(|_| (1 + (next() % 3) as u32, (next() % 2, next() % 600))).collect();
+            srcs.sort_unstable();
+            srcs.dedup();
+            let from: Vec<u32> = (0..4 * slots).filter(|r| r % slots < 5 && r % 2 == 1).collect();
+            let mut want: Vec<(u32, u32)> = Vec::new();
+            for (e, sk) in olds.iter().enumerate().filter(|(_, sk)| from.contains(&sk.region)) {
+                want.extend(srcs.iter().position(|s| *s == (sk.shape(), sk.key)).map(|s| (s as u32, e as u32)));
+            }
+            want.sort_unstable();
+            let mut got = vec![(7, 7)];
+            join(&l, &by_region(&l), &from, &srcs, &mut got);
+            assert_eq!(got, want, "{entries} entries, {sources} sources");
+            assert!(entries.min(sources) < 40 || !got.is_empty());
         }
     }
 
