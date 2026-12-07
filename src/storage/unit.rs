@@ -91,19 +91,13 @@ pub(crate) fn lanes_of(m: u16) -> impl Iterator<Item = usize> {
 
 /// A slice's TARGETS in one cell column of one shape (once per column, not
 /// per body): per lane cell, route, bit, source, offset.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Targets {
     pub(crate) cells: [u32; 16],
     route: [u32; 16],
     local: [u8; 16],
     offset: [u32; 16],
     src: [u32; 16],
-}
-
-impl Default for Targets {
-    fn default() -> Self {
-        Targets { cells: [0; 16], route: [0; 16], local: [0; 16], offset: [0; 16], src: [0; 16] }
-    }
 }
 
 /// A (route, key, cell) target as the coarser level's verdicts name it.
@@ -785,27 +779,5 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         }
         self.stats.tick(super::stats::S::PhUnitEnd, t);
         Ok(())
-    }
-
-    /// A RE-PUSH unit's pushes as route chunks: `targets` (route, key, cells),
-    /// each one's hulls a run of `slots` (`runs`); no bundles (edges recorded).
-    #[inline(never)]
-    pub(crate) fn repush_chunks(&mut self, targets: &[(u32, Key, u64)], runs: &[(u32, u32)], slots: &[AccOf<N>]) {
-        let mut order: Vec<u32> = (0..targets.len() as u32).collect();
-        order.sort_unstable_by_key(|&t| targets[t as usize].0);
-        let mut chunks: Vec<Chunk<N>> = Vec::new();
-        let empty: std::sync::Arc<[(u32, Key)]> = Vec::new().into();
-        for &t in &order {
-            let (route, key, cells) = targets[t as usize];
-            if chunks.last().is_none_or(|c| c.route != route) {
-                chunks.push(Chunk { route, unit: self.unit, worker: self.worker, targets: Vec::new(), pushes: Vec::new(), sources: empty.clone(), bundles: Vec::new(), src_regions: Vec::new() });
-            }
-            let c = chunks.last_mut().expect("pushed");
-            let lt = c.targets.len() as u32;
-            c.targets.push((key, cells));
-            let run = &slots[runs[t as usize].0 as usize..];
-            c.pushes.extend(super::layer::bits(cells).zip(run).map(|(cell, h)| (lt, cell as u8, *h)));
-        }
-        self.outbox.append(&mut chunks);
     }
 }

@@ -270,6 +270,17 @@ impl<'a, N: Rem> Cursor<'a, N> {
     }
 }
 
+/// How many of `v` are `before` (those first), found near its start: by
+/// doubling steps, then halving.
+#[inline]
+pub(crate) fn ahead<T>(v: &[T], before: impl Fn(&T) -> bool) -> usize {
+    let mut step = 1;
+    while step <= v.len() && before(&v[step - 1]) {
+        step *= 2;
+    }
+    step / 2 + v[step / 2..step.min(v.len())].partition_point(before)
+}
+
 /// A packed table's FULL states walked by ascending keys.
 pub(crate) struct FullCursor<'a> {
     blocks: &'a [Block],
@@ -287,7 +298,7 @@ impl FullCursor<'_> {
         }
         let Some(b) = self.blocks.first().filter(|b| b.head.first <= w) else { return 0 };
         let Ok(k) = u64::try_from(w - b.head.first) else { return 0 };
-        self.i += super::wave::ahead(&b.full[self.i..], |x| x.0 < k);
+        self.i += ahead(&b.full[self.i..], |x| x.0 < k);
         b.full.get(self.i).filter(|x| x.0 == k).map_or(0, |x| x.1)
     }
 }

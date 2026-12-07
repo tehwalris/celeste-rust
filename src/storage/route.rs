@@ -423,7 +423,7 @@ pub(crate) struct Sealed<N: Rem> {
     pub(crate) region: u32,
     pub(crate) table: PlainTable,
     pub(crate) hulls: Vec<HullOf<N>>,
-    pub(crate) grown: Vec<super::wave::Old<N>>,
+    pub(crate) grown: Vec<super::frontier::Old<N>>,
     /// Times to sort, compare (summed), make the table.
     pub(crate) t: [std::time::Duration; 3],
     /// The bundles that waited (their segments, bundles: `reencode`).
@@ -460,7 +460,7 @@ pub(crate) struct SealPart<N: Rem> {
     keys: Vec<Key>,
     masks: Vec<u64>,
     hulls: Vec<HullOf<N>>,
-    grown: Vec<super::wave::Old<N>>,
+    grown: Vec<super::frontier::Old<N>>,
     t: std::time::Duration,
 }
 
@@ -470,7 +470,7 @@ pub(crate) fn seal_part<N: Rem>(touch: &Touch<N>, part: std::ops::Range<usize>, 
     let t = std::time::Instant::now();
     let (region, accs) = (touch.region, &touch.accs);
     let (mut keys, mut masks, mut hulls): (Vec<Key>, Vec<u64>, Vec<HullOf<N>>) = (Vec::new(), Vec::new(), Vec::new());
-    let mut grown: Vec<super::wave::Old<N>> = Vec::new();
+    let mut grown: Vec<super::frontier::Old<N>> = Vec::new();
     let mut cursor = visited.table(region).map(PackedTable::cursor::<N>);
     for &TouchedKey { key, cells, start } in &touch.touched[part] {
         let entry = match cursor.as_mut() {
@@ -495,7 +495,7 @@ pub(crate) fn seal_part<N: Rem>(touch: &Touch<N>, part: std::ops::Range<usize>, 
             a.add_hull(&hull);
             let h = a.hull().expect("a hull holds points");
             if h != hull {
-                grown.push(super::wave::Old { sk: Sk { region, key, local: c as u8 }, layer, hull: h, was: hull });
+                grown.push(super::frontier::Old { sk: Sk { region, key, local: c as u8 }, layer, hull: h, was: hull });
             }
         }
     }

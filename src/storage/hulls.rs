@@ -16,7 +16,7 @@ use anyhow::{ensure, Context, Result};
 
 use super::codec::{get_sk, get_varint, put_sk, put_varint};
 use super::file::{self, At, Mapped};
-use super::wave::Frontier;
+use super::frontier::Frontier;
 use super::Sk;
 use crate::search::rem::Rem;
 

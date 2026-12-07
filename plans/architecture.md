@@ -401,7 +401,7 @@ axis, cut at 0 and 1/2, merged by min/max). The frontier of frame t is
 every state whose hull GREW at t: NEW states run the kernels (the only
 expansion a state ever gets; its edges are recorded at its layer + 1);
 GROWN ones re-push their grown hull along their recorded edges
-(`wave::run_repush`, only where the image grows), read by TARGET: a re-push
+(`storage::repush`, only where the image grows), read by TARGET: a re-push
 unit is whole segments of the edge file of the state's layer + 1, their
 records looked up by source (the file's source index names the target
 regions to read).

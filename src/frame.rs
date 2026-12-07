@@ -20,7 +20,7 @@ use crate::storage::decode::Skeletons;
 use crate::storage::hulls::Grown;
 use crate::storage::stats::{Lap, Stats, S};
 use crate::storage::visited::VisitedSet;
-use crate::storage::wave::Frontier;
+use crate::storage::frontier::Frontier;
 use crate::storage::{edges, layer, record};
 
 /// The summit's level index: no exit, it ends at the flag (`summit_flag`).
@@ -702,8 +702,8 @@ pub(crate) fn restore_visited<N: Rem>(dir: &Path, last: u32, room: (i16, i16), t
 /// A frame's grown states (`grown`, by layer and state) as a frontier's old
 /// states, each with the hull it held before the frame (`visited`'s, which
 /// holds every frame before it): `was`.
-fn old_layers<N: Rem>(visited: &VisitedSet<N>, grown: &[Grown<N>]) -> Result<crate::storage::wave::ByLayer<N>> {
-    use crate::storage::wave::{Old, OldLayer};
+fn old_layers<N: Rem>(visited: &VisitedSet<N>, grown: &[Grown<N>]) -> Result<crate::storage::frontier::ByLayer<N>> {
+    use crate::storage::frontier::{Old, OldLayer};
     // Read by region, each region's walked with its states sorted.
     let mut by: Vec<(u32, crate::storage::visited::Key, u8, usize)> = grown.iter().enumerate().map(|(i, g)| (g.sk.region, g.sk.key, g.sk.local, i)).collect();
     by.sort_unstable();
@@ -715,7 +715,7 @@ fn old_layers<N: Rem>(visited: &VisitedSet<N>, grown: &[Grown<N>]) -> Result<cra
             was[i] = c.seek(key)?.and_then(|e| e.info(local as u32));
         }
     }
-    let mut old: crate::storage::wave::ByLayer<N> = Vec::new();
+    let mut old: crate::storage::frontier::ByLayer<N> = Vec::new();
     for (g, was) in grown.iter().zip(was) {
         let i = was.ok_or_else(|| anyhow!("an old state without a hull before"))?;
         ensure!(i.layer == g.layer, "an old state's layer {} in the hulls, {} before", g.layer, i.layer);
@@ -947,7 +947,7 @@ mod tests {
         let dir = crate::testutil::TestDir::new("resume-frontier");
         let init = start_blocks(&s);
         let e = RefFrameStep::<P8>::new(&Run::new(&s, Level::EXACT)).expect("engines");
-        let frontier = |st: &ForwardState<P8>| -> (Vec<(u32, (u64, u64), u64)>, Vec<Hull<Fixed16>>, crate::storage::wave::ByLayer<P8>) { (st.frontier.new.iter().collect(), st.frontier.hulls.clone(), st.frontier.old.clone()) };
+        let frontier = |st: &ForwardState<P8>| -> (Vec<(u32, (u64, u64), u64)>, Vec<Hull<Fixed16>>, crate::storage::frontier::ByLayer<P8>) { (st.frontier.new.iter().collect(), st.frontier.hulls.clone(), st.frontier.old.clone()) };
         let mut st = ForwardState::start(init, &dir, 3, None, &Run::new(&s, Level::EXACT)).expect("start");
         for b in crate::storage::layer::decode_states(&st.frontier.new, &st.visited.keys, st.visited.shapes(), usize::MAX, &|_| true).expect("decode") {
             assert!(crate::prune::Prunes::of(&s, Default::default(), None).not_expanded(&b.1, 0).expect("not expanded").iter().all(|&x| x), "frame 0: the berry is lost");
