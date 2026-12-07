@@ -407,54 +407,38 @@ mod tests {
             })
         };
         let inputs = crate::concrete::read_inputs("tas/room_5_2_exit_frame_150.txt").expect("the witness");
-        let mut bounds = Vec::new();
         for split_frame in [false, true] {
             let s = Settings { room: (5, 2), split_frame, ..Default::default() };
             let mut eng = ReferenceEngine::<P8>::new(&s).expect("ref engine");
-            let frame = |eng: &mut ReferenceEngine<P8>, b: &Rt2<P8>, input: u8| {
+            let mut run = vec![eng.initial().expect("the start")];
+            let mut frame = |b: &Rt2<P8>, input: u8| {
                 let mut leaves = eng.frame(b, input).expect("a frame");
                 assert_eq!(leaves.len(), 1, "one leaf");
                 leaves.remove(0)
             };
-            let (mut st, mut opened, mut taken, mut exit) = (eng.initial().expect("the start"), None, None, None);
-            let mut frozen_to = None;
-            for (i, &b) in inputs.iter().enumerate() {
-                let f = i as u32 + 1;
-                st = frame(&mut eng, &st, b);
-                if opened.is_none() && chest_state(&st) == Some(P8::from_i16(1)) {
-                    opened = Some((f, st.clone_block()));
-                }
-                if taken.is_none() && global(&st, "max_djump") == P8::from_i16(2) {
-                    taken = Some(f);
-                }
-                // The last frame the collection's freeze holds.
-                if taken.is_some() && frozen_to.is_none() && global(&st, "freeze") == P8::from_i16(0) {
-                    frozen_to = Some(f);
-                }
-                if crate::frame::exits_of(&st, &s).expect("exits")[0] {
-                    exit = Some(f);
-                    break;
-                }
+            for &b in &inputs {
+                run.push(frame(run.last().expect("a frame"), b));
             }
-            let (open, mut st) = opened.expect("the chest opens");
-            let (taken, frozen_to, exit) = (taken.expect("the orb is taken"), frozen_to.expect("the freeze ends"), exit.expect("the witness exits"));
-            let mut still = 0;
+            // The first frame from `from` on.
+            let first = |from: usize, is: &dyn Fn(&Rt2<P8>) -> bool| from + run[from..].iter().position(is).expect("a frame of the witness");
+            let opened = first(0, &|b| chest_state(b) == Some(P8::from_i16(1)));
+            let taken = first(opened, &|b| global(b, "max_djump") == P8::from_i16(2));
+            // The last frame the collection's freeze holds, and the update after.
+            let frozen = first(taken, &|b| global(b, "freeze") == P8::from_i16(0)) + 1 - taken;
+            let exit = first(taken, &|b| crate::frame::exits_of(b, &s).expect("exits")[0]);
+            let (mut st, mut still) = (run[opened].clone_block(), 0);
             while !orb_still(&st) {
-                st = frame(&mut eng, &st, 0);
+                st = frame(&st, 0);
                 still += 1;
                 assert!(still < 200, "no orb comes to rest");
             }
-            // The first update after the freeze is frame `frozen_to + 1`.
-            let bound = still + (frozen_to + 1 - taken);
-            assert!(exit - open >= bound, "split {split_frame}: the witness exits {} frames after the opening, under the cart's {bound}", exit - open);
-            assert!(ORB_MIN_FRAMES_AFTER_CHEST <= bound, "split {split_frame}: the deadline's {ORB_MIN_FRAMES_AFTER_CHEST} frames exceed the cart's {bound}: UNSOUND");
-            bounds.push((still, frozen_to + 1 - taken));
+            // The orb appears in the chest's 61st draw after its opening and
+            // rests in its own 8th draw, the first in that same frame (68);
+            // then 10 frozen frames and the update after them (11).
+            assert_eq!((still, frozen), (68, 11), "split {split_frame}");
+            assert!(exit - opened >= still + frozen, "split {split_frame}: the witness exits {} frames after the opening", exit - opened);
+            assert!(ORB_MIN_FRAMES_AFTER_CHEST as usize <= still + frozen, "the deadline is UNSOUND");
         }
-        // The orb appears in the chest's 61st draw after its opening and
-        // rests in its own 8th draw, the first in that same frame (68); then
-        // 10 frozen frames and the update after them (11): 79, the same
-        // split and unsplit.
-        assert_eq!(bounds, [(68, 11), (68, 11)]);
     }
 
     /// THE ORB CUT COUNTS FRAMES (plans/correctness.md C2): a closed chest

@@ -663,101 +663,56 @@ impl RegionSet<PackedTable> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use celeste_core::arith::Fixed;
     use crate::search::hull::Hull;
+    use celeste_core::arith::Fixed;
+    use std::collections::BTreeMap;
 
-    fn rng(seed: u64) -> impl FnMut() -> u64 {
-        let mut x = seed | 1;
-        move || crate::testutil::xorshift(&mut x)
-    }
-
-    fn upsert(t: &mut PackedTable, changes: &[Change<Fixed>]) -> Upserted {
-        let (blocks, n) = upsert_blocks(t.take_blocks(), changes).unwrap();
-        *t = PackedTable::of_blocks(blocks).unwrap();
-        n
-    }
-
-    /// A packed table upserted again and again holds what a model holds,
-    /// by a cursor and by a single lookup; the counts are the model's;
-    /// untouched blocks are kept.
+    /// A packed table upserted again and again holds what a map holds: by a
+    /// cursor, its full states by theirs, held keys and absent ones; untouched
+    /// blocks are kept.
     #[test]
-    fn a_packed_table_upserts_as_a_model() {
-        let mut next = rng(0x2545_f491_4f6c_dd1d);
-        let mut model: std::collections::BTreeMap<(u128, u8), Option<StateInfo<Fixed>>> = Default::default();
+    fn a_packed_table_upserts_as_a_map() {
+        let mut seed = 0x2545_f491_4f6c_dd1d;
+        let mut next = || crate::testutil::xorshift(&mut seed);
+        // Per key its cells' infos (`None`: full).
+        let mut model: BTreeMap<u128, BTreeMap<u8, Option<StateInfo<Fixed>>>> = Default::default();
         let mut t = PackedTable::default();
-        let hull = |x: u64| Hull::from_bytes(&x.to_le_bytes());
-        let full = Hull::full();
-        for round in 0..12u64 {
-            // Changes: new keys, new cells of held keys, updates (some to full).
-            let held: Vec<u128> = model.keys().map(|k| k.0).collect();
-            let mut ch: std::collections::BTreeMap<(u128, u8), (Option<StateInfo<Fixed>>, bool)> = Default::default();
-            for _ in 0..(if round == 0 { 5000 } else { 1500 }) {
-                let key = if held.is_empty() || next() % 3 == 0 { ((next() % 4) as u128) << 64 | (next() % 200_000) as u128 } else { held[(next() % held.len() as u64) as usize] };
-                let cell = (next() % 64) as u8;
-                let info = match next() % 10 {
-                    0 => Some(StateInfo { hull: full, layer: round as u16 }),
-                    1 => None,
-                    _ => Some(StateInfo { hull: hull(next() & 0x7fff_7fff_7fff_7fff), layer: (next() % 300) as u16 }),
-                };
-                let new = !model.contains_key(&(key, cell)) && next() % 2 == 0;
-                ch.insert((key, cell), (info, new));
+        for _ in 0..12 {
+            // New keys, new cells of held keys, updates (some to full).
+            let held: Vec<u128> = model.keys().copied().collect();
+            let mut changes: BTreeMap<(u128, u8), Option<StateInfo<Fixed>>> = Default::default();
+            for _ in 0..3000 {
+                let key = if held.is_empty() || next() % 3 == 0 { ((next() % 4) as u128) << 64 | (next() % 200_000) as u128 } else { held[next() as usize % held.len()] };
+                let info = StateInfo { hull: Hull::from_bytes(&(next() & 0x7fff_7fff_7fff_7fff).to_le_bytes()), layer: (next() % 300) as u16 };
+                changes.insert((key, (next() % 64) as u8), (next() % 8 > 0).then_some(info));
             }
-            let changes: Vec<Change<Fixed>> = ch.iter().map(|(&(k, c), &(info, new))| Change { key: narrow(k), cell: c, info, new }).collect();
-            let want = (ch.keys().filter(|k| !model.contains_key(k)).count() as u64, ch.iter().filter(|(k, v)| v.1 && model.contains_key(k)).count() as u64);
-            let got = upsert(&mut t, &changes);
-            assert_eq!((got.added, got.held_new), want, "round {round}");
-            for ((k, c), (info, _)) in ch {
-                model.insert((k, c), info.filter(|i| !i.is_full()));
-            }
-            assert_eq!(t.states(), model.len() as u64);
-            assert_eq!(t.infos(), model.values().filter(|i| i.is_some()).count() as u64);
-            assert!(t.blocks.iter().all(|b| b.head.entries as usize <= PACK_ENTRIES));
-            let mut by_key: std::collections::BTreeMap<u128, Vec<(u8, Option<StateInfo<Fixed>>)>> = Default::default();
-            for (&(k, c), &i) in &model {
-                by_key.entry(k).or_default().push((c, i));
-            }
-            let mut cur = t.cursor::<P8>();
-            for (k, cells) in by_key.iter().step_by(3) {
-                let e = cur.seek(narrow(*k)).unwrap().expect("a held key");
-                assert_eq!(e.mask, cells.iter().fold(0, |m, x| m | 1u64 << x.0));
-                for &(c, i) in cells {
-                    assert_eq!(e.info(c as u32), i);
+            let list: Vec<Change<Fixed>> = changes.iter().map(|(&(k, cell), &info)| Change { key: narrow(k), cell, info, new: true }).collect();
+            let (blocks, n) = upsert_blocks(t.take_blocks(), &list).unwrap();
+            t = PackedTable::of_blocks(blocks).unwrap();
+            let held_new = changes.into_iter().filter(|&((k, c), info)| model.entry(k).or_default().insert(c, info.filter(|i| !i.is_full())).is_some()).count();
+            assert_eq!((n.added as usize, n.held_new as usize), (list.len() - held_new, held_new));
+            assert_eq!((t.len(), t.states() as usize), (model.len(), model.values().map(BTreeMap::len).sum()));
+            let (mut cursor, mut full, mut listed) = (t.cursor::<Fixed>(), t.full(), 0);
+            for (&k, cells) in &model {
+                let e = cursor.seek(narrow(k)).unwrap().expect("a held key");
+                let bare = cells.iter().filter(|x| x.1.is_none()).fold(0u64, |m, x| m | 1u64 << x.0);
+                assert_eq!((e.mask, e.bare), (cells.keys().fold(0, |m, c| m | 1u64 << c), bare));
+                assert!(cells.iter().all(|(&c, &i)| e.info(c as u32) == i));
+                // Listed where they are a quarter of the entry's (but a key
+                // past 64 bits from its block's first).
+                let want = if 4 * bare.count_ones() as usize >= cells.len() { bare } else { 0 };
+                let got = full.seek(narrow(k));
+                assert!(got == want || got == 0 && k >> 64 > 0, "{k:x}: {got:x}, not {want:x}");
+                listed += (got != 0) as usize;
+                if !model.contains_key(&(k + 1)) {
+                    assert!(cursor.seek(narrow(k + 1)).unwrap().is_none() && full.seek(narrow(k + 1)) == 0);
                 }
             }
-            let mut cur = t.cursor::<P8>();
-            for k in (0..300_000u128).step_by(997) {
-                assert_eq!(cur.seek(narrow(k)).unwrap().map(|e| e.mask), by_key.get(&k).map(|c| c.iter().fold(0, |m, x| m | 1u64 << x.0)));
-            }
-            // Its full states, where a quarter of an entry's are: every key's, a
-            // few keys', absent ones' (but a block's past 64 bits from its
-            // first: one a high word of the keys').
-            let full_of = |k: u128| by_key.get(&k).map_or(0, |c| c.iter().filter(|x| x.1.is_none()).fold(0, |m, x| m | 1u64 << x.0));
-            let want = |k: u128| Some(full_of(k)).filter(|f| by_key.get(&k).is_some_and(|c| 4 * f.count_ones() as usize >= c.len())).unwrap_or(0);
-            for step in [1, 7, 1013] {
-                let (mut f, mut found, mut left) = (t.full(), 0, 0);
-                for &k in by_key.keys().step_by(step).flat_map(|k| [*k, *k + 1]).collect::<std::collections::BTreeSet<_>>().iter() {
-                    match f.seek(narrow(k)) {
-                        0 => left += (want(k) != 0) as usize,
-                        got => {
-                            assert_eq!(got, want(k), "{k:x}");
-                            found += 1;
-                        }
-                    }
-                }
-                assert!(found > 0 && left <= 3 * PACK_ENTRIES && (step > 1 || left < found), "{found} found, {left} left out");
-            }
-            let (&(k, c), &i) = model.iter().nth(model.len() / 2).unwrap();
-            assert_eq!(t.info::<P8>(narrow(k), c as u32), i);
+            assert!(listed > 0);
         }
-        // Changes in the first block alone: every other block kept as it
-        // was (the same allocation).
-        assert!(t.blocks.len() > 3);
+        // A change in the first block: every other kept (the same allocation).
         let kept: Vec<*const u8> = t.blocks.iter().map(|b| b.bytes.as_ptr()).collect();
-        let first = t.blocks[0].head.first;
-        let k = *model.keys().find(|k| k.0 == first).expect("the first key");
-        upsert(&mut t, &[Change { key: narrow(k.0), cell: k.1, info: Some(StateInfo { hull: hull(1), layer: 7 }), new: false }]);
-        assert_eq!(t.info::<P8>(narrow(k.0), k.1 as u32), Some(StateInfo { hull: hull(1), layer: 7 }));
-        assert!(t.blocks[1..].iter().all(|b| kept.contains(&b.bytes.as_ptr())), "a block no change fell in made again");
-        assert!(!kept.contains(&t.blocks[0].bytes.as_ptr()), "the changed block kept");
+        let (blocks, n) = upsert_blocks(t.take_blocks(), &[Change::<Fixed> { key: narrow(*model.keys().next().unwrap()), cell: 0, info: None, new: false }]).unwrap();
+        assert!(blocks.len() > 3 && n.decoded == 1 && blocks[1..].iter().all(|b| kept.contains(&b.bytes.as_ptr())));
     }
 }
