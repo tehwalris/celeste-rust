@@ -77,8 +77,8 @@ pub(crate) trait Table: Clone + Default {
 }
 
 /// A packed BLOCK: key range and counts (what a lookup searches), raw, zstd;
-/// and not packed, its entries of FULL states (bare cells: half of them or
-/// more), by key less the block's first.
+/// and not packed, its entries of FULL states (bare cells: a quarter of them
+/// or more), by key less the block's first.
 #[derive(Clone)]
 pub(crate) struct Block {
     first: u128,
@@ -176,7 +176,7 @@ impl<N: Rem> Rows<N> {
     /// be left out.
     fn full(&self, a: usize, b: usize) -> Box<[(u64, u64)]> {
         let of = |i: usize| Some((u64::try_from(self.keys[i] - self.keys[a]).ok()?, self.bare[i]));
-        (a..b).filter(|&i| self.bare[i] != 0 && 2 * self.bare[i].count_ones() >= self.masks[i].count_ones()).filter_map(of).collect()
+        (a..b).filter(|&i| self.bare[i] != 0 && 4 * self.bare[i].count_ones() >= self.masks[i].count_ones()).filter_map(of).collect()
     }
 
     fn decode(&mut self, block: &Block, raw: &mut Vec<u8>) -> Result<()> {
@@ -974,11 +974,11 @@ mod tests {
             for k in (0..300_000u128).step_by(997) {
                 assert_eq!(cur.seek(narrow(k)).unwrap().map(|e| e.mask), by_key.get(&k).map(|c| c.iter().fold(0, |m, x| m | 1u64 << x.0)));
             }
-            // Its full states, where half of an entry's are: every key's, a
+            // Its full states, where a quarter of an entry's are: every key's, a
             // few keys', absent ones' (but a block's past 64 bits from its
             // first: one a high word of the keys').
             let full_of = |k: u128| by_key.get(&k).map_or(0, |c| c.iter().filter(|x| x.1.is_none()).fold(0, |m, x| m | 1u64 << x.0));
-            let want = |k: u128| Some(full_of(k)).filter(|f| by_key.get(&k).is_some_and(|c| 2 * f.count_ones() as usize >= c.len())).unwrap_or(0);
+            let want = |k: u128| Some(full_of(k)).filter(|f| by_key.get(&k).is_some_and(|c| 4 * f.count_ones() as usize >= c.len())).unwrap_or(0);
             for step in [1, 7, 1013] {
                 let (mut f, mut found, mut left) = (t.full(), 0, 0);
                 for &k in by_key.keys().step_by(step).flat_map(|k| [*k, *k + 1]).collect::<std::collections::BTreeSet<_>>().iter() {
