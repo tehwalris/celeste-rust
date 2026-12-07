@@ -565,7 +565,7 @@ fn parts<A: GraphArith>(ts: Vec<&Tuple<A>>) -> Vec<Vec<&Tuple<A>>> {
 fn reach<A: crate::compiled::KernelLanes>(run: &crate::settings::Run, depth: Option<u32>) -> Result<Level1> {
     let t = std::time::Instant::now();
     let s = &*run.settings;
-    let w = crate::compiled::cache::walk::<A>(&A::start(run)?, s.threads(), Some(&Default::default()))?;
+    let w = crate::compiled::cache::walk::<A>(&A::start(run)?, s.threads(), &Default::default())?;
     let t_walk = t.elapsed().as_secs_f64();
     let pool = crate::par::Pool::new(s.threads());
     let px = s.region_grid().ok_or_else(|| anyhow!("level -1 reads the regions' frames: not under --region off"))?.px;

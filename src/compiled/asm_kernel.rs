@@ -545,40 +545,35 @@ impl<N: KernelLanes> Registry<N> {
         }
     }
 
-    /// Retrace the start room and build every shape's kernel for `run`,
-    /// through the kernel cache `store` (none: build).
-    pub(crate) fn build_with(run: &crate::settings::Run, store: Option<&super::cache::Store>) -> Result<Registry<N>> {
+    /// `run`'s kernel set as `store` holds it, else traced, built and stored.
+    pub(crate) fn build_with(run: &crate::settings::Run, store: &super::cache::Store) -> Result<Registry<N>> {
         let t0 = std::time::Instant::now();
         let (room, threads) = (run.room(), run.settings.threads());
         let start = N::start(run).context("the start of the ASM kernels' walk")?;
-        let key = store.map(|_| super::cache::key(&start)).transpose()?;
+        let key = super::cache::key(&start)?;
         let registry = |kernels: Set<N>, set: KernelSet| {
             let set = KernelSet { kernels: kernels.len() as u64, ..set };
             crate::search::events::record(crate::search::events::Event::Kernels(set.clone()));
             Registry { kernels, grid: run.settings.region_grid(), set }
         };
-        if let (Some(store), Some(key)) = (store, &key) {
-            if let Some(mut kernels) = loaded_set::<N>(store, key, room, threads)? {
-                let t_made = t0.elapsed().as_secs_f64();
-                unify(&mut kernels, threads)?;
-                let load_s = t0.elapsed().as_secs_f64();
-                eprintln!(
-                    "[asm build] {} kernels: kernel cache HIT {}, {load_s:.2}s (loaded {t_made:.2} s, unified {:.2} s); kernel text {:016x}",
-                    kernels.len(),
-                    key.name,
-                    load_s - t_made,
-                    text_digest(&kernels)
-                );
-                return Ok(registry(kernels, KernelSet { hit: true, load_s, ..Default::default() }));
-            }
+        if let Some(mut kernels) = loaded_set::<N>(store, &key, room, threads)? {
+            let t_made = t0.elapsed().as_secs_f64();
+            unify(&mut kernels, threads)?;
+            let load_s = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "[asm build] {} kernels: kernel cache HIT {}, {load_s:.2}s (loaded {t_made:.2} s, unified {:.2} s); kernel text {:016x}",
+                kernels.len(),
+                key.name,
+                load_s - t_made,
+                text_digest(&kernels)
+            );
+            return Ok(registry(kernels, KernelSet { hit: true, load_s, ..Default::default() }));
         }
         let walked = super::cache::walk(&start, threads, store).context("tracing the start room for ASM kernels")?;
         let mut refs = N::lower(walked, threads)?;
         let trace_s = t0.elapsed().as_secs_f64();
         let t_asm = std::time::Instant::now();
-        // The shapes in parallel on the run's `--threads` workers, the
-        // largest first (the set's critical path); a shape's build recurses
-        // deeply.
+        // The largest first (the set's critical path); a build recurses deeply.
         let pool = crate::par::Pool::new(threads).stack(128 * 1024 * 1024);
         let n_workers = pool.workers(refs.len());
         let built = pool.map_mut(&mut refs, |r| r.fused.len() as u64, |si, r| {
@@ -586,21 +581,9 @@ impl<N: KernelLanes> Registry<N> {
             let (mut recipe, ll) = N::emit(r, si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
             let emit_s = t.elapsed().as_secs_f64();
             let name = recipe.compiled.name.clone();
-            let built = || -> Result<_> {
-                Ok(match store {
-                    Some(store) => {
-                        let (file, code, secs) = store.code(&ll, &name)?;
-                        (Some(file), code, secs)
-                    }
-                    None => {
-                        let (code, secs) = crate::transpile::asm::build(&ll, &name)?;
-                        (None, code, Some(secs))
-                    }
-                })
-            };
-            let (file, code, secs) = built().with_context(|| format!("building shape {si} ({name}, region {:?})", r.node.1))?;
+            let (file, code, secs) = store.code(&ll, &name).with_context(|| format!("building shape {si} ({name}, region {:?})", r.node.1))?;
             recipe.compiled.built(&code);
-            let stored = store.zip(file).map(|(store, file)| store.recipe(&recipe, file)).transpose()?;
+            let stored = store.recipe(&recipe, file)?;
             let loaded = Loaded::of(&code, &name, SYM)?;
             Ok(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded, room)?, stored, emit_s, secs))
         })?;
@@ -619,27 +602,22 @@ impl<N: KernelLanes> Registry<N> {
                     slowest = (s.llc, si);
                 }
             }
-            entry.extend(stored);
+            entry.push(stored);
             anyhow::ensure!(kernels.insert((shape, key), kernel).is_none(), "two start-room frames of shape {shape:#x}, region {key:?}");
         }
         unify(&mut kernels, threads)?;
-        let cached = match (store, &key) {
-            (Some(store), Some(key)) => {
-                store.store(key, &entry)?;
-                format!("kernel cache MISS {}, stored", key.name)
-            }
-            _ => "kernel cache off".to_string(),
-        };
+        store.store(&key, &entry)?;
         let assemble_s = t_asm.elapsed().as_secs_f64();
         let slowest = match compiled {
             0 => String::new(),
             _ => format!(" (slowest llc {:.2}s, shape {} of {} fused nodes)", slowest.0, slowest.1, refs[slowest.1].fused.len()),
         };
         eprintln!(
-            "[asm build] {} kernels: trace {trace_s:.2}s, assemble {assemble_s:.2}s ({n_workers} workers' seconds: IR {emit_s:.1}, llc {:.1}, as and ld {:.1}), {compiled} compiled{slowest}, the others' code cached; {cached}; kernel text {:016x}",
+            "[asm build] {} kernels: trace {trace_s:.2}s, assemble {assemble_s:.2}s ({n_workers} workers' seconds: IR {emit_s:.1}, llc {:.1}, as and ld {:.1}), {compiled} compiled{slowest}, the others' code cached; kernel cache MISS {}, stored; kernel text {:016x}",
             kernels.len(),
             spent.llc,
             spent.link,
+            key.name,
             text_digest(&kernels),
         );
         Ok(registry(kernels, KernelSet { trace_s, assemble_s, compiled, ..Default::default() }))
@@ -1049,17 +1027,16 @@ pub struct KernelSet {
 pub(crate) fn cold_build_s<N: KernelLanes>(run: &crate::settings::Run) -> Result<f64> {
     let root = crate::storage::bench::Scratch::new("estimate-kernels")?;
     let t = std::time::Instant::now();
-    build_on_thread::<N>(run, Some(super::cache::Store::at(root.path())))?;
+    build_on_thread::<N>(run, super::cache::Store::at(root.path()))?;
     Ok(t.elapsed().as_secs_f64())
 }
 
-/// A registry built on its own big-stack thread through the kernel cache
-/// `store` (none: built), freed pages kept a second meanwhile: purged at once
+/// A registry built on its own big-stack thread, freed pages kept a second meanwhile: purged at once
 /// they cost the build a third of its walk in TLB shootdowns.
-fn build_on_thread<N: KernelLanes>(run: &crate::settings::Run, store: Option<super::cache::Store>) -> Result<Registry<N>> {
+fn build_on_thread<N: KernelLanes>(run: &crate::settings::Run, store: super::cache::Store) -> Result<Registry<N>> {
     super::set_purge_delay(1000);
     let run = run.clone();
-    let built = std::thread::Builder::new().stack_size(256 * 1024 * 1024).spawn(move || Registry::<N>::build_with(&run, store.as_ref())).expect("spawn asm-kernel builder").join();
+    let built = std::thread::Builder::new().stack_size(256 * 1024 * 1024).spawn(move || Registry::<N>::build_with(&run, &store)).expect("spawn asm-kernel builder").join();
     super::set_purge_delay(super::PURGE_DELAY_MS);
     // Purge what the (exited) builder threads freed under the delay.
     crate::par::collect_freed();
@@ -1073,7 +1050,7 @@ pub(crate) fn registry<N: KernelLanes>(run: &crate::settings::Run) -> Registry<N
         Some(g) => eprintln!("[region] kernels keyed on a {} px grid, player speed asserted within [-{}, {}] px", g.px, g.speed, g.speed),
         None => eprintln!("[region] no region key (--region off)"),
     }
-    match build_on_thread::<N>(run, Some(super::cache::Store::default())) {
+    match build_on_thread::<N>(run, super::cache::Store::default()) {
         Ok(reg) => {
             eprintln!("ASM kernels ENABLED ({level}, {}): {} start-room shapes assembled", N::NAME, reg.len());
             reg

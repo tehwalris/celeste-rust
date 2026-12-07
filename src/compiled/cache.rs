@@ -100,10 +100,12 @@ pub(crate) fn key<N: KernelLanes>(start: &Start<N>) -> Result<Key> {
     Ok(Key { name: name_of((&text, &content)), text })
 }
 
-/// THE WALK from `start` on `threads` workers, through `store` (none: traced)
-/// where it is the exact level's.
-pub(crate) fn walk<N: KernelLanes>(start: &Start<N>, threads: usize, store: Option<&Store>) -> Result<Walked<N>> {
-    let Some(store) = store.filter(|_| start.level() == crate::abstraction::Level::EXACT) else { return N::walk(start, threads) };
+/// THE WALK from `start` on `threads` workers, through `store` where it is the
+/// exact level's.
+pub(crate) fn walk<N: KernelLanes>(start: &Start<N>, threads: usize, store: &Store) -> Result<Walked<N>> {
+    if start.level() != crate::abstraction::Level::EXACT {
+        return N::walk(start, threads);
+    }
     let (t, file) = (std::time::Instant::now(), format!("{}.walk", key(start)?.name));
     if let Some(bytes) = store.read(&file)? {
         match bincode::deserialize::<Walked<N>>(&bytes) {
@@ -377,7 +379,7 @@ mod tests {
             let run = Run::new(s, Level::parse(level).expect("level"));
             let set = format!("{}.set", key::<Pico8Num>(s, level).name);
             let stores = [0, 1].map(|i| Scratch::new(&format!("set-{case}-{i}")));
-            let build = |i: usize| Registry::<Pico8Num>::build_with(&run, Some(&stores[i].store)).expect("a build");
+            let build = |i: usize| Registry::<Pico8Num>::build_with(&run, &stores[i].store).expect("a build");
             let fresh = [0, 1].map(build);
             let files = stores[0].files();
             assert!(files == stores[1].files(), "room {:?}: two fresh builds store the same files", s.room);

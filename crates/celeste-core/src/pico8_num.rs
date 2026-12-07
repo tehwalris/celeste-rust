@@ -69,11 +69,8 @@ impl Pico8Num {
         (self.0 & 0xffff) as u16
     }
 
-    pub fn from_parts(whole_n: i16, fraction_n: u16) -> Self {
-        let pico_n = Self(((whole_n as i32) << 16) | (fraction_n as i32));
-        assert_eq!(pico_n.whole_part_as_i16(), whole_n);
-        assert_eq!(pico_n.fraction_part_as_u16(), fraction_n);
-        pico_n
+    pub fn from_parts(whole: i16, fraction: u16) -> Self {
+        Self((whole as i32) << 16 | fraction as i32)
     }
 
     pub const fn as_raw_u32(&self) -> u32 {

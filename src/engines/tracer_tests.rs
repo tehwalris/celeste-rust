@@ -230,7 +230,7 @@ mod walk {
     /// THE WALK IS THE SAME ON ANY NUMBER OF WORKERS (`--threads`): room
     /// (1,0)'s walk on 1 worker and on 8 comes to the same bytes (every
     /// frame's graph, outcomes and input slots, the start), and its kernel set
-    /// - built without the cache, which would skip the walk - to the same
+    /// - built into a cache of its own, which holds no walk - to the same
     /// text. What the walk's rounds and the build's pools hand
     /// out is merged by index (`par::Pool`), and each job traces in a fresh
     /// arena.
@@ -242,7 +242,8 @@ mod walk {
             let run = crate::settings::Run::new(&s, crate::abstraction::Level::parse("r0sx").expect("level"));
             let start = crate::trace::start::Start::<celeste_core::arith::Fixed>::of(&run).expect("the start");
             let walked = celeste_tracer::recipe::Traced::walk(&start, threads).unwrap_or_else(|e| panic!("{e:#}"));
-            let kernels = crate::compiled::asm_kernel::Registry::<celeste_core::arith::Fixed>::build_with(&run, None).unwrap_or_else(|e| panic!("{e:#}"));
+            let scratch = crate::storage::bench::Scratch::new(&format!("walk-{threads}")).expect("a scratch dir");
+            let kernels = crate::compiled::asm_kernel::Registry::<celeste_core::arith::Fixed>::build_with(&run, &crate::compiled::cache::Store::at(scratch.path())).unwrap_or_else(|e| panic!("{e:#}"));
             (walked.frames.len(), bincode::serialize(&walked).expect("bytes"), (kernels.len(), kernels.text_digest()))
         };
         let (one, eight) = (at(1), at(8));
