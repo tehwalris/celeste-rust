@@ -541,7 +541,7 @@ impl<A: GraphArith> Graph<A> {
             let known = super::eval::literal(self, &op, &args);
             let (lo, hi) = match (known.boolean(), &op, known.num(), known.point()) {
                 (Some(b), ..) => return self.leaf(Op::ConstBool(b)),
-                (_, Op::Span, Some(iv), _) => A::bounds(iv),
+                (_, Op::Span, Some(iv), _) => iv.ends(),
                 (_, _, _, Some(p)) => (p, p),
                 _ if points && A::range_error(&op) => {
                     let shown: Vec<String> = args.iter().filter_map(|a| self.point(*a)).map(A::show).collect();
@@ -826,7 +826,7 @@ pub fn one_operand(g: &Graph<Fixed>, x: NodeId) -> Option<OneOperand> {
 mod tests {
     use super::*;
     use crate::transpile::eval::{eval, Lanes, Val};
-    use celeste_core::pico8_num::Pico8NumInterval;
+    use celeste_core::arith::Interval;
     use std::collections::HashMap;
 
     /// Every `fold` rule is EXACT: `fold` and `add` evaluate alike at every
@@ -886,7 +886,7 @@ mod tests {
         }
         let n = Pico8Num::from_i16;
         let tri = [Some(true), Some(false), None];
-        let ivals = [(0, 0), (1, 1), (0, 2)].map(|(lo, hi)| Pico8NumInterval::new(n(lo), n(hi)));
+        let ivals = [(0, 0), (1, 1), (0, 2)].map(|(lo, hi)| Interval::new(n(lo), n(hi)));
         let (mut checked, mut refinements) = (0usize, 0usize);
         for k in 0..3usize.pow(5) {
             let digit = |i: u32| k / 3usize.pow(i) % 3;
@@ -950,7 +950,7 @@ mod tests {
                 let everywhere = (lo, hi) == (i32::MIN, i32::MAX);
                 assert_eq!(g.get(nw).op == Op::ConstBool(true), everywhere, "{op:?} {k:#x}: decided iff every value fits");
                 let at = |a: i32, b: i32| {
-                    let cells = HashMap::from([(0u32, Val::Num(Pico8NumInterval::new(p(a), p(b))))]);
+                    let cells = HashMap::from([(0u32, Val::Num(Interval::new(p(a), p(b))))]);
                     eval(&g, &cells, Lanes::Over, None)[nw as usize]
                 };
                 assert_eq!(at(lo, hi), Val::Bool(Some(true)), "{op:?} {k:#x}: the whole fitting range");

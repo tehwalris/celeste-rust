@@ -5,7 +5,7 @@
 //! transfer's bytes in the tree's table (`edges/xfer.bin`). The forward and
 //! the storage are generic over it.
 
-use celeste_core::arith::Arithmetic;
+use celeste_core::arith::{Arithmetic, Interval};
 use celeste_core::lua_f64::LuaF64;
 use celeste_core::pico8_num::Pico8Num as P8;
 use celeste_engine::runtime2::mix64;
@@ -231,8 +231,8 @@ pub(crate) fn decode_axis<N: Rem>(c: &Capture<N>) -> Result<Transfer<N::C>, &'st
     }
     // The amount's index among the argument's: integers, exactly.
     let nth = N::to_f64(k) - N::to_f64(round(pre.0)?);
-    let piece = N::round_fragment(N::ival(pre.0, pre.1), nth as u32).map_err(|_| "the split's argument has no round fragment of the amount")?;
-    if !same(frag, N::bounds(piece)) {
+    let piece = N::round_fragment(Interval::new(pre.0, pre.1), nth as u32).map_err(|_| "the split's argument has no round fragment of the amount")?;
+    if !same(frag, piece.ends()) {
         return Err("the fragment is not the whole piece of its amount (its round fragment)");
     }
     let lo = first::<N>(near(frag.0, ox), |p| N::le(frag.0, moved_at(p, ox)));
@@ -482,13 +482,13 @@ pub(crate) mod tests {
     /// fragment.
     fn captures<N: Rem>(ox: N) -> Vec<(Capture<N>, (N, N))> {
         let (bottom, top) = ends::<N>();
-        let pre = N::ival(N::add(bottom, ox).unwrap(), N::add(top, ox).unwrap());
+        let pre = Interval::new(N::add(bottom, ox).unwrap(), N::add(top, ox).unwrap());
         let t = |v: (N, N)| (traced(v.0), traced(v.1));
         (0..N::rounds(pre).unwrap().unwrap())
             .map(|w| {
-                let f = N::bounds(N::round_fragment(pre, w).unwrap());
+                let f = N::round_fragment(pre, w).unwrap().ends();
                 let k = N::flr(N::add(f.0, half::<N>()).unwrap());
-                (Capture { took: true, pre: t(N::bounds(pre)), frag: t(f), ox: (ox, ox), fin: Some((N::sub(f.0, k).unwrap(), N::sub(f.1, k).unwrap())) }, f)
+                (Capture { took: true, pre: t(pre.ends()), frag: t(f), ox: (ox, ox), fin: Some((N::sub(f.0, k).unwrap(), N::sub(f.1, k).unwrap())) }, f)
             })
             .collect()
     }

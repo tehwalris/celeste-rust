@@ -23,6 +23,7 @@
 // glibc `sin`, the symbol LuaJIT calls in the tools (the LÖVE AppImage links
 // the system libm). Bit-exactness is relative to that libm.
 
+use crate::arith::Interval;
 use anyhow::{bail, Result};
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -232,83 +233,11 @@ impl LuaF64 {
     }
 }
 
-/// A closed interval `[lo, hi]` of `LuaF64`s (`lo <= hi` by value): the
-/// float reference domain's number. Its operations bound the IEEE result
-/// over the whole box, with the same rounding at the ends (monotone
-/// operations; plans/float.md, "Intervals, folds and the levels").
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct LuaF64Interval {
-    pub lo: LuaF64,
-    pub hi: LuaF64,
-}
-
-impl LuaF64Interval {
-    pub fn new(lo: LuaF64, hi: LuaF64) -> Self {
-        assert!(lo.le(hi), "interval {lo:?} > {hi:?}");
-        Self { lo, hi }
-    }
-
-    pub fn point(v: LuaF64) -> Self {
-        Self { lo: v, hi: v }
-    }
-
-    /// The single value, where the two ends are the same BITS (`[-0.0, 0.0]`
-    /// holds two values).
-    pub fn as_point(self) -> Option<LuaF64> {
-        (self.lo == self.hi).then_some(self.lo)
-    }
-
+/// What an interval of doubles is cut by.
+impl Interval<LuaF64> {
     /// Every finite double.
     pub fn unknown() -> Self {
         Self { lo: LuaF64(-f64::MAX), hi: LuaF64(f64::MAX) }
-    }
-
-    fn of(lo: f64, hi: f64) -> Option<Self> {
-        Some(Self::new(LuaF64::new(lo)?, LuaF64::new(hi)?))
-    }
-
-    pub fn checked_add(self, b: Self) -> Option<Self> {
-        Self::of(self.lo.0 + b.lo.0, self.hi.0 + b.hi.0)
-    }
-
-    pub fn checked_sub(self, b: Self) -> Option<Self> {
-        Self::of(self.lo.0 - b.hi.0, self.hi.0 - b.lo.0)
-    }
-
-    /// The four corner products, each rounded: rounding is monotone, and on
-    /// a box the exact product's extremes are corners. The ends are the
-    /// least and the most corner in the TOTAL order (`-0` below `0`):
-    /// deterministic, so the kernels compute the same bits (`f64::min` may
-    /// return either zero).
-    pub fn checked_mul(self, b: Self) -> Option<Self> {
-        let c = [self.lo.0 * b.lo.0, self.lo.0 * b.hi.0, self.hi.0 * b.lo.0, self.hi.0 * b.hi.0];
-        Self::of(least(c), most(c))
-    }
-
-    /// `None` where the divisor's interval holds 0 (of either sign).
-    pub fn checked_div(self, b: Self) -> Option<Self> {
-        if b.lo.0 <= 0.0 && 0.0 <= b.hi.0 {
-            return None;
-        }
-        let c = [self.lo.0 / b.lo.0, self.lo.0 / b.hi.0, self.hi.0 / b.lo.0, self.hi.0 / b.hi.0];
-        Self::of(least(c), most(c))
-    }
-
-    pub fn neg(self) -> Self {
-        Self { lo: self.hi.neg(), hi: self.lo.neg() }
-    }
-
-    /// `math.abs` over the interval: each end's `abs` where the interval
-    /// keeps one sign (so a point's is `LuaF64::abs`, `-0` giving `0`, as
-    /// LuaJIT's), else `[0, max(|lo|, hi)]`.
-    pub fn abs(self) -> Self {
-        if self.lo.0 >= 0.0 {
-            Self { lo: self.lo.abs(), hi: self.hi.abs() }
-        } else if self.hi.0 <= 0.0 {
-            Self { lo: self.hi.abs(), hi: self.lo.abs() }
-        } else {
-            Self { lo: LuaF64(0.0), hi: self.lo.abs().lua_max(self.hi) }
-        }
     }
 
     /// How many integer floors the interval spans; `None` past 65536.
@@ -361,16 +290,6 @@ impl LuaF64Interval {
         let (lo, hi) = (Self::round_cut(t)?, Self::round_cut(t + 1.0)?.next_down());
         Ok(Self { lo: self.lo.lua_max(LuaF64(lo)), hi: self.hi.lua_min(LuaF64(hi)) })
     }
-}
-
-/// The least corner in the total order (`f64::total_cmp`: `-0` below `0`).
-fn least(c: [f64; 4]) -> f64 {
-    c.into_iter().fold(f64::INFINITY, |a, b| if b.total_cmp(&a).is_lt() { b } else { a })
-}
-
-/// The most corner in the total order.
-fn most(c: [f64; 4]) -> f64 {
-    c.into_iter().fold(f64::NEG_INFINITY, |a, b| if b.total_cmp(&a).is_gt() { b } else { a })
 }
 
 #[cfg(test)]
@@ -450,30 +369,24 @@ mod tests {
     /// holds both zeros and is `[-0, 0]`, whatever `f64::min` would pick.
     #[test]
     fn corner_ends_are_deterministic_at_zero() {
-        let i = |a: f64, b: f64| LuaF64Interval::new(n(a), n(b));
-        let m = i(-1.0, 1.0).checked_mul(i(0.0, 0.0)).unwrap();
-        assert_eq!((m.lo.0.to_bits(), m.hi.0.to_bits()), ((-0.0f64).to_bits(), 0.0f64.to_bits()));
-        let m = i(0.0, 0.0).checked_mul(i(-2.0, -1.0)).unwrap();
-        assert_eq!((m.lo.0.to_bits(), m.hi.0.to_bits()), ((-0.0f64).to_bits(), (-0.0f64).to_bits()));
-        let q = i(-0.0, 0.0).checked_div(i(2.0, 4.0)).unwrap();
-        assert_eq!((q.lo.0.to_bits(), q.hi.0.to_bits()), ((-0.0f64).to_bits(), 0.0f64.to_bits()));
+        let i = |a: f64, b: f64| Interval::new(n(a), n(b));
+        assert_eq!(i(-1.0, 1.0).mul(i(0.0, 0.0)), Some(i(-0.0, 0.0)));
+        assert_eq!(i(0.0, 0.0).mul(i(-2.0, -1.0)), Some(i(-0.0, -0.0)));
+        assert_eq!(i(-0.0, 0.0).div(i(2.0, 4.0)), Some(i(-0.0, 0.0)));
         // Points are the IEEE result itself.
-        let p = i(-3.0, -3.0).checked_mul(i(0.0, 0.0)).unwrap();
-        assert_eq!(p.as_point().map(|v| v.0.to_bits()), Some((-0.0f64).to_bits()));
+        assert_eq!(i(-3.0, -3.0).mul(i(0.0, 0.0)), Some(i(-0.0, -0.0)));
     }
 
     /// An interval's `abs` of a point is the point's (`math.abs(-0)` is
     /// `0`), and a `-0` end becomes `0`.
     #[test]
     fn abs_of_a_point_is_math_abs() {
+        let i = |a: f64, b: f64| Interval::new(n(a), n(b));
         for v in [-0.0, 0.0, -1.5, 2.25, -f64::MIN_POSITIVE / 4.0, f64::MIN_POSITIVE / 4.0] {
-            let p = LuaF64Interval::point(n(v)).abs();
-            assert_eq!((p.lo.0.to_bits(), p.hi.0.to_bits()), (v.abs().to_bits(), v.abs().to_bits()), "{v}");
+            assert_eq!(i(v, v).abs(), Some(i(v.abs(), v.abs())), "{v}");
         }
-        let i = LuaF64Interval::new(n(-0.0), n(5.0)).abs();
-        assert_eq!((i.lo.0.to_bits(), i.hi.0), (0.0f64.to_bits(), 5.0));
-        let i = LuaF64Interval::new(n(-3.0), n(-0.0)).abs();
-        assert_eq!((i.lo.0.to_bits(), i.hi.0), (0.0f64.to_bits(), 3.0));
+        assert_eq!(i(-0.0, 5.0).abs(), Some(i(0.0, 5.0)));
+        assert_eq!(i(-3.0, -0.0).abs(), Some(i(0.0, 3.0)));
     }
 
     /// The round split's cuts are where `flr(x + 1/2)` really changes:
@@ -483,11 +396,11 @@ mod tests {
     #[test]
     fn round_cuts_are_exact() {
         let r = |x: f64| (x + 0.5).floor();
-        assert_eq!(LuaF64Interval::round_cut(1.0).unwrap(), 0.5f64.next_down());
-        assert_eq!(LuaF64Interval::round_cut(0.0).unwrap(), -0.5);
-        assert_eq!(LuaF64Interval::round_cut(2.0).unwrap(), 1.5);
-        assert_eq!(LuaF64Interval::round_cut(-3.0).unwrap(), -3.5);
-        let i = LuaF64Interval::new(n(-0.5), n(0.5f64.next_down()));
+        assert_eq!(Interval::round_cut(1.0).unwrap(), 0.5f64.next_down());
+        assert_eq!(Interval::round_cut(0.0).unwrap(), -0.5);
+        assert_eq!(Interval::round_cut(2.0).unwrap(), 1.5);
+        assert_eq!(Interval::round_cut(-3.0).unwrap(), -3.5);
+        let i = Interval::new(n(-0.5), n(0.5f64.next_down()));
         let k = i.rounds().unwrap().unwrap();
         assert_eq!(k, 2, "0.5 - 2^-54 already rounds to 1");
         for j in 0..k {

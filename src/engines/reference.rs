@@ -7,7 +7,7 @@
 //! state, and a leaf a block, through the one converter (`trace::block`).
 
 use anyhow::{bail, ensure, Result};
-use celeste_core::arith::Arithmetic;
+use celeste_core::arith::{Arithmetic, Interval};
 use celeste_engine::runtime2::{Rt2, AV};
 
 use crate::abstraction::Level;
@@ -254,7 +254,7 @@ impl<A: crate::transpile::garith::GraphArith> ReferenceEngine<A> {
 fn transfer_of<N: Rem>(leaf: &State<RefDomain<N>>) -> Result<Pair<N>> {
     let axes = leaf.arc.as_deref().ok_or_else(|| anyhow::anyhow!("arc capture: a leaf without one"))?;
     let fins = crate::trace::state::arc_fins(leaf)?;
-    let ends = |v: &N::Ival| N::bounds(*v);
+    let ends = |v: &Interval<N>| v.ends();
     let axis = |k: usize| {
         let a = &axes[k];
         Capture { took: a.took, pre: ends(&a.pre), frag: ends(&a.frag), ox: ends(&a.ox), fin: fins.map(|f| ends(&f[k])) }
@@ -285,7 +285,7 @@ fn pin_fly_fruit_motion<A: Arithmetic>(st: &mut State<RefDomain<A>>) -> Result<(
                         "pinning the fly fruit's motion: {} is not the unknown number",
                         iface::show(p)
                     ),
-                    Stored::Range { .. } => iface::set(st, p, Value::Num(A::point(A::from_i16(0))))?,
+                    Stored::Range { .. } => iface::set(st, p, Value::Num(Interval::point(A::from_i16(0))))?,
                     _ => {}
                 }
             }
@@ -377,7 +377,7 @@ fn players<A: Arithmetic>(st: &State<RefDomain<A>>) -> Result<Vec<(A, A)>> {
 /// An object's `(x, y)`, when both are points.
 fn position<A: Arithmetic>(st: &State<RefDomain<A>>, obj: &iface::Path) -> Result<Option<(A, A)>> {
     let num = |f: &str| match iface::get(st, &field(obj, &[f])) {
-        Some(Value::Num(v)) => Ok(A::as_point(v)),
+        Some(Value::Num(v)) => Ok(v.as_point()),
         other => Err(anyhow::anyhow!("{}.{f}: not a number: {other:?}", iface::show(obj))),
     };
     Ok(num("x")?.zip(num("y")?))
@@ -423,13 +423,13 @@ where
         let ps = field(f, &["state"]);
         let Some(Value::Num(state)) = iface::get(st, &ps) else { anyhow::bail!("{}: not a number", iface::show(&ps)) };
         let Some(at) = position(st, f)? else { continue };
-        if A::as_point(state).is_some()
+        if state.as_point().is_some()
             || !ppos.iter().all(|&p| apart(p, at, PLAYER_FAR))
             || !others.iter().all(|o| o.is_some_and(|o| ppos.contains(&o) || apart(o, at, OTHERS_FAR)))
         {
             continue;
         }
-        iface::set(st, &ps, Value::Num(A::point(A::from_i16(0))))?;
+        iface::set(st, &ps, Value::Num(Interval::point(A::from_i16(0))))?;
         iface::set(st, &field(f, &["collideable"]), Value::Bool(true))?;
         any = true;
     }
@@ -624,12 +624,9 @@ pub fn to_block<N: Arithmetic>(st: &State<RefDomain<N>>, room: &'static celeste_
         st,
         room,
         |iv| {
-            Ok(match N::as_point(*iv) {
+            Ok(match iv.as_point() {
                 Some(n) => AV::Num(n),
-                None => {
-                    let (lo, hi) = N::bounds(*iv);
-                    AV::Ival(lo, hi)
-                }
+                None => AV::Ival(iv.lo, iv.hi),
             })
         },
         |b| Ok(AV::Bool(*b)),

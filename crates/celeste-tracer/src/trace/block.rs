@@ -371,8 +371,8 @@ impl<N: Arithmetic, D: Domain<A = N>> FromBlock<'_, N, D> {
             AV::Ival(lo, hi) => Value::Num(self.d.range_num(lo, hi)),
             // The whole range; a straddling comparison forks.
             AV::UNum => {
-                let (lo, hi) = N::bounds(N::unknown());
-                Value::Num(self.d.range_num(lo, hi))
+                let all = N::unknown();
+                Value::Num(self.d.range_num(all.lo, all.hi))
             }
             AV::Bool(b) => Value::Bool(self.d.boolean(b)),
             AV::UBool => Value::Bool(self.d.boolean(false)),

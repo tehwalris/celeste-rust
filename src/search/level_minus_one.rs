@@ -34,6 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 
 use anyhow::{anyhow, ensure, Result};
+use celeste_core::arith::Interval;
 
 use crate::settings::Settings;
 use crate::trace::iface::{self, Conc};
@@ -94,7 +95,7 @@ fn select<A: GraphArith>(out: &mut Graph<A>, args: &[NodeId]) -> Option<NodeId> 
     let (c, mut arms) = (args[0], [args[1], args[2]]);
     for (v, truth) in arms.iter_mut().zip([true, false]) {
         let (lo, hi) = held(out, c, *v, truth, 8);
-        if (lo, hi) != A::bounds(A::unknown()) && A::le(lo, hi) {
+        if (lo, hi) != A::unknown().ends() && A::le(lo, hi) {
             *v = out.fold(Op::Restrict(A::lit(lo), A::lit(hi)), vec![*v]);
         }
     }
@@ -106,7 +107,7 @@ fn select<A: GraphArith>(out: &mut Graph<A>, args: &[NodeId]) -> Option<NodeId> 
 /// `depth` deep (every number where nothing bounds it; `v < k` is held to
 /// `v <= k`, a step looser; inverted where no lane makes `c` `truth`).
 fn held<A: GraphArith>(g: &Graph<A>, c: NodeId, v: NodeId, truth: bool, depth: u32) -> (A, A) {
-    let (n, all) = (g.get(c), A::bounds(A::unknown()));
+    let (n, all) = (g.get(c), A::unknown().ends());
     match n.op {
         _ if depth == 0 => all,
         Op::Not => held(g, n.args[0], v, !truth, depth - 1),
@@ -203,7 +204,7 @@ fn cases<A: GraphArith>(g: &Graph<A>, root: NodeId, held: &mut HashMap<u32, Val<
     on.sort_by_key(|o| (o.1 - o.0, o.2));
     on.into_iter().any(|(lo, hi, c, was)| {
         let all = (lo..=hi).all(|v| {
-            held.insert(c, Val::Num(A::ival(A::from_i16(v as i16), A::below(A::from_i16(v as i16 + 1)).expect("a number below"))));
+            held.insert(c, Val::Num(Interval::new(A::from_i16(v as i16), A::below(A::from_i16(v as i16 + 1)).expect("a number below"))));
             cases(g, root, held, depth - 1, budget)
         });
         held.insert(c, was);
@@ -216,10 +217,7 @@ type Ranges<A> = BTreeMap<ShapeKey, HashMap<u32, Val<A>>>;
 
 fn join<A: GraphArith>(a: Val<A>, b: Val<A>) -> Val<A> {
     match (a, b) {
-        (Val::Num(x), Val::Num(y)) => {
-            let ((xl, xh), (yl, yh)) = (A::bounds(x), A::bounds(y));
-            Val::Num(A::ival(A::min(xl, yl), A::max(xh, yh)))
-        }
+        (Val::Num(x), Val::Num(y)) => Val::Num(x.hull(y)),
         (Val::Bool(x), Val::Bool(y)) if x == y => Val::Bool(x),
         _ => Val::Bool(None),
     }
@@ -264,7 +262,7 @@ fn start_cells<A: GraphArith>(w: &Walked<A>) -> Vec<(u32, Val<A>)> {
     slots
         .map(|(p, c, cell)| {
             let v = match (w.start_ivals.iter().find(|i| i.0 == *p), c) {
-                (Some((_, Some((lo, hi)))), _) => Val::Num(A::ival(A::from_lit(*lo), A::from_lit(*hi))),
+                (Some((_, Some((lo, hi)))), _) => Val::Num(Interval::new(A::from_lit(*lo), A::from_lit(*hi))),
                 (Some((_, None)), _) => Val::Num(A::unknown()),
                 (None, Conc::Num(v)) => Val::exact_num(*v),
                 (None, Conc::Bool(b)) => Val::Bool(Some(*b)),
@@ -443,7 +441,7 @@ fn settle<A: GraphArith>(w: &Walked<A>, flows: &[Flow<A>], over: Option<Over<A>>
 /// A value as a clock's: a number, else `None`.
 fn point<A: GraphArith>(v: Val<A>) -> Option<A::Lit> {
     match v {
-        Val::Num(iv) => A::as_point(iv).map(A::lit),
+        Val::Num(iv) => iv.as_point().map(A::lit),
         Val::Bool(_) => None,
     }
 }
@@ -1040,7 +1038,7 @@ pub fn check_route<N: crate::search::rem::Rem>(inputs: &[u8], horizon: u32, s: &
 mod tests {
     use super::*;
     use celeste_core::arith::Fixed;
-    use celeste_core::pico8_num::{Pico8Num as P8, Pico8NumInterval};
+    use celeste_core::pico8_num::Pico8Num as P8;
 
     /// A table saved in a tree reads back as the tree's (its fingerprint
     /// checked against the record's); its fingerprint is a fixed function
@@ -1066,13 +1064,13 @@ mod tests {
         let cells: Vec<NodeId> = (0..hulls.len() as u32).map(|c| g.leaf(Op::Cell(c))).collect();
         let root = root(&mut g, &cells);
         let c = cone(&g, &[vec![root]], celeste_core::room::Room::of((1, 0)));
-        let held = hulls.iter().enumerate().map(|(c, (lo, hi))| (c as u32, Val::Num(Pico8NumInterval::new(P8::from_raw(*lo), P8::from_raw(*hi))))).collect();
+        let held = hulls.iter().enumerate().map(|(c, (lo, hi))| (c as u32, Val::Num(Interval::new(P8::from_raw(*lo), P8::from_raw(*hi))))).collect();
         eval(&c.graph, &held, Lanes::Over, None)[c.outs[0][0] as usize]
     }
 
     fn hull(v: Val<Fixed>) -> (i32, i32) {
         let Val::Num(i) = v else { panic!("a number") };
-        (i.low.to_bits() as i32, i.high.to_bits() as i32)
+        (i.lo.to_bits() as i32, i.hi.to_bits() as i32)
     }
 
     fn lit(g: &mut Graph<Fixed>, raw: i32) -> NodeId {
@@ -1158,7 +1156,7 @@ mod tests {
         let members = [g.fold(Op::Sel, vec![frozen, x, x1]), g.fold(Op::Sel, vec![frozen, rem, rem1])];
         let live = g.leaf(Op::ConstBool(true));
         let split_at = |lo: i32, hi: i32| {
-            let cells: HashMap<u32, Val<Fixed>> = [(0, Val::exact_num(P8::from_raw(5 << 16))), (1, Val::exact_num(P8::from_raw(0xa666))), (2, Val::Num(Pico8NumInterval::new(P8::from_raw(lo << 16), P8::from_raw(hi << 16))))].into_iter().collect();
+            let cells: HashMap<u32, Val<Fixed>> = [(0, Val::exact_num(P8::from_raw(5 << 16))), (1, Val::exact_num(P8::from_raw(0xa666))), (2, Val::Num(Interval::new(P8::from_raw(lo << 16), P8::from_raw(hi << 16))))].into_iter().collect();
             let at = |forced: &[(NodeId, Val<Fixed>)]| eval_forcing(&g, &cells, forced, Lanes::Over, Some(room));
             let mut ts: Vec<Tuple<Fixed>> = Vec::new();
             split(&g, live, &members, &at(&[]), &mut Vec::new(), &at, &mut |vals| ts.push(members.iter().map(|n| point(vals[*n as usize]).expect("a number")).collect()));

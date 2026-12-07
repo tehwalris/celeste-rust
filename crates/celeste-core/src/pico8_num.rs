@@ -318,120 +318,6 @@ impl FromStr for Pico8Num {
     }
 }
 
-/// An interval [low, high] of `Pico8Num`s, `low <= high`: an abstract value.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Pico8NumInterval {
-    pub low: Pico8Num,
-    pub high: Pico8Num,
-}
-
-impl Pico8NumInterval {
-    pub fn new(low: Pico8Num, high: Pico8Num) -> Self {
-        assert!(low <= high, "Interval low must be <= high");
-        Self { low, high }
-    }
-
-    pub fn from_number(n: Pico8Num) -> Self {
-        Self { low: n, high: n }
-    }
-
-    pub fn to_number(&self) -> Option<Pico8Num> {
-        if self.low == self.high {
-            Some(self.low)
-        } else {
-            None
-        }
-    }
-
-    pub fn union(&self, other: &Self) -> Self {
-        Self {
-            low: std::cmp::min(self.low, other.low),
-            high: std::cmp::max(self.high, other.high),
-        }
-    }
-
-}
-
-impl Pico8NumInterval {
-    /// The interval of two `i64` raw endpoints, `None` where one leaves the
-    /// 16.16 range. Endpoint arithmetic is sound only when no value in the
-    /// interval wraps (one wrapped endpoint makes the true result two
-    /// disjoint segments); the `i64` extremes bound every value, so checking
-    /// them is a complete wrap detector.
-    fn try_from_i64_endpoints(low: i64, high: i64) -> Option<Self> {
-        if low >= i32::MIN as i64 && high <= i32::MAX as i64 {
-            Some(Self::new(Pico8Num(low as i32), Pico8Num(high as i32)))
-        } else {
-            None
-        }
-    }
-
-    /// `+` and `-`, `None` where an endpoint WRAPS.
-    pub fn checked_add(self, rhs: Self) -> Option<Self> {
-        Self::try_from_i64_endpoints(
-            self.low.0 as i64 + rhs.low.0 as i64,
-            self.high.0 as i64 + rhs.high.0 as i64,
-        )
-    }
-
-    pub fn checked_sub(self, rhs: Self) -> Option<Self> {
-        Self::try_from_i64_endpoints(
-            self.low.0 as i64 - rhs.high.0 as i64,
-            self.high.0 as i64 - rhs.low.0 as i64,
-        )
-    }
-
-    /// Negation, which wraps on exactly one input: `i32::MIN`.
-    pub fn checked_neg(self) -> Option<Self> {
-        Self::try_from_i64_endpoints(-(self.high.0 as i64), -(self.low.0 as i64))
-    }
-
-    /// `*` of any two intervals (points included), `None` where a product
-    /// leaves the 16.16 range (the console WRAPS it). The product is
-    /// bilinear and the 16.16 shift monotone, so the corners bound the set;
-    /// a point's product is `Pico8Num`'s `*` wherever that does not wrap.
-    pub fn checked_mul(self, rhs: Self) -> Option<Self> {
-        let p = |a: Pico8Num, b: Pico8Num| ((a.0 as i64) * (b.0 as i64)) >> 16;
-        let c = [p(self.low, rhs.low), p(self.low, rhs.high), p(self.high, rhs.low), p(self.high, rhs.high)];
-        Self::try_from_i64_endpoints(*c.iter().min().expect("four"), *c.iter().max().expect("four"))
-    }
-
-    /// `/` of any two intervals, `None` where the divisor may be 0 or a
-    /// quotient leaves the 16.16 range (the console SATURATES both). Off
-    /// zero the quotient is monotone in each operand, and truncation toward
-    /// zero is monotone, so the corners bound the set; a point's quotient is
-    /// `Pico8Num`'s `/` wherever that does not saturate.
-    pub fn checked_div(self, rhs: Self) -> Option<Self> {
-        if rhs.low.0 <= 0 && 0 <= rhs.high.0 {
-            return None;
-        }
-        let q = |a: Pico8Num, b: Pico8Num| ((a.0 as i64) << 16) / (b.0 as i64);
-        let c = [q(self.low, rhs.low), q(self.low, rhs.high), q(self.high, rhs.low), q(self.high, rhs.high)];
-        Self::try_from_i64_endpoints(*c.iter().min().expect("four"), *c.iter().max().expect("four"))
-    }
-
-    /// `abs`, `None` where the set holds `i32::MIN` (the console SATURATES
-    /// `abs(-32768)` to `0x7fff.ffff`).
-    pub fn checked_abs(self) -> Option<Self> {
-        let zero = Pico8Num(0);
-        // `low` is not MIN past here, nor is `high <= 0` (`low <= high`).
-        let low = self.low.checked_abs()?;
-        if self.low >= zero {
-            Some(self)
-        } else if self.high <= zero {
-            Some(Self::new(self.high.checked_abs()?, low))
-        } else {
-            Some(Self::new(zero, low.max(self.high)))
-        }
-    }
-}
-
-impl fmt::Debug for Pico8NumInterval {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Interval[{:?}, {:?}]", self.low, self.high)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::pico8_num::Pico8Num;
@@ -761,19 +647,19 @@ mod tests {
     /// the console's differs from the exact result (it wrapped or saturated).
     #[test]
     fn checked_operations_on_points_are_the_consoles_where_they_fit_and_none_where_it_wraps() {
-        use super::Pico8NumInterval as IV;
-        let pt = |v: i32| IV::from_number(Pico8Num(v));
+        use crate::arith::Interval as IV;
+        let pt = |v: i32| IV::point(Pico8Num(v));
         for &a in &EDGES {
             for &b in &EDGES {
                 for op in ['+', '-', '*', '/'] {
                     let (x, y) = (Pico8Num(a), Pico8Num(b));
                     let (console, point, checked) = match op {
-                        '+' => (x.wrapping_add(y), x.checked_add(y), pt(a).checked_add(pt(b))),
-                        '-' => (x.wrapping_sub(y), x.checked_sub(y), pt(a).checked_sub(pt(b))),
-                        '*' => (x.wrapping_mul(y), x.checked_mul(y), pt(a).checked_mul(pt(b))),
-                        _ => (x.saturating_div(y), x.checked_div(y), pt(a).checked_div(pt(b))),
+                        '+' => (x.wrapping_add(y), x.checked_add(y), pt(a).add(pt(b))),
+                        '-' => (x.wrapping_sub(y), x.checked_sub(y), pt(a).sub(pt(b))),
+                        '*' => (x.wrapping_mul(y), x.checked_mul(y), pt(a).mul(pt(b))),
+                        _ => (x.saturating_div(y), x.checked_div(y), pt(a).div(pt(b))),
                     };
-                    assert_eq!(point.map(IV::from_number), checked, "{a:#x} {op} {b:#x}: the point and the interval operation agree");
+                    assert_eq!(point.map(IV::point), checked, "{a:#x} {op} {b:#x}: the point and the interval operation agree");
                     match exact(op, a, b) {
                         Some(e) if fits(e) => {
                             assert_eq!(console.0 as i128, e, "{a:#x} {op} {b:#x}: the console's is the exact result");
@@ -790,8 +676,8 @@ mod tests {
             let x = Pico8Num(a);
             assert_eq!(x.checked_neg(), (a != i32::MIN).then(|| x.wrapping_neg()), "-{a:#x}");
             assert_eq!(x.checked_abs(), (a != i32::MIN).then(|| x.saturating_abs()), "abs({a:#x})");
-            assert_eq!(pt(a).checked_neg(), x.checked_neg().map(IV::from_number), "-{a:#x}");
-            assert_eq!(pt(a).checked_abs(), x.checked_abs().map(IV::from_number), "abs({a:#x})");
+            assert_eq!(pt(a).neg(), x.checked_neg().map(IV::point), "-{a:#x}");
+            assert_eq!(pt(a).abs(), x.checked_abs().map(IV::point), "abs({a:#x})");
             if a == i32::MIN {
                 assert_eq!((x.wrapping_neg().0, x.saturating_abs().0), (i32::MIN, i32::MAX), "the console wraps -MIN and saturates abs(MIN)");
             }
@@ -804,7 +690,7 @@ mod tests {
     /// pairs' results - every concrete value inside, both ends attained.
     #[test]
     fn checked_operations_on_intervals_hold_every_points_result_or_refuse() {
-        use super::Pico8NumInterval as IV;
+        use crate::arith::Interval as IV;
         let mut ivs = Vec::new();
         for &e in &EDGES {
             for w in 0..3 {
@@ -820,10 +706,10 @@ mod tests {
                         .flat_map(|x| (b.0..=b.1).map(move |y| exact(op, x, y)))
                         .collect();
                     let got = match op {
-                        '+' => iv(a).checked_add(iv(b)),
-                        '-' => iv(a).checked_sub(iv(b)),
-                        '*' => iv(a).checked_mul(iv(b)),
-                        _ => iv(a).checked_div(iv(b)),
+                        '+' => iv(a).add(iv(b)),
+                        '-' => iv(a).sub(iv(b)),
+                        '*' => iv(a).mul(iv(b)),
+                        _ => iv(a).div(iv(b)),
                     };
                     if results.iter().all(|r| r.is_some_and(fits)) {
                         let r: Vec<i128> = results.into_iter().flatten().collect();
@@ -837,14 +723,14 @@ mod tests {
             let has_min = a.0 == i32::MIN;
             let negs: Vec<i32> = (a.0..=a.1).map(|x| -(x as i64) as i32).collect();
             let neg = (!has_min).then(|| iv((*negs.iter().min().unwrap(), *negs.iter().max().unwrap())));
-            assert_eq!(iv(a).checked_neg(), neg, "-{a:x?}");
+            assert_eq!(iv(a).neg(), neg, "-{a:x?}");
             let abss: Vec<i32> = (a.0..=a.1).map(|x| (x as i64).abs() as i32).collect();
             let abs = (!has_min).then(|| iv((*abss.iter().min().unwrap(), *abss.iter().max().unwrap())));
-            assert_eq!(iv(a).checked_abs(), abs, "abs({a:x?})");
+            assert_eq!(iv(a).abs(), abs, "abs({a:x?})");
         }
         // A straddling `abs` and a product across zero, by hand.
-        assert_eq!(iv((-3, 2)).checked_abs(), Some(iv((0, 3))));
-        assert_eq!(iv((-0x2_0000, 0x1_0000)).checked_mul(iv((-0x3_0000, 0x1_0000))), Some(iv((-0x3_0000, 0x6_0000))));
+        assert_eq!(iv((-3, 2)).abs(), Some(iv((0, 3))));
+        assert_eq!(iv((-0x2_0000, 0x1_0000)).mul(iv((-0x3_0000, 0x1_0000))), Some(iv((-0x3_0000, 0x6_0000))));
     }
 
     /// `%` never panics at the range's edges, and stays in `[0, |b|)`

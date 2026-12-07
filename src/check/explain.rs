@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use anyhow::Result;
+use celeste_core::arith::Interval;
 use celeste_engine::runtime2::{Rt2, AV};
 
 use crate::compiled::{KernelLanes, Kernels};
@@ -55,8 +56,8 @@ fn rebuilt_explains<N: KernelLanes>(run: &Run, row: &Rt2<N>, key: (u64, Option<c
     let mut cells: HashMap<u32, Val<N>> = HashMap::new();
     for &c in &compiled.input_cells {
         let v = match row.cols[c as usize].at(0) {
-            AV::Num(p) => Val::Num(N::point(p)),
-            AV::Ival(a, b) => Val::Num(N::ival(a, b)),
+            AV::Num(p) => Val::Num(Interval::point(p)),
+            AV::Ival(a, b) => Val::Num(Interval::new(a, b)),
             AV::Bool(b) => Val::Bool(Some(b)),
             AV::UBool => Val::Bool(None),
             _ => continue,

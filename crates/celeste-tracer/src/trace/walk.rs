@@ -293,7 +293,7 @@ type StateId = (ShapeKey, Vec<(Path, (bool, u64))>);
 
 fn state_id<A: GraphArith>(shape: ShapeKey, consts: &Consts<A>) -> StateId {
     let bits = |c: &Conc<A>| match *c {
-        Conc::Num(n) => (true, A::bits(n)),
+        Conc::Num(n) => (true, n.raw().into()),
         Conc::Bool(b) => (false, b as u64),
     };
     (shape, consts.iter().map(|(p, c)| (p.clone(), bits(c))).collect())
@@ -472,7 +472,7 @@ impl<A: GraphArith> WalkState<A> {
                 // start's values, sound for level -1's lower bound.
                 let lit = match it.d.graph.get(n).op {
                     crate::transpile::graph::Op::Const(lo, hi) => Some((lo, hi)),
-                    _ => it.d.range_of(n).map(|iv| (A::lit(A::bounds(iv).0), A::lit(A::bounds(iv).1))),
+                    _ => it.d.range_of(n).map(|iv| (A::lit(iv.lo), A::lit(iv.hi))),
                 };
                 start_ivals.insert(p.clone(), lit);
                 let zero = it.d.int(0);

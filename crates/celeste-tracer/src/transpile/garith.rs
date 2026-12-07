@@ -13,9 +13,9 @@
 //! - where an overflow lands (`CLOSED`), `abs`'s saturation
 //!   (`console_abs`): what the one evaluation (`transpile::eval`) reads.
 
-use celeste_core::arith::{Arithmetic, Fixed, Float};
-use celeste_core::lua_f64::{LuaF64, LuaF64Interval};
-use celeste_core::pico8_num::{Pico8Num, Pico8NumInterval};
+use celeste_core::arith::{Arithmetic, Fixed, Float, Interval};
+use celeste_core::lua_f64::LuaF64;
+use celeste_core::pico8_num::Pico8Num;
 
 use super::graph::{Cut, Graph, NodeId, Op};
 
@@ -38,11 +38,11 @@ pub trait GraphArith: Arithmetic {
     /// An `Ints` fork's fragment `c` over `iv`: the low end of its part in
     /// the `c`-th floor, exact (`lenient`: its hull over the lanes `iv`
     /// covers).
-    fn int_fragment(iv: Self::Ival, c: u8, lenient: bool) -> Self::Ival;
+    fn int_fragment(iv: Interval<Self>, c: u8, lenient: bool) -> Interval<Self>;
 
     /// The cells of `cut`'s grid `iv` spans past its low end's (`i64::MAX`
     /// past counting): fragment `c` is reached iff `c <= cells`.
-    fn cells(cut: Cut, iv: Self::Ival) -> i64 {
+    fn cells(cut: Cut, iv: Interval<Self>) -> i64 {
         let n = match cut.grid() {
             Cut::Rounds => Self::rounds(iv).ok().flatten(),
             _ => Self::floors(iv),
@@ -52,7 +52,7 @@ pub trait GraphArith: Arithmetic {
 
     /// Fragment `c` of `iv` (reached), cut as `cut` says: its part in the
     /// `c`-th cell (`Ints`: `int_fragment`).
-    fn fragment(cut: Cut, iv: Self::Ival, c: u8, lenient: bool) -> anyhow::Result<Self::Ival> {
+    fn fragment(cut: Cut, iv: Interval<Self>, c: u8, lenient: bool) -> anyhow::Result<Interval<Self>> {
         Ok(match cut {
             Cut::Floors => Self::floor_fragment(iv, c as u32),
             Cut::Ints => Self::int_fragment(iv, c, lenient),
@@ -62,20 +62,19 @@ pub trait GraphArith: Arithmetic {
     /// `abs` of `x` as the console computes it (16.16's `abs(-32768)`
     /// saturates to the greatest number, `abs(-32767.99998)`'s); `None` of
     /// that one point alone, the error a literal fold must not hide.
-    fn console_abs(x: Self::Ival) -> Option<Self::Ival>;
+    fn console_abs(x: Interval<Self>) -> Option<Interval<Self>>;
     /// The whole numbers a coordinate interval covers, clipped to `-1 ..=
     /// size` (`mget`'s rectangle).
-    fn tile_span(iv: Self::Ival, size: i32) -> (i32, i32);
+    fn tile_span(iv: Interval<Self>, size: i32) -> (i32, i32);
 
     /// The most cells of `grid` (the floors, the values of `flr(x + 1/2)`)
     /// a value of `iv` spans, at least 1, at most `u8::MAX`: a fork's arity.
-    fn spanned(grid: Cut, iv: Self::Ival) -> i64 {
+    fn spanned(grid: Cut, iv: Interval<Self>) -> i64 {
         Self::cells(grid, iv).saturating_add(1).clamp(1, u8::MAX as i64)
     }
     /// The whole numbers `iv` spans.
-    fn floor_hull(iv: Self::Ival) -> (i64, i64) {
-        let (lo, hi) = Self::bounds(iv);
-        (Self::flr(lo).to_f64() as i64, Self::flr(hi).to_f64() as i64)
+    fn floor_hull(iv: Interval<Self>) -> (i64, i64) {
+        (Self::flr(iv.lo).to_f64() as i64, Self::flr(iv.hi).to_f64() as i64)
     }
     /// Is `v` the only number of its VALUE, so a box whose ends are `v`
     /// holds `v`'s bits on every lane (`ival`'s point fold)? A double's
@@ -116,32 +115,32 @@ impl GraphArith for Fixed {
         fh <= top
     }
 
-    fn int_fragment(iv: Pico8NumInterval, c: u8, lenient: bool) -> Pico8NumInterval {
+    fn int_fragment(iv: Interval<Self>, c: u8, lenient: bool) -> Interval<Self> {
         let (step, mask) = grid();
         let gflr = |p: Pico8Num| p.as_raw_u32() as i32 as i64 & mask as i64;
-        let (fl, fh) = (gflr(iv.low), gflr(iv.high));
+        let (fl, fh) = (gflr(iv.lo), gflr(iv.hi));
         // Clamped: the full-range hull's high end plus a step would wrap.
         let clamp = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let base = fl + c as i64 * step as i64;
-        let lo = clamp((iv.low.as_raw_u32() as i32 as i64).max(base));
+        let lo = clamp((iv.lo.as_raw_u32() as i32 as i64).max(base));
         if lenient {
-            let hi = clamp((iv.high.as_raw_u32() as i32 as i64).max(fh + c as i64 * step as i64));
-            Pico8NumInterval::new(Pico8Num::from_raw(lo), Pico8Num::from_raw(hi.max(lo)))
+            let hi = clamp((iv.hi.as_raw_u32() as i32 as i64).max(fh + c as i64 * step as i64));
+            Interval::new(Pico8Num::from_raw(lo), Pico8Num::from_raw(hi.max(lo)))
         } else {
-            Pico8NumInterval::new(Pico8Num::from_raw(lo), Pico8Num::from_raw(lo))
+            Interval::new(Pico8Num::from_raw(lo), Pico8Num::from_raw(lo))
         }
     }
 
-    fn console_abs(mut x: Pico8NumInterval) -> Option<Pico8NumInterval> {
+    fn console_abs(mut x: Interval<Self>) -> Option<Interval<Self>> {
         let min = Pico8Num::from_raw(i32::MIN);
-        if x.low == min && x.high > min {
-            x.low = Pico8Num::from_raw(i32::MIN + 1);
+        if x.lo == min && x.hi > min {
+            x.lo = Pico8Num::from_raw(i32::MIN + 1);
         }
-        x.checked_abs()
+        x.abs()
     }
 
-    fn tile_span(iv: Pico8NumInterval, size: i32) -> (i32, i32) {
-        let (lo, hi) = (iv.low.flr().whole_part_as_i16() as i32, iv.high.flr().whole_part_as_i16() as i32);
+    fn tile_span(iv: Interval<Self>, size: i32) -> (i32, i32) {
+        let (lo, hi) = (iv.lo.flr().whole_part_as_i16() as i32, iv.hi.flr().whole_part_as_i16() as i32);
         (lo.clamp(-1, size), hi.clamp(-1, size))
     }
 
@@ -170,24 +169,24 @@ impl GraphArith for Float {
     const CLOSED: bool = false;
 
     fn lit_split_ok(lo: u64, hi: u64, n: u8) -> bool {
-        Self::cells(Cut::Floors, LuaF64Interval::new(Float::from_lit(lo), Float::from_lit(hi))) < n as i64
+        Self::cells(Cut::Floors, Interval::new(Float::from_lit(lo), Float::from_lit(hi))) < n as i64
     }
 
-    fn int_fragment(iv: LuaF64Interval, c: u8, lenient: bool) -> LuaF64Interval {
+    fn int_fragment(iv: Interval<Self>, c: u8, lenient: bool) -> Interval<Self> {
         let l = int_frag_low(iv.lo, c);
         if lenient {
             let h = int_frag_low(iv.hi, c).lua_max(l);
-            LuaF64Interval::new(l, h)
+            Interval::new(l, h)
         } else {
-            LuaF64Interval::point(l)
+            Interval::point(l)
         }
     }
 
-    fn console_abs(x: LuaF64Interval) -> Option<LuaF64Interval> {
-        Some(x.abs())
+    fn console_abs(x: Interval<Self>) -> Option<Interval<Self>> {
+        x.abs()
     }
 
-    fn tile_span(iv: LuaF64Interval, size: i32) -> (i32, i32) {
+    fn tile_span(iv: Interval<Self>, size: i32) -> (i32, i32) {
         let w = |v: f64| v.floor().clamp(-1.0, size as f64) as i32;
         (w(iv.lo.value()), w(iv.hi.value()))
     }

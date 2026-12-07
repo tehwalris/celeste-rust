@@ -3,19 +3,101 @@
 //! of the community's TAS tools (`LuaF64`). Generic code monomorphizes to
 //! one copy per arithmetic, so values of the two can never meet.
 //!
-//! A point operation is CHECKED: the exact result, or `None` where the real
-//! one wraps, saturates or leaves the finite doubles (the callers raise). An
-//! interval's operations are the point operation on the ends; for `Float`
-//! that needs NO outward rounding: each operation and rounding are
-//! monotone, so the ends bound the IEEE result over the whole box exactly.
+//! An operation is CHECKED, a number's and an interval's: the exact result,
+//! or `None` where the real one wraps, saturates or leaves the finite
+//! doubles (the callers raise).
 
+use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::hash::Hash;
 
 use anyhow::Result;
 
-use crate::lua_f64::{LuaF64, LuaF64Interval};
-use crate::pico8_num::{Pico8Num, Pico8NumInterval};
+use crate::lua_f64::LuaF64;
+use crate::pico8_num::Pico8Num;
+
+/// A closed interval `[lo, hi]` of numbers, `lo <= hi` by value: an abstract
+/// number, in either arithmetic. An operation is the number's on the ends, or
+/// on the box's corners: each is monotone in each operand, so those bound
+/// every value's result. For `Float` that needs NO outward rounding: rounding
+/// is monotone too, so the rounded ends bound the rounded results exactly.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Interval<N> {
+    pub lo: N,
+    pub hi: N,
+}
+
+impl<N: Arithmetic> Interval<N> {
+    pub fn new(lo: N, hi: N) -> Self {
+        assert!(N::le(lo, hi), "interval {lo:?} > {hi:?}");
+        Interval { lo, hi }
+    }
+
+    pub fn point(v: N) -> Self {
+        Interval { lo: v, hi: v }
+    }
+
+    /// The one number in it, where its ends are the same BITS (`[-0.0, 0.0]`
+    /// holds two).
+    pub fn as_point(self) -> Option<N> {
+        (self.lo == self.hi).then_some(self.lo)
+    }
+
+    pub fn ends(self) -> (N, N) {
+        (self.lo, self.hi)
+    }
+
+    /// The least interval holding both.
+    pub fn hull(self, b: Self) -> Self {
+        Self::new(N::min(self.lo, b.lo), N::max(self.hi, b.hi))
+    }
+
+    pub fn add(self, b: Self) -> Option<Self> {
+        Some(Self::new(N::add(self.lo, b.lo)?, N::add(self.hi, b.hi)?))
+    }
+
+    pub fn sub(self, b: Self) -> Option<Self> {
+        Some(Self::new(N::sub(self.lo, b.hi)?, N::sub(self.hi, b.lo)?))
+    }
+
+    pub fn mul(self, b: Self) -> Option<Self> {
+        self.corners(b, N::mul)
+    }
+
+    /// `None` also where `b` holds 0 (of either sign): monotone only off it.
+    pub fn div(self, b: Self) -> Option<Self> {
+        let zero = N::from_i16(0);
+        if N::le(b.lo, zero) && N::le(zero, b.hi) {
+            return None;
+        }
+        self.corners(b, N::div)
+    }
+
+    /// The least and the most of `op`'s results at the box's corners, in the
+    /// TOTAL order (a double's `-0` below `0`): deterministic, so the kernels
+    /// compute the same bits.
+    fn corners(self, b: Self, op: fn(N, N) -> Option<N>) -> Option<Self> {
+        let c = [op(self.lo, b.lo)?, op(self.lo, b.hi)?, op(self.hi, b.lo)?, op(self.hi, b.hi)?];
+        Some(Self::new(c.into_iter().min_by(N::total_cmp)?, c.into_iter().max_by(N::total_cmp)?))
+    }
+
+    pub fn neg(self) -> Option<Self> {
+        Some(Self::new(N::neg(self.hi)?, N::neg(self.lo)?))
+    }
+
+    /// Each end's `abs` where the interval keeps one sign (so a point's is
+    /// the number's: a double's `-0` gives `0`), else from 0.
+    pub fn abs(self) -> Option<Self> {
+        let (zero, lo, hi) = (N::from_i16(0), N::abs(self.lo)?, N::abs(self.hi)?);
+        Some(if N::le(zero, self.lo) {
+            Self::new(lo, hi)
+        } else if N::le(self.hi, zero) {
+            Self::new(hi, lo)
+        } else {
+            Self::new(zero, N::max(lo, hi))
+        })
+    }
+}
 
 /// THE ARITHMETIC, on its number type (`Fixed`: `Pico8Num`, `Float`:
 /// `LuaF64`). `Eq` and `Hash` are BIT identity (dedup and keys). Also how
@@ -24,8 +106,6 @@ use crate::pico8_num::{Pico8Num, Pico8NumInterval};
 /// (`runtime2::Rt2<N>`, `exact::Code<N>`), so a tree of one arithmetic and a
 /// block of the other are different types.
 pub trait Arithmetic: 'static + Copy + Default + Debug + Send + Sync + PartialEq + Eq + Hash + serde::Serialize + serde::de::DeserializeOwned {
-    /// A closed interval of numbers (the reference domain's value).
-    type Ival: Copy + Debug + PartialEq + Eq + Hash + Send + Sync + 'static;
     /// A number as the kernels' graph IR stores a literal
     /// (`transpile::graph::Op::Const`): 16.16's raw `i32`, a double's bits.
     type Lit: Copy + Debug + PartialEq + Eq + Hash + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + 'static;
@@ -64,50 +144,37 @@ pub trait Arithmetic: 'static + Copy + Default + Debug + Send + Sync + PartialEq
     fn le(a: Self, b: Self) -> bool;
     /// The cart's `==` on numbers.
     fn num_eq(a: Self, b: Self) -> bool;
+    /// The order of `<`, equal values by their bits (a double's `-0` below
+    /// `0`).
+    fn total_cmp(a: &Self, b: &Self) -> Ordering;
     /// The largest value `rnd(x)` returns (`x > 0`): just below `x`.
     fn rnd_top(x: Self) -> Option<Self>;
     /// The largest number below `x`.
     fn below(x: Self) -> Option<Self>;
     /// A 16.16 constant (raw), exactly (every one is a double).
     fn from_fixed_raw(raw: i32) -> Self;
-    /// The number's bits (identity: a dedup key).
-    fn bits(v: Self) -> u64;
-    /// The number of these bits (`bits`' inverse), if they are one.
-    fn from_bits(b: u64) -> Option<Self>;
     fn show(v: Self) -> String;
     /// A number as the console's `printh` prints it.
     fn printh(v: Self) -> Result<String>;
     /// A number's exact bits (the probes' `__hex`).
     fn hex(v: Self) -> String;
 
-    fn point(v: Self) -> Self::Ival;
-    /// `[lo, hi]`, `lo <= hi`.
-    fn ival(lo: Self, hi: Self) -> Self::Ival;
-    fn bounds(i: Self::Ival) -> (Self, Self);
-    fn as_point(i: Self::Ival) -> Option<Self>;
     /// The unknown number: every value (an operation on it stays unknown).
-    fn unknown() -> Self::Ival;
-    fn ival_add(a: Self::Ival, b: Self::Ival) -> Option<Self::Ival>;
-    fn ival_sub(a: Self::Ival, b: Self::Ival) -> Option<Self::Ival>;
-    fn ival_mul(a: Self::Ival, b: Self::Ival) -> Option<Self::Ival>;
-    /// `None` also where the divisor's interval holds 0.
-    fn ival_div(a: Self::Ival, b: Self::Ival) -> Option<Self::Ival>;
-    fn ival_neg(a: Self::Ival) -> Option<Self::Ival>;
-    fn ival_abs(a: Self::Ival) -> Option<Self::Ival>;
+    fn unknown() -> Interval<Self>;
     /// How many integer floors `i` spans; `None` past 65536.
-    fn floors(i: Self::Ival) -> Option<u32>;
+    fn floors(i: Interval<Self>) -> Option<u32>;
     /// The part of `i` in its `k`-th floor (`k < floors(i)`).
-    fn floor_fragment(i: Self::Ival, k: u32) -> Self::Ival;
+    fn floor_fragment(i: Interval<Self>, k: u32) -> Interval<Self>;
     /// How many values `flr(x + 1/2)` takes over `i`; `None` past 65536.
-    fn rounds(i: Self::Ival) -> Result<Option<u32>>;
+    fn rounds(i: Interval<Self>) -> Result<Option<u32>>;
     /// The part of `i` where `flr(x + 1/2)` takes its `k`-th value (`k <
     /// rounds(i)`): `__split_by_round`'s fragments, its cut points exact in
     /// the arithmetic.
-    fn round_fragment(i: Self::Ival, k: u32) -> Result<Self::Ival>;
+    fn round_fragment(i: Interval<Self>, k: u32) -> Result<Interval<Self>>;
 
     // How the engine stores a number.
     /// The bits a code holds: 16.16's `u32` word, a double's `u64`.
-    type Raw: Copy + Debug + PartialEq + Eq + PartialOrd + Ord + Hash + Default + Send + Sync + From<u32> + TryInto<u32> + serde::Serialize + serde::de::DeserializeOwned + 'static;
+    type Raw: Copy + Debug + PartialEq + Eq + PartialOrd + Ord + Hash + Default + Send + Sync + From<u32> + TryInto<u32> + Into<u64> + serde::Serialize + serde::de::DeserializeOwned + 'static;
     /// A number interval's dictionary word: its two raws, packed.
     type Word: Copy + Debug + PartialEq + Eq + Hash + Default + Send + Sync + 'static;
     /// The last byte of a tree file's magic (16.16: 0, doubles: `f`): a
@@ -142,10 +209,9 @@ pub type Fixed = Pico8Num;
 pub type Float = LuaF64;
 
 type P8 = Pico8Num;
-type Iv = Pico8NumInterval;
+type Iv = Interval<Pico8Num>;
 
 impl Arithmetic for Fixed {
-    type Ival = Iv;
     type Lit = i32;
     const NAME: &'static str = "fixed";
     const RANGE_NOTE: &'static str = "the 16.16 range (PICO-8 would wrap or saturate; overflow is an error)";
@@ -209,6 +275,9 @@ impl Arithmetic for Fixed {
     fn num_eq(a: P8, b: P8) -> bool {
         a == b
     }
+    fn total_cmp(a: &P8, b: &P8) -> Ordering {
+        a.cmp(b)
+    }
     fn rnd_top(x: P8) -> Option<P8> {
         (x > P8::from_i16(0)).then(|| P8::from_raw(x.as_raw_u32() as i32 - 1))
     }
@@ -217,12 +286,6 @@ impl Arithmetic for Fixed {
     }
     fn from_fixed_raw(raw: i32) -> P8 {
         P8::from_raw(raw)
-    }
-    fn bits(v: P8) -> u64 {
-        v.to_bits() as u64
-    }
-    fn from_bits(b: u64) -> Option<P8> {
-        u32::try_from(b).ok().map(|r| P8::from_raw(r as i32))
     }
     fn show(v: P8) -> String {
         format!("{}", (v.to_bits() as i32) as f64 / 65536.0)
@@ -242,63 +305,33 @@ impl Arithmetic for Fixed {
         format!("0x{:04x}.{:04x}", raw >> 16, raw & 0xffff)
     }
 
-    fn point(v: P8) -> Iv {
-        Iv::from_number(v)
-    }
-    fn ival(lo: P8, hi: P8) -> Iv {
-        Iv::new(lo, hi)
-    }
-    fn bounds(i: Iv) -> (P8, P8) {
-        (i.low, i.high)
-    }
-    fn as_point(i: Iv) -> Option<P8> {
-        i.to_number()
-    }
     /// The whole 16.16 range.
     fn unknown() -> Iv {
         Iv::new(P8::from_raw(i32::MIN), P8::from_raw(i32::MAX))
     }
-    fn ival_add(a: Iv, b: Iv) -> Option<Iv> {
-        a.checked_add(b)
-    }
-    fn ival_sub(a: Iv, b: Iv) -> Option<Iv> {
-        a.checked_sub(b)
-    }
-    fn ival_mul(a: Iv, b: Iv) -> Option<Iv> {
-        a.checked_mul(b)
-    }
-    fn ival_div(a: Iv, b: Iv) -> Option<Iv> {
-        a.checked_div(b)
-    }
-    fn ival_neg(a: Iv) -> Option<Iv> {
-        a.checked_neg()
-    }
-    fn ival_abs(a: Iv) -> Option<Iv> {
-        a.checked_abs()
-    }
     /// 1 to 65536 (in `i32`: the unknown number's 65536 floors overflow an
     /// `i16` difference).
     fn floors(i: Iv) -> Option<u32> {
-        Some((i.high.whole_part_as_i16() as i32 - i.low.whole_part_as_i16() as i32 + 1) as u32)
+        Some((i.hi.whole_part_as_i16() as i32 - i.lo.whole_part_as_i16() as i32 + 1) as u32)
     }
     fn floor_fragment(i: Iv, k: u32) -> Iv {
-        let base = i.low.whole_part_as_i16() as i32 + k as i32;
+        let base = i.lo.whole_part_as_i16() as i32 + k as i32;
         // `[base, base + 1 - eps]`: a fragment spans exactly one floor.
         let (floor, top) = (P8::from_raw(base << 16), P8::from_raw((base << 16) | 0xffff));
-        Iv::new(i.low.max(floor), i.high.min(top))
+        Iv::new(i.lo.max(floor), i.hi.min(top))
     }
     /// The floors of `x + 1/2`: exact in 16.16 (raw `i64`, no wrap).
     fn rounds(i: Iv) -> Result<Option<u32>> {
         let r = |v: P8| (v.to_bits() as i32 as i64 + 0x8000) >> 16;
-        let n = r(i.high) - r(i.low) + 1;
+        let n = r(i.hi) - r(i.lo) + 1;
         Ok((n <= 65536).then_some(n as u32))
     }
     /// `[t - 1/2, t + 1/2 - eps]` of `flr(x + 1/2) == t`, cut to `i`.
     fn round_fragment(i: Iv, k: u32) -> Result<Iv> {
-        let t = ((i.low.to_bits() as i32 as i64 + 0x8000) >> 16) + k as i64;
+        let t = ((i.lo.to_bits() as i32 as i64 + 0x8000) >> 16) + k as i64;
         let (lo, hi) = ((t << 16) - 0x8000, (t << 16) + 0x7fff);
         let clamp = |v: i64| P8::from_raw(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
-        Ok(Iv::new(i.low.max(clamp(lo)), i.high.min(clamp(hi))))
+        Ok(Iv::new(i.lo.max(clamp(lo)), i.hi.min(clamp(hi))))
     }
     type Raw = u32;
     type Word = u64;
@@ -333,10 +366,9 @@ impl Arithmetic for Fixed {
 }
 
 type F = LuaF64;
-type FI = LuaF64Interval;
+type FI = Interval<LuaF64>;
 
 impl Arithmetic for Float {
-    type Ival = FI;
     type Lit = u64;
     const NAME: &'static str = "float";
     const RANGE_NOTE: &'static str = "the finite doubles (an infinity or NaN; a non-finite result is an error)";
@@ -400,6 +432,9 @@ impl Arithmetic for Float {
     fn num_eq(a: F, b: F) -> bool {
         a.eq_value(b)
     }
+    fn total_cmp(a: &F, b: &F) -> Ordering {
+        a.value().total_cmp(&b.value())
+    }
     /// `math.random() * x` with `math.random()` in `[0, 1)`: below `x`
     /// (`fl((1 - 2^-53) x) < x` for every finite `x > 0`).
     fn rnd_top(x: F) -> Option<F> {
@@ -410,12 +445,6 @@ impl Arithmetic for Float {
     }
     fn from_fixed_raw(raw: i32) -> F {
         F::new(raw as f64 / 65536.0).expect("a 16.16 constant is a finite double")
-    }
-    fn bits(v: F) -> u64 {
-        v.to_bits()
-    }
-    fn from_bits(b: u64) -> Option<F> {
-        F::new(f64::from_bits(b))
     }
     fn show(v: F) -> String {
         v.show()
@@ -429,38 +458,8 @@ impl Arithmetic for Float {
         format!("{:#018x}", v.to_bits())
     }
 
-    fn point(v: F) -> FI {
-        FI::point(v)
-    }
-    fn ival(lo: F, hi: F) -> FI {
-        FI::new(lo, hi)
-    }
-    fn bounds(i: FI) -> (F, F) {
-        (i.lo, i.hi)
-    }
-    fn as_point(i: FI) -> Option<F> {
-        i.as_point()
-    }
     fn unknown() -> FI {
         FI::unknown()
-    }
-    fn ival_add(a: FI, b: FI) -> Option<FI> {
-        a.checked_add(b)
-    }
-    fn ival_sub(a: FI, b: FI) -> Option<FI> {
-        a.checked_sub(b)
-    }
-    fn ival_mul(a: FI, b: FI) -> Option<FI> {
-        a.checked_mul(b)
-    }
-    fn ival_div(a: FI, b: FI) -> Option<FI> {
-        a.checked_div(b)
-    }
-    fn ival_neg(a: FI) -> Option<FI> {
-        Some(a.neg())
-    }
-    fn ival_abs(a: FI) -> Option<FI> {
-        Some(a.abs())
     }
     fn floors(i: FI) -> Option<u32> {
         i.floors()
@@ -511,9 +510,6 @@ impl Arithmetic for Float {
     }
 }
 
-
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,7 +525,7 @@ mod tests {
         for k in 0..2 {
             let f = Fixed::round_fragment(i, k).unwrap();
             let r = |v: P8| v.checked_add(P8::from_raw(0x8000)).unwrap().flr();
-            assert_eq!(r(f.low), r(f.high), "one value of flr(x + 1/2) on fragment {k}");
+            assert_eq!(r(f.lo), r(f.hi), "one value of flr(x + 1/2) on fragment {k}");
         }
     }
 }

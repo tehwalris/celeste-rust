@@ -12,7 +12,7 @@
 
 use std::os::raw::c_void;
 
-use celeste_core::arith::{Arithmetic, Fixed, Float};
+use celeste_core::arith::{Arithmetic, Fixed, Float, Interval};
 use celeste_core::cart_data::CART;
 use celeste_core::room::Room;
 use celeste_core::lua_f64::LuaF64;
@@ -62,7 +62,7 @@ trait TestArith: KernelLanes {
     fn grid_ok(lo: Self, c: u8) -> bool;
     /// `ForkOk(Floors, ways)`: the lane spans at most `ways` floors and the grid
     /// reaches them.
-    fn split_ok(i: Self::Ival, ways: u8) -> bool;
+    fn split_ok(i: Interval<Self>, ways: u8) -> bool;
 }
 
 /// Raw 16.16 values at and around every edge of the operations: the
@@ -103,8 +103,8 @@ impl TestArith for Fixed {
     fn grid_ok(lo: P8, c: u8) -> bool {
         lo.flr().as_raw_u32() as i32 as i64 + ((c as i64) << 16) <= i32::MAX as i64
     }
-    fn split_ok(i: <Fixed as Arithmetic>::Ival, ways: u8) -> bool {
-        Self::grid_ok(i.low, ways - 1) && Fixed::floors(i).is_some_and(|n| n <= ways as u32)
+    fn split_ok(i: Interval<Fixed>, ways: u8) -> bool {
+        Self::grid_ok(i.lo, ways - 1) && Fixed::floors(i).is_some_and(|n| n <= ways as u32)
     }
 }
 
@@ -150,7 +150,7 @@ impl TestArith for Float {
     fn grid_ok(lo: LuaF64, c: u8) -> bool {
         lo.value().floor().abs() + (c as f64) < (1u64 << 52) as f64
     }
-    fn split_ok(i: <Float as Arithmetic>::Ival, ways: u8) -> bool {
+    fn split_ok(i: Interval<Float>, ways: u8) -> bool {
         Float::floors(i).is_some_and(|n| n <= ways as u32)
     }
 }
@@ -159,7 +159,7 @@ impl TestArith for Float {
 #[derive(Clone, Copy, Debug)]
 enum V<A: Arithmetic> {
     N(A),
-    I(A::Ival),
+    I(Interval<A>),
     /// `(val, known)`: both planes' bits, `val` meaningful on unknown lanes
     /// too (the kernels' representation).
     B(bool, bool),
@@ -173,9 +173,9 @@ enum Out<R> {
     B(bool, bool),
 }
 
-fn as_ival<A: Arithmetic>(v: V<A>) -> A::Ival {
+fn as_ival<A: Arithmetic>(v: V<A>) -> Interval<A> {
     match v {
-        V::N(x) => A::point(x),
+        V::N(x) => Interval::point(x),
         V::I(i) => i,
         V::B(..) => panic!("a boolean where a number was needed"),
     }
@@ -212,15 +212,14 @@ fn arith<A: Arithmetic>(op: &Op<A>, x: V<A>, y: V<A>) -> Option<V<A>> {
     }
     let (a, b) = (as_ival(x), as_ival(y));
     Some(V::I(match op {
-        Op::Add => A::ival_add(a, b)?,
-        Op::Sub => A::ival_sub(a, b)?,
-        Op::Mul => A::ival_mul(a, b)?,
-        Op::Div => A::ival_div(a, b)?,
+        Op::Add => a.add(b)?,
+        Op::Sub => a.sub(b)?,
+        Op::Mul => a.mul(b)?,
+        Op::Div => a.div(b)?,
         // End by end: each is monotone in both operands.
         Op::Min | Op::Max => {
-            let ((al, ah), (bl, bh)) = (A::bounds(a), A::bounds(b));
             let pick = |p, q| if matches!(op, Op::Min) { A::min(p, q) } else { A::max(p, q) };
-            A::ival(pick(al, bl), pick(ah, bh))
+            Interval::new(pick(a.lo, b.lo), pick(a.hi, b.hi))
         }
         other => panic!("{other:?} of an interval never reaches a kernel"),
     }))
@@ -231,7 +230,7 @@ fn arith1<A: Arithmetic>(op: &Op<A>, x: V<A>) -> Option<V<A>> {
     let neg = matches!(op, Op::Neg);
     Some(match x {
         V::N(p) => V::N(if neg { A::neg(p)? } else { A::abs(p)? }),
-        V::I(i) => V::I(if neg { A::ival_neg(i)? } else { A::ival_abs(i)? }),
+        V::I(i) => V::I(if neg { i.neg()? } else { i.abs()? }),
         V::B(..) => panic!("{op:?} of a boolean"),
     })
 }
@@ -255,12 +254,12 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
     let tri = |t: bool, f: bool| V::B(t, t || f);
     Some(match &node.op {
         Op::Const(lo, hi) if lo == hi => V::N(A::from_lit(*lo)),
-        Op::Const(lo, hi) => V::I(A::ival(A::from_lit(*lo), A::from_lit(*hi))),
+        Op::Const(lo, hi) => V::I(Interval::new(A::from_lit(*lo), A::from_lit(*hi))),
         Op::ConstBool(b) => V::B(*b, true),
         Op::UnknownBool(_) => V::B(false, false),
         Op::Cell(c) => match row[*c as usize] {
             AV::Num(x) => V::N(x),
-            AV::Ival(lo, hi) => V::I(A::ival(lo, hi)),
+            AV::Ival(lo, hi) => V::I(Interval::new(lo, hi)),
             AV::Bool(b) => V::B(b, true),
             AV::UBool => V::B(false, false),
             other => panic!("{other:?} in an input cell"),
@@ -273,7 +272,7 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
         Op::Flr => match arg(0)? {
             V::N(x) => V::N(A::flr(x)),
             v => {
-                let (lo, hi) = A::bounds(as_ival(v));
+                let (lo, hi) = as_ival(v).ends();
                 if !A::num_eq(A::flr(lo), A::flr(hi)) {
                     return None;
                 }
@@ -282,7 +281,7 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
         },
         Op::Sin => V::N(A::sin(as_point(arg(0)?))?),
         op @ (Op::Lt | Op::Le | Op::Gt | Op::Ge) => {
-            let ((al, ah), (bl, bh)) = (A::bounds(as_ival(arg(0)?)), A::bounds(as_ival(arg(1)?)));
+            let ((al, ah), (bl, bh)) = (as_ival(arg(0)?).ends(), as_ival(arg(1)?).ends());
             match op {
                 Op::Lt => tri(A::lt(ah, bl), A::le(bh, al)),
                 Op::Le => tri(A::le(ah, bl), A::lt(bh, al)),
@@ -297,16 +296,13 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
             (V::N(x), V::N(y)) => V::B(A::num_eq(x, y), true),
             (x, y) => {
                 let (x, y) = (as_ival(x), as_ival(y));
-                match (A::as_point(x), A::as_point(y)) {
+                match (x.as_point(), y.as_point()) {
                     (Some(p), Some(q)) => V::B(A::num_eq(p, q), true),
-                    _ => {
-                        let ((xl, xh), (yl, yh)) = (A::bounds(x), A::bounds(y));
-                        V::B(false, A::lt(xh, yl) || A::lt(yh, xl))
-                    }
+                    _ => V::B(false, A::lt(x.hi, y.lo) || A::lt(y.hi, x.lo)),
                 }
             }
         },
-        Op::Same => V::B(A::bits(as_point(arg(0)?)) == A::bits(as_point(arg(1)?)), true),
+        Op::Same => V::B(as_point(arg(0)?) == as_point(arg(1)?), true),
         Op::Not => {
             let (v, k) = as_bool(arg(0)?);
             V::B(!v, k)
@@ -325,19 +321,16 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
         Op::Known => {
             let inner = g.get(node.args[0]);
             match (&inner.op, inner.args.first().map(|a| out[*a as usize])) {
-                (Op::Flr, Some(Some(V::I(i)))) => {
-                    let (lo, hi) = A::bounds(i);
-                    V::B(A::num_eq(A::flr(lo), A::flr(hi)), true)
-                }
+                (Op::Flr, Some(Some(V::I(i)))) => V::B(A::num_eq(A::flr(i.lo), A::flr(i.hi)), true),
                 _ => match arg(0)? {
                     V::B(_, known) => V::B(known, true),
-                    V::I(i) => V::B(A::as_point(i).is_some(), true),
+                    V::I(i) => V::B(i.as_point().is_some(), true),
                     V::N(_) => V::B(true, true),
                 },
             }
         }
         Op::Lo | Op::Hi => {
-            let (lo, hi) = A::bounds(as_ival(arg(0)?));
+            let (lo, hi) = as_ival(arg(0)?).ends();
             V::N(if matches!(node.op, Op::Lo) { lo } else { hi })
         }
         // A blend by the condition's `val` plane (an undecided lane blends as
@@ -350,16 +343,16 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
             }
         }
         Op::Span => {
-            let (lo, hi) = (A::bounds(as_ival(arg(0)?)).0, A::bounds(as_ival(arg(1)?)).1);
+            let (lo, hi) = (as_ival(arg(0)?).lo, as_ival(arg(1)?).hi);
             if !A::le(lo, hi) {
                 return None;
             }
-            V::I(A::ival(lo, hi))
+            V::I(Interval::new(lo, hi))
         }
         // The floor fork's fragment `c`: defined where the lane reaches it.
         Op::Frag(Cut::Floors, c) | Op::FragOk(Cut::Floors, c) | Op::Frag(Cut::Ints, c) => {
             let i = as_ival(arg(0)?);
-            if !A::grid_ok(A::bounds(i).0, *c) {
+            if !A::grid_ok(i.lo, *c) {
                 return None;
             }
             let reached = *c == 0 || A::floors(i).is_none_or(|n| n > *c as u32);
@@ -367,7 +360,7 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
                 Op::FragOk(..) => V::B(reached, true),
                 _ if !reached => return None,
                 Op::Frag(Cut::Floors, _) => V::I(A::floor_fragment(i, *c as u32)),
-                _ => V::N(A::bounds(A::floor_fragment(i, *c as u32)).0),
+                _ => V::N(A::floor_fragment(i, *c as u32).lo),
             }
         }
         Op::ForkOk(Cut::Floors, ways) => V::B(A::split_ok(as_ival(arg(0)?), *ways), true),
@@ -466,7 +459,7 @@ fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<AV<A>>], env: Option<
 fn agrees<A: Arithmetic>(got: Out<A::Raw>, want: V<A>) -> bool {
     match (got, want) {
         (Out::N(r), V::N(x)) => r == x.raw(),
-        (Out::I(lo, hi), V::I(i)) => (lo, hi) == (A::bounds(i).0.raw(), A::bounds(i).1.raw()),
+        (Out::I(lo, hi), V::I(i)) => (lo, hi) == (i.lo.raw(), i.hi.raw()),
         // A number beside an interval is its point (a select's joined arms).
         (Out::I(lo, hi), V::N(x)) => (lo, hi) == (x.raw(), x.raw()),
         (Out::B(v, k), V::B(val, known)) => (v, k) == (val, known),
