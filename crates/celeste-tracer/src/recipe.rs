@@ -47,7 +47,7 @@ macro_rules! traced {
                 Start::of(run)
             }
             fn walk(start: &Start<Self>, threads: usize) -> Result<Walked<Self>> {
-                Walked::of(crate::trace::walk::room_constant_lattice(start, threads)?)
+                crate::trace::walk::room_constant_lattice(start, threads)
             }
             fn lower(walked: Walked<Self>, threads: usize) -> Result<Vec<LoweredFrame<Self>>> {
                 crate::trace::lower::lower(walked, threads)

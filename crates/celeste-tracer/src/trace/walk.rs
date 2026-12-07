@@ -5,7 +5,7 @@
 use std::collections::{btree_map, BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 
 use celeste_core::arith::{Arithmetic, Interval};
 use celeste_engine::runtime2::{Col, Rt2, AV};
@@ -13,7 +13,7 @@ use celeste_engine::shape::Anchors;
 
 use super::domain::{Domain, Symbolic};
 use super::frame::{End, Frame, TraceSpec, Tracer};
-use super::lower::Bound;
+use super::lower::{Bound, Walked};
 use super::start::Start;
 use super::{game, shapes, widen};
 use crate::abstraction::Level;
@@ -346,7 +346,7 @@ impl<A: GraphArith> NoPlayer<A> {
 /// INTERSECT each outcome's constants into its shape's lattice, re-trace a
 /// shape that shrinks. Monotone (constant -> abstract only), so it
 /// terminates. Every frame is traced at the run's level, the kernels'.
-pub fn room_constant_lattice<A: GraphArith>(of: &Start<A>, threads: usize) -> Result<LatticeWalk<A>> {
+pub fn room_constant_lattice<A: GraphArith>(of: &Start<A>, threads: usize) -> Result<Walked<A>> {
     let mut tr = of.boot()?;
     let (mut w, mut frontier) = WalkState::start(&mut tr, of)?;
     // THE ROUNDS: each traces its frontier in parallel against a lattice
@@ -478,6 +478,50 @@ impl<A: GraphArith> WalkState<A> {
         Ok(bounds)
     }
 
+    /// Trace a job, in `tr`'s arena.
+    fn trace(&self, tr: &mut Tracer<A>, job: &WalkJob<A>) -> Result<WalkTraced<A>> {
+        let rep = &self.shapes[&job.node.0].rep;
+        let spec = TraceSpec { ival: &job.ival, bounds: &job.bounds, ..TraceSpec::new(&rep.state, &rep.consts) };
+        let f = match tr.trace(&rep.block, &spec) {
+            Ok(f) => f,
+            Err(e) => return Ok(WalkTraced::Refused(format!("{e:#}"))),
+        };
+        // The ends the frame was traced to, each once (the split pass makes
+        // several outcomes of one).
+        let mut ends: Vec<&Arc<End<A>>> = Vec::new();
+        for o in &f.outs {
+            if !ends.iter().any(|e| Arc::ptr_eq(e, &o.end)) {
+                ends.push(&o.end);
+            }
+        }
+        let spawning = |b: &Rt2<A>| !b.objects_of_type(celeste_names::global(game::PLAYER_SPAWN)).is_empty();
+        let mut outs = Vec::new();
+        for end in ends {
+            // A room that is no constant may be this room's: an error, not
+            // skipped.
+            let coord = |c: u32| end.node(c).and_then(|n| tr.it.d.as_const(&n)).and_then(A::as_i16);
+            let Some([Some(x), Some(y)]) = Anchors::room_of(&end.block).map(|xy| xy.map(coord)) else { bail!("an outcome whose room is not a constant") };
+            // The room exit is a TERMINAL, recorded and not stepped: the next
+            // room's objects belong to its own kernel set.
+            if (x, y) != self.room0 {
+                continue;
+            }
+            let entry = Entry::of(end, &tr.it.d, self.opts)?;
+            // An interval beyond the boundary's widenings came from `rnd`.
+            let widened = end.block.slots_where(self.opts, |s| widen::interval_input(s) || widen::stores_widened(s));
+            let drawn = end.fields.iter().filter(|(c, n, ty)| !ty.is_bool() && tr.it.d.is_interval(n) && !widened.contains(c));
+            let ival = drawn.map(|f| f.0).filter(|c| entry.state.contains(c)).collect();
+            let regions = successor_regions(&end.block, self.grid, |c| end.node(c).and_then(|n| tr.it.d.range_of(n)))?;
+            let spawn_phase = end.block.player_objects().is_empty() && spawning(&end.block);
+            outs.push(WalkOutcome { entry, ival, regions, respawn: self.grid.is_some() && spawn_phase && !spawning(&rep.block) });
+        }
+        let bound = super::lower::bind(&f, &tr.it.d.graph).map_err(|e| format!("{e:#}"));
+        // Decided HERE: `f.raise` names a node of this worker's arena.
+        let can_raise = tr.it.d.decide(&f.raise) != Some(false);
+        let raised = if can_raise { tr.it.raised.iter().map(|(_, why)| why.clone()).collect() } else { Vec::new() };
+        Ok(WalkTraced::Traced { frame: f, bound, outs, raised })
+    }
+
     /// The round's results, in node order: each node's frame, and each
     /// outcome into its shape's lattice, interval inputs and regions (a
     /// respawn explored into the no-player hulls). Returns whether a respawn
@@ -548,7 +592,7 @@ impl<A: GraphArith> WalkState<A> {
     /// drop is followed up at once, where it costs a trace or two - in the
     /// node it came from, and in the shapes without a player, one node each
     /// (a death, the respawn) - then new nodes are traced, the stale rest last.
-    /// (Every room: 3.0 traces a node before this order, 1.1 to 2.7 with it.)
+    /// (1.1 to 2.7 traces a node over the rooms; new nodes always first, 3.0.)
     fn frontier(&mut self) -> Vec<WalkNode> {
         let mut now: BTreeSet<WalkNode> = self.stale.iter().filter(|n| n.1.is_none() || self.probes.contains(n)).copied().collect();
         self.probes.clear();
@@ -575,8 +619,8 @@ impl<A: GraphArith> WalkState<A> {
     }
 
     /// The fixpoint reached (`rounds`: what it took, for the log): every
-    /// reachable node has its frame, or the walk fails.
-    fn finish(self, rounds: String) -> Result<LatticeWalk<A>> {
+    /// reachable node has its frame, bound, or the walk fails.
+    fn finish(self, rounds: String) -> Result<Walked<A>> {
         // Every reachable node needs a frame, or the gap shows only at runtime.
         let nodes: Vec<WalkNode> = self.shapes.iter().flat_map(|(k, s)| s.regions.iter().map(move |r| (*k, *r))).collect();
         let missing: Vec<String> = nodes
@@ -597,8 +641,12 @@ impl<A: GraphArith> WalkState<A> {
             let why: BTreeSet<&String> = self.raising.values().flatten().collect();
             eprintln!("[walk] {} of {} (shape, region) nodes have a LIVE raise row (a Lua error the tracer could not rule out): {why:?}", self.raising.len(), nodes.len());
         }
-        let reps = self.shapes.into_iter().map(|(k, s)| (k, s.rep.block)).collect();
-        Ok(LatticeWalk { reps, frames: self.frames, room: self.room0, start_key: self.start_key, start_ivals: self.start_ivals })
+        let mut walked = Walked::new(self.room0, self.start_key, self.start_ivals);
+        for (node, f) in self.frames {
+            let bound = f.bound.map_err(|e| anyhow!("the walk's frame of shape {:#x} region {:?} did not bind: {e}", node.0, node.1))?;
+            walked.add(node, &self.shapes[&node.0].rep.block, &f.frame, bound)?;
+        }
+        Ok(walked)
     }
 }
 
@@ -631,70 +679,10 @@ enum WalkTraced<A: GraphArith> {
 }
 
 /// A walk node's converged frame, its bounds, and its binding.
-pub struct WalkFrame<A: GraphArith> {
-    pub frame: Frame<A>,
-    pub bounds: InputRanges<A>,
-    pub bound: std::result::Result<Bound<A>, String>,
-}
-
-impl<A: GraphArith> WalkState<A> {
-    /// Trace a job, in `tr`'s arena.
-    fn trace(&self, tr: &mut Tracer<A>, job: &WalkJob<A>) -> Result<WalkTraced<A>> {
-        let rep = &self.shapes[&job.node.0].rep;
-        let spec = TraceSpec { ival: &job.ival, bounds: &job.bounds, ..TraceSpec::new(&rep.state, &rep.consts) };
-        let f = match tr.trace(&rep.block, &spec) {
-            Ok(f) => f,
-            Err(e) => return Ok(WalkTraced::Refused(format!("{e:#}"))),
-        };
-        // The ends the frame was traced to, each once (the split pass makes
-        // several outcomes of one).
-        let mut ends: Vec<&Arc<End<A>>> = Vec::new();
-        for o in &f.outs {
-            if !ends.iter().any(|e| Arc::ptr_eq(e, &o.end)) {
-                ends.push(&o.end);
-            }
-        }
-        let spawning = |b: &Rt2<A>| !b.objects_of_type(celeste_names::global(game::PLAYER_SPAWN)).is_empty();
-        let mut outs = Vec::new();
-        for end in ends {
-            // A room that is no constant may be this room's: an error, not
-            // skipped.
-            let coord = |c: u32| end.node(c).and_then(|n| tr.it.d.as_const(&n)).and_then(A::as_i16);
-            let Some([Some(x), Some(y)]) = Anchors::room_of(&end.block).map(|xy| xy.map(coord)) else { bail!("an outcome whose room is not a constant") };
-            // The room exit is a TERMINAL, recorded and not stepped: the next
-            // room's objects belong to its own kernel set.
-            if (x, y) != self.room0 {
-                continue;
-            }
-            let entry = Entry::of(end, &tr.it.d, self.opts)?;
-            // An interval beyond the boundary's widenings came from `rnd`.
-            let widened = end.block.slots_where(self.opts, |s| widen::interval_input(s) || widen::stores_widened(s));
-            let drawn = end.fields.iter().filter(|(c, n, ty)| !ty.is_bool() && tr.it.d.is_interval(n) && !widened.contains(c));
-            let ival = drawn.map(|f| f.0).filter(|c| entry.state.contains(c)).collect();
-            let regions = successor_regions(&end.block, self.grid, |c| end.node(c).and_then(|n| tr.it.d.range_of(n)))?;
-            let spawn_phase = end.block.player_objects().is_empty() && spawning(&end.block);
-            outs.push(WalkOutcome { entry, ival, regions, respawn: self.grid.is_some() && spawn_phase && !spawning(&rep.block) });
-        }
-        let bound = super::lower::bind(&f, &tr.it.d.graph).map_err(|e| format!("{e:#}"));
-        // Decided HERE: `f.raise` names a node of this worker's arena.
-        let can_raise = tr.it.d.decide(&f.raise) != Some(false);
-        let raised = if can_raise { tr.it.raised.iter().map(|(_, why)| why.clone()).collect() } else { Vec::new() };
-        Ok(WalkTraced::Traced { frame: f, bound, outs, raised })
-    }
-}
-
-pub struct LatticeWalk<A: GraphArith> {
-    pub start_key: ShapeKey,
-    /// Each shape's representative.
-    pub reps: BTreeMap<ShapeKey, Rt2<A>>,
-    /// Per (shape, region), its converged frame, bounds and binding.
-    pub frames: BTreeMap<WalkNode, WalkFrame<A>>,
-    /// The start room.
-    pub room: (i16, i16),
-    /// The start state's own intervals by cell, the literal or `None` (the
-    /// representative holds a blanked point there; level -1 seeds from this). A
-    /// cell absent here holds its start value in the representative.
-    pub start_ivals: BTreeMap<u32, Option<(A::Lit, A::Lit)>>,
+struct WalkFrame<A: GraphArith> {
+    frame: Frame<A>,
+    bounds: InputRanges<A>,
+    bound: std::result::Result<Bound<A>, String>,
 }
 
 #[cfg(test)]
