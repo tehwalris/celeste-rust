@@ -124,7 +124,7 @@ export class Stage {
     const face = top >= 0 && top < 3 ? 0.35 : 1;
     pose.yaw = ease(pose.yaw, lean.yaw * face, 5);
     pose.pitch = ease(pose.pitch, lean.pitch * face, 5);
-    pose.pulled = pose.pulled.map((p, i) => ease(p, top >= 0 && i >= top ? 0 : 1, 4));
+    pose.pulled = pose.pulled.map((p, i) => ease(p, top >= 0 && i >= top ? 0 : 1, 2.8));
     // (On the last tissue the thread would hide what is left.)
     pose.thread = ease(pose.thread, top === 2 ? 0.15 : 1, 4);
     pose.many = ease(pose.many, top === 3 ? 1 : 0, 4);

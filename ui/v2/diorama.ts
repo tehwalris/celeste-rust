@@ -24,7 +24,7 @@ uniform vec4 box;             // x0, y0, x1, y1: the room's pixels, y down
 uniform vec3 stand;           // the first slice's depth, between slices, how many
 uniform highp float open;     // the fold: 0 flat, pi/2 open
 uniform highp float time;
-uniform float pulled;         // a tissue: 0 in its place, 1 gone
+uniform highp float pulled;   // a tissue: 0 in its place, 1 gone
 uniform highp int kind;
 in vec3 point;
 out vec2 at;
@@ -60,7 +60,7 @@ uniform sampler2DArray ink;
 uniform vec3 high, low, snow, core;
 uniform vec3 disc;            // the sun or the moon: where, how big
 uniform vec4 tint;            // a thread's colour
-uniform float border, alpha, shaded, open, time, frame;
+uniform float border, alpha, shaded, open, time, frame, pulled;
 uniform int tissue;
 out vec4 o;
 
@@ -162,7 +162,7 @@ vec4 sheet() {
     c = mix(c, vec4(.93, .07, .2, 1.), step(.1, x) * smoothstep(w, -w, length(fract(at) - .5) - mix(.42, .8, step(.9, x))));
   }
   vec3 rgb = mix(WHITE, c.rgb, c.a) * (1. - .42 * around(front, at - vec2(3., 4.) * sin(open), 1.6));
-  return vec4(rgb, 1.) * mix(.8, .97, c.a) * (1. - edge(at, vec2(.1), vec2(127.9)));
+  return vec4(rgb, 1.) * mix(.8, .97, c.a) * (1. - edge(at, vec2(.1), vec2(127.9))) * (1. - smoothstep(.3, .8, pulled));
 }
 
 void main() {
