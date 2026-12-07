@@ -369,6 +369,16 @@ sounds like one of these. The full write-ups are in git history.
 - **Pins as `Restrict(c, c)`**: +0.15-1.25% dynamic instructions; pins
   stay their own kind.
 
+## Level -1
+
+- **The forks' table** (until 2026-12-05: 2,363 lines and a mode of the tracer:
+  uncapped move forks, selects kept, configurations counted, a declared bound on
+  the player's speed), from the lowered frames' bodies. The traced frames as they
+  are, evaluated once a (shape, cell) (plans/level-minus-one.md), lose 0.01-0.99
+  frames of it on average over 15 any% rooms (100%: -4.6 to +2.3, more where the
+  berry's ranges are tighter) and keep 0.3-1.8% more states; every room's tables
+  1,061 -> 186 s (`git show 12d621bc` has the study).
+
 ## The estimate
 
 - **A cost model of the forward** (18 stages as curves of their counts, 2,525

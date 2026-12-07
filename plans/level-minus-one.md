@@ -99,7 +99,7 @@ raise: its error, the rules above applied) is a REFUSAL of the table unless
 a case split rules it out (`never`): the condition is evaluated on every
 unit interval of one or two of the values it reads (a tile loop's
 `flr(x/8) + 3 <= (x+5)/8` on the moved `x`). Nothing is assumed of how
-Celeste moves. The one premise, as the forks' table had it: a death costs
+Celeste moves. The one premise: a death costs
 the respawn, the frames and cell of the start's own (`respawn`, the
 reference engine).
 
@@ -117,44 +117,19 @@ checked only under them, and a larger horizon builds it again.
   (room (1,0) leaves 34,752 outcomes open). Refused before anything is
   traced.
 
-## Measurements (2026-12-05)
+## Measurements
 
-Against the forks' table it replaced (`git show 12d621bc` has the study):
-
-- precision: mean loss 0.01-0.99 frames over 15 any% rooms, never larger;
-  100% within -4.6 to +2.3 frames (larger where the berry's ranges are
-  tighter: (1,3), (3,3), (0,3), (4,1), (4,0), (3,0), (2,2), each search
-  still optimal at its reference);
-- the forward: any% (2,0) 20.41M states kept against 20.34M; 100% (5,1)
-  106.9M against 105.0M, (4,3) 52.8M against 52.5M;
-- the build, 16 workers: the walk 2-11 s, the ranges 0.07-1.0 s, the
-  reach 0.03-0.13 s - (2,0) 2.5 s, 100% (4,1) 5.6 s, 100% (5,3) 7.1 s,
-  (6,1) split 13.7 s, against the forks' table's 11, 120, 120 and 28 s;
-  read from its cache 0.1 s;
-- the searches its fixtures come from, the forks' table against this one:
-  100% (6,2) h94 (arc bounds 89, 93; first wins 89, 93; optimum 93), any%
-  (4,2) h71 (bound 71, first win 70, optimum 71) and its float twin
-  unfiltered against the forks' table (bound 71, first win 69, optimum 71),
-  and the estimate's 100% (6,1) split h114 (arc bounds 112, 114; first wins
-  f222, f228; optimum 114): the same bounds, first wins, optima and
-  witnesses;
-- the rooms the profiles ran without it (the category jobs' old `l1` key),
-  now filtered: any% without it against with it (the table cold), the
-  same optima - (6,3) 3.6 s against 3.8, (2,3) 17.1 against 15.1, (0,0)
-  21.1 against 17.5, (0,1) 27.6 against 27.4, (1,1) 40.0 against 30.6,
-  (7,1) 32.4 against 20.7, (4,1) 45.9 against 38.6, (3,1) 31.8 against
-  21.6, (5,2) 43.6 against 40.1, (6,2) 45.9 against 24.7, (5,0) 7.6
-  against 5.8, (1,0) 11.6 against 10.0, (4,0) 13.4 against 15.3 (a 4.3 s
-  table), (3,0) its forward but the kernel builds 224 s against 62 (173M
-  states kept against 61M) for a 39 s table (the platform rooms, then
-  refused, below);
-- the kernel cache does not key on level -1: a filtered search's kernels
-  are the unfiltered one's ((3,0)'s three sets, the same kernel text either
-  way), and keyed on it they were built again (118 s in (3,0));
-- every room's table, cold: 185.5 s, against the forks' table's 1,061.5 s
-  over 31 rooms;
-- the forks' table's code: 2,363 lines and the tracer's level -1 mode
-  (uncapped move forks, selects kept, configurations counted).
+- The build: the walk 0.5-5 s (the `r0sx` kernels' own, loaded where either ran
+  before), the ranges 0.07-1.0 s, the reach 0.03-0.13 s on 16 workers; read from
+  its cache 0.1 s. Every room's, cold: 36 s (2026-12-07, BENCHMARK_DATA.md "The
+  trace").
+- What it saves (2026-12-05, any%, the table cold; the same optima): (3,0)'s
+  forward 224 s -> 62 (173M states kept -> 61M); (6,2) 45.9 s -> 24.7, (7,1) 32.4
+  -> 20.7, (3,1) 31.8 -> 21.6, (1,1) 40.0 -> 30.6, (4,1) 45.9 -> 38.6, (0,0) 21.1
+  -> 17.5, (5,0) 7.6 -> 5.8; a wash where the room is small ((6,3) 3.6 -> 3.8,
+  (4,0) 13.4 -> 15.3).
+- The kernel cache does not key on level -1: a filtered search's kernels are the
+  unfiltered one's.
 
 ## The platform rooms (2026-12-06)
 
