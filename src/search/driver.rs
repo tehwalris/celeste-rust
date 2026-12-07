@@ -447,7 +447,7 @@ fn arc_level<N: KernelLanes>(dir: &Path, run: &Run, horizon: u32, next: bool, re
     drop(ap.seeds);
     crate::metrics::mem_phase("arc: marks for the next level, edge files closed");
     let exit = match known {
-        Some(route) => super::known::check_level(route, &arcs.side()?, &arcs, marks.as_ref(), dir)?,
+        Some(route) => super::known::check_level(route, &arcs, marks.as_ref(), dir)?,
         None => None,
     };
     Ok((arcs, marks, exit))

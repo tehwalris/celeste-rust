@@ -17,7 +17,6 @@ use rustc_hash::FxHashSet;
 use super::backward::Winning;
 use super::arcs::Circle;
 use super::rem::{Point, Rem};
-use crate::abstraction::Level;
 use crate::frame::wins_of;
 use crate::settings::Settings;
 use crate::storage::Sk;
@@ -338,10 +337,22 @@ impl<N: Rem> Side<'_, N> {
         Ok(wins_of(b, &self.run.settings)?.iter().any(|&x| x))
     }
 
+    /// `b` as the tree holds it before the level's widening.
+    pub(crate) fn view(&self, b: &Rt2<N>) -> Result<Rt2<N>> {
+        if self.seeded { lookup_view(b) } else { Ok(b.clone_block()) }
+    }
+
+    /// `b`'s node: its shape, its key in the tree's key space (`None`: a code
+    /// the tree never stored - no node), its cell.
+    pub(crate) fn key(&self, b: &Rt2<N>) -> Result<(u64, Option<(u64, u64)>, u32)> {
+        let (shape, keys, cells) = if self.seeded { crate::frame::widened_keys(&lookup_view(b)?, self.run.level, self.keys)? } else { crate::frame::widened_keys(b, self.run.level, self.keys)? };
+        Ok((shape, keys[0], cells[0]))
+    }
+
     /// Is `b` a node whose W at step `t` holds its exact remainder?
     pub(crate) fn inside(&self, b: &Rt2<N>, t: u32) -> Result<bool> {
-        let (shape, nk, cells) = lookup_keys(b, self.run.level, self.seeded, self.keys)?;
-        let Some(i) = self.node.get(shape, nk[0], cells[0]) else { return Ok(false) };
+        let (shape, key, cell) = self.key(b)?;
+        let Some(i) = self.node.get(shape, key, cell) else { return Ok(false) };
         let q = rem_of::<N>(b)?;
         Ok(self.w.at(t, i).is_some_and(|r| r.contains(q.0, q.1)))
     }
@@ -435,15 +446,6 @@ impl<'w, C: Circle> NodeKeys<'w, C> {
     }
 }
 
-/// A concrete state's node key at `level` (`lookup_view`, widened) in the
-/// tree's key space (`None`: a code the tree never stored - no node).
-pub(super) fn lookup_keys<N: Arithmetic>(b: &Rt2<N>, level: Level, seeded: bool, keys: &KeySpace<N>) -> Result<(u64, Vec<Option<(u64, u64)>>, Vec<u32>)> {
-    if !seeded {
-        return crate::frame::widened_keys(b, level, keys);
-    }
-    crate::frame::widened_keys(&lookup_view(b, seeded)?, level, keys)
-}
-
 /// ONE PARENT'S STEP under `byte`, as the concrete search takes it: its
 /// successors (the reference engine's `frame_reads`), each with its
 /// player's cell and, unless `wins` takes it, its exact identity; and the
@@ -476,17 +478,14 @@ pub(crate) fn exact_state<N: Arithmetic>(b: &Rt2<N>, cell: u32) -> ExactRow {
     v.into_boxed_slice()
 }
 
-/// A concrete state as the tree holds it before the level's widening: with
-/// seeded balloons, each balloon's phase (a number) and `y` (a point) mapped
+/// A concrete state with SEEDED balloons as the tree holds it before the
+/// level's widening: each balloon's phase (a number) and `y` (a point) mapped
 /// to the tree's phase `[0, 1)` and bob `y` `[start - 2, start + 2]`, so its
 /// key is the node that over-approximates the state.
-pub(super) fn lookup_view<N: Arithmetic>(row: &Rt2<N>, seeded: bool) -> Result<Rt2<N>> {
+pub(super) fn lookup_view<N: Arithmetic>(row: &Rt2<N>) -> Result<Rt2<N>> {
     use celeste_engine::runtime2::{Col, AV};
     use celeste_engine::widening::{BALLOON_BOB_RAW, BALLOON_PERIOD_RAW};
     let mut rt2 = row.clone_block();
-    if !seeded {
-        return Ok(rt2);
-    }
     let ids = crate::compiled::ids();
     let num = N::from_fixed_raw;
     for obj in rt2.objects_of_type(ids.g_balloon) {

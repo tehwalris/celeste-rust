@@ -27,8 +27,6 @@ pub(crate) struct Replay<N: Arithmetic> {
     /// The step a leaf first wins at, and the winning leaves with their
     /// parents (`None`: no win by the horizon or the inputs' end).
     pub(crate) exit: Option<(u32, Vec<(u32, Rt2<N>)>)>,
-    /// Whether the run is seeded (`Settings::concrete`).
-    pub(crate) seeded: bool,
 }
 
 /// A route stepped as a layered search (`concrete::layers`): a SEARCH STEP
@@ -84,7 +82,7 @@ impl<N: Rem> Replay<N> {
         let ls = layers(&route, &mut engines, start, last, &policy, |_, _, _, _, _| {})?;
         let layers = ls.states.into_iter().enumerate().map(|(k, st)| st.into_iter().enumerate().map(|(i, b)| (if k == 0 { 0 } else { ls.back[k - 1][i].0 }, b)).collect()).collect();
         let exit = ls.won.map(|(step, wins)| (step, wins.into_iter().map(|(p, _, _, leaf)| (p, leaf)).collect()));
-        Ok(Replay { layers, merged: ls.merged, exit, seeded: s.concrete().1 })
+        Ok(Replay { layers, merged: ls.merged, exit })
     }
 
     /// The first frame a leaf wins in (`None`: none).
