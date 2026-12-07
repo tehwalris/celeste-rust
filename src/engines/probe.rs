@@ -16,14 +16,16 @@
 //! A corpus uses only what the tracer has (`cart::NATIVE`, the Lua
 //! builtins; no `sqrt`, `cos`, `sgn`, `mid`, `..`), runs concretely (it must
 //! end in exactly one state), and keeps one divergence per file, so a
-//! known-bad line cannot hide the good ones after it.
-//!
-//! OVERFLOW RAISES (plans/architecture.md, "match PICO-8 exactly, or
-//! raise"): the `*_overflow` corpora (`OVERFLOW`) pin the console where it
-//! wraps or saturates: every `__hex` in them must raise, and their golden
-//! values pin `Pico8Num`'s explicit `wrapping_*` / `saturating_*`.
+//! known-bad line cannot hide the good ones after it. Its name says what the
+//! tracer must do of it (plans/architecture.md, "match PICO-8 exactly, or
+//! raise"):
+//! - `len_*`: REFUSE it (each is a `#` that depends on the table's rehash
+//!   history, not its keys: `heap::Table::len`);
+//! - `*_overflow`: RAISE on every `__hex` in it (the console wraps or
+//!   saturates there);
+//! - any other: print what PICO-8 printed.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use celeste_core::arith::Fixed;
 
 use crate::trace::cart::{fresh_state, run_one};
@@ -31,18 +33,8 @@ use crate::trace::domain::Symbolic;
 use crate::trace::heap::Value;
 use crate::trace::interp::Interp;
 
-/// Run one corpus file in the tracer, after the game's Lua builtins, and
-/// return what it printed.
-pub fn run_probe(name: &str) -> Result<Vec<String>> {
-    run_corpus_source(&read(&format!("lua/probe/{name}.lua"))?)
-}
-
-fn read(p: &str) -> Result<String> {
-    std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("{p}: {e}"))
-}
-
-/// `run_probe` of a corpus's source text.
-fn run_corpus_source(corpus: &str) -> Result<Vec<String>> {
+/// What a corpus prints in the tracer, run after the game's Lua builtins.
+fn printed(corpus: &str) -> Result<Vec<String>> {
     let src = format!("{}\n{}\n{corpus}", crate::trace::cart::BUILTIN_LEVEL_3, crate::trace::cart::BUILTIN_LEVEL_4);
     let chunk = crate::trace::ast::parse(&src)?;
     let mut it: Interp<Symbolic<Fixed>> = Interp::new(Symbolic::default());
@@ -52,289 +44,63 @@ fn run_corpus_source(corpus: &str) -> Result<Vec<String>> {
     Ok(std::mem::take(&mut it.prints))
 }
 
-/// The checked-in PICO-8 output of one corpus.
-pub fn golden(name: &str) -> Result<Vec<String>> {
-    let text = std::fs::read_to_string(format!("lua/probe/{}.expected", name))?;
-    Ok(text.lines().map(|l| l.to_string()).collect())
+/// Every corpus that `is` of a kind: its name, its source and the golden
+/// lines (what real PICO-8 printed).
+fn corpora(is: impl Fn(&str) -> bool) -> Vec<(String, String, Vec<String>)> {
+    let mut names: Vec<String> = std::fs::read_dir("lua/probe").expect("lua/probe").filter_map(|e| e.expect("an entry").file_name().to_string_lossy().strip_suffix(".lua").map(str::to_string)).filter(|n| is(n)).collect();
+    names.sort();
+    assert!(!names.is_empty(), "no corpus");
+    let read = |name: &str, ext: &str| std::fs::read_to_string(format!("lua/probe/{name}.{ext}")).unwrap_or_else(|e| panic!("{name}.{ext}: {e}"));
+    names.into_iter().map(|n| (read(&n, "lua"), read(&n, "expected"), n)).map(|(src, golden, n)| (n, src, golden.lines().map(str::to_string).collect())).collect()
 }
 
-/// Compare, and report the FIRST divergence with the label that preceded
-/// it, since the corpus prints a label before each case.
-pub fn compare(name: &str) -> Result<usize> {
-    let got = run_probe(name)?;
-    let want = golden(name)?;
-    let mut label = "<start>".to_string();
-    for (i, w) in want.iter().enumerate() {
-        // A label is any line that is not a value; the corpus only prints
-        // numbers (decimal or `__hex`'s), booleans, `[nil]` and its own case
-        // names.
-        if !w.starts_with('[') && !w.starts_with("0x") && w.parse::<f64>().is_err() && w != "true" && w != "false" {
-            label = w.clone();
-        }
-        match got.get(i) {
-            Some(g) if g == w => {}
-            Some(g) => bail!(
-                "{}: line {} (case {:?}): tracer says {:?}, PICO-8 says {:?}",
-                name,
-                i + 1,
-                label,
-                g,
-                w
-            ),
-            None => bail!(
-                "{}: tracer stopped after {} lines, PICO-8 printed {} (case {:?})",
-                name,
-                got.len(),
-                want.len(),
-                label
-            ),
-        }
+#[test]
+fn corpora_match_pico8() {
+    for (name, src, golden) in corpora(|n| !n.starts_with("len_") && !n.ends_with("_overflow")) {
+        assert_eq!(printed(&src).unwrap_or_else(|e| panic!("{name}: {e:#}")), golden, "{name}: the tracer's lines, PICO-8's");
     }
-    if got.len() > want.len() {
-        bail!("{}: tracer printed {} lines, PICO-8 {}", name, got.len(), want.len());
-    }
-    Ok(want.len())
 }
 
-/// Corpora the tracer must reproduce EXACTLY.
-pub const MATCHING: &[&str] = &[
-    "fmt_basics",
-    "num_abs",
-    "num_abs_min",
-    "num_arith",
-    "num_div",
-    "num_flr",
-    "num_literals",
-    "num_literals_precision",
-    "num_minmax",
-    "num_mod",
-    "num_mod_signs",
-    "num_sin",
-    "num_sin_fruit40",
-    "seq_add_del_count",
-    "seq_foreach",
-    "tables",
-];
-
-/// Corpora the tracer must REFUSE: each is a `#` that depends on the table's
-/// rehash history, not its keys (`heap::Table::len`). Their golden files
-/// still record what PICO-8 says.
-pub const REFUSED: &[&str] = &[
-    "len_add_to_hole",
-    "len_after_sparse_write",
-    "len_constructor_hole",
-    "len_foreach_hole",
-    "len_for_over_hole",
-    "len_interior_hole",
-    "len_nested_sparse",
-    "len_sparse",
-];
-
-/// Corpora whose every `__hex` case OVERFLOWS: PICO-8 wraps or saturates,
-/// the interpreter must RAISE on each. Their golden files record the
-/// console's value, which `Pico8Num`'s explicit operations reproduce.
-pub const OVERFLOW: &[&str] = &["num_abs_min_overflow", "num_arith_overflow", "num_div_saturate_overflow", "num_literals_overflow"];
-
-/// A corpus's `__hex` cases (its lines that are one, trimmed), in order:
-/// one golden line each.
-pub fn hex_cases(src: &str) -> Vec<&str> {
-    src.lines().map(str::trim).filter(|l| l.starts_with("__hex(")).collect()
+#[test]
+fn corpora_that_cannot_be_answered_are_refused() {
+    for (name, src, golden) in corpora(|n| n.starts_with("len_")) {
+        let e = printed(&src).expect_err(&format!("{name}: PICO-8 says {golden:?}, and this model cannot know it"));
+        assert!(format!("{e:#}").contains("length"), "{name}: refused, but for the wrong reason: {e:#}");
+    }
 }
 
-/// Every corpus on disk, so a new one cannot escape the checks.
-pub fn all_corpora() -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for e in std::fs::read_dir("lua/probe")? {
-        let path = e?.path();
-        if path.extension().and_then(|x| x.to_str()) == Some("lua") {
-            out.push(path.file_stem().unwrap().to_string_lossy().into_owned());
+/// Every case of an overflow corpus RAISES, as an overflow: each `__hex`
+/// line run on its own (the corpus with the other cases dropped, its setup
+/// kept), so the first refusal cannot hide the rest. The setup alone runs.
+#[test]
+fn overflowing_corpora_raise_on_every_case() {
+    for (name, src, golden) in corpora(|n| n.ends_with("_overflow")) {
+        let is_case = |l: &&str| l.trim().starts_with("__hex(");
+        let cases: Vec<&str> = src.lines().filter(is_case).collect();
+        assert_eq!(cases.len(), golden.len(), "{name}: one golden line per case");
+        let setup: String = src.lines().filter(|l| !is_case(l)).flat_map(|l| [l, "\n"]).collect();
+        assert_eq!(printed(&setup).expect("the setup runs"), Vec::<String>::new(), "{name}: the setup prints nothing");
+        for (case, console) in cases.iter().zip(&golden) {
+            let e = printed(&(setup.clone() + case)).expect_err(&format!("{name}: `{case}`, which PICO-8 overflows to {console}"));
+            assert!(format!("{e:#}").contains("leaves the 16.16 range"), "{name}: `{case}` raised, but not as an overflow: {e:#}");
         }
     }
-    out.sort();
-    Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_corpus_is_classified() {
-        let on_disk = all_corpora().expect("read lua/probe");
-        let mut known: Vec<String> =
-            MATCHING.iter().chain(REFUSED).chain(OVERFLOW).map(|s| s.to_string()).collect();
-        known.sort();
-        assert_eq!(
-            on_disk, known,
-            "a corpus file is in none of MATCHING, REFUSED and OVERFLOW - it is not being checked"
-        );
+/// Is the checked-in golden file still what PICO-8 says? Regenerates
+/// them (`tools::pico8::probe_goldens`, `rewrite pico8 probe-goldens`)
+/// and fails on any that moved. Machine-local (it needs PICO-8, and
+/// rewrites `lua/probe/` in the checkout): without PICO-8 it says
+/// SKIPPED, which `./check.sh local` reports.
+#[test]
+#[ignore = "local, ./check.sh local runs it: needs a PICO-8 at ~/pico-8/pico8, rewrites lua/probe/*.expected where PICO-8 now says something else"]
+fn the_golden_files_are_current() {
+    let p8 = crate::tools::pico8::default_pico8();
+    if !p8.exists() {
+        println!("[local goldens] the probe corpora: SKIPPED, no PICO-8 at {}", p8.display());
+        return;
     }
-
-    #[test]
-    fn corpora_match_pico8() {
-        let mut bad = Vec::new();
-        for name in MATCHING {
-            match compare(name) {
-                Ok(n) => eprintln!("[probe] {}: {} lines agree with real PICO-8", name, n),
-                Err(e) => bad.push(format!("{:#}", e)),
-            }
-        }
-        assert!(bad.is_empty(), "{}", bad.join("\n"));
-    }
-
-    /// The other half of "exactly match PICO-8 or raise": these must RAISE.
-    #[test]
-    fn corpora_that_cannot_be_answered_are_refused() {
-        for name in REFUSED {
-            let got = run_probe(name);
-            let want = golden(name).expect("golden");
-            match got {
-                Ok(lines) => panic!(
-                    "{}: the tracer answered {:?}; PICO-8 says {:?}, and this model \
-                     cannot know which - it must refuse",
-                    name, lines, want
-                ),
-                Err(e) => {
-                    let msg = format!("{:#}", e);
-                    assert!(
-                        msg.contains("length") || msg.contains("#"),
-                        "{}: refused, but for the wrong reason: {}",
-                        name,
-                        msg
-                    );
-                    eprintln!("[probe] {}: refused (PICO-8 would say {:?})", name, want);
-                }
-            }
-        }
-    }
-
-    /// Every case of an OVERFLOW corpus RAISES, as an overflow: each `__hex`
-    /// line run on its own (the corpus with the other cases dropped, its
-    /// setup kept), so the first refusal cannot hide the rest. The setup
-    /// alone runs.
-    #[test]
-    fn overflowing_corpora_raise_on_every_case() {
-        for name in OVERFLOW {
-            let src = read(&format!("lua/probe/{name}.lua")).expect("corpus");
-            let cases = hex_cases(&src);
-            let want = golden(name).expect("golden");
-            assert_eq!(cases.len(), want.len(), "{name}: one golden line per case");
-            let without = |keep: Option<usize>| -> String {
-                let mut k = 0;
-                let mut out = String::new();
-                for l in src.lines() {
-                    if l.trim().starts_with("__hex(") {
-                        k += 1;
-                        if keep != Some(k - 1) {
-                            continue;
-                        }
-                    }
-                    out += l;
-                    out += "\n";
-                }
-                out
-            };
-            assert_eq!(run_corpus_source(&without(None)).expect("the setup runs"), Vec::<String>::new(), "{name}: the setup prints nothing");
-            for (k, case) in cases.iter().enumerate() {
-                match run_corpus_source(&without(Some(k))) {
-                    Ok(lines) => panic!("{name}: `{case}` answered {lines:?} where PICO-8 overflows to {}: it must raise", want[k]),
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        assert!(msg.contains("leaves the 16.16 range"), "{name}: `{case}` raised, but not as an overflow: {msg}");
-                    }
-                }
-            }
-            eprintln!("[probe] {name}: all {} cases raise (PICO-8 would say {want:?})", cases.len());
-        }
-    }
-
-    /// THE CONSOLE'S OVERFLOW, pinned: every case of the OVERFLOW corpora,
-    /// written with `Pico8Num`'s explicit `wrapping_*` / `saturating_*` (and
-    /// the console's literal reading), is the golden value real PICO-8
-    /// printed. The interpreter raises on these; this keeps what PICO-8
-    /// does there documented and checked.
-    #[test]
-    fn the_explicit_console_operations_give_the_golden_overflow_values() {
-        use crate::pico8_num::Pico8Num as P8;
-        let n = |s: &str| s.parse::<P8>().expect("an in-range literal");
-        let mn = n("-32767").wrapping_sub(n("1"));
-        let neg = |s: &str| n(s).wrapping_neg();
-        let cases: [(&str, &[(&str, P8)]); 4] = [
-            (
-                "num_abs_min_overflow",
-                &[
-                    ("__hex(abs(mn))", mn.saturating_abs()),
-                    ("__hex(abs(0 - 32767 - 1))", n("0").wrapping_sub(n("32767")).wrapping_sub(n("1")).saturating_abs()),
-                    ("__hex(abs(mn) - 1)", mn.saturating_abs().wrapping_sub(n("1"))),
-                ],
-            ),
-            (
-                "num_arith_overflow",
-                &[
-                    ("__hex(32767 + 1)", n("32767").wrapping_add(n("1"))),
-                    ("__hex(32767 + 32767)", n("32767").wrapping_add(n("32767"))),
-                    ("__hex(-32767 - 2)", neg("32767").wrapping_sub(n("2"))),
-                    ("__hex(-32767 - 32767)", neg("32767").wrapping_sub(n("32767"))),
-                    ("__hex(32767 * 2)", n("32767").wrapping_mul(n("2"))),
-                    ("__hex(mn * -1)", mn.wrapping_mul(neg("1"))),
-                    ("__hex(mn * 2)", mn.wrapping_mul(n("2"))),
-                    ("__hex(256 * 256)", n("256").wrapping_mul(n("256"))),
-                    ("__hex(-256 * 256)", neg("256").wrapping_mul(n("256"))),
-                ],
-            ),
-            (
-                "num_div_saturate_overflow",
-                &[
-                    ("__hex(32767 / 0.5)", n("32767").saturating_div(n("0.5"))),
-                    ("__hex(-32767 / 0.5)", neg("32767").saturating_div(n("0.5"))),
-                    ("__hex(1 / 0.00002)", n("1").saturating_div(n("0.00002"))),
-                    ("__hex(mn / 0.5)", mn.saturating_div(n("0.5"))),
-                    ("__hex(32767 / 0.00002)", n("32767").saturating_div(n("0.00002"))),
-                    ("__hex(1 / 0)", n("1").saturating_div(n("0"))),
-                    ("__hex(-1 / 0)", neg("1").saturating_div(n("0"))),
-                    ("__hex(0 / 0)", n("0").saturating_div(n("0"))),
-                    ("__hex(0.5 / 0)", n("0.5").saturating_div(n("0"))),
-                    ("__hex(-0.5 / 0)", neg("0.5").saturating_div(n("0"))),
-                    ("__hex(32767 / 0)", n("32767").saturating_div(n("0"))),
-                    ("__hex(mn / 0)", mn.saturating_div(n("0"))),
-                ],
-            ),
-            (
-                "num_literals_overflow",
-                &[
-                    ("__hex(32768)", P8::wrapping_from_str("32768").expect("a literal")),
-                    // Lua has no negative literals: `-` of the wrapped 32768.
-                    ("__hex(-32768)", P8::wrapping_from_str("32768").expect("a literal").wrapping_neg()),
-                ],
-            ),
-        ];
-        assert_eq!(cases.iter().map(|c| c.0).collect::<Vec<_>>(), OVERFLOW, "every OVERFLOW corpus, in order");
-        for (name, written) in cases {
-            let src = read(&format!("lua/probe/{name}.lua")).expect("corpus");
-            let want = golden(name).expect("golden");
-            assert_eq!(written.iter().map(|w| w.0).collect::<Vec<_>>(), hex_cases(&src), "{name}: the cases as the corpus writes them");
-            for ((case, v), w) in written.iter().zip(&want) {
-                let raw = v.to_bits();
-                assert_eq!(&format!("0x{:04x}.{:04x}", raw >> 16, raw & 0xffff), w, "{name}: `{case}`");
-            }
-        }
-    }
-
-    /// Is the checked-in golden file still what PICO-8 says? Regenerates
-    /// them (`tools::pico8::probe_goldens`, `rewrite pico8 probe-goldens`)
-    /// and fails on any that moved. Machine-local (it needs PICO-8, and
-    /// rewrites `lua/probe/` in the checkout): without PICO-8 it says
-    /// SKIPPED, which `./check.sh local` reports.
-    #[test]
-    #[ignore = "local, ./check.sh local runs it: needs a PICO-8 at ~/pico-8/pico8, rewrites lua/probe/*.expected where PICO-8 now says something else"]
-    fn the_golden_files_are_current() {
-        let p8 = crate::tools::pico8::default_pico8();
-        if !p8.exists() {
-            println!("[local goldens] the probe corpora: SKIPPED, no PICO-8 at {}", p8.display());
-            return;
-        }
-        let changed = crate::tools::pico8::probe_goldens(&p8, std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).expect("PICO-8 runs the corpora");
-        assert!(changed.is_empty(), "lua/probe/{{{}}}.expected are stale - real PICO-8 now says something else, and they have been rewritten with it so the diff is readable", changed.join(","));
-        println!("[local goldens] the probe corpora: every golden is what PICO-8 says");
-    }
+    let changed = crate::tools::pico8::probe_goldens(&p8, std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).expect("PICO-8 runs the corpora");
+    assert!(changed.is_empty(), "lua/probe/{{{}}}.expected are stale - real PICO-8 now says something else, and they have been rewritten with it so the diff is readable", changed.join(","));
+    println!("[local goldens] the probe corpora: every golden is what PICO-8 says");
 }

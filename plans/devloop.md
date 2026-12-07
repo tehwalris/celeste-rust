@@ -306,7 +306,7 @@ The steps run in four lanes:
   witness replayed in the fixed engine from the start it was found at (its
   listing line's `jank=J|-`), its first input on the frame the player is
   created (plans/correctness.md C16).
-  `engines::probe::tests::the_golden_files_are_current` runs every probe
+  `engines::probe::the_golden_files_are_current` runs every probe
   corpus on a real PICO-8 (`rewrite pico8 probe-goldens`) and fails where
   its golden moved (rewritten in `lua/probe/`: read the diff). Where the
   store or PICO-8 is absent, its test passes and prints SKIPPED, the run's
