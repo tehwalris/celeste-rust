@@ -89,56 +89,36 @@ fn configurations<A: GraphArith>(graph: &Graph<A>, oi: usize, out: &Roots, forks
         }
         classes = next;
     }
-    // A DEAD fork (every fragment gives the same fields and error, and the
-    // same `live` once its own validity is set aside) is taken once, validity
-    // true (`ANY_VALID`): the OR of its fragments' validities is the lane
-    // covered. Decided here once: dead so, it is dead in every class. A fork
-    // this misses is checked per class below; one both miss is enumerated,
-    // which costs candidates and never a row.
-    let dead_everywhere: std::collections::BTreeSet<u8> = parts
-        .iter()
-        .copied()
-        .filter(|&d| graph.fork_ways(d) >= 2)
-        .filter(|&d| {
-            let any: Vec<Vec<u8>> = (0..graph.fork_ways(d))
-                .map(|v| {
-                    let mut c = open.clone();
-                    c[d as usize] = v | ANY_VALID;
-                    c
-                })
-                .collect();
-            let raw: Vec<Vec<NodeId>> = any.iter().map(|c| roots_under(c)).collect();
-            raw.iter().all(|r| *r == raw[0])
-        })
-        .collect();
     for m in classes {
-        // Move forks keep their traced arity, which their `ForkOk` premise checks.
-        let valid: Vec<u8> = parts.iter().map(|&d| graph.fork_ways(d)).collect();
         let values: Vec<Vec<u8>> = parts
             .iter()
-            .enumerate()
-            .map(|(i, &d)| {
-                let with = |v: u8| {
+            .map(|&d| {
+                // Move forks keep their traced arity, which their `ForkOk` premise checks.
+                let ways = graph.fork_ways(d);
+                let mut each = |valid: u8| -> Vec<Vec<NodeId>> {
                     let mut c = m.clone();
-                    c[d as usize] = v;
-                    c
+                    let mut under = |v: u8| {
+                        c[d as usize] = v | valid;
+                        roots_under(&c)
+                    };
+                    (0..ways).map(&mut under).collect()
                 };
-                // Dead for the whole outcome (above), or for this class.
-                if dead_everywhere.contains(&d) {
-                    return vec![ANY_VALID];
-                }
-                if valid[i] >= 2 {
-                    let raw: Vec<Vec<NodeId>> = (0..valid[i]).map(|v| roots_under(&with(v | ANY_VALID))).collect();
-                    if raw.iter().all(|r| *r == raw[0]) {
+                // A DEAD fork (every fragment gives the same fields and error,
+                // and the same `live` once its own validity is set aside) is
+                // taken once, validity true (`ANY_VALID`): the OR of its
+                // fragments' validities is the lane covered.
+                if ways >= 2 {
+                    let any = each(ANY_VALID);
+                    if any.iter().all(|r| *r == any[0]) {
                         return vec![ANY_VALID];
                     }
                 }
-                if valid[i] <= 2 {
-                    return (0..valid[i]).collect();
+                if ways <= 2 {
+                    return (0..ways).collect();
                 }
-                // Per fork, its values that agree.
-                let sigs: Vec<Vec<NodeId>> = (0..valid[i]).map(|v| roots_under(&with(v))).collect();
-                (0..valid[i]).filter(|&v| !sigs[..v as usize].contains(&sigs[v as usize])).collect()
+                // Its values that agree.
+                let sigs = each(0);
+                (0..ways).filter(|&v| !sigs[..v as usize].contains(&sigs[v as usize])).collect()
             })
             .collect();
         let total: u64 = values.iter().map(|v| v.len() as u64).product();
@@ -175,43 +155,34 @@ fn decide<A: GraphArith>(sp: &Graph<A>, cands: &mut [Body], room: Option<&celest
 /// where some candidate declined (also in the three-valued masks, both read
 /// where they MAY hold) and is kept where some candidate kept it.
 fn fuse<A: GraphArith>(mut sp: Graph<A>, cands: Vec<Body>) -> (Graph<A>, Vec<Body>) {
-    let bodies: Vec<Body> = {
-        let mut groups: Vec<Vec<Body>> = Vec::new();
-        let mut index: BTreeMap<(usize, Vec<NodeId>), usize> = BTreeMap::new();
-        for c in cands {
-            if matches!(sp.get(c.roots.live).op, Op::ConstBool(false)) {
-                continue;
-            }
-            let key = (c.outcome, c.roots.row());
-            match index.get(&key) {
-                Some(&gi) => groups[gi].push(c),
-                None => {
-                    index.insert(key, groups.len());
-                    groups.push(vec![c]);
-                }
-            }
+    let mut groups: Vec<Vec<Body>> = Vec::new();
+    let mut index: BTreeMap<(usize, Vec<NodeId>), usize> = BTreeMap::new();
+    for c in cands {
+        if matches!(sp.get(c.roots.live).op, Op::ConstBool(false)) {
+            continue;
         }
-        groups
-            .into_iter()
-            .map(|members| {
-                let shared = members.iter().all(|m| m.roots.error == members[0].roots.error);
-                let fused_error = if shared {
-                    members[0].roots.error
-                } else {
-                    members.iter().fold(sp.leaf(Op::ConstBool(false)), |e, m| {
-                        let here = sp.fold(Op::And, vec![m.roots.live, m.roots.error]);
-                        sp.fold(Op::Or, vec![e, here])
-                    })
-                };
-                let fused_live = members.iter().skip(1).fold(members[0].roots.live, |l, m| sp.fold(Op::Or, vec![l, m.roots.live]));
-                let mut b = members.into_iter().next().expect("a group has a member");
-                b.roots.error = fused_error;
-                b.roots.live = fused_live;
-                b
+        let at = *index.entry((c.outcome, c.roots.row())).or_insert(groups.len());
+        if at == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[at].push(c);
+    }
+    let mut fused = |members: Vec<Body>| {
+        let shared = members.iter().all(|m| m.roots.error == members[0].roots.error);
+        let error = if shared {
+            members[0].roots.error
+        } else {
+            members.iter().fold(sp.leaf(Op::ConstBool(false)), |e, m| {
+                let here = sp.fold(Op::And, vec![m.roots.live, m.roots.error]);
+                sp.fold(Op::Or, vec![e, here])
             })
-            .collect()
+        };
+        let live = members.iter().skip(1).fold(members[0].roots.live, |l, m| sp.fold(Op::Or, vec![l, m.roots.live]));
+        let mut b = members.into_iter().next().expect("a group has a member");
+        (b.roots.error, b.roots.live) = (error, live);
+        b
     };
-
+    let bodies = groups.into_iter().map(&mut fused).collect();
     (sp, bodies)
 }
 
