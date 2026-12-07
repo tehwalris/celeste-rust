@@ -384,11 +384,10 @@ For a profile, `perf record -g -m 8 -- rewrite bench frame ...`:
 A start room's kernel set at one `--level` under the run's flags, no tree:
 the walk and the lowering as a search builds them (no kernel cache), then
 per FUNCTION (a TSV line; `transpile::share`) the kernels it is, its first
-one's name and region, their fused nodes, bodies and roots, its IR bytes
+one's name and region, their fused nodes and bodies, its IR bytes
 and the parts it is cut into (`asm::llvm::parts`; `REFUSED` past the
 budget). `--llc` builds each ONE AT A TIME, so `llc`'s wall time is its
-own. `--ir DIR` keeps the IR, a cut function's also whole
-(`<sym>.whole.ll`), so `llc` can be studied on the files alone
+own. `--ir DIR` keeps the IR, so `llc` can be studied on the files alone
 (`-time-passes`, `perf stat -e instructions:u`: on a loaded machine count
 instructions; peak memory with `/usr/bin/time -f %M llc ...`, not from
 inside `rewrite`, whose own high-water mark a spawned child inherits).

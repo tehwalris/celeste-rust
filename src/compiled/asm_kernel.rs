@@ -17,7 +17,7 @@ use celeste_tracer::recipe::Recipe;
 use celeste_tracer::trace::lower::LoweredFrame;
 
 use crate::storage::stats::S;
-use crate::transpile::asm::{AsmCtx, CollisionEnv, Compiled, Loaded, OverBudget, PartSize, SYM};
+use crate::transpile::asm::{AsmCtx, CollisionEnv, Compiled, Loaded, OverBudget, SYM};
 use celeste_core::room::Room;
 use crate::transpile::gates::{Gate, Gates};
 use crate::transpile::graph::Ty;
@@ -626,7 +626,7 @@ impl<N: KernelLanes> Registry<N> {
         let size = |f: &Vec<usize>| f.iter().map(|si| refs[*si].fused.len()).max().unwrap_or(0);
         let built = pool.map_mut(&mut functions, |f| size(f) as u64, |_, f| {
             let t = std::time::Instant::now();
-            let (recipes, ll) = N::emit(&members(&refs, f), PartSize::KERNELS).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
+            let (recipes, ll) = N::emit(&members(&refs, f)).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
             let emit_s = t.elapsed().as_secs_f64();
             let name = recipes[0].compiled.name.clone();
             let (file, code, secs) = store.code(&ll, &name).with_context(|| format!("building shape {} ({name}, region {:?})", f[0], recipes[0].region))?;
@@ -738,25 +738,20 @@ pub struct KernelCost {
     pub sym: String,
     pub region: Option<Region>,
     pub kernels: usize,
-    /// Its kernels' fused graphs' nodes, the bodies and the roots they read.
+    /// Its kernels' fused graphs' nodes, and their bodies.
     pub fused_nodes: usize,
     pub bodies: usize,
-    pub roots: usize,
-    pub ir_bytes: usize,
-    /// The parts it is cut into (`transpile::asm::PartSize`; 0: whole).
-    pub parts: usize,
-    /// Over the budget (`transpile::asm::OverBudget`): its live instructions;
-    /// its IR the whole one, not built.
-    pub refused: Option<usize>,
+    /// Its IR's bytes and the parts it is cut into (0: whole); or its live
+    /// instructions, refused over the budget (`transpile::asm::OverBudget`).
+    pub emitted: std::result::Result<(usize, usize), usize>,
     /// `llc`'s seconds (`None`: not built).
     pub llc: Option<f64>,
 }
 
 /// THE KERNEL BUILD, measured (`rewrite bench kernels`): `run`'s start-room set
 /// as a build without the cache makes it, each function's IR written to `ir`
-/// (`<sym>.ll`; one cut into parts also whole, `<sym>.whole.ll`; one over the
-/// budget only whole) and, with `build`, built ONE AT A TIME (`llc`'s wall time
-/// its own); `each` sees every function.
+/// (`<sym>.ll`) and, with `build`, built ONE AT A TIME (`llc`'s wall time its
+/// own); `each` sees every function.
 pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::path::Path>, build: bool, mut each: impl FnMut(&KernelCost) -> Result<()>) -> Result<()> {
     let refs = lowered::<N>(run)?;
     if let Some(dir) = ir {
@@ -764,27 +759,27 @@ pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::
     }
     for f in crate::transpile::share::functions(&refs, run.settings.threads())? {
         let frames = members(&refs, &f);
-        let whole = || N::emit(&frames, PartSize::WHOLE);
-        // As built; a function over the budget whole (it is refused).
-        let ((recipes, ll), refused) = match N::emit(&frames, PartSize::KERNELS) {
-            Ok(built) => (built, None),
-            Err(e) => match e.downcast_ref::<OverBudget>() {
-                Some(o) => (whole()?, Some(o.live)),
-                None => return Err(e.context(format!("emitting shape {}", f[0]))),
-            },
-        };
-        let sym = recipes[0].compiled.name.clone();
-        let parts = ll.matches(&format!("define internal void @{SYM}.p")).count();
-        if let Some(dir) = ir {
-            std::fs::write(dir.join(format!("{sym}{}.ll", if refused.is_some() { ".whole" } else { "" })), &ll)?;
-            if parts > 0 {
-                std::fs::write(dir.join(format!("{sym}.whole.ll")), whole()?.1)?;
+        let (si, first) = frames[0];
+        let sym = celeste_tracer::recipe::kernel_name(first.node.0, si);
+        let sum = |of: fn(&LoweredFrame<N>) -> usize| frames.iter().map(|f| of(f.1)).sum();
+        let mut cost = KernelCost { sym, region: first.node.1, kernels: f.len(), fused_nodes: sum(|f| f.fused.len()), bodies: sum(|f| f.bodies.len()), emitted: Err(0), llc: None };
+        match N::emit(&frames) {
+            Ok((_, ll)) => {
+                cost.emitted = Ok((ll.len(), ll.matches(&format!("define internal void @{SYM}.p")).count()));
+                if let Some(dir) = ir {
+                    std::fs::write(dir.join(format!("{}.ll", cost.sym)), &ll)?;
+                }
+                if build {
+                    let (_, secs) = crate::transpile::asm::build(&ll, &cost.sym).with_context(|| format!("building {}", cost.sym))?;
+                    cost.llc = Some(secs.llc);
+                }
             }
+            Err(e) => match e.downcast_ref::<OverBudget>() {
+                Some(o) => cost.emitted = Err(o.live),
+                None => return Err(e.context(format!("emitting shape {si}"))),
+            },
         }
-        let llc = (build && refused.is_none()).then(|| crate::transpile::asm::build(&ll, &sym).map(|(_, secs)| secs.llc).with_context(|| format!("building {sym}"))).transpose()?;
-        let sum = |of: fn(&Recipe<N>) -> usize| recipes.iter().map(of).sum();
-        let (fused_nodes, bodies, roots) = (sum(|r| r.fused_nodes), sum(|r| r.bodies.len()), sum(|r| r.compiled.n_roots));
-        each(&KernelCost { sym, region: recipes[0].region, kernels: f.len(), fused_nodes, bodies, roots, ir_bytes: ll.len(), parts, refused, llc })?;
+        each(&cost)?;
     }
     Ok(())
 }
@@ -799,7 +794,7 @@ pub(crate) fn ir_digest<N: KernelLanes>(run: &crate::settings::Run) -> Result<(u
     let mut functions = crate::transpile::share::functions(&refs, run.settings.threads())?;
     let pool = crate::par::Pool::new(run.settings.threads()).stack(128 * 1024 * 1024);
     let irs = pool.map_mut(&mut functions, |f| refs[f[0]].fused.len() as u64, |_, f| {
-        let (recipes, ll) = N::emit(&members(&refs, f), PartSize::KERNELS)?;
+        let (recipes, ll) = N::emit(&members(&refs, f))?;
         let kernels: Vec<_> = recipes.iter().map(|r| (&r.compiled.name, r.region.map(|r| (r.ix, r.iy)), &r.error)).collect();
         Ok(bytes_hash(bytes_hash(ll.len() as u64, ll.as_bytes()), &bincode::serialize(&kernels)?))
     })?;
@@ -1135,7 +1130,7 @@ mod tests {
     use crate::abstraction::Level;
     use crate::settings::{Run, Settings};
     use crate::trace::walk::RegionGrid;
-    use crate::transpile::asm::{compile_and_load, Read, Root};
+    use crate::transpile::asm::{compile, Read, Root};
     use celeste_core::pico8_num::Pico8Num as P8;
 
     /// A kernel refused for its size names the grid that makes it smaller,
@@ -1190,7 +1185,7 @@ mod tests {
                 ran += 1;
                 let may = |node| Root { node, read: Read::May };
                 let roots: Vec<Root> = f.bodies.iter().flat_map(|b| [may(b.roots.live), may(b.roots.error)]).collect();
-                let (c, l) = compile_and_load(&f.fused, &roots, "bodies").expect("compiled");
+                let (c, l) = crate::compiled::asm_tests::load(compile(&f.fused, &roots, "bodies").expect("compiled"), "bodies");
                 let mut lanes: Vec<Vec<AV<P8>>> = Vec::new();
                 for row in rows {
                     lanes.push(row.clone());

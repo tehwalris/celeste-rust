@@ -52,7 +52,7 @@ fn rebuilt_explains<N: KernelLanes>(run: &Run, row: &Rt2<N>, key: (u64, Option<c
     // The function it is, with its other kernels.
     let functions = crate::transpile::share::functions(&refs, 1)?;
     let f = functions.iter().find(|f| f.contains(&si)).expect("every kernel is one of the functions'");
-    let (recipes, ll) = N::emit(&crate::compiled::asm_kernel::members(&refs, f), crate::transpile::asm::PartSize::KERNELS)?;
+    let (recipes, ll) = N::emit(&crate::compiled::asm_kernel::members(&refs, f))?;
     let compiled = recipes.into_iter().find(|r| (r.shape, r.region) == key).expect("its recipe").compiled;
     let sym = &compiled.name;
     let (code, _) = crate::transpile::asm::build(&ll, sym)?;

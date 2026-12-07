@@ -365,7 +365,7 @@ macro_rules! ins {
 
 mod float;
 mod parts;
-pub use parts::{OverBudget, PartSize};
+pub use parts::{OverBudget, PART};
 
 impl<A: LlArith> Emit<'_, A> {
     /// Node `id`'s value, a call-out's result loaded from the buffer (again
@@ -1061,32 +1061,25 @@ impl Emit<'_, Fixed> {
     }
 }
 
-/// 16.16's kernel: its layouts and its IR (`GraphArith::compile_kernel`).
-pub fn compile_fixed(g: &Graph<Fixed>, roots: &[Root], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
-    compile_with(g, roots, sym, false, cut, |e, id| e.lower_node(id))
-}
-
-/// The doubles' kernel, its body over two halves of eight lanes.
-pub fn compile_float(g: &Graph<Float>, roots: &[Root], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
-    compile_with(g, roots, sym, true, cut, |e, id| e.lower_node_f64(id))
-}
-
 /// The kernel computing `roots` of `g` as the function `sym`, its layouts
 /// and its IR (the text digest and frame are `jit::build`'s, unset here).
 pub fn compile<A: GraphArith>(g: &Graph<A>, roots: &[Root], sym: &str) -> Result<(Compiled, String)> {
-    A::compile_kernel(g, roots, sym, PartSize::KERNELS)
+    A::compile_kernel(g, roots, sym, PART)
 }
 
-/// `compile`, the body cut into parts by `cut` (`PartSize::KERNELS`: the
-/// kernels'; `WHOLE`: never, `bench kernels`' comparison; the tests cut
-/// every kernel into parts of one instruction).
-pub fn compile_cut<A: GraphArith>(g: &Graph<A>, roots: &[Root], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
-    A::compile_kernel(g, roots, sym, cut)
+/// 16.16's `GraphArith::compile_kernel`.
+pub fn compile_fixed(g: &Graph<Fixed>, roots: &[Root], sym: &str, part: usize) -> Result<(Compiled, String)> {
+    compile_with(g, roots, sym, false, part, |e, id| e.lower_node(id))
 }
 
-/// `compile` with the arithmetic's lowering (`lower`, one node), lane
-/// layout (`halves`) and cut into parts (`size`).
-fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: bool, size: PartSize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<()>) -> Result<(Compiled, String)> {
+/// The doubles', its body over two halves of eight lanes.
+pub fn compile_float(g: &Graph<Float>, roots: &[Root], sym: &str, part: usize) -> Result<(Compiled, String)> {
+    compile_with(g, roots, sym, true, part, |e, id| e.lower_node_f64(id))
+}
+
+/// `compile_kernel` with the arithmetic's lowering (`lower`, one node) and
+/// lane layout (`halves`).
+fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: bool, part: usize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<()>) -> Result<(Compiled, String)> {
     let nodes: Vec<NodeId> = roots.iter().map(|r| r.node).collect();
     let live = g.reachable(&nodes);
     let (cells, input_types, input_offsets, input_bytes) = input_layout(g, &live);
@@ -1126,7 +1119,7 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: boo
         }
     }
     // A large body in parts (`parts`), its crossing values past the roots.
-    let (ll, out_bytes) = match parts::cut(sym, &e.body, out_bytes, size)? {
+    let (ll, out_bytes) = match parts::cut(sym, &e.body, out_bytes, part)? {
         parts::Body::Whole(body) => (module(sym, &body, e.buf, halves.then_some((input_bytes, out_bytes)), ""), out_bytes),
         parts::Body::Parts(c) => (module(sym, &c.calls, e.buf, halves.then_some((input_bytes, c.out_bytes)), &c.parts), c.out_bytes),
     };

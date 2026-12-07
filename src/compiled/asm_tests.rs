@@ -21,7 +21,7 @@ use celeste_core::pico8_num::Pico8Num as P8;
 use celeste_engine::runtime2::{Col, AV};
 
 use crate::compiled::asm_kernel::{pack_input, KernelLanes};
-use crate::transpile::asm::{compile, compile_and_load, AsmCtx, CollisionEnv, Compiled, Loaded, PartSize, Root};
+use crate::transpile::asm::{compile, AsmCtx, CollisionEnv, Compiled, Loaded, Root};
 use crate::transpile::graph::{Cut, Graph, NodeId, Op, Ty, Unknown};
 
 /// A tiny deterministic PRNG (splitmix64), so the tests need no `rand`.
@@ -411,8 +411,16 @@ fn roots_of(nodes: &[NodeId]) -> Vec<Root> {
     nodes.iter().map(|n| Root::from(*n)).collect()
 }
 
+/// The kernel `sym`, compiled, from its IR.
+pub(super) fn load((mut compiled, ll): (Compiled, String), sym: &str) -> (Compiled, Loaded) {
+    let (code, _) = crate::transpile::asm::build(&ll, sym).expect("build");
+    compiled.built(&code);
+    (compiled, Loaded::of(&code, sym, sym).expect("load"))
+}
+
 fn build<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, Loaded) {
-    compile_and_load(g, &roots_of(roots), &format!("kernel_{tag}")).expect("compile and load")
+    let sym = format!("kernel_{tag}");
+    load(compile(g, &roots_of(roots), &sym).expect("compile"), &sym)
 }
 
 /// `build` with the body CUT into parts of one instruction (`llvm::parts`):
@@ -420,9 +428,9 @@ fn build<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, 
 /// buffer, in its own type.
 fn build_cut<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, Loaded) {
     let sym = format!("kernel_{tag}_cut");
-    let (compiled, ll) = crate::transpile::asm::compile_cut(g, &roots_of(roots), &sym, PartSize { part: 1, above: 0 }).expect("compile");
-    assert!(ll.contains(&format!("@{sym}.p1(")), "{tag}: the body is cut into parts");
-    crate::transpile::asm::load(compiled, &ll, &sym).expect("build and load")
+    let compiled = A::compile_kernel(g, &roots_of(roots), &sym, 1).expect("compile");
+    assert!(compiled.1.contains(&format!("@{sym}.p1(")), "{tag}: the body is cut into parts");
+    load(compiled, &sym)
 }
 
 /// Run up to sixteen lanes (`rows[j]`: lane `j`'s cells); the output buffer.
