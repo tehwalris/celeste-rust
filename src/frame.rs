@@ -792,6 +792,12 @@ impl<N: Arithmetic> Visited<N> {
     pub(crate) fn len(&self) -> usize {
         self.shards.values().map(|s| s.len()).sum()
     }
+    /// As a marks file (`save_marks`).
+    #[cfg(test)]
+    pub(crate) fn save(&self, path: &Path, horizon: u32) -> Result<()> {
+        let rows = self.shards.iter().flat_map(|(&(shape, cell), keys)| keys.iter().map(move |(&key, &d)| mark_row(shape, key, cell, d, horizon)));
+        save_marks(path, rows.collect(), horizon, &self.keys)
+    }
 }
 
 /// The first win of a tree complete through `horizon`; `None` if it is not.
@@ -850,6 +856,21 @@ mod tests {
             assert!(!f.exists(), "{} survived a fresh start", f.display());
         }
         assert!(crate::storage::layer::frame_exists(dir, 0), "frame 0 checkpointed");
+    }
+
+    /// A marks file is its tree's arithmetic's: read in the other, its keys'
+    /// codes would be other states'.
+    #[test]
+    fn a_marks_file_opens_in_its_own_arithmetic_alone() {
+        use celeste_core::arith::{Fixed, Float};
+        use crate::storage::file::open_value;
+        let dir = crate::testutil::TestDir::new("marks-arith");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("marks.bin");
+        save_marks::<Float>(&path, Vec::new(), 12, &Default::default()).expect("save");
+        assert!(open_value::<Float>(&path).is_ok() && open_value::<Fixed>(&path).is_err());
+        save_marks::<Fixed>(&path, Vec::new(), 12, &Default::default()).expect("save");
+        assert!(open_value::<Fixed>(&path).is_ok() && open_value::<Float>(&path).is_err());
     }
 
     /// THE HULL FORWARD LIES BETWEEN THE EXACT REACH AND THE WIDENED FORWARD,

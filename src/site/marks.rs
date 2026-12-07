@@ -230,9 +230,12 @@ mod tests {
         let dir = crate::testutil::TestDir::new("ui-marks");
         std::fs::create_dir_all(&dir).unwrap();
         let save = |name: &str, rows: &[((u64, u64), u32, u64, u16)]| {
+            let mut v = crate::frame::Visited::<celeste_core::arith::Fixed>::new(Default::default());
+            for &(key, cell, shape, deadline) in rows {
+                v.insert_until(shape, key, cell, deadline);
+            }
             let path = dir.join(name);
-            let rows: std::collections::BTreeSet<_> = rows.iter().map(|&(key, cell, shape, deadline)| crate::frame::mark_row(shape, key, cell, deadline, 9)).collect();
-            crate::frame::save_marks::<celeste_core::arith::Fixed>(&path, rows.into_iter().collect(), 9, &Default::default()).unwrap();
+            v.save(&path, 9).unwrap();
             scan_marks(MarksMap::open(&path, crate::settings::Arith::Fixed).unwrap(), &path, 2).unwrap()
         };
         let slot = 5u32;

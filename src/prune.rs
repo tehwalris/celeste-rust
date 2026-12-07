@@ -453,4 +453,46 @@ mod tests {
         assert!(!skip(29, 100, 1) && skip(30, 100, 1));
         assert!(!skip(58, 200, 2) && !skip(59, 200, 2) && skip(60, 200, 2));
     }
+
+    /// A forward's prunes follow from its settings and its tree's record, and
+    /// each prunes what it says: no other check would miss one left out.
+    #[test]
+    fn the_prunes_follow_from_the_settings_and_the_record() {
+        let orb = Recorded { minus_one: None, orb: Some(OrbCut { h: 100 }) };
+        let names = |p: &Prunes<P8>| p.each.iter().map(|p| p.name()).collect::<Vec<_>>();
+        assert_eq!(names(&Prunes::of(&Settings::default(), Recorded::default(), None)), ["the exit cut"]);
+        let rect = Settings { room: (5, 2), win_at: Some((9, 9, 101, 101)), ..Default::default() };
+        let hundred = Settings { room: (5, 2), category: crate::settings::Category::Hundred, ..Default::default() };
+        let start = ReferenceEngine::<P8>::new(&rect).expect("ref engine").initial().expect("the start");
+        for (s, step, want) in [
+            (&rect, 30, [("the exit cut", false), ("the out-of-room cut", false), ("the orb cut", true)]),
+            (&hundred, 29, [("the exit cut", false), ("the lost-berry cut", true), ("the orb cut", false)]),
+        ] {
+            let p = Prunes::<P8>::of(s, orb, None);
+            let got: Vec<(&str, bool)> = p.each.iter().map(|q| (q.name(), q.prunes(&start, step, s).expect("a verdict")[0])).collect();
+            assert_eq!(got, want);
+            assert_eq!(p.each[2].horizon(), Some(100));
+        }
+        let cuts = Prunes::<P8>::of(&rect, orb, None);
+        assert_eq!((cuts.not_expanded(&start, 30).expect("cuts"), cuts.not_expanded(&start, 29).expect("cuts")), (vec![true], vec![false]));
+    }
+
+    /// A tree's level -1 line: one no forward of this binary writes is an
+    /// error, as is a filtered tree without its table; none of it is "off".
+    #[test]
+    fn a_trees_level_minus_one_line_is_read_or_refused() {
+        let dir = crate::testutil::TestDir::new("tree-filter");
+        let set = |v: &str| crate::storage::record::update(&dir, TreeL1::KEY, v.to_string()).expect("write");
+        assert!(TreeL1::recorded(&dir).is_err(), "no line: unknown");
+        set("off");
+        assert!(TreeL1::read(&dir).expect("off").is_none());
+        set("h 186 table 0123456789abcdef");
+        let (m, fp) = TreeL1::recorded(&dir).expect("a line").expect("on");
+        assert_eq!((m.h, fp), (186, 0x0123_4567_89ab_cdef));
+        assert!(TreeL1::read(&dir).is_err(), "a filtered tree without its table");
+        for garbled in ["116", "h 3 speed", "h 186 speed 5 table 0123456789abcdef"] {
+            set(garbled);
+            assert!(TreeL1::recorded(&dir).is_err(), "{garbled}");
+        }
+    }
 }
