@@ -1,12 +1,8 @@
-//! FORWARD REACHABILITY over a finished tree's recorded edges: ONE
-//! DATAFLOW (`forward` over a `Flow`): from a start, every reached node's
-//! remainder set pushed along its out-edges, the pushes into a target
-//! closed into its set at the next frame; out-edges are read at a node's
-//! first reach and kept (decoding them every frame made a frame's cost grow
-//! with the reach). Its flows: `inside_w` (a `Region` inside W, the next
-//! level's filter), `exact` (a test oracle: with W = everything, what the
-//! hull forward's soundness is checked against) and `check::replay` (the
-//! hull forward without its engine).
+//! FORWARD REACHABILITY over a finished tree's recorded edges, one dataflow
+//! (`forward` over a `Flow`); out-edges are read at a node's first reach and
+//! kept (decoding them every frame made a frame's cost grow with the reach).
+//! Its flows: `inside_w` (the next level's filter), `exact` (a test oracle of
+//! the hull forward's soundness) and `check::replay`.
 
 use anyhow::Result;
 use rustc_hash::FxHashMap;

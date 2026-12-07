@@ -1,22 +1,13 @@
 //! THE HULL FORWARD REPLAYED over a tree's recorded graph (`rewrite check
 //! replay`): the start's hull pushed through the recorded transfers,
-//! re-pushed where it grows - the forward without the engine (a node is
-//! expanded with its remainder widened, so its hull only decides which
-//! pushes land), a flow of `reach::forward` - under EVERY PRUNE the forward
-//! applied:
-//! - level -1 (`prune::TreeL1`, the tree's table) at every push but the
-//!   start, by the target's step, as the forward's re-push drops (at an
-//!   emission the forward never recorded the edge, so the replay never sees
-//!   it);
-//! - the cuts and the wins expand nothing, so their states have no recorded
-//!   out-edges: the replay pushes nothing from them, as the forward;
-//! - the objects ladder's filter is REFUSED: its marks are the coarser
-//!   level's arc phase, which a tree alone does not hold.
+//! re-pushed where it grows (a flow of `reach::forward`). Per frame its new
+//! states must be the tree's, and its FRONTIER (the states whose hull grew,
+//! each with its layer and hull) the frame file's, by count and content.
 //!
-//! Per frame the replay's FRONTIER (the states whose hull grew: new and
-//! grown, each with its layer and hull) must equal the tree's frame file's,
-//! by count and by content (`hulls::fingerprint`, ckhash's `h` line), and
-//! its new states must be the tree's (`verdict`).
+//! Of the forward's prunes: level -1 drops a push by the target's step, as
+//! the forward's re-push does; a cut or won state has no recorded out-edges;
+//! a tree the objects ladder filtered is REFUSED (its marks are the coarser
+//! level's arc phase, which the tree does not hold).
 
 use crate::search::hull::{AccOf, HullOf};
 use anyhow::{ensure, Result};

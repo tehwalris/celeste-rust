@@ -1,13 +1,10 @@
-//! THE ARC GATE'S FINGERPRINTS (`rewrite gate --search-dir D`; CLAUDE.md
-//! "Gates"): a finished search's `[gate]` lines, from its record and its
-//! trees. Per level it ran (`search::driver::levels_of`, a dual search's
-//! halves in its order), the arc phase rerun over its tree (`ArcPhase::of`,
-//! as the search ran it): W's SUPPORT (its nodes and a content hash over
-//! their (shape, key, cell)), per frame the nodes with a set and the sum of
-//! their (node, set) hashes (`w_hash`), the arc optimum in steps; then the
-//! search's concrete optimum and witness (`result.json`), or the dual
-//! search's. Content only: the same at every thread count and over a
-//! reused tree.
+//! THE ARC GATE'S FINGERPRINTS (`rewrite gate --search-dir D`): a finished
+//! search's `[gate]` lines. Per level it ran, the arc phase rerun over its
+//! tree: W's SUPPORT (its nodes and a content hash over their (shape, key,
+//! cell)), per frame the nodes with a set and the sum of their (node, set)
+//! hashes (`w_hash`), the arc optimum in steps; then the search's concrete
+//! optimum and witness. Content only: the same at every thread count and
+//! over a reused tree.
 
 use std::path::Path;
 

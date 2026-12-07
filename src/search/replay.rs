@@ -1,10 +1,7 @@
 //! A KNOWN INPUT FILE REPLAYED: stepped through the reference engine under
 //! the run's concrete settings (`Settings::concrete`: its seeds), every
-//! `rnd` leaf followed, a step's states deduplicated by exact state
-//! (`concrete::exact_state`), up to the first step a leaf wins. The one
-//! stepper of the known-route check (`known`), the dual witness's replay
-//! and path (`dual`) and the level -1 check of a known solution
-//! (`level_minus_one::check_route`).
+//! `rnd` leaf followed, a step's states deduplicated by exact state, up to
+//! the first step a leaf wins.
 
 use anyhow::Result;
 use celeste_engine::exact::ExactRow;

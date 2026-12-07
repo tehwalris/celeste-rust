@@ -1,13 +1,11 @@
-//! THE KEY CHECK (`rewrite check keys`): one forward step of a tree, F ->
-//! F+1, as the forward runs it, every row the kernels emit and every piece
-//! of the new layer shown to `KeyCheck` (the core's one seam,
-//! `frame::RowCheck`). An emitted row's key must be what the key space makes
+//! THE KEY CHECK (`rewrite check keys`): one forward step of a tree as the
+//! forward runs it, every row the kernels emit and every piece of the new
+//! layer shown to `KeyCheck` (a `frame::RowCheck`). An emitted row's key must be what the key space makes
 //! of the boundary's row (packed, or provisional of equal content), the
 //! boundary must change nothing of its block (structure, shape), and its key
 //! and cell must decode to it; a stored piece must be what the boundary keys
 //! it as, each state decoded at its own cell. The first bad row PANICS with
-//! what differs; the verdict (`differential::verdict`) fails a step that
-//! checked no row.
+//! what differs; a step that checked no row fails.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -1,17 +1,11 @@
 //! Differential corpora against REAL PICO-8: the numerics the concrete
-//! search relies on (16.16 `+ - * / %`, `flr`, `abs`, `min`/`max`, `sin`,
-//! literals), the sequence builtins (`add`, `del`, `count`, `foreach`) and
-//! questions another model could get wrong the same way (`#` on a table with
-//! a hole depends on how the table was BUILT, not on what it holds).
-//!
-//! Each `lua/probe/*.lua` runs unchanged in the tracer (after the game's
-//! Lua builtins, as the cart does) and in PICO-8; its real stdout is checked
-//! in beside it (`rewrite pico8 probe-goldens` needs a PICO-8 install,
-//! the tests do not). A corpus prints one value per call: `printh` for strings,
-//! booleans and integers (the tracer has no `tostr` or `..`), and `__hex(x)`
-//! for any number, its exact 16.16 bits as `tostr(x, true)` prints them
-//! (`0x0000.5555`; `printh(tostr(x, true))` in the regen script's cart):
-//! printing the raw bits puts no arithmetic under test into the print.
+//! search relies on, the sequence builtins, and questions another model
+//! could get wrong the same way (`#` on a table with a hole). Each
+//! `lua/probe/*.lua` runs unchanged in the tracer (after the game's Lua
+//! builtins, as the cart does) and in PICO-8, whose stdout is checked in
+//! beside it. A corpus prints one value per call: `printh` for strings,
+//! booleans and integers, and `__hex(x)` for any number, its exact 16.16 bits
+//! as `tostr(x, true)` prints them (no arithmetic under test in the print).
 //!
 //! A corpus uses only what the tracer has (`cart::NATIVE`, the Lua
 //! builtins; no `sqrt`, `cos`, `sgn`, `mid`, `..`), runs concretely (it must

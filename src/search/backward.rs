@@ -9,20 +9,13 @@
 //! winning set reaches is never touched. Exact: "intersect with the guard,
 //! then act" distributes over unions.
 //!
-//! THE SAME AT ANY THREAD COUNT, though a step's reads are an UNORDERED
-//! fold (`Pool::drain`): which worker reads which (region, frame), where a
-//! round's budget cuts the reads, and the ranges the fold and the merge
-//! split the nodes into (sampled from what was read) all depend on the
-//! scheduling; W does not. A source's in-edges are a SET (each range's,
-//! sorted and deduplicated whoever read them), its set the UNION of its
-//! base and their pulls (commutative and associative: rounds fold in any
-//! partition). The step's own sets (`local`) are numbered as they are made,
-//! by the scheduling, but a `local` code is only compared by content
-//! (`set_of`, `RegionArena::find`), and equal codes are equal sets; they enter
-//! the arena by content (`RegionArena::intern`) in id order (the merge's ranges
-//! are joined in id order, each in id order), so the arena's codes do not
-//! depend on it either; `finish` numbers the sets by use, ties by arena
-//! code. Only `A::Rounds`, `A::MaxRound` and the walls do (unpinned).
+//! THE SAME AT ANY THREAD COUNT, though which worker reads what, where a
+//! round's budget cuts the reads and the ranges the nodes are split into all
+//! depend on the scheduling: a source's in-edges are a SET (sorted and
+//! deduplicated whoever read them), its winning set the UNION of its base
+//! and their pulls (rounds fold in any partition). A step's own sets
+//! (`local`) are numbered by the scheduling but compared by content, and
+//! enter the arena in node order.
 
 use super::arcs::{region_hash, Circle, Region, RegionArena, RegionRef};
 use super::rem::{Pair, Rem};
