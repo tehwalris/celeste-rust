@@ -31,7 +31,7 @@ use celeste_tracer::trace::start::Start;
 use celeste_tracer::transpile::asm::{self, BuildSecs, Code};
 
 /// The files' format: a change of `Recipe` or of a file's layout bumps it.
-pub(crate) const KERNEL_CACHE_FORMAT: u32 = 7;
+pub(crate) const KERNEL_CACHE_FORMAT: u32 = 8;
 
 /// The files' total size past which the least recently used go: room for
 /// many big sets (an object room's is 1.3 GB; at 4 GB, processes evicted each

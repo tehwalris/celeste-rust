@@ -37,8 +37,7 @@ fn unchanged<A: GraphArith>(g: &Graph<A>, n: NodeId) -> Option<NodeId> {
 /// with its work; a constant and an input are none.
 fn names<A: GraphArith>(f: &LoweredFrame<A>) -> Vec<(u64, u32)> {
     let g = &f.fused;
-    let roots: Vec<NodeId> = f.bodies.iter().flat_map(|b| b.roots.flat()).collect();
-    let live = g.reachable(&roots);
+    let live = g.reachable(&f.roots());
     let mut name = vec![0u64; g.len()];
     let mut out = Vec::new();
     for n in (0..g.len()).filter(|n| live[*n]) {
@@ -145,8 +144,7 @@ pub fn one_graph<A: GraphArith>(frames: &[&LoweredFrame<A>]) -> Result<(Graph<A>
     }
     g.set_cell_kinds(kinds);
     let maps = frames.iter().map(|f| {
-        let roots: Vec<NodeId> = f.bodies.iter().flat_map(|b| b.roots.flat()).collect();
-        f.fused.rebuild_into(Some(&f.fused.reachable(&roots)), &mut g, |n, node, args, g| Some(if unchanged(&f.fused, n).is_some() { args[0] } else { g.add(node.op.clone(), args) }))
+        f.fused.rebuild_into(Some(&f.fused.reachable(&f.roots())), &mut g, |n, node, args, g| Some(if unchanged(&f.fused, n).is_some() { args[0] } else { g.add(node.op.clone(), args) }))
     });
     let maps = maps.collect();
     Ok((g, maps))

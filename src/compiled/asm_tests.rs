@@ -425,9 +425,8 @@ fn build_cut<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compil
     crate::transpile::asm::load(compiled, &ll, &sym).expect("build and load")
 }
 
-/// Run up to sixteen lanes (`rows[j]`: lane `j`'s cells); per lane, per root,
-/// its slot.
-fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<AV<A>>], env: Option<&CollisionEnv>) -> Vec<Vec<Out<A::Raw>>> {
+/// Run up to sixteen lanes (`rows[j]`: lane `j`'s cells); the output buffer.
+pub(super) fn call<A: KernelLanes>(c: &Compiled, l: &Loaded, rows: &[Vec<AV<A>>], env: Option<&CollisionEnv>) -> Vec<u8> {
     assert!(!rows.is_empty() && rows.len() <= 16);
     let halves = if c.halves { 2 } else { 1 };
     let (ib, ob) = (c.input_bytes as usize, c.out_bytes as usize);
@@ -440,6 +439,12 @@ fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<AV<A>>], env: Option<
     let ctx = AsmCtx::<A>::new(env.map_or(std::ptr::null(), |e| e as *const CollisionEnv as *const c_void));
     // SAFETY: the buffers have the layout `c` states (`halves` of each).
     unsafe { (l.func)(inbuf.as_ptr(), out.as_mut_ptr(), &ctx as *const AsmCtx<A> as *const c_void) };
+    out
+}
+
+/// `call`; per lane, per root, its slot.
+fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<AV<A>>], env: Option<&CollisionEnv>) -> Vec<Vec<Out<A::Raw>>> {
+    let (out, ob) = (call(c, l, rows, env), c.out_bytes as usize);
     (0..rows.len())
         .map(|j| {
             (0..c.n_roots)

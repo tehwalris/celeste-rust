@@ -18,8 +18,9 @@ use crate::settings::Run;
 use crate::trace::lower::{LoweredFrame, Walked};
 use crate::trace::start::Start;
 use crate::trace::walk::Region;
-use crate::transpile::asm::{Compiled, PartSize, Root, SYM};
+use crate::transpile::asm::{Compiled, PartSize, Read, Root, SYM};
 use crate::transpile::garith::GraphArith;
+use crate::transpile::gates::{Gates, Plane};
 use crate::transpile::graph::{NodeId, Ty};
 use crate::transpile::kernel::OutField;
 
@@ -83,6 +84,9 @@ pub struct Recipe<N: Arithmetic> {
     /// (`AsmField::may_unknown`)?
     pub may_unknown: Vec<bool>,
     pub bodies: Vec<BodySlots>,
+    /// Where a lane is in error, its leaves lane masks' byte offsets in the
+    /// output buffer.
+    pub error: Gates<u32>,
     /// Per outcome, its rows' template (`AccTemplate::own`).
     pub outcomes: Vec<Outcome<N>>,
 }
@@ -95,7 +99,6 @@ pub struct BodySlots {
     pub splits: Vec<u8>,
     /// Per stored field, its cell and slot.
     pub fields: Vec<(u32, u32)>,
-    pub error: u32,
     pub live: u32,
     /// The transfer roots' slots (`ArcRoots::nodes`' order), and `fin`.
     pub arc: ([u32; 2 * crate::transpile::kernel::AxisRoots::N], bool),
@@ -146,20 +149,31 @@ impl<N: Arithmetic> Outcome<N> {
 }
 
 /// A lowered frame's OUTPUT SLOTS: one per DISTINCT root node of its
-/// bodies, numbered by first appearance in their roots in the kernel's
-/// order (`Roots::flat`); and each root's slot. A node no row holds (a
-/// `live` or `error` alone) is read where it MAY hold (`asm_kernel`).
-pub fn root_slots(bodies: &[crate::transpile::kernel::Body]) -> (Vec<Root>, HashMap<NodeId, u32>) {
-    let in_rows: std::collections::HashSet<NodeId> = bodies.iter().flat_map(|b| b.roots.row()).collect();
-    let mut flat_roots = Vec::new();
-    let mut slot_of = HashMap::new();
-    for n in bodies.iter().flat_map(|b| b.roots.flat()) {
-        slot_of.entry(n).or_insert_with(|| {
-            flat_roots.push(Root { node: n, may: !in_rows.contains(&n) });
-            flat_roots.len() as u32 - 1
-        });
+/// bodies' rows and lives, numbered by first appearance; and each root's slot.
+fn root_slots(bodies: &[crate::transpile::kernel::Body]) -> (Vec<Root>, HashMap<NodeId, u32>) {
+    let mut roots = Roots::default();
+    for b in bodies {
+        b.roots.row().into_iter().for_each(|node| roots.add(Root { node, read: Read::Row }));
+        roots.add(Root { node: b.roots.live, read: Read::May });
     }
-    (flat_roots, slot_of)
+    (roots.roots, roots.at)
+}
+
+/// Distinct roots, each read as any of its readers does.
+#[derive(Default)]
+struct Roots {
+    roots: Vec<Root>,
+    at: HashMap<NodeId, u32>,
+}
+
+impl Roots {
+    fn add(&mut self, r: Root) {
+        let at = *self.at.entry(r.node).or_insert(self.roots.len() as u32);
+        match self.roots.get_mut(at as usize) {
+            Some(root) => root.read = root.read.max(r.read),
+            None => self.roots.push(r),
+        }
+    }
 }
 
 /// The name of the kernel of shape `shape` built from the set's `si`-th
@@ -174,19 +188,14 @@ pub fn kernel_name(shape: u64, si: usize) -> String {
 fn emit_function<N: GraphArith>(frames: &[(usize, &LoweredFrame<N>)], cut: PartSize) -> Result<(Vec<Recipe<N>>, String)> {
     let (graph, maps) = crate::transpile::share::one_graph(&frames.iter().map(|f| f.1).collect::<Vec<_>>())?;
     let slots: Vec<_> = frames.iter().map(|(_, f)| root_slots(&f.bodies)).collect();
-    let mut roots: Vec<Root> = Vec::new();
-    let mut at: HashMap<NodeId, usize> = HashMap::new();
-    for ((own, _), map) in slots.iter().zip(&maps) {
-        for r in own {
-            let node = map[r.node as usize];
-            let i = *at.entry(node).or_insert(roots.len());
-            match roots.get_mut(i) {
-                Some(root) => root.may &= r.may,
-                None => roots.push(Root { node, may: r.may }),
-            }
+    let mut roots = Roots::default();
+    for (((_, f), (own, _)), map) in frames.iter().zip(&slots).zip(&maps) {
+        own.iter().for_each(|r| roots.add(Root { node: map[r.node as usize], ..*r }));
+        for (n, plane) in &f.error.leaves {
+            roots.add(Root { node: map[*n as usize], read: if *plane == Plane::May { Read::May } else { Read::Logic } });
         }
     }
-    let (compiled, ll) = crate::transpile::asm::compile_cut(&graph, &roots, SYM, cut).with_context(|| {
+    let (compiled, ll) = crate::transpile::asm::compile_cut(&graph, &roots.roots, SYM, cut).with_context(|| {
         let whose: Vec<String> = frames.iter().map(|(si, f)| format!("{si} (hash {:#x}, region {:?}: {} fused nodes, {} bodies)", f.node.0, f.node.1, f.fused.len(), f.bodies.len())).collect();
         format!("assembling shape {}", whose.join(" and shape "))
     })?;
@@ -210,20 +219,26 @@ fn emit_function<N: GraphArith>(frames: &[(usize, &LoweredFrame<N>)], cut: PartS
                 outcome: b.outcome,
                 splits: b.splits.clone(),
                 fields: cells.iter().zip(&b.roots.fields).map(|(&cell, &n)| (cell, slot(n))).collect(),
-                error: slot(b.roots.error),
                 live: slot(b.roots.live),
                 arc: (a.nodes().map(slot), a.fin),
             });
         }
+        // A boolean slot's `must` plane is at +0, its `may` (a decided one's
+        // both) at +2.
+        let leaves = f.error.leaves.iter().map(|(n, plane)| {
+            let r = roots.at[&map[*n as usize]] as usize;
+            compiled.root_offsets[r] + if *plane == Plane::May || compiled.decided[r] { 2 } else { 0 }
+        });
         let nodes: Vec<NodeId> = own.iter().map(|r| map[r.node as usize]).collect();
         recipes.push(Recipe {
             shape,
             region,
-            compiled: Compiled { name: kernel_name(shape, si), ..compiled.with_roots(nodes.iter().map(|n| at[n])) },
+            compiled: Compiled { name: kernel_name(shape, si), ..compiled.with_roots(nodes.iter().map(|n| roots.at[n] as usize)) },
             forks: f.forks,
             fused_nodes: f.fused.len(),
             may_unknown: nodes.iter().map(|n| reads_unknown_output[*n as usize]).collect(),
             bodies,
+            error: Gates { leaves: leaves.collect(), gates: f.error.gates.clone(), declines: f.error.declines },
             outcomes: f.outcomes.iter().map(|o| o.1.clone()).collect(),
         });
     }

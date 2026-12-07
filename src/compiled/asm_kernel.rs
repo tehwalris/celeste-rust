@@ -1,6 +1,7 @@
 //! Runtime AVX-512 kernels: the start room's shapes traced at startup, each
 //! (shape, region)'s fused fork-free graph assembled, and chunks dispatched to
-//! it; each `live & !error` lane is emitted at the boundary (`emit`).
+//! it; each body's `live` lanes are emitted at the boundary (`emit`), and a lane
+//! in error is FATAL (`AsmKernel::declined`).
 
 use std::collections::HashMap;
 use std::os::raw::c_void;
@@ -18,6 +19,7 @@ use celeste_tracer::trace::lower::LoweredFrame;
 use crate::storage::stats::S;
 use crate::transpile::asm::{AsmCtx, CollisionEnv, Compiled, Loaded, OverBudget, PartSize, SYM};
 use celeste_core::room::Room;
+use crate::transpile::gates::{Gate, Gates};
 use crate::transpile::graph::Ty;
 
 mod emit;
@@ -37,17 +39,23 @@ struct AsmField {
     may_unknown: bool,
 }
 
-/// One fused body (outcome, fork configuration): its fields and `error` /
-/// `live` roots; a lane is emitted iff `live & !error`.
+/// One fused body (outcome, fork configuration): its fields and `live` root.
 struct AsmBody {
     outcome: usize,
     /// The fork configuration (a fragment a fork, `graph::ANY_VALID` for a
     /// dead one): `dup_refs`' "one fork away".
     splits: Vec<u8>,
     fields: Vec<AsmField>,
-    error_off: usize,
     live_off: usize,
 }
+
+/// The slices a kernel's gates run over at once: a vector register's masks.
+const SLICES: usize = 32;
+
+/// A lane mask of each of `SLICES` slices.
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct Masks([u16; SLICES]);
 
 /// A kernel's DUP REFS (`dup_refs`), flat: per body its refs (`bodies`),
 /// each an earlier body it may repeat and its slot pairs (`pairs`, by their
@@ -159,6 +167,9 @@ struct AsmKernel<N: KernelLanes> {
     loaded: Arc<Loaded>,
     compiled: Compiled,
     bodies: Vec<AsmBody>,
+    /// Where a lane is live and in error on one of them, its leaves' bytes in
+    /// the output buffer.
+    error: Gates<u32>,
     dups: DupRefs,
     /// What the bodies read at emission (`emit`).
     plan: emit::Plan<N>,
@@ -183,8 +194,8 @@ impl<N: KernelLanes> AsmKernel<N> {
     }
 
     /// Run `lanes` of one block in 16-lane slices, emitting each body's
-    /// `live & !error` lanes into the sink with their edges. Any `live &
-    /// error` (declined) fails the call: a coverage gap.
+    /// `live` lanes into the sink with their edges. A lane in error on one
+    /// (declined) fails the call: a coverage gap.
     fn run(&self, chunk: &Rt2<N>, lanes: &[usize], sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
         if lanes.is_empty() {
             return true;
@@ -196,21 +207,58 @@ impl<N: KernelLanes> AsmKernel<N> {
         let (uniform, inputs): (Vec<_>, Vec<_>) = self.inputs(chunk).into_iter().partition(|i| matches!(i.2, Col::U(_)));
         pack_input(&uniform, lanes, &mut sc.inbuf, self.halves().0 .0);
         sink.stats.tick(S::PhSetup, t);
-        let ok = lanes.chunks(16).all(|part| self.run_slice(chunk, &inputs, part, &mut sc, sink));
+        // (A lane in error is emitted before it is found: the run ends there.)
+        let ok = lanes.chunks(16 * SLICES).all(|batch| {
+            for (s, part) in batch.chunks(16).enumerate() {
+                self.run_slice(chunk, &inputs, part, s, &mut sc, sink);
+            }
+            let t = sink.stats.tick_start();
+            let declined = self.declined(&mut sc.masks);
+            sink.stats.tick(S::PhKernel, t);
+            // Only expanded lanes reach a slice: an unexpanded row's (an exit,
+            // a lost berry) error would be no decline.
+            let first = batch.chunks(16).zip(declined.0).find(|(part, m)| m & valid(part) != 0);
+            first.inspect(|(part, m)| self.report_decline(chunk, part, m & valid(part), sink)).is_none()
+        });
         sc.put_back();
         ok
     }
 
-    /// Run ONE slice of up to 16 lanes (of any id groups): the kernel, each
-    /// body's lanes (`live & !error`, less those an earlier body emits
-    /// identically), then their EMISSION (`emit`).
-    fn run_slice(&self, chunk: &Rt2<N>, inputs: &[Input<N>], lanes: &[usize], sc: &mut Scratch<N>, sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
+    /// The error's leaves in the output buffer of a batch's `s`-th slice.
+    fn keep_leaves(&self, buf: &[u8], half: usize, s: usize, masks: &mut [Masks]) {
+        for (m, off) in masks.iter_mut().zip(&self.error.leaves) {
+            m.0[s] = N::plane(buf, half, *off as usize);
+        }
+    }
+
+    /// WHERE A BATCH'S LANES ARE IN ERROR, on a body they are live on: the
+    /// gates run over its slices' leaves (`keep_leaves`).
+    fn declined(&self, masks: &mut [Masks]) -> Masks {
+        let n = self.error.leaves.len();
+        for (k, gate) in self.error.gates.iter().enumerate() {
+            let (values, rest) = masks.split_at_mut(n + k);
+            let (out, value) = (&mut rest[0].0, |i: u32| &values[i as usize].0);
+            match *gate {
+                Gate::And(x, y) => out.iter_mut().zip(value(x)).zip(value(y)).for_each(|((o, x), y)| *o = x & y),
+                Gate::Or(x, y) => out.iter_mut().zip(value(x)).zip(value(y)).for_each(|((o, x), y)| *o = x | y),
+                Gate::Not(x) => out.iter_mut().zip(value(x)).for_each(|(o, x)| *o = !x),
+                Gate::Every => *out = [u16::MAX; SLICES],
+            }
+        }
+        self.error.declines.map_or(Masks([0; SLICES]), |d| masks[d as usize])
+    }
+
+    /// Run ONE slice of up to 16 lanes (of any id groups), its batch's `s`-th:
+    /// the kernel, its error's leaves kept (`declined`), each body's lanes
+    /// (`live`, less those an earlier body emits identically), then their
+    /// EMISSION (`emit`).
+    fn run_slice(&self, chunk: &Rt2<N>, inputs: &[Input<N>], lanes: &[usize], s: usize, sc: &mut Scratch<N>, sink: &mut crate::storage::unit::UnitSink<N>) {
         let t_setup = sink.stats.tick_start();
         let n = lanes.len();
         debug_assert!((1..=16).contains(&n));
         let env = CollisionEnv { room: chunk.room };
         let ctx = AsmCtx::<N>::new(&env as *const CollisionEnv as *const c_void);
-        let Scratch { inbuf, outbuf, took, takes, parts, dups, tuples, .. } = sc;
+        let Scratch { inbuf, outbuf, masks, took, takes, parts, dups, tuples, .. } = sc;
         // Utilization tallies, into the sink's stats at the end.
         let mut n_lanes = 0u64;
         let t_ph = sink.stats.tick(S::PhSetup, t_setup);
@@ -234,24 +282,17 @@ impl<N: KernelLanes> AsmKernel<N> {
                 &ctx as *const AsmCtx<N> as *const c_void,
             );
         }
+        self.keep_leaves(outbuf, ohalf, s, masks);
         let t_emit = sink.stats.tick(S::PhKernel, t_ph);
-        let valid = ((1u32 << n) - 1) as u16;
+        let valid = valid(lanes);
         dups.next(self.dups.slots.len());
         takes.clear();
         for (bi, body) in self.bodies.iter().enumerate() {
-            // Tri-state masks, each read where it MAY hold. An unknown `live`
-            // is live: emitting over-approximates (sound, the concrete search
-            // refutes) where dropping loses successors. An unknown `error` is
-            // a decline: strict.
-            let (error, live) = (N::may(outbuf, ohalf, body.error_off), N::may(outbuf, ohalf, body.live_off));
-            // Only expanded lanes reach a slice: an unexpanded row's (an
-            // exit, a lost berry) error would be no decline.
-            if live & error & valid != 0 {
-                // Declined: fatal in the caller.
-                self.report_decline(chunk, lanes, body, live, error, live & error & valid, sink);
-                return false;
-            }
-            let mut take = live & !error & valid;
+            // A tri-state mask, read where it MAY hold: an unknown `live` is
+            // live. Emitting over-approximates (sound, the concrete search
+            // refutes) where dropping loses successors. (An unknown `error` is
+            // a decline: strict.)
+            let mut take = N::may(outbuf, ohalf, body.live_off) & valid;
             // A lane whose emission equals an earlier body's is that
             // body's emission again: skip it (`DupRefs`).
             took[bi] = take;
@@ -280,14 +321,13 @@ impl<N: KernelLanes> AsmKernel<N> {
         for (k, v) in [(S::KernelRows, n as u64), (S::KernelSlices, 1), (S::KernelBodies, self.bodies.len() as u64), (S::KernelBodiesTaken, n_taken), (S::KernelTakes, n_lanes)] {
             sink.stats.add(k, v);
         }
-        true
     }
 
-    /// A decline (`declined`: the lanes `live & error`): the lanes, their
+    /// A decline (the lanes `declined` of a slice): the lanes, their
     /// states and their player's `rem` and `spd`, and how to have the
     /// first one's `error` explained (`rewrite explain`, `check::explain`).
     #[cold]
-    fn report_decline(&self, chunk: &Rt2<N>, lanes: &[usize], body: &AsmBody, live: u16, error: u16, declined: u16, sink: &crate::storage::unit::UnitSink<N>) {
+    fn report_decline(&self, chunk: &Rt2<N>, lanes: &[usize], declined: u16, sink: &crate::storage::unit::UnitSink<N>) {
         let ids = crate::compiled::ids();
         let mut rows = String::new();
         for i in crate::storage::unit::lanes_of(declined) {
@@ -303,10 +343,7 @@ impl<N: KernelLanes> AsmKernel<N> {
             }
             rows.push('\n');
         }
-        eprintln!(
-            "[kernel] shape {:#x} body of outcome {} declined lanes {:#06x} (live {:#06x} error {:#06x}):\n{rows}",
-            chunk.shape_hash(), body.outcome, declined, live, error
-        );
+        eprintln!("[kernel] {} declined lanes {declined:#06x}:\n{rows}", self.compiled.name);
         let first = sink.state_of(lanes[declined.trailing_zeros() as usize]);
         eprintln!("[kernel] why its error holds: rewrite explain --tree TREE --step {} --state {} (TREE: this run's tree)", sink.frame() - 1, first.show());
     }
@@ -315,6 +352,11 @@ impl<N: KernelLanes> AsmKernel<N> {
         let c = &self.compiled;
         c.input_cells.iter().zip(&c.input_types).zip(&c.input_offsets).map(|((&cell, &ty), &off)| (off as usize, ty, &chunk.cols[cell as usize])).collect()
     }
+}
+
+/// The mask of a slice's lanes (its tail's the caller's to ignore).
+fn valid(lanes: &[usize]) -> u16 {
+    ((1u32 << lanes.len()) - 1) as u16
 }
 
 /// One input of a kernel: its byte offset, its type, the block's column.
@@ -359,6 +401,8 @@ pub struct Scratch<N: KernelLanes> {
     kernel: usize,
     inbuf: Vec<u8>,
     outbuf: Vec<u8>,
+    /// The error's values (`AsmKernel::declined`).
+    masks: Vec<Masks>,
     /// Per body, the lanes it took this slice before `dup_refs` masking;
     /// the bodies taking any after it.
     took: Vec<u16>,
@@ -384,6 +428,7 @@ impl<N: KernelLanes> Scratch<N> {
                     kernel: id,
                     inbuf: vec![0u8; ib],
                     outbuf: vec![0u8; ob],
+                    masks: vec![Masks([0; SLICES]); k.error.leaves.len() + k.error.gates.len()],
                     took: vec![0u16; k.bodies.len()],
                     takes: Vec::new(),
                     dups: DupMemo::default(),
@@ -845,7 +890,7 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// accumulator templates, its bodies on their slots with what each reads
     /// at emission (`emit::Plan`), the earlier bodies each repeats.
     fn of(recipe: Recipe<N>, loaded: Arc<Loaded>, room: &'static Room) -> Result<AsmKernel<N>> {
-        let Recipe { shape: recipe_shape, compiled, fused_nodes, may_unknown, bodies, outcomes, .. } = recipe;
+        let Recipe { shape: recipe_shape, compiled, fused_nodes, may_unknown, bodies, error, outcomes, .. } = recipe;
         let acc_templates: Vec<AccTemplate<N>> = outcomes.iter().map(|o| AccTemplate::of(o.template(room))).collect();
         let off = |s: u32| compiled.root_offsets[s as usize] as usize;
         let kind = |s: u32| compiled.root_kinds[s as usize];
@@ -887,7 +932,7 @@ impl<N: KernelLanes> AsmKernel<N> {
             // (`emit::miss_key`).
             key_fields.sort_unstable_by_key(|f| f.cell());
             let arc = ArcSlots { roots: b.arc.0.map(|s| (off(s), kind(s))), fin: b.arc.1 };
-            asm_bodies.push(AsmBody { outcome: b.outcome, splits: b.splits, fields, error_off: off(b.error), live_off: off(b.live) });
+            asm_bodies.push(AsmBody { outcome: b.outcome, splits: b.splits, fields, live_off: off(b.live) });
             reads.push(emit::BodyReads { outcome: b.outcome, shape: t.shape_hash, key_fields, arc, pos: None });
         }
         for (b, rd) in asm_bodies.iter().zip(reads.iter_mut()) {
@@ -899,7 +944,7 @@ impl<N: KernelLanes> AsmKernel<N> {
         let class: Vec<usize> = acc_templates.iter().map(|a| acc_templates.iter().position(|b| a.shape_hash == b.shape_hash && a.uniform == b.uniform).expect("itself")).collect();
         let dups = dup_refs(&asm_bodies, &reads, &class);
         let plan = emit::Plan::of(&reads);
-        Ok(AsmKernel { loaded, compiled, bodies: asm_bodies, dups, plan, acc_templates, body_cols: Vec::new(), fused_nodes, room })
+        Ok(AsmKernel { loaded, compiled, bodies: asm_bodies, error, dups, plan, acc_templates, body_cols: Vec::new(), fused_nodes, room })
     }
 }
 
@@ -1084,8 +1129,12 @@ pub(crate) fn registry<N: KernelLanes>(run: &crate::settings::Run) -> Registry<N
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::abstraction::Level;
+    use crate::settings::{Run, Settings};
     use crate::trace::walk::RegionGrid;
-    use crate::transpile::asm::OverBudget;
+    use crate::transpile::asm::{compile_and_load, Read, Root};
+    use celeste_core::pico8_num::Pico8Num as P8;
 
     /// A kernel refused for its size names the grid that makes it smaller,
     /// or says there is none; any other error passes unchanged.
@@ -1097,5 +1146,87 @@ mod tests {
         assert!(refused(Some(RegionGrid { px: 8, speed: 6 })).contains("no finer one"));
         let other = super::over_budget_advice(anyhow::anyhow!("llc failed"), Some(RegionGrid { px: 16, speed: 6 }));
         assert_eq!(format!("{other:#}"), "llc failed");
+    }
+
+    /// A LANE IS DECLINED EXACTLY WHERE A BODY IS LIVE AND IN ERROR: every
+    /// kernel of rooms (1,0) and (4,2) that random play reaches, on the rows it
+    /// reaches and on those rows with a cell or two changed (a pin broken, the
+    /// player past its region or its speed), against its graph's `live` and
+    /// `error`, compiled body by body.
+    #[test]
+    #[ignore = "slow, ./check.sh t2 runs it: two rooms' kernels traced and compiled, ~5 s"]
+    fn a_lane_is_declined_where_a_body_is_live_and_in_error() {
+        let mut seed = 7u64;
+        let mut below = move |n: usize| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (seed >> 33) as usize % n
+        };
+        for room in [(1, 0), (4, 2)] {
+            let run = Run::new(&Settings { room, ..Default::default() }, Level::EXACT);
+            let grid = run.settings.region_grid().expect("a grid");
+            let mut reached: std::collections::BTreeMap<(u64, Option<Region>), Vec<Vec<AV<P8>>>> = Default::default();
+            let mut eng = crate::engines::reference::ReferenceEngine::<P8>::new(&run.settings).expect("the reference engine");
+            for _ in 0..6 {
+                let mut row = eng.initial().expect("the start");
+                for _ in 0..90 {
+                    // A right or left, a jump, a dash now and then.
+                    let byte = [1u8, 2, 2, 2][below(4)] | [0, 16, 16, 32][below(4)] | [0, 4, 8][below(3)];
+                    let Ok(mut next) = eng.step(&row, byte) else { break };
+                    row = next.swap_remove(below(next.len()));
+                    let cell = crate::storage::cells::block_cells(&row).expect("cells")[0];
+                    let region = Some(cell).filter(|_| !row.player_objects().is_empty()).and_then(|c| crate::storage::cells::region_of(grid, c));
+                    let mut view = row.clone_block();
+                    view.widen_to(run.level);
+                    reached.entry((row.shape_hash(), region)).or_default().push(view.cols.iter().map(|c| c.at(0)).collect());
+                }
+            }
+            let refs = lowered::<P8>(&run).expect("lowered");
+            let kernels = build_on_thread::<P8>(&run, crate::compiled::cache::Store::default()).expect("the kernels").kernels;
+            let (mut ran, mut declined, mut taken) = (0, 0, 0);
+            for (key, rows) in reached {
+                let (Some(k), Some(f)) = (kernels.get(&key), refs.iter().find(|f| f.node == key)) else { continue };
+                ran += 1;
+                let may = |node| Root { node, read: Read::May };
+                let roots: Vec<Root> = f.bodies.iter().flat_map(|b| [may(b.roots.live), may(b.roots.error)]).collect();
+                let (c, l) = compile_and_load(&f.fused, &roots, "bodies").expect("compiled");
+                let mut lanes: Vec<Vec<AV<P8>>> = Vec::new();
+                for row in rows {
+                    lanes.push(row.clone());
+                    for _ in 0..7 {
+                        let mut row = row.clone();
+                        for _ in 0..1 + below(2) {
+                            let cell = k.compiled.input_cells[below(k.compiled.input_cells.len())] as usize;
+                            let by = P8::from_i16([1, -1, 3, -8, 40, -300][below(6)]);
+                            let add = |x: P8| celeste_core::arith::Arithmetic::add(x, by).unwrap_or(x);
+                            row[cell] = match row[cell] {
+                                AV::Num(x) => AV::Num(add(x)),
+                                AV::Ival(a, b) => AV::Ival(add(a), add(b)),
+                                AV::Bool(b) => AV::Bool(!b),
+                                other => other,
+                            };
+                        }
+                        lanes.push(row);
+                    }
+                }
+                let env = CollisionEnv { room: run.room() };
+                for (at, rows) in lanes.chunks(16).enumerate() {
+                    let s = at % SLICES;
+                    let out = crate::compiled::asm_tests::call::<P8>(&c, &l, rows, Some(&env));
+                    let want = (0..f.bodies.len()).fold(0, |m, b| {
+                        let at = |r: usize| P8::may(&out, 0, c.root_offsets[r] as usize);
+                        m | at(2 * b) & at(2 * b + 1)
+                    });
+                    let out = crate::compiled::asm_tests::call::<P8>(&k.compiled, &k.loaded, rows, Some(&env));
+                    let mut masks = vec![Masks([0x5555; SLICES]); k.error.leaves.len() + k.error.gates.len()];
+                    k.keep_leaves(&out, 0, s, &mut masks);
+                    let got = k.declined(&mut masks).0[s];
+                    assert_eq!(got, want, "room {room:?} {key:x?}: the lanes declined");
+                    let valid = (1u32 << rows.len()) - 1;
+                    declined += (got as u32 & valid).count_ones();
+                    taken += (!got as u32 & valid).count_ones();
+                }
+            }
+            assert!(ran >= 10 && declined > 500 && taken > 500, "room {room:?}: {ran} kernels, {declined} lanes declined, {taken} not");
+        }
     }
 }

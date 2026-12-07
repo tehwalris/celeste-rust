@@ -76,6 +76,10 @@ pub struct Compiled {
     pub out_bytes: u32,
     /// Each root's type (never `UBool`: a boolean root is two planes).
     pub root_kinds: Vec<Ty>,
+    /// Is each root a boolean decided on every lane, its two planes one? (As
+    /// compiled; not kept.)
+    #[serde(skip)]
+    pub decided: Vec<bool>,
     /// Its name, for reports.
     pub name: String,
     /// The stack frame in bytes (`built`), for the caller's stack check.
@@ -91,7 +95,7 @@ impl Compiled {
     /// that are one function).
     pub fn with_roots(&self, which: impl Iterator<Item = usize>) -> Compiled {
         let (root_offsets, root_kinds): (Vec<u32>, Vec<Ty>) = which.map(|r| (self.root_offsets[r], self.root_kinds[r])).unzip();
-        Compiled { n_roots: root_offsets.len(), root_offsets, root_kinds, ..self.clone() }
+        Compiled { n_roots: root_offsets.len(), root_offsets, root_kinds, decided: Vec::new(), ..self.clone() }
     }
 
     /// Its code is `code`.
@@ -257,17 +261,28 @@ fn exact(m: Mask) -> Value {
     Value::Bool([m, m])
 }
 
-/// A root a kernel stores. `may`: a boolean read only where it MAY hold (a
-/// body's `live` and `error`): its `may` plane alone is stored.
+/// A root a kernel stores, and how it is read if it is a boolean.
 #[derive(Clone, Copy)]
 pub struct Root {
     pub node: NodeId,
-    pub may: bool,
+    pub read: Read,
+}
+
+/// The planes of a boolean root that are read (so stored).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Read {
+    /// Where it MAY hold (a body's `live`).
+    May,
+    /// Where it MAY hold, and where it MUST if that is not the same
+    /// (`Compiled::decided`): the error's logic (`transpile::gates`).
+    Logic,
+    /// Both (a row).
+    Row,
 }
 
 impl From<NodeId> for Root {
     fn from(node: NodeId) -> Root {
-        Root { node, may: false }
+        Root { node, read: Read::Row }
     }
 }
 
@@ -1097,6 +1112,7 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: boo
     let mut e = Emit { g, vals: vec![None; g.len()], body: String::new(), next: 0, cell_off, buf: 0, args: HashMap::new(), loaded: HashMap::new() };
     let root_kinds: Vec<Ty> = nodes.iter().map(|n| if g.ty(*n) == Ty::UBool { Ty::Bool } else { g.ty(*n) }).collect();
     let (root_offsets, out_bytes) = output_layout(&root_kinds);
+    let mut decided = vec![false; nodes.len()];
     let mut root_at: HashMap<NodeId, Vec<usize>> = HashMap::new();
     for (ri, n) in nodes.iter().enumerate() {
         root_at.entry(*n).or_default().push(ri);
@@ -1118,11 +1134,12 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: boo
                 }
                 Ty::Bool | Ty::UBool => {
                     let [must, may] = e.as_bool(id)?;
-                    let may = e.mask_bits(may);
-                    if !roots[ri].may {
+                    decided[ri] = must == may;
+                    if roots[ri].read == Read::Row || roots[ri].read == Read::Logic && !decided[ri] {
                         let must = e.mask_bits(must);
                         e.store(A::MASK_INT, &must, off);
                     }
+                    let may = e.mask_bits(may);
                     e.store(A::MASK_INT, &may, off + 2);
                 }
             }
@@ -1143,6 +1160,7 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: boo
         root_offsets,
         out_bytes,
         root_kinds,
+        decided,
         name: sym.to_string(),
         frame_bytes: 0,
         halves,

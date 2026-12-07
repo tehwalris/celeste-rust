@@ -11,7 +11,7 @@ mod llvm;
 pub use callout::{AsmCtx, CallLanes, CollisionEnv};
 pub use jit::{build, check_mxcsr, toolchain, BuildSecs, Code, KernelFn, Loaded};
 pub use llvm::{compile_fixed, compile_float};
-pub use llvm::{compile, compile_cut, Compiled, OverBudget, PartSize, Root};
+pub use llvm::{compile, compile_cut, Compiled, OverBudget, PartSize, Read, Root};
 
 use anyhow::Result;
 
