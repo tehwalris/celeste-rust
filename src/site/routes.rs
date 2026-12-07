@@ -7,6 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::path::Path;
 
+use crate::search::result::SearchResult;
 use crate::search::runs::{optimal, Runs};
 use crate::settings::Settings;
 use crate::storage::cells::NO_CELL;
@@ -76,17 +77,15 @@ impl Dice {
     }
 }
 
-/// A run: its inputs, its cells.
-type Path2 = (Vec<u8>, Vec<u32>);
-
-/// The run that goes by `choose(frame, state)`: which of its ways.
-fn follow(runs: &Runs, mut choose: impl FnMut(usize, usize) -> usize) -> Path2 {
+/// The cells of the run that goes by `choose(frame, state)`: which of its
+/// ways; and its inputs.
+fn follow(runs: &Runs, mut choose: impl FnMut(usize, usize) -> usize) -> (Vec<u32>, Vec<u8>) {
     let mut at = 0;
     runs.frames.iter().enumerate().map(|(f, stops)| {
         let stop = &stops[at];
         let (byte, to) = stop.ways[choose(f, at)];
         at = to as usize;
-        (byte, stop.cell)
+        (stop.cell, byte)
     }).unzip()
 }
 
@@ -102,15 +101,52 @@ fn tidy(runs: &Runs, cells: &[u32]) -> Vec<u8> {
         }).collect());
     }
     least.reverse();
-    follow(runs, |f, at| least[f][at].1).0
+    follow(runs, |f, at| least[f][at].1).1
 }
 
-/// Runs through every place some run is at (frame and cell), the ones through
-/// the most new places first; then any at random; at most `RUNS`, no two that
-/// move alike, each without needless buttons.
-fn sample(runs: &Runs, dice: &mut Dice) -> Vec<Path2> {
+/// Several paths can move alike: after the states `set` of frame `f` that one
+/// way of moving can be in, the next frame's, by the cell it moves to.
+fn moves(runs: &Runs, f: usize, set: &[u32]) -> Vec<(u32, Vec<u32>)> {
+    let mut to: Vec<(u32, u32)> = set.iter().flat_map(|&s| &runs.frames[f][s as usize].ways).map(|w| (runs.frames[f + 1][w.1 as usize].cell, w.1)).collect();
+    to.sort_unstable();
+    to.dedup();
+    to.chunk_by(|a, b| a.0 == b.0).map(|same| (same[0].0, same.iter().map(|t| t.1).collect())).collect()
+}
+
+/// HOW MANY WAYS of moving (the player's pixel, frame by frame) the runs are,
+/// exactly. `None`: too many.
+fn ways(runs: &Runs) -> Option<u128> {
+    let mut at: FxHashMap<Vec<u32>, u128> = FxHashMap::from_iter([(vec![0], 1)]);
+    for f in 0..runs.frames.len() - 1 {
+        let mut next: FxHashMap<Vec<u32>, u128> = FxHashMap::default();
+        for (set, n) in at {
+            for (_, to) in moves(runs, f, &set) {
+                let e = next.entry(to).or_default();
+                *e = e.checked_add(n)?;
+            }
+        }
+        if next.len() > 1 << 20 {
+            return None;
+        }
+        at = next;
+    }
+    at.values().try_fold(0u128, |a, &b| a.checked_add(b))
+}
+
+/// Every way of moving.
+fn every(runs: &Runs) -> Vec<Vec<u32>> {
+    let mut at = vec![(vec![0], vec![runs.frames[0][0].cell])];
+    for f in 0..runs.frames.len() - 1 {
+        at = at.into_iter().flat_map(|(set, cells)| moves(runs, f, &set).into_iter().map(move |(c, to)| (to, [&cells[..], &[c]].concat()))).collect();
+    }
+    at.into_iter().map(|a| a.1).collect()
+}
+
+/// Ways of moving through every place some run is at (frame and cell), the
+/// ones through the most new places first; then any at random; at most `RUNS`.
+fn some(runs: &Runs, dice: &mut Dice) -> Vec<Vec<u32>> {
     let mut new: FxHashSet<(usize, u32)> = runs.frames.iter().enumerate().flat_map(|(f, s)| s.iter().map(move |s| (f, s.cell))).filter(|p| p.1 != NO_CELL).collect();
-    let mut out: Vec<Path2> = Vec::new();
+    let mut out: Vec<Vec<u32>> = Vec::new();
     while !new.is_empty() && out.len() < RUNS {
         // Per state the most new places from it on, and by which way.
         let mut best: Vec<Vec<(usize, usize)>> = Vec::new();
@@ -124,12 +160,12 @@ fn sample(runs: &Runs, dice: &mut Dice) -> Vec<Path2> {
             }).collect());
         }
         best.reverse();
-        let run = follow(runs, |f, at| best[f][at].1);
-        run.1.iter().enumerate().for_each(|(f, &c)| { new.remove(&(f, c)); });
-        out.push(run);
+        let cells = follow(runs, |f, at| best[f][at].1).0;
+        cells.iter().enumerate().for_each(|(f, &c)| { new.remove(&(f, c)); });
+        out.push(cells);
     }
-    let mut known: FxHashSet<Vec<u32>> = out.iter().map(|r| r.1.clone()).collect();
-    // Per state how many paths lead from it to the win.
+    let mut known: FxHashSet<Vec<u32>> = out.iter().cloned().collect();
+    // Per state how many paths lead from it to the win: each as likely.
     let mut paths: Vec<Vec<f64>> = Vec::new();
     for stops in runs.frames.iter().rev() {
         let after = paths.last();
@@ -140,40 +176,16 @@ fn sample(runs: &Runs, dice: &mut Dice) -> Vec<Path2> {
         if out.len() >= RUNS {
             break;
         }
-        let run = follow(runs, |f, at| {
+        let cells = follow(runs, |f, at| {
             let mut x = dice.unit() * paths[f][at];
             let ways = &runs.frames[f][at].ways;
             ways.iter().position(|w| { x -= paths.get(f + 1).map_or(1., |p| p[w.1 as usize]); x < 0. }).unwrap_or(ways.len() - 1)
-        });
-        if known.insert(run.1.clone()) {
-            out.push(run);
+        }).0;
+        if known.insert(cells.clone()) {
+            out.push(cells);
         }
     }
-    out.into_iter().map(|(_, cells)| (tidy(runs, &cells), cells)).collect()
-}
-
-/// HOW MANY WAYS of moving (the player's pixel, frame by frame) the runs are,
-/// exactly: several paths can move alike, so the paths are walked together,
-/// by the sets of states one way of moving can be in. `None`: too many.
-fn ways(runs: &Runs) -> Option<u128> {
-    let mut at: FxHashMap<Vec<u32>, u128> = FxHashMap::from_iter([(vec![0], 1)]);
-    for f in 0..runs.frames.len() - 1 {
-        let mut next: FxHashMap<Vec<u32>, u128> = FxHashMap::default();
-        for (set, n) in at {
-            let mut to: Vec<(u32, u32)> = set.iter().flat_map(|&s| &runs.frames[f][s as usize].ways).map(|w| (runs.frames[f + 1][w.1 as usize].cell, w.1)).collect();
-            to.sort_unstable();
-            to.dedup();
-            for same in to.chunk_by(|a, b| a.0 == b.0) {
-                let e = next.entry(same.iter().map(|t| t.1).collect()).or_default();
-                *e = e.checked_add(n)?;
-            }
-        }
-        if next.len() > 1 << 20 {
-            return None;
-        }
-        at = next;
-    }
-    at.values().try_fold(0u128, |a, &b| a.checked_add(b))
+    out
 }
 
 /// OTHER RUNS AS FAST as the optimum of the search in `dir` (its horizon), to
@@ -181,24 +193,27 @@ fn ways(runs: &Runs) -> Option<u128> {
 /// the room loaded as real play does; what is not the same length there (or
 /// lacks the berry) is left out.
 pub(super) fn routes(dir: &Path, out: &Path, cfg: &Settings, jobs: usize) -> Result<()> {
-    let (res, trees) = crate::search::driver::levels_of(dir, cfg)?;
+    let res = SearchResult::read(dir)?;
     ensure!(res.optimal == Some(res.horizon), "{}: searched to frame {}, its optimum {:?}", dir.display(), res.horizon, res.optimal);
-    let (tree, run) = trees.last().context("a search without a level")?;
-    let s = &*run.settings;
-    let (cat, level) = (Cat::try_from(s.category)?, tasdb::level_of(res.room));
+    let tree = dir.join(&res.levels.last().context("a search without a level")?.dir);
+    let (cat, level) = (Cat::try_from(crate::settings::of_tree(&tree, cfg)?.settings.category)?, tasdb::level_of(res.room));
     let replay = super::read(&super::path(out, cat.name(), level, "json"))?.context("a room without its replay (`rewrite site replay`)")?;
+    // Chance as our own run has it.
+    let seeds = crate::concrete::parse_tas(replay["ours"]["tas"].as_str().context("its file")?)?.0.unwrap_or_default();
+    let run = &crate::settings::of_tree(&tree, &Settings { concrete_balloon_seeds: Some(seeds.join(",")), ..cfg.clone() })?;
+    let s = &*run.settings;
     let (start, length) = (replay["start"].as_u64().context("start")? as usize, replay["ours"]["frames"].as_u64().context("frames")? as usize);
     let runs = crate::with_arith!(s.arith, N => {
-        let arcs = crate::search::driver::ArcPhase::<N>::of(tree, run, s.clock().steps(res.horizon), &tree.join("arc-scratch"))?.arcs;
+        let arcs = crate::search::driver::ArcPhase::<N>::of(&tree, run, s.clock().steps(res.horizon), &tree.join("arc-scratch"))?.arcs;
         optimal::<N>(&arcs, res.horizon, STATES)?
     });
     let ways = runs.all.then(|| ways(&runs)).flatten();
-    let picked = sample(&runs, &mut Dice(level as u64));
-    let places = |runs: &[&Path2]| runs.iter().flat_map(|r| r.1.iter().enumerate()).filter(|p| *p.1 != NO_CELL).collect::<FxHashSet<_>>().len();
+    let picked = if ways.is_some_and(|n| n <= RUNS as u128) { every(&runs) } else { some(&runs, &mut Dice(level as u64)) };
+    let picked: Vec<(Vec<u32>, Vec<u8>)> = picked.into_iter().map(|cells| { let inputs = tidy(&runs, &cells); (cells, inputs) }).collect();
+    let places = |runs: &[&(Vec<u32>, Vec<u8>)]| runs.iter().flat_map(|r| r.0.iter().enumerate()).filter(|p| *p.1 != NO_CELL).collect::<FxHashSet<_>>().len();
     let all: usize = runs.frames.iter().map(|f| f.iter().map(|s| s.cell).filter(|&c| c != NO_CELL).collect::<FxHashSet<_>>().len()).sum();
     eprintln!("[routes] {cat} {level}: {} states ({}), {} ways of moving; {} runs through {} of {all} places", runs.frames.iter().map(Vec::len).sum::<usize>(), if runs.all { "all" } else { "not all" }, ways.map_or("?".into(), |w| w.to_string()), picked.len(), places(&picked.iter().collect::<Vec<_>>()));
-    let seeds: Vec<String> = s.concrete().0.balloon_seeds.iter().flat_map(|t| t.split(',')).filter(|t| !t.is_empty()).map(str::to_string).collect();
-    let played = crate::par::map(&picked, jobs, |(inputs, _)| -> Result<Vec<draws::Frame>> {
+    let played = crate::par::map(&picked, jobs, |(_, inputs)| -> Result<Vec<draws::Frame>> {
         ensure!(inputs[..start].iter().all(|&b| b == 0), "a button before the player's first frame");
         let mut r = pico8::Runner::new(None, None)?;
         r.draws = true;
@@ -213,11 +228,11 @@ pub(super) fn routes(dir: &Path, out: &Path, cfg: &Settings, jobs: usize) -> Res
         let frames = match frames {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("[routes] left out: {e:#}");
+                eprintln!("[routes] left out: {e:#}: {}", tasdb::text(&seeds, &path.1[start..]));
                 continue;
             }
         };
-        let (mut route, mut last, mut was) = (Route { tas: tasdb::text(&seeds, &path.0[start..]).trim().to_string(), player: String::new(), scenes: Vec::new() }, 0, String::new());
+        let (mut route, mut last, mut was) = (Route { tas: tasdb::text(&seeds, &path.1[start..]).trim().to_string(), player: String::new(), scenes: Vec::new() }, 0, String::new());
         for f in &frames {
             // (A frozen frame draws nothing: the screen stays.)
             let mut scene = last;
@@ -259,9 +274,11 @@ mod tests {
         let stop = |cell: u32, ways: &[(u8, u32)]| Stop { cell, ways: ways.to_vec() };
         let runs = Runs { frames: vec![vec![stop(1, &[(0, 0), (1, 1), (2, 2)])], vec![stop(5, &[(0, 0)]), stop(5, &[(0, 0)]), stop(6, &[(2, 0)])], vec![stop(9, &[(16, 0)])]], all: true };
         assert_eq!(ways(&runs), Some(2));
-        let mut got = sample(&runs, &mut Dice(1));
-        got.sort_by_key(|r| r.1.clone());
-        assert_eq!(got.iter().map(|r| r.1.clone()).collect::<Vec<_>>(), [[1, 5, 9], [1, 6, 9]]);
-        assert_eq!((&got[0].0, &got[1].0), (&vec![0, 0, 16], &vec![2, 2, 16]), "the fewest buttons");
+        let mut got = some(&runs, &mut Dice(1));
+        got.sort();
+        assert_eq!(got, [[1, 5, 9], [1, 6, 9]]);
+        assert_eq!(got, every(&runs));
+        assert_eq!(tidy(&runs, &got[0]), [0, 0, 16], "the fewest buttons");
+        assert_eq!(tidy(&runs, &got[1]), [2, 2, 16]);
     }
 }
