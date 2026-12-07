@@ -41,7 +41,7 @@ byte-identical, or re-pins them on evidence.
 - **Real searches** (real): eight rooms to their real exits at their known
   optimum.
 - **The instruction budget** (perf).
-- **The generated code** (kernels, NIGHTLY): the kernels' IR of every
+- **The generated code** (kernels, in `all`): the kernels' IR of every
   room's every level, by digest (`gates/estimate/kernels.txt`). A tracer or
   emitter refactor that changed nothing leaves it as it is; the pins above only
   say the results did not move.
@@ -60,7 +60,7 @@ byte-identical, or re-pins them on evidence.
 | `local` | the local goldens, the PICO-8 probe goldens | ~2 min (the probe build) |
 | `fixtures` | every fixture rebuilt from scratch against its pin | 3-4 min |
 | `all` | the pre-merge run: every tier above and the pre-merge tests (53 s), the kernel cache keyed on every source (`full-kernel-key`) | ~18 min after an edit (the release build and every kernel set in it) |
-| `kernels` | every room's generated code by digest (its settings the truth's, below): after a tracer or emitter refactor, and nightly; not in `all` | ~2 min (16 before 2026-12-07) |
+| `kernels` | every room's generated code by digest (its settings the truth's, below): in `all` (the kernels are the strongest check on a tracer refactor) | ~2 min (16 before 2026-12-07) |
 | `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; `all` runs `estimate-check`, not `estimate` (a timing: it reads the machine-local truth and FAILS where there is none) | ~30 s warm (+ the release build; a commit's first run builds its samples' kernels, ~3.5 min), ~4 min |
 
 Develop's ladder before this one (2026-10-16, measured against this one

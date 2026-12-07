@@ -191,7 +191,7 @@ budget): a change keeps them byte-identical, or re-pins them on evidence.
 | `perf` | milestones and pre-merge: the instruction budget of the RELEASE build (0.5% over a pin, or 1% over the frozen baseline, fails) | ~4 min after an edit (the release build ~3.5 min, the frames 33 s) |
 | `estimate` | what a change does to total runtime and peak memory over every any%/100% room (release `rewrite estimate run`) | ~30 s warm; a commit's first run builds its samples' kernels, ~3.5 min |
 | `estimate-check` | the estimate's samples by content against `gates/estimate/` (outside every timer) | ~4 min |
-| `all` | before a merge: every tier, the local goldens, every fixture rebuilt, the pre-merge tests, `estimate-check` (not `estimate`: a timing; nor `kernels`: nightly) | ~18 min after an edit |
+| `all` | before a merge: every tier, the local goldens, every fixture rebuilt, the pre-merge tests, `estimate-check`, `kernels` (not `estimate`: a timing) | ~18 min after an edit |
 
 - **Run tests with NEXTEST, never bare `cargo test`** (tests mutate
   process-global state; under cargo test the suite once took 70-85 minutes

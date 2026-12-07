@@ -19,9 +19,9 @@
 #     estimate   the estimate (`rewrite estimate run`, release): peak memory
 #                and total runtime across every room
 #     estimate-check  its correctness pass (the samples by content)
-#     kernels    NIGHTLY (~2 min): the generated code of every
+#     kernels    (~2 min): the generated code of every
 #                room's every level, by digest
-#     all        every tier above but `estimate` (a timing) and `kernels`
+#     all        every tier above but `estimate` (a timing)
 #
 # THE FAST LOOP: t1 and big take the steps to run (`t1:frame-r62h,frame-r42n`:
 # only those, their fixtures and the build), and `--content` compares the frames'
@@ -54,7 +54,7 @@ for a in "$@"; do
         --content) CONTENT=--content ;;
         t1:?* | big:?*) TIERS+=("$a") ;;
         t0 | t1 | t2 | big | real | perf | local | fixtures | premerge | estimate | estimate-check | kernels) TIERS+=("$a") ;;
-        all) TIERS+=(t0 t1 t2 big real perf local fixtures premerge estimate-check); FULL="--features full-kernel-key" ;;
+        all) TIERS+=(t0 t1 t2 big real perf local fixtures premerge estimate-check kernels); FULL="--features full-kernel-key" ;;
         *) usage ;;
     esac
 done
