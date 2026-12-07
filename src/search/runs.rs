@@ -67,38 +67,43 @@ pub(crate) fn optimal<N: Rem>(arcs: &Arcs<N>, frames: u32, most: usize) -> Resul
             }
             Ok((made, ways, sure))
         })?;
-        let mut seen = FxHashMap::default();
-        let (mut stops, mut next): (Vec<Stop>, Vec<_>) = Default::default();
-        let here = out.last_mut().expect("a frame");
-        for (made, ways, sure) in parts {
+        // Each state once; of more than `most`, those at the most cells.
+        let mut found = FxHashMap::default();
+        let mut next = Vec::new();
+        let mut ways = Vec::new();
+        for (made, from, sure) in parts {
             all &= sure;
-            let place: Vec<Option<u32>> = made.into_iter().map(|(st, key, cell)| {
-                if let Some(&at) = seen.get(&key) {
-                    return Some(at);
-                }
-                // (A full frame's other states are left out.)
-                if next.len() == most {
-                    all = false;
-                    return None;
-                }
-                seen.insert(key, next.len() as u32);
-                stops.push(Stop { cell, ways: Vec::new() });
-                next.push(st);
-                Some(next.len() as u32 - 1)
-            }).collect();
-            for (p, byte, to) in ways {
-                ensure!(to.is_some() || k == frames, "a win on frame {k}, before the optimum {frames}");
-                // The last frame's way is out: whatever else is inside W.
-                let to = match to {
-                    None => Some(0),
-                    Some(i) => place[i].filter(|_| k < frames),
-                };
-                if let Some(to) = to.filter(|&to| !here[p].ways.iter().any(|w| w.1 == to)) {
-                    here[p].ways.push((byte, to));
-                }
+            let place: Vec<u32> = made.into_iter().map(|(st, key, cell)| *found.entry(key).or_insert_with(|| {
+                next.push((cell, st));
+                next.len() as u32 - 1
+            })).collect();
+            ways.extend(from.into_iter().map(|(p, byte, to)| (p, byte, to.map(|i| place[i]))));
+        }
+        let mut kept: Vec<bool> = vec![true; next.len()];
+        if next.len() > most {
+            all = false;
+            let mut at: FxHashMap<u32, usize> = FxHashMap::default();
+            let mut turn: Vec<(usize, usize)> = next.iter().enumerate().map(|(i, n)| { let t = at.entry(n.0).or_default(); *t += 1; (*t, i) }).collect();
+            turn.sort_unstable();
+            turn[most..].iter().for_each(|t| kept[t.1] = false);
+        }
+        let mut n = 0;
+        let place: Vec<Option<u32>> = kept.iter().map(|&k| k.then(|| { n += 1; n - 1 })).collect();
+        let here = out.last_mut().expect("a frame");
+        for (p, byte, to) in ways {
+            ensure!(to.is_some() || k == frames, "a win on frame {k}, before the optimum {frames}");
+            // The last frame's way is out: whatever else is inside W.
+            let to = to.map_or(Some(0), |i| place[i as usize].filter(|_| k < frames));
+            if let Some(to) = to.filter(|&to| !here[p].ways.iter().any(|w| w.1 == to)) {
+                here[p].ways.push((byte, to));
             }
         }
-        states = next;
+        let (cells, left): (Vec<u32>, Vec<_>) = next.into_iter().zip(kept).filter(|n| n.1).map(|n| n.0).unzip();
+        let stops = cells.into_iter().map(|cell| Stop { cell, ways: Vec::new() }).collect();
+        states = left;
+        if k % 16 == 0 {
+            eprintln!("[runs] frame {k}: {} states", states.len());
+        }
         if k < frames {
             out.push(stops);
         }

@@ -76,7 +76,8 @@ float around(sampler2D s, vec2 p, float lod) {
   for (int i = 0; i < 8; i++) {
     float k = float(i) * 2.4;
     vec2 q = (p + exp2(lod) * .6 * sqrt(float(i) / 8.) * vec2(cos(k), sin(k))) / 128.;
-    a += q == clamp(q, 0., 1.) ? textureLod(s, q, lod).a : 0.;
+    vec2 e = smoothstep(-.02, .06, q) * smoothstep(1.02, .94, q);
+    a += e.x * e.y * textureLod(s, q, lod).a;
   }
   return a / 8.;
 }

@@ -36,6 +36,7 @@ export class Stage {
       this.card = new Diorama(canvas, papers, night);
     } catch (e) {
       console.warn(e);
+      canvas.classList.add("flat");
     }
     const sizes = new ResizeObserver(() => {
       const d = this.card ? Math.min(2.5, devicePixelRatio) : SIDE / canvas.clientWidth;

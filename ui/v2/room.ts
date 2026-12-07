@@ -123,10 +123,10 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
   let routes: Routes | null = null;
   let note = "";
   const STEPS: { name: string; next?: string; tell: (x: Heat, f: number) => string }[] = [
-    { name: "Anywhere", next: "Peel it off", tell: (x, f) => `Everywhere you could be by now, whatever you press. The warmer the colour, the more ways to be there: ${count.format(x.met[Math.min(f, x.met.length - 1)])} situations so far.` },
-    { name: "Maybe", next: "Peel it off", tell: (x, f) => `From here you could still tie the record, going by the pixels you see: ${count.format(x.maybe[f] ?? 0)} situations.` },
-    { name: "Really", next: "Peel it off", tell: (x, f) => `But the game keeps your place finer than a pixel, and that rules most of it out. Really still in time: ${count.format(x.left[f] ?? 0)}.` },
-    { name: "Every way", tell: () => note || `${routes ? `${count.format(routes.runs.length)} different runs, all exactly as fast.${routes.ways && BigInt(routes.ways) > routes.runs.length ? ` (There are ${ways(routes.ways)} in all.)` : ""} Roll one, or tap the card to see one that passes there.` : "One way through that works."}` },
+    { name: "Anywhere", next: "Peel it off", tell: (x, f) => `Everywhere you could be by now. The warmer, the more ways to be there: ${count.format(x.met[Math.min(f, x.met.length - 1)])} situations so far.` },
+    { name: "Maybe", next: "Peel it off", tell: (x, f) => `Where you could still tie the record, going by the pixels you see: ${count.format(x.maybe[f] ?? 0)} situations.` },
+    { name: "Really", next: "Peel it off", tell: (x, f) => `But the game knows your place finer than a pixel, and that rules most of them out. Really still in time: ${count.format(x.left[f] ?? 0)}.` },
+    { name: "Runs", tell: () => note || (routes ? `${ways(routes)} Roll one, or tap the card to see one that passes there.` : "One way through that works.") },
   ];
   const said = h("p");
   const next = h("button.small", { click: () => lift(stage.top + 1) });
@@ -154,7 +154,10 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
     strip.hidden = !on;
     lift(on ? 0 : -1);
     if (run !== ours) put(ours, record);
-    if (on) [at] = [first];
+    if (on) {
+      at = first;
+      scrollTo({ top: 0, behavior: "smooth" });
+    }
     setSlow(on);
     setPlaying(true);
   }
@@ -227,9 +230,10 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
     h("main.room", {},
       h("section.stage", {}, title, canvas),
       h("section.desk", {},
-        h("div.post", {}, playing, meter),
-        entry.tried && every,
         strip,
+        h("div.post", {}, playing, meter),
+        // (Flat, there is nowhere to lay a tissue.)
+        entry.tried && stage.card && every,
         h("article.back", {}, h("div.words", {}, ...story(c, level, found, entry).map((s) => h("p", {}, s))), h("div.side", {}, stamp, share, save, h("a.more", { href: "#how" }, "How it works, and what it can't show"))),
         video,
       ),
@@ -261,9 +265,13 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
   };
 }
 
-/** A number too long to read, in words. */
-function ways(n: string): string {
-  const names = ["", "thousand", "million", "billion", "trillion", "quadrillion", "quintillion", "sextillion", "septillion", "octillion", "nonillion", "decillion"];
-  const groups = Math.floor((n.length - 1) / 3);
-  return groups < 3 || groups >= names.length ? count.format(BigInt(n)) : `about ${n.slice(0, n.length - 3 * groups)} ${names[groups]}`;
+/** How many runs there are. */
+function ways({ ways, runs }: Routes): string {
+  const n = count.format(runs.length);
+  if (!ways) return `${n} different runs, all exactly this fast.`;
+  if (BigInt(ways) <= runs.length) return `There ${runs.length === 1 ? "is just one way" : `are exactly ${n} ways`} to move this fast.`;
+  // One too long to read, in words.
+  const names = ["", "", "", "billion", "trillion", "quadrillion", "quintillion", "sextillion", "septillion", "octillion", "nonillion", "decillion"];
+  const groups = Math.floor((ways.length - 1) / 3);
+  return `There are ${names[groups] ? `about ${ways.slice(0, ways.length - 3 * groups)} ${names[groups]}` : count.format(BigInt(ways))} ways to move this fast. Here are ${n}.`;
 }

@@ -14,7 +14,7 @@ use crate::tools::tasdb::{self, Cat};
 use crate::tools::{chain, draws, pico8};
 
 /// The states of a frame followed, and the runs kept.
-const STATES: usize = 60_000;
+const STATES: usize = 4_000;
 const RUNS: usize = 300;
 
 /// A room's `routes.json`.
