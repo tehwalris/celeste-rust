@@ -186,10 +186,7 @@ impl<N: Arithmetic> Template<N> {
     }
 }
 
-/// The names the engine reads itself, as their ids (`celeste_names`): the
-/// anchors' (`shape::Anchors`: the position object, the player, else the
-/// player spawn, in `objects` by its `type`; the `room`) and their fields.
-/// The game's other names are its caller's.
+/// The names the engine reads itself (`shape::Anchors`), as their ids.
 pub struct Names {
     pub objects: u32,
     pub player: u32,
@@ -200,7 +197,6 @@ pub struct Names {
     pub y: u32,
 }
 
-/// The engine's `Names`, resolved once.
 pub fn names() -> &'static Names {
     static N: std::sync::OnceLock<Names> = std::sync::OnceLock::new();
     N.get_or_init(|| {
@@ -262,7 +258,6 @@ pub fn static_strings() -> Arc<[String]> {
 }
 
 impl<N: Arithmetic> Rt2<N> {
-    /// A block of `shape` with `cols`, no row keys.
     pub fn new(width: usize, shape: Arc<Shape>, cols: Vec<Col<N>>, strings: Arc<[String]>, room: &'static Room) -> Rt2<N> {
         debug_assert_eq!(cols.len(), shape.cells().len(), "a block's columns are its shape's cells");
         Rt2 { width, shape, cols, strings, room, row_keys: Vec::new() }
@@ -279,13 +274,11 @@ impl<N: Arithmetic> Rt2<N> {
         (Rt2::new(width, shape, cols, strings, room), new_id)
     }
 
-    /// The shape's cells.
     #[inline]
     pub fn cells(&self) -> &[Cell] {
         self.shape.cells()
     }
 
-    /// The shape's key, its hash.
     #[inline]
     pub fn shape_hash(&self) -> u64 {
         self.shape.hash()

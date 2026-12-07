@@ -234,17 +234,11 @@ impl Bits {
 const SMALL: usize = 4;
 
 /// A number's slot: its word, index + 1 (0: empty) and placed bits.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct NumSlot<N: Arithmetic> {
     word: N::Word,
     idx1: u32,
     placed: u128,
-}
-
-impl<N: Arithmetic> Default for NumSlot<N> {
-    fn default() -> Self {
-        NumSlot { word: Default::default(), idx1: 0, placed: 0 }
-    }
 }
 
 impl<N: Arithmetic> FieldDict<N> {
@@ -264,7 +258,7 @@ impl<N: Arithmetic> FieldDict<N> {
         }
     }
 
-    /// Its codes (tuples, for the joint field).
+    /// Its codes (the joint field's: tuples).
     pub fn len(&self) -> usize {
         self.codes.len() / self.width
     }
@@ -471,9 +465,7 @@ pub struct ShapeRecord {
     pub joint: Vec<u32>,
 }
 
-/// One shape's dictionaries (by the cell a field goes by, `Layout::keyed`;
-/// `None` for any other cell: a structure cell, a joint member but the
-/// first).
+/// One shape's dictionaries, by the cell a field goes by (`Layout::keyed`).
 #[derive(Clone, Debug)]
 pub struct ShapeKeys<N: Arithmetic> {
     layout: std::sync::Arc<Layout>,
@@ -493,14 +485,12 @@ impl<N: Arithmetic> ShapeKeys<N> {
         ShapeKeys { layout, fields, next_bit: 0 }
     }
 
-    /// The shape's key layout.
     #[inline]
     pub fn layout(&self) -> &std::sync::Arc<Layout> {
         &self.layout
     }
 
-    /// The dictionary of the field cell `cell` names (`Layout::keyed`;
-    /// `None`: no field goes by it).
+    /// The dictionary of the field that goes by `cell`, if one does.
     #[inline]
     pub fn field(&self, cell: usize) -> Option<&FieldDict<N>> {
         self.fields.get(cell).and_then(|f| f.as_ref())
@@ -518,21 +508,10 @@ impl<N: Arithmetic> ShapeKeys<N> {
         self.layout.fields().map(|(c, cells)| (c, cells, self.field(c as usize).expect("a field goes by its cell")))
     }
 
-    /// Value cell `c`'s field and its slot there (`None`: not a value cell).
-    #[inline]
-    pub fn field_of(&self, c: u32) -> Option<(&FieldDict<N>, usize)> {
-        match self.layout.get(c)? {
-            KeyRole::Structure => None,
-            KeyRole::Joint(slot) => Some((self.joint()?, slot as usize)),
-            KeyRole::Value | KeyRole::Position => Some((self.field(c as usize)?, 0)),
-        }
-    }
-
     pub fn bits(&self) -> u32 {
         self.next_bit
     }
 
-    /// Every value cell, in order.
     pub fn value_cells(&self) -> impl Iterator<Item = u32> + '_ {
         self.layout.value_cells()
     }
@@ -540,7 +519,11 @@ impl<N: Arithmetic> ShapeKeys<N> {
     /// Value cell `c`'s code in key `k` (`None`: an index past its
     /// dictionary).
     pub fn code_in(&self, c: u32, k: Key) -> Option<Code<N>> {
-        let (f, slot) = self.field_of(c)?;
+        let (f, slot) = match self.layout.role(c) {
+            KeyRole::Structure => return None,
+            KeyRole::Joint(slot) => (self.joint()?, slot as usize),
+            KeyRole::Value | KeyRole::Position => (self.field(c as usize)?, 0),
+        };
         let i = f.index_in(k);
         ((i as usize) < f.len()).then(|| f.row(i)[slot])
     }
@@ -634,7 +617,7 @@ impl<N: Arithmetic> MissKey<N> {
 
 /// What a key space gained: shapes, codes (with their indices) and bit runs
 /// (with their places). Recorded per frame; a replay is order-free.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct KeyAdditions<N: Arithmetic> {
     pub shapes: Vec<ShapeRecord>,
@@ -643,12 +626,6 @@ pub struct KeyAdditions<N: Arithmetic> {
     pub codes: Vec<(u64, u32, u32, Code<N>)>,
     /// `(shape, cell, run number of the field, first bit, bits)`.
     pub runs: Vec<(u64, u32, u32, u8, u8)>,
-}
-
-impl<N: Arithmetic> Default for KeyAdditions<N> {
-    fn default() -> Self {
-        KeyAdditions { shapes: Vec::new(), codes: Vec::new(), runs: Vec::new() }
-    }
 }
 
 impl<N: Arithmetic> KeyAdditions<N> {
@@ -724,13 +701,12 @@ impl<N: Arithmetic> KeySpace<N> {
         self.shapes.values().flat_map(|s| s.fields.iter().flatten()).map(|f| f.codes.len()).sum()
     }
 
-    /// Register a shape (or check a known one's layout: two structures
-    /// under one hash, or one under two layouts, are FATAL); true if new.
+    /// Register a shape (a known one under another layout is FATAL); true if
+    /// new.
     pub fn add_shape(&mut self, layout: &std::sync::Arc<Layout>, adds: &mut KeyAdditions<N>) -> bool {
         let hash = layout.hash();
         if let Some(s) = self.shapes.get(&hash) {
-            assert!(s.layout.joint() == layout.joint() || s.layout.sig() != layout.sig(), "exact keys: shape {hash:#x} under two key layouts (joint cells {:?} and {:?})", s.layout.joint(), layout.joint());
-            assert!(*s.layout == **layout, "exact keys: two shapes under the hash {hash:#x} (a shape-hash collision)");
+            assert!(*s.layout == **layout, "exact keys: shape {hash:#x} under two key layouts");
             return false;
         }
         self.shapes.insert(hash, ShapeKeys::new(layout.clone()));
@@ -896,15 +872,11 @@ impl<N: Arithmetic> KeySpace<N> {
     }
 
     /// Every row's key of a CANONICAL block: packed where every code is in the
-    /// dictionaries, else its exact content. A block whose shape is known must
-    /// have its signature.
+    /// dictionaries, else its exact content.
     pub fn row_keys(&self, rt2: &Rt2<N>) -> Vec<RowKey<N>> {
         let unknown;
         let s = match self.shapes.get(&rt2.shape_hash()) {
-            Some(s) => {
-                assert!(s.layout.sig() == rt2.shape.sig(), "exact keys: two shapes under the hash {:#x} (a shape-hash collision)", rt2.shape_hash());
-                s
-            }
+            Some(s) => s,
             // An unknown shape: every field is missing.
             None => {
                 unknown = ShapeKeys::<N>::new(std::sync::Arc::new(Layout::of(rt2)));
@@ -992,16 +964,11 @@ pub struct Provisional<N: Arithmetic> {
 /// A shard's contents, each held once, by local number; per content hash
 /// its last content (`by_hash`) and per content the one before it of that
 /// hash (`next`, `NONE` ends): a content is hashed once and cloned once.
+#[derive(Default)]
 struct ProvShard<N: Arithmetic> {
     by_hash: FxHashMap<u64, u32>,
     next: Vec<u32>,
     list: Vec<MissKey<N>>,
-}
-
-impl<N: Arithmetic> Default for ProvShard<N> {
-    fn default() -> Self {
-        ProvShard { by_hash: FxHashMap::default(), next: Vec::new(), list: Vec::new() }
-    }
 }
 
 impl<N: Arithmetic> Default for Provisional<N> {
@@ -1015,7 +982,7 @@ impl<N: Arithmetic> Provisional<N> {
     pub fn note_shape(&self, l: &std::sync::Arc<Layout>) {
         let mut g = self.shapes.lock().expect("the provisional shapes");
         match g.get(&l.hash()) {
-            Some(x) => assert!(**x == **l, "exact keys: two shapes under the hash {:#x} (a shape-hash collision)", l.hash()),
+            Some(x) => assert!(**x == **l, "exact keys: shape {:#x} under two key layouts", l.hash()),
             None => {
                 g.insert(l.hash(), l.clone());
             }

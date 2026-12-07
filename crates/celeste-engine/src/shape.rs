@@ -32,9 +32,8 @@ pub mod sig {
     pub const END: u32 = u32::MAX;
 
     /// Each name table's names as a signature spells them: a name's FNV-1a
-    /// hash, distinct within its table (checked once), so a signature is as
-    /// exact as the names themselves and independent of where a name sits in
-    /// its table.
+    /// hash, distinct within its table (checked once), so a signature does not
+    /// depend on where a name sits in its table.
     struct NameCodes {
         fields: Vec<u32>,
         globals: Vec<u32>,
@@ -61,7 +60,6 @@ pub mod sig {
         })
     }
 
-    /// The signature of `cells` and `globals`, word by word.
     pub fn write(cells: &[Cell], globals: &[u32], mut w: impl FnMut(u32)) {
         let c = name_codes();
         for cell in cells {
@@ -101,7 +99,6 @@ pub mod sig {
         }
     }
 
-    /// The signature of `cells` and `globals`.
     pub fn of(cells: &[Cell], globals: &[u32]) -> Vec<u32> {
         let mut s = Vec::with_capacity(cells.len() * 2 + 16);
         write(cells, globals, |x| s.push(x));
@@ -156,11 +153,9 @@ pub mod sig {
     }
 }
 
-/// One cell of a shape. A value (`Val`) holds its block's column at the
-/// cell's index (`Rt2::cols`); the others are the shape's: an object's
-/// fields `(name, cell)`, an array's items, a closure's function and its
-/// captures' targets (each the table holding it: `trace::block`), a
-/// builtin's name.
+/// One cell of a shape: a value (its block's column at the cell's index), an
+/// object's fields `(name, cell)`, an array's items, an empty table, a closure's
+/// function and its captures' targets, a builtin's name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Cell {
     Val,
@@ -302,7 +297,6 @@ impl Anchors {
         Some([b.obj_field_cell(r, n.x)?, b.obj_field_cell(r, n.y)?])
     }
 
-    /// The position's `x`/`y` cells.
     pub fn pos(&self) -> Option<(u32, u32)> {
         self.position.map(|p| (p.x, p.y))
     }
@@ -349,20 +343,12 @@ impl KeyRole {
     }
 }
 
-/// THE JOINT FIELD: the objects whose cells a shape keys as ONE field, and
-/// which of their fields. A MOVING PLATFORM is a function of the updates it
-/// has had since the room loaded (`move` steps `rem.x` by `dir * 0.65`
-/// modulo 1, `x` the pixels wrapping between -16 and 128, `last` is `x`
-/// after its update, `spd.x` 0 until its first update sets it; nothing else
-/// writes them), so a room's platforms take one tuple of values per update
-/// count - per CLASS of update counts, where real play's loading frame
-/// updates some of them once more (plans/correctness.md C15), and anew after
-/// a restart. Keyed field by field, room (6,0)'s ten would need more than
-/// 127 key bits by step 17; keyed as one field, their tuple's dictionary
-/// holds one code an update count. Exact by construction, whatever the
-/// platforms do: two tuples that differ anywhere are two codes, so nothing
-/// here is a premise. Their other cells (`y`, `dir`, `hitbox`, ...) hold one
-/// value each: ordinary fields, without bits.
+/// THE JOINT FIELD (plans/architecture.md, "Keys"): the objects whose cells a
+/// shape keys as ONE field, and which of their fields. A moving platform is a
+/// function of the updates it has had since the room loaded, so a room's
+/// platforms take about one tuple of values an update; keyed field by field,
+/// room (6,0)'s ten would need more than 127 key bits by step 17. No premise:
+/// two tuples that differ anywhere are two codes.
 pub struct Joint {
     pub objects: &'static str,
     pub fields: &'static [&'static [&'static str]],
@@ -387,11 +373,8 @@ impl Joint {
     }
 }
 
-/// A SHAPE'S KEY LAYOUT: its name (hash), its signature (interned: `sig`),
-/// its position cells and joint field, which it is recorded as (`record`, a
-/// key space's `ShapeRecord`) - and per cell its `KeyRole`. Two producers
-/// of one shape under different layouts are told apart like a collision
-/// (`exact::KeySpace::add_shape`).
+/// A SHAPE'S KEY LAYOUT: its name and signature, its position and joint cells
+/// (its `record`), and per cell its `KeyRole`.
 #[derive(Debug, PartialEq)]
 pub struct Layout {
     hash: u64,
@@ -399,20 +382,15 @@ pub struct Layout {
     pos: Option<(u32, u32)>,
     joint: Vec<u32>,
     roles: Box<[KeyRole]>,
-    /// The cells the fields go by (a field's dictionary each: the value
-    /// cells, the joint field's first member), in order.
     keyed: Box<[u32]>,
 }
 
 impl Layout {
-    /// Block `b`'s shape (its `shape_hash` set), its key laid out: its
-    /// position (`Anchors`) and joint field (`JOINT`). A layout that is none
-    /// is FATAL.
+    /// Block `b`'s: a layout that is none is FATAL.
     pub fn of<N: Arithmetic>(b: &Rt2<N>) -> Layout {
         Layout::new(b.shape.hash(), b.shape.sig().clone(), Anchors::of(b).pos(), JOINT.cells(b)).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// A key space's record of a shape, as its layout.
     pub fn from_record(r: &ShapeRecord) -> Result<Layout, String> {
         Layout::new(r.hash, sig::intern(r.hash, r.sig.clone()), r.pos, r.joint.clone())
     }
@@ -446,7 +424,7 @@ impl Layout {
         Ok(Layout { hash, sig, pos, joint, roles: roles.into_boxed_slice(), keyed })
     }
 
-    /// As a key space records it (byte for byte the record it was made of).
+    /// As a key space records it.
     pub fn record(&self) -> ShapeRecord {
         ShapeRecord { hash: self.hash, sig: self.sig.to_vec(), pos: self.pos, joint: self.joint.clone() }
     }
@@ -478,12 +456,6 @@ impl Layout {
         self.roles[cell as usize]
     }
 
-    /// `role`, `None` past the shape's cells.
-    #[inline]
-    pub fn get(&self, cell: u32) -> Option<KeyRole> {
-        self.roles.get(cell as usize).copied()
-    }
-
     #[inline]
     pub fn cells(&self) -> usize {
         self.roles.len()
@@ -506,7 +478,6 @@ impl Layout {
         (0..self.roles.len() as u32).filter(move |&c| self.roles[c as usize] != KeyRole::Structure)
     }
 
-    /// The code of value cell `cell`'s value `v` (`KeyRole::code`).
     #[inline]
     pub fn code<N: Arithmetic>(&self, cell: u32, v: AV<N>) -> Code<N> {
         self.role(cell).code(v)
