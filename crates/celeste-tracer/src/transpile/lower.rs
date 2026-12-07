@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use super::garith::GraphArith;
-use super::graph::{Graph, NodeId, Op, Specialized, ANY_VALID, OPEN};
+use super::graph::{Graph, NodeId, Op, Specialized, ANY_VALID, FORK_WAYS, OPEN};
 use super::kernel::{Body, OutField, Roots};
 
 /// Specialize a traced frame's graph into ONE fused, hash-consed arena:
@@ -42,9 +42,9 @@ pub fn specialize_frame<A: GraphArith>(
 ///   equality: two that agree with the rest standing agree in every
 ///   completion.
 /// * A fork that PARTITIONS the lanes (its validity is read). Per fork, with
-///   every other fork standing, its dead-ness and its agreeing values are
-///   decided (per outcome and per class of the first kind); the
-///   configurations are the product. Their roots are compared as built:
+///   every other fork standing, whether it is dead is decided (per outcome
+///   and per class of the first kind); the configurations are the product of
+///   the others' fragments. Their roots are compared as built:
 ///   compared decided (the interval fold) they find nothing more (measured,
 ///   2026-10-27), and the fused bodies are decided once (`decide`).
 fn configurations<A: GraphArith>(graph: &Graph<A>, oi: usize, out: &Roots, forks: u8, sp: &mut Specialized<A>, probe: &mut Specialized<A>) -> Vec<Body> {
@@ -79,7 +79,7 @@ fn configurations<A: GraphArith>(graph: &Graph<A>, oi: usize, out: &Roots, forks
         let mut next = Vec::new();
         let mut seen: std::collections::HashSet<Vec<NodeId>> = Default::default();
         for cfg in classes {
-            for v in 0..graph.fork_ways(d) {
+            for v in 0..FORK_WAYS {
                 let mut c = cfg.clone();
                 c[d as usize] = v;
                 if seen.insert(roots_under(&c)) {
@@ -93,32 +93,18 @@ fn configurations<A: GraphArith>(graph: &Graph<A>, oi: usize, out: &Roots, forks
         let values: Vec<Vec<u8>> = parts
             .iter()
             .map(|&d| {
-                // Move forks keep their traced arity, which their `ForkOk` premise checks.
-                let ways = graph.fork_ways(d);
-                let mut each = |valid: u8| -> Vec<Vec<NodeId>> {
-                    let mut c = m.clone();
-                    let mut under = |v: u8| {
-                        c[d as usize] = v | valid;
-                        roots_under(&c)
-                    };
-                    (0..ways).map(&mut under).collect()
+                let mut c = m.clone();
+                let mut roots_at = |v: u8| {
+                    c[d as usize] = v | ANY_VALID;
+                    roots_under(&c)
                 };
                 // A DEAD fork (every fragment gives the same fields and error,
                 // and the same `live` once its own validity is set aside) is
                 // taken once, validity true (`ANY_VALID`): the OR of its
                 // fragments' validities is the lane covered.
-                if ways >= 2 {
-                    let any = each(ANY_VALID);
-                    if any.iter().all(|r| *r == any[0]) {
-                        return vec![ANY_VALID];
-                    }
-                }
-                if ways <= 2 {
-                    return (0..ways).collect();
-                }
-                // Its values that agree.
-                let sigs = each(0);
-                (0..ways).filter(|&v| !sigs[..v as usize].contains(&sigs[v as usize])).collect()
+                let first = roots_at(0);
+                let dead = (1..FORK_WAYS).all(|v| roots_at(v) == first);
+                if dead { vec![ANY_VALID] } else { (0..FORK_WAYS).collect() }
             })
             .collect();
         let total: u64 = values.iter().map(|v| v.len() as u64).product();

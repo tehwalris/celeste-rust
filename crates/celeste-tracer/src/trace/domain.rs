@@ -314,7 +314,7 @@ pub struct FrameScratch<A: GraphArith> {
     pub forks: u8,
     /// Fork choices by `(value, kind)`: a second fork of one value reuses the
     /// first's choice instead of an empty dimension.
-    fork_memo: std::collections::HashMap<(NodeId, Cut), (u8, (NodeId, NodeId))>,
+    fork_memo: std::collections::HashMap<(NodeId, Cut), (NodeId, NodeId)>,
     /// How many `Op::UnknownBool` atoms this frame handed out.
     pub unknown_atoms: u32,
     /// `escaped_atom`'s memo (the atoms' ids restart with the frame).
@@ -664,33 +664,30 @@ impl<A: GraphArith> Symbolic<A> {
 
     /// A boolean every lane holds in BOTH values (buttons, held trails,
     /// escaped atoms): an unmemoized `Ints` fork of `[0, 1]` with no validity,
-    /// so `ForkOk(2)` folds true and the fragments to `0` and `1`.
+    /// so its coverage folds true and its fragments to `0` and `1`.
     pub fn both_values(&mut self) -> NodeId {
         let (zero, one) = (A::lit(A::from_i16(0)), A::lit(A::from_i16(1)));
         let choices = self.graph.leaf(Op::Const(zero, one));
-        let (value, _) = self.fork(choices, Cut::Ints, 2, false);
+        let (value, _) = self.fork(choices, Cut::Ints, false);
         let zero = self.graph.leaf(Op::Const(zero, zero));
         self.graph.fold(Op::Gt, [value, zero])
     }
 
-    /// THE fork: partition `v`'s set at `cut` into `ways` fragments, mint a
+    /// THE fork: partition `v`'s set at `cut` into `FORK_WAYS` fragments, mint a
     /// choice dimension, and hand back this configuration's fragment and which
     /// lanes fall in it. Every fork comes through here. `memo` false keeps two
     /// forks of one node independent (`p_jump`/`p_dash` both fork `[0, 1]`).
-    fn fork(&mut self, v: NodeId, cut: Cut, ways: u8, memo: bool) -> (NodeId, NodeId) {
+    fn fork(&mut self, v: NodeId, cut: Cut, memo: bool) -> (NodeId, NodeId) {
         // Already forked this value this frame (hash-consed)? Reuse the choice.
-        if let Some(&(d, out)) = self.frame.fork_memo.get(&(v, cut)).filter(|_| memo) {
-            // RAISED, not set: each site's `ForkOk` bounds its own lanes.
-            self.graph.set_fork_ways(d, ways);
+        if let Some(&out) = self.frame.fork_memo.get(&(v, cut)).filter(|_| memo) {
             return out;
         }
         let d = self.frame.forks;
         self.frame.forks += 1;
-        self.graph.set_fork_ways(d, ways);
         let value = self.graph.fold(Op::Fork(cut, d), [v]);
         let valid = self.graph.fold(Op::ForkValid(cut.grid(), d), [v]);
         if memo {
-            self.frame.fork_memo.insert((v, cut), (d, (value, valid)));
+            self.frame.fork_memo.insert((v, cut), (value, valid));
         }
         (value, valid)
     }
@@ -959,12 +956,7 @@ impl<A: GraphArith> Domain for Symbolic<A> {
             (Cut::Ints, _) => bail!("a split cuts at the floors or the rounds, not the whole numbers"),
             _ => {}
         }
-        // At most `MOVE_WAYS`: the static range (which only restrictions give)
-        // covers ALL lanes, but one lane spans at most that many cells (too small
-        // declines via `ForkOk`).
-        let range = if self.has_ranges() { self.range_of(*v) } else { None };
-        let ways = range.map_or(MOVE_WAYS, |iv| A::spanned(cut.grid(), iv).min(MOVE_WAYS as i64) as u8);
-        Ok(self.fork(*v, cut, ways, true))
+        Ok(self.fork(*v, cut, true))
     }
 
     fn is_select(&self, v: &super::heap::Value<Self>) -> bool {
@@ -1116,13 +1108,8 @@ impl<A: GraphArith> Domain for Symbolic<A> {
         let show = || format!("[{}, {}]", A::show(A::from_lit(lo)), A::show(A::from_lit(hi)));
         let n = if round { iv.rounds() } else { iv.floors() };
         let n = n.ok_or_else(|| anyhow::anyhow!("{what} of the literal {}: past 65536 integers", show()))?;
-        // Too many is refused at trace time (else a body erroring on every lane).
-        anyhow::ensure!(
-            (n as usize) <= crate::transpile::graph::MAX_WAYS,
-            "{what} of the literal {} spans {n} integers, more than {} fragments",
-            show(),
-            crate::transpile::graph::MAX_WAYS
-        );
+        // Each fragment is a path of the trace.
+        anyhow::ensure!(n <= 255, "{what} of the literal {} spans {n} integers, more than 255 fragments", show());
         let mut out = Vec::new();
         for k in 0..n {
             let frag = if round { A::round_fragment(iv, k)? } else { A::floor_fragment(iv, k) };
@@ -1171,10 +1158,6 @@ fn cone_any<A: GraphArith>(g: &Graph<A>, memo: &mut rustc_hash::FxHashMap<NodeId
     memo[&n]
 }
 
-/// The `move` fork's arity: exact speed plus a rem within one grid cell
-/// spans at most two floors.
-const MOVE_WAYS: u8 = 2;
-
 /// The lesser and the greater of two literals, by value.
 fn lit_min<A: Arithmetic>(a: A::Lit, b: A::Lit) -> A::Lit {
     if A::lt(A::from_lit(b), A::from_lit(a)) { b } else { a }
@@ -1198,7 +1181,7 @@ mod tests {
     /// THE ROUND FORK (doubles): `rem + ox` of an interval remainder, forked
     /// at `flr(x + 1/2)`, resolves per configuration to the reference engine's
     /// fragment bit for bit, valid exactly where the reference has that many,
-    /// and `ForkOk(Rounds)` says whether a lane takes at most `ways` values. Around
+    /// and `ForkOk(Rounds, 3)` whether a lane takes at most 3 values. Around
     /// the cut below 1, where `0.5 - 2^-54 + 0.5` rounds up.
     #[test]
     fn a_round_fork_resolves_to_the_reference_fragments() {
@@ -1215,7 +1198,7 @@ mod tests {
             let x = d.graph.leaf(Op::Cell(0));
             let k = d.num(f(ox));
             let y = d.arith(Arith::Add, &x, &k).expect("add");
-            let (v, valid) = d.fork(y, Cut::Rounds, ways, true);
+            let (v, valid) = d.fork(y, Cut::Rounds, true);
             let fork = d.frame.forks - 1;
             let covered = d.graph.fold(Op::ForkOk(Cut::Rounds, ways), vec![y]);
             for (lo, hi) in [(-0.5, 0.5f64.next_down()), (-0.5, -0.5), (0.2, 0.4), (0.5f64.next_down(), 0.5), (-2.25, 1.75), (0.0, 0.0)] {
@@ -1229,8 +1212,7 @@ mod tests {
                     let mut g = crate::transpile::graph::Specialized::new(&d.graph);
                     let cone = g.cone(&[covered, valid, v]);
                     g.under(&splits, &cone);
-                    // A lane spanning more values than the fork's arity is not
-                    // covered (`ForkOk`).
+                    // A lane spanning more values is not covered (`ForkOk`).
                     let vals = crate::transpile::eval::eval(&g.out, &cells, crate::transpile::eval::Lanes::One, None);
                     if vals[g.image(covered) as usize] != Val::Bool(Some(true)) {
                         assert!(n > ways as u32, "ox {ox} [{lo}, {hi}] c {c}: {n} values, not covered by {ways}");

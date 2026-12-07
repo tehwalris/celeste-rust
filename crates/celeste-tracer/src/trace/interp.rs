@@ -1216,7 +1216,7 @@ mod tests {
 
     /// A literal spanning too many integers is refused while tracing.
     #[test]
-    fn a_literal_split_past_max_ways_is_refused() {
+    fn a_literal_split_into_too_many_fragments_is_refused() {
         let mut d = Symbolic::<Fixed>::default();
         d.level.fruit = true;
         let input = d.graph.leaf(Op::Const(0, (300 << 16) - 1));

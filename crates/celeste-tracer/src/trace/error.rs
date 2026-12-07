@@ -20,7 +20,7 @@
 //! error. A fork's VALIDITY owns nothing: a row that does not read a
 //! fragment's value is the right row for an unenumerated part too.
 
-use crate::transpile::graph::{Cut, NodeId, Op};
+use crate::transpile::graph::{Cut, NodeId, Op, FORK_WAYS};
 
 use super::domain::Symbolic;
 use crate::transpile::garith::GraphArith;
@@ -164,10 +164,9 @@ fn own_error<A: GraphArith>(d: &mut Symbolic<A>, n: NodeId) -> Option<NodeId> {
     // make every floor of the player's position after a `move` a runtime check.
     let own = match op {
         Op::Flr if d.abstract_beneath_lane_ops(a?) && !within_one_integer(d, a?) => undecided(d, n),
-        // A fork's coverage: the lane spans at most its arity's cells.
-        Op::Fork(cut, k) if d.abstract_beneath_lane_ops(a?) => {
-            let ways = d.graph.fork_ways(k);
-            let covered = d.graph.fold(Op::ForkOk(cut.grid(), ways), vec![a?]);
+        // A fork's coverage: the lane spans no more cells than it has fragments.
+        Op::Fork(cut, _) if d.abstract_beneath_lane_ops(a?) => {
+            let covered = d.graph.fold(Op::ForkOk(cut.grid(), FORK_WAYS), vec![a?]);
             d.graph.fold(Op::Not, vec![covered])
         }
         // Only where a LANE can hold `c` both ways (`Symbolic::lane_undecidable`):

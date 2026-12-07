@@ -139,10 +139,6 @@ pub fn bind<A: GraphArith>(f: &Frame<A>, g: &Graph<A>) -> Result<Bound<A>> {
         Op::Cell(i) => Some(out.leaf(Op::Cell(f.inputs[i as usize]))),
         _ => None,
     });
-    graph.reset_forks();
-    for (d, w) in (0..).zip(&f.fork_ways) {
-        graph.set_fork_ways(d, *w);
-    }
     // THE UNKNOWN NUMBER never reaches a kernel: a field holding it is stored
     // as the uniform `AV::UNum` (its root gets a literal placeholder), and
     // any other root that reads one is refused.

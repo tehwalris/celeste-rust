@@ -70,11 +70,6 @@ pub trait GraphArith: Arithmetic {
         (whole(iv.lo), whole(iv.hi))
     }
 
-    /// The most cells of `grid` (the floors, the values of `flr(x + 1/2)`)
-    /// a value of `iv` spans, at least 1, at most `u8::MAX`: a fork's arity.
-    fn spanned(grid: Cut, iv: Interval<Self>) -> i64 {
-        Self::cells(grid, iv).saturating_add(1).clamp(1, u8::MAX as i64)
-    }
     /// The whole numbers `iv` spans.
     fn floor_hull(iv: Interval<Self>) -> (i64, i64) {
         (Self::flr(iv.lo).to_f64() as i64, Self::flr(iv.hi).to_f64() as i64)

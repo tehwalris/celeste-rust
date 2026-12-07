@@ -19,6 +19,11 @@ pub const OPEN: u8 = u8::MAX;
 /// node 0 would quietly be some unrelated constant.
 pub const UNBUILT: NodeId = NodeId::MAX;
 
+/// A fork's fragments: a `move`'s value, exact speed plus a remainder within
+/// one grid cell, spans at most two cells, and a boolean takes two values (a
+/// lane that spans more declines: `Op::ForkOk`).
+pub const FORK_WAYS: u8 = 2;
+
 /// OR-ed into a `splits` fragment index: that fragment with validity TRUE, for
 /// a DEAD fork whose fragments all give the same row (the OR of their
 /// validities is the lane covered).
@@ -121,7 +126,7 @@ pub enum Op<A: Arithmetic> {
     /// Does the lane's operand reach grid cell `c` (`Frag`'s validity)?
     FragOk(Cut, u8),
     /// `ForkOk(grid, n)`: does this lane's operand span at most `n` cells of
-    /// the grid (the fork's arity)? Otherwise the lane declines.
+    /// the grid (`FORK_WAYS`)? Otherwise the lane declines.
     ForkOk(Cut, u8),
     /// `NoWrap(x)`: did `x`'s exact result stay inside the arithmetic's range on
     /// this lane (`GraphArith::range_error`'s operations, points and intervals)?
@@ -248,8 +253,6 @@ pub struct Graph<A: GraphArith> {
     /// asserts it).
     #[serde(skip)]
     intern: rustc_hash::FxHashMap<Node<A>, NodeId>,
-    /// Per fork `d`, its fragment count (absent = 2).
-    fork_ways: Vec<u8>,
     /// Each input cell's type, recorded where made and carried through every
     /// rebuild (undeclared: a number). A tracer's arena renumbers its cells
     /// every frame (`frame::symbolize`), so a kind may change: the nodes are
@@ -257,14 +260,10 @@ pub struct Graph<A: GraphArith> {
     cell_kinds: std::collections::BTreeMap<u32, Ty>,
 }
 
-/// The most fragments one fork can have (a byte names a fragment).
-pub const MAX_WAYS: usize = 255;
-
 impl<A: GraphArith> Graph<A> {
-    /// An empty graph on the same fork grid and cell kinds.
+    /// An empty graph of the same cell kinds.
     pub fn like(&self) -> Self {
         Graph {
-            fork_ways: self.fork_ways.clone(),
             cell_kinds: self.cell_kinds.clone(),
             ..Default::default()
         }
@@ -349,25 +348,6 @@ impl<A: GraphArith> Graph<A> {
             Op::Div => !pos(args[1]),
             _ => false,
         }
-    }
-
-    /// Forget every fork's arity: a new frame's forks restart at 0.
-    pub fn reset_forks(&mut self) {
-        self.fork_ways.clear();
-    }
-
-    pub fn fork_ways(&self, d: u8) -> u8 {
-        self.fork_ways.get(d as usize).copied().unwrap_or(2)
-    }
-
-    /// Give fork `d` at least `ways` fragments. Monotone: each site's own
-    /// `ForkOk` bounds the lanes it admits.
-    pub fn set_fork_ways(&mut self, d: u8, ways: u8) {
-        debug_assert!(ways >= 1, "fork arity {ways}");
-        if self.fork_ways.len() <= d as usize {
-            self.fork_ways.resize(d as usize + 1, 2);
-        }
-        self.fork_ways[d as usize] = self.fork_ways[d as usize].max(ways);
     }
 
     pub fn add(&mut self, op: Op<A>, args: impl Into<Args>) -> NodeId {
