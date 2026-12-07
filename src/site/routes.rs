@@ -26,7 +26,7 @@ struct Routes {
     /// How many ways of moving through the room are as fast, all in all,
     /// where that is known exactly.
     ways: Option<String>,
-    /// What a frame draws around the player (`scene`), each once.
+    /// What a frame draws around the player (`look`), each once.
     scenes: Vec<String>,
     runs: Vec<Route>,
 }
@@ -35,7 +35,7 @@ struct Routes {
 struct Route {
     /// The TAS file, as the database takes it.
     tas: String,
-    /// Per frame from the room's load the player (`Look`).
+    /// Per frame from the room's load the player (`look`).
     player: String,
     /// Per frame its scene, as the difference from the frame before's.
     scenes: Vec<i32>,
@@ -250,6 +250,10 @@ pub(super) fn routes(dir: &Path, out: &Path, cfg: &Settings, jobs: usize) -> Res
         }
         data.runs.push(route);
         kept.push(path);
+    }
+    // (One the game does not do makes the count doubtful.)
+    if kept.len() < picked.len() {
+        data.ways = None;
     }
     ensure!(!kept.is_empty(), "none of {} runs is one on a real PICO-8", picked.len());
     eprintln!("[routes] {cat} {level}: {} runs on a real PICO-8, through {} of {all} places", kept.len(), places(&kept));
