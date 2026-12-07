@@ -224,7 +224,7 @@ struct EdgeFile {
 
 impl EdgeFile {
     fn open(path: &Path, frame: u32) -> Result<Self> {
-        let file = Mapped::open(path, *MAGIC, VERSION, "an edge file of this format (a tree from before target-region edges: rebuild it)")?;
+        let file = Mapped::open(path, *MAGIC, VERSION, "an edge file")?;
         let head: FileHead = file.header()?;
         ensure!(head.frame == frame, "{}: the edges of frame {}, not {frame}", path.display(), head.frame);
         ensure!(head.segs.windows(2).all(|w| w[0].region <= w[1].region), "{}: segments not by region", path.display());

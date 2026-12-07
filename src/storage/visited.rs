@@ -17,7 +17,7 @@ pub(crate) use super::set::StateInfo;
 pub(crate) use celeste_engine::exact::Key;
 use celeste_engine::exact::KeySpace;
 
-/// Blocks a run of an `upsert_all` takes (a big region's runs go apart, on
+/// Blocks a run of an `absorb` takes (a big region's runs go apart, on
 /// every thread: a big room's biggest region holds ~2000 blocks).
 const RUN_BLOCKS: usize = 64;
 

@@ -883,8 +883,7 @@ mod tests {
         ForwardState::start(init(), &wide, to, None, &run).expect("start").extend(&e, &wide, to, None).expect("widened");
         WIDEN.store(false, Ordering::Relaxed);
         ForwardState::start(init(), &hull, to, None, &run).expect("start").extend(&e, &hull, to, None).expect("hull");
-        let t = crate::storage::layer::Tree::<P8>::open(&wide, to).expect("tree");
-        let lines: Vec<String> = (0..=to).map(|f| { let (n, acc) = t.layer(f, None, 4).expect("layer").content_fingerprint(&t.space, &t.shapes).expect("fp"); format!("f{f:03} {n} {acc:016x}") }).collect();
+        let lines = crate::storage::fingerprint::<P8>(&wide, &(0..=to).collect::<Vec<_>>(), false, false, 4).expect("fingerprint");
         let pin = concat!(env!("CARGO_MANIFEST_DIR"), "/gates/ckhash_room10_f000-034_widened.txt");
         if std::env::var_os("CELESTE_REGENERATE").is_some() {
             std::fs::write(pin, lines.join("\n") + "\n").expect("write the pin");
@@ -892,17 +891,11 @@ mod tests {
         let pinned = std::fs::read_to_string(pin).expect("the gate (CELESTE_REGENERATE=1 writes it)");
         assert_eq!(lines, pinned.lines().take(to as usize + 1).collect::<Vec<_>>(), "the widened forward is not the gate's");
         let (ws, hs) = (states(&wide), states(&hull));
-        let first_in = |sets: &[rustc_hash::FxHashSet<u64>], h: u64| sets.iter().position(|x| x.contains(&h));
-        let (mut n_hull, mut n_wide) = (0usize, 0usize);
         for (f, layer) in hs.iter().enumerate() {
-            n_hull += layer.len();
-            n_wide += ws[f].len();
-            for &h in layer {
-                let w = first_in(&ws, h).unwrap_or_else(|| panic!("f{f}: a hull state the widened forward never reaches"));
-                assert!(w <= f, "f{f}: a hull state the widened forward reaches only at f{w}");
-            }
+            assert!(layer.iter().all(|h| ws[..=f].iter().any(|w| w.contains(h))), "f{f}: a hull state the widened forward has not reached by then");
         }
-        assert!(n_hull < n_wide, "{n_hull} hull states, {n_wide} widened: the hulls cut nothing");
+        let count = |sets: &[rustc_hash::FxHashSet<u64>]| sets.iter().map(|x| x.len()).sum::<usize>();
+        assert!(count(&hs) < count(&ws), "the hulls cut nothing");
         // The exact reach, inside the hull tree's states and hulls.
         let st = ForwardState::<P8>::at(&hull, to, &run).expect("at");
         let tree = crate::storage::layer::Tree::<P8>::open(&hull, to).expect("tree");
@@ -928,7 +921,6 @@ mod tests {
         })
         .expect("reach");
         assert!(checked > 1000, "{checked} reached states checked");
-        eprintln!("[hull] f0-f{to}: {n_hull} hull states, {n_wide} widened, {checked} exactly reached (state, frame)s inside the hulls");
     }
 
     /// A resume (`ForwardState::at`) takes the frontier the uninterrupted
