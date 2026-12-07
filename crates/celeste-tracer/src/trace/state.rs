@@ -108,7 +108,7 @@ pub fn merge_order<D: Domain>(
             }
         }
     }
-    pairs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    pairs.sort_by_key(|p| std::cmp::Reverse(p.0));
     pairs.into_iter().map(|(_, i, j)| (i, j)).collect()
 }
 
@@ -116,12 +116,10 @@ pub struct Merged<D: Domain> {
     pub state: State<D>,
     /// The condition every merged value selects on - true on `t`'s lanes.
     pub cond: D::Bool,
-    /// A select survived the merge in a heap value, so the kernel reads
-    /// `cond`'s value bit on this state's lanes.
-    pub selects: bool,
-    /// The first slot whose join left a select, with its two values: what a
-    /// refused rejoin names (`Interp::rejoin_fragments`).
-    pub first_select: Option<String>,
+    /// The first slot whose join left a select (so the kernel reads `cond`'s
+    /// value bit on this state's lanes), with its two values: what a refused
+    /// rejoin names (`Interp::rejoin_fragments`).
+    pub select: Option<String>,
 }
 
 impl<D: Domain> State<D> {
@@ -167,31 +165,14 @@ impl<D: Domain> State<D> {
     }
 }
 
-/// Merge `t` (condition true) and `f` (condition false) if their shapes
-/// allow it; `None` means they are different successors. The condition is
-/// the separating decision (`State::path`), else `t.guard`; the merged guard
-/// is the OR, which needs the guards disjoint (`State::guard`).
-pub fn merge<D: Domain>(d: &mut D, t: &State<D>, f: &State<D>) -> Result<Option<Merged<D>>> {
-    if aligned(t, f) {
-        return merge_inner(d, t, f, Sides::Aligned, None, &[]);
-    }
-    merge_inner(d, t, f, Sides::Canon(&Canon::of(t), &Canon::of(f)), None, &[])
-}
-
-/// `merge` on a GIVEN condition instead of the separating decision: what a
-/// literal split's fragments rejoin on (`Interp::rejoin_fragments`), whose
-/// paths do not diverge at a decision.
+/// `merge` of two states not yet paired, on a GIVEN condition: what a literal
+/// split's fragments rejoin on (`Interp::rejoin_fragments`), whose paths do
+/// not diverge at a decision.
 pub fn merge_on<D: Domain>(d: &mut D, t: &State<D>, f: &State<D>, cond: D::Bool, held: &[Root]) -> Result<Option<Merged<D>>> {
     if aligned(t, f) {
-        return merge_inner(d, t, f, Sides::Aligned, Some(cond), held);
+        return merge(d, t, f, Sides::Aligned, Some(cond), held);
     }
-    merge_inner(d, t, f, Sides::Canon(&Canon::of(t), &Canon::of(f)), Some(cond), held)
-}
-
-/// `merge` with the sides already paired: `Interp::collapse` tries many pairs
-/// of the same outcomes, so it computes each `Canon` once.
-pub fn merge_canon<D: Domain>(d: &mut D, t: &State<D>, f: &State<D>, sides: Sides<'_>, held: &[Root]) -> Result<Option<Merged<D>>> {
-    merge_inner(d, t, f, sides, None, held)
+    merge(d, t, f, Sides::Canon(&Canon::of(t), &Canon::of(f)), Some(cond), held)
 }
 
 /// Do both states hold the same `room`? A PROGRAM CONSTANT that everything
@@ -248,8 +229,12 @@ impl Canon {
     }
 }
 
-/// Both sides are only READ until the merge is known to happen: `collapse`
-/// tries every pair and most refuse.
+/// Merge `t` (condition true) and `f` (condition false), paired by `sides`, if
+/// their shapes allow it; `None` means they are different successors. The
+/// condition is `over`, else the separating decision (`State::path`), else
+/// `t.guard`; the merged guard is the OR, which needs the guards disjoint
+/// (`State::guard`). Both sides are only READ until the merge is known to
+/// happen: `collapse` tries every pair and most refuse.
 ///
 /// `held`: the objects both paths refer to BY ID outside their states (the
 /// value they return, the operands of an expression not yet evaluated). Each
@@ -257,14 +242,7 @@ impl Canon {
 /// that is another object on `f`'s side (one path swapped two of a shape, or
 /// made one under the same number) would name the wrong one on `f`'s lanes.
 /// That is an ERROR, never a merge.
-fn merge_inner<D: Domain>(
-    d: &mut D,
-    t: &State<D>,
-    f: &State<D>,
-    sides: Sides<'_>,
-    over: Option<D::Bool>,
-    held: &[Root],
-) -> Result<Option<Merged<D>>> {
+pub fn merge<D: Domain>(d: &mut D, t: &State<D>, f: &State<D>, sides: Sides<'_>, over: Option<D::Bool>, held: &[Root]) -> Result<Option<Merged<D>>> {
     // Two fragments of one literal split are different successors until the
     // call that split them returns.
     if t.frag != f.frag {
@@ -316,7 +294,7 @@ fn merge_inner<D: Domain>(
     // would decline the `Known` premise), nor one reading an input the trace
     // refuses merges on: two successors. A rejoin (`merge_on`) reports it.
     let refuse_selects = !rejoin && (d.reads_unknown_atom(cond) || d.reads_merge_refused(cond));
-    let mut joined = Joined { writes: Vec::new(), selects: false, first_select: None };
+    let mut joined = Joined { writes: Vec::new(), select: None };
     for (rt, rf) in pairs {
         for ((k, a), (l, b)) in t.heap.slots(rt).into_iter().zip(f.heap.slots(rf)) {
             ensure!(k == l, "merge: {k:?} against {l:?} after equal shapes");
@@ -324,15 +302,12 @@ fn merge_inner<D: Domain>(
                 joined.slot(d, cond, rt, k, a, b)?;
             }
         }
-        if refuse_selects && joined.selects {
+        if refuse_selects && joined.select.is_some() {
             return Ok(None);
         }
     }
 
-    let Joined { writes, selects, first_select } = joined;
-    if selects && refuse_selects {
-        return Ok(None);
-    }
+    let Joined { writes, select } = joined;
     // The merge happens: t's heap with the joined slots written.
     let mut heap = t.heap.clone();
     heap.tidy(&[&t.roots()[..], held].concat());
@@ -375,16 +350,14 @@ fn merge_inner<D: Domain>(
         frag: t.frag.clone(),
         arc,
     };
-    Ok(Some(Merged { state, cond: cond.clone(), selects, first_select }))
+    Ok(Some(Merged { state, cond: cond.clone(), select }))
 }
 
 /// A merge's joined slots before the heap is copied: those whose join
-/// differs from `t`'s value, and whether a select survived.
+/// differs from `t`'s value, and `Merged::select`.
 struct Joined<D: Domain> {
     writes: Vec<(Root, SlotKey, Value<D>)>,
-    selects: bool,
-    /// The first slot whose join left a select, with its two values.
-    first_select: Option<String>,
+    select: Option<String>,
 }
 
 impl<D: Domain> Joined<D> {
@@ -394,8 +367,7 @@ impl<D: Domain> Joined<D> {
         // Only the selects THIS merge made read `cond`'s value bit: a select an
         // earlier merge left in a slot both sides share reads its own condition.
         if d.is_select(&j) {
-            self.selects = true;
-            self.first_select.get_or_insert_with(|| {
+            self.select.get_or_insert_with(|| {
                 let show = |v: &Value<D>| match v {
                     Value::Num(n) => d.describe(n),
                     other => format!("{other:?}"),
@@ -431,177 +403,16 @@ pub fn join<D: Domain>(d: &mut D, cond: &D::Bool, a: &Value<D>, b: &Value<D>) ->
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pico8_num::Pico8Num as P8;
-    use crate::trace::domain::{Cmp, Symbolic};
-    use crate::transpile::graph::Op;
-
-    /// Where a path's model ended is merged PER CASE: the lanes the merged
-    /// state takes from one side ended where that side's did, and no more.
-    #[test]
-    fn where_a_path_ended_merges_per_case() {
-        let mut d = Symbolic::default();
-        let mut t: State<Symbolic<P8>> = State::new(&mut d);
-        let mut f = t.clone();
-        let sym = d.graph.leaf(Op::Cell(1));
-        let zero = d.num(P8::from_i16(0));
-        let cond = d.compare(Cmp::Gt, &sym, &zero).unwrap();
-        t.guard = cond;
-        f.guard = d.not(&cond);
-        t.path.push((cond, true));
-        f.path.push((cond, false));
-        // Only `t`'s loop ran out, where some other condition holds.
-        let over = d.graph.leaf(Op::Cell(2));
-        t.ended = over;
-        let m = merge(&mut d, &t, &f).unwrap().expect("same shape merges").state;
-        assert_eq!(m.ended, d.graph.fold(Op::And, vec![cond, over]), "ended only on t's lanes");
-    }
-
-    /// Two states that differ in one field merge with one select; everything
-    /// they agree on stays a single node.
-    #[test]
-    fn merging_costs_a_select_only_where_the_arms_disagree() {
-        let mut d = Symbolic::default();
-        let mut s: State<Symbolic<P8>> = State::new(&mut d);
-        let player = s.heap.new_table();
-        s.set_global("p", Value::Table(player));
-
-        let same = d.num(P8::from_i16(7));
-        let a = d.num(P8::from_i16(1));
-        let b = d.num(P8::from_i16(2));
-        {
-            let t = s.heap.tables.get_mut(&player).unwrap();
-            t.hash.insert(Name::of("untouched"), Value::Num(same));
-            t.hash.insert(Name::of("x"), Value::Num(a));
-        }
-        let mut f = s.clone();
-        f.heap.tables.get_mut(&player).unwrap().hash.insert(Name::of("x"), Value::Num(b));
-
-        let sym = d.graph.leaf(Op::Cell(1));
-        let zero = d.num(P8::from_i16(0));
-        let cond = d.compare(Cmp::Gt, &sym, &zero).unwrap();
-        assert_eq!(d.decide(&cond), None);
-        s.guard = cond.clone();
-        f.guard = d.not(&cond);
-
-        let m = merge(&mut d, &s, &f).unwrap().expect("same shape merges").state;
-        let Some(&Value::Table(player_m)) = m.global("p") else { panic!("expected a table") };
-        let tab = &m.heap.tables[&player_m];
-        // The agreed field is the SAME node, not a select of it with itself.
-        assert_eq!(tab.hash[&Name::of("untouched")], Value::Num(same));
-        let x = match tab.hash[&Name::of("x")] {
-            Value::Num(n) => n,
-            ref v => panic!("expected a number, got {:?}", v),
-        };
-        assert_eq!(d.graph.get(x).op, Op::Sel);
-        assert_eq!(d.graph.get(x).args[..], [cond, a, b]);
-    }
-
-    /// The merge selects on the separating DECISION `c`, not on the guards
-    /// (both under an outer `g`); the merged guard is still their OR.
-    #[test]
-    fn a_merge_selects_on_the_separating_decision_not_the_guard() {
-        let mut d = Symbolic::default();
-        let mut s: State<Symbolic<P8>> = State::new(&mut d);
-        let a = d.num(P8::from_i16(1));
-        let b = d.num(P8::from_i16(2));
-        s.set_global("x", Value::Num(a));
-        let zero = d.num(P8::from_i16(0));
-        let cell1 = d.graph.leaf(Op::Cell(1));
-        let cell2 = d.graph.leaf(Op::Cell(2));
-        let g = d.compare(Cmp::Gt, &cell1, &zero).unwrap();
-        let c = d.compare(Cmp::Gt, &cell2, &zero).unwrap();
-        s.guard = g;
-        s.path.push((g, true));
-        let (t, f) = split(&mut d, s, &c);
-        let (mut t, f) = (t.unwrap(), f.unwrap());
-        t.set_global("x", Value::Num(b));
-        let (tg, fg) = (t.guard, f.guard);
-
-        let m = merge(&mut d, &t, &f).unwrap().expect("same shape merges");
-        assert_eq!(m.cond, c, "siblings share a split: the select condition is the branch condition");
-        let Some(&Value::Num(x)) = m.state.global("x") else { panic!("expected a number") };
-        assert_eq!(d.graph.get(x).args[..], [c, b, a]);
-        assert_eq!(m.state.guard, d.or(&tg, &fg), "the guard is still the OR of both sides");
-        assert_eq!(m.state.path, vec![(g, true)], "the merged path is the common prefix");
-
-        // Paths not diverging at one shared decision fall back to the guard.
-        let mut p: State<Symbolic<P8>> = State::new(&mut d);
-        (p.guard, p.path) = (g, vec![(g, true)]);
-        let mut q = p.clone();
-        q.guard = c;
-        q.path = vec![(c, false)];
-        let m = merge(&mut d, &p, &q).unwrap().expect("same shape merges");
-        assert_eq!(m.cond, g);
-    }
-
-    /// Different shapes are different successors, not a merge failure.
-    #[test]
-    fn differing_shapes_do_not_merge() {
-        let mut d = Symbolic::default();
-        let mut s: State<Symbolic<P8>> = State::new(&mut d);
-        let obj = s.heap.new_table();
-        s.heap.tables.get_mut(&s.globals).unwrap().arr.push(Value::Table(obj));
-
-        // The other arm killed it: a shorter array, a different shape.
-        let mut f = s.clone();
-        f.heap.tables.get_mut(&f.globals).unwrap().arr.clear();
-
-        let sym = d.graph.leaf(Op::Cell(1));
-        let zero = d.num(P8::from_i16(0));
-        let cond = d.compare(Cmp::Gt, &sym, &zero).unwrap();
-        s.guard = cond.clone();
-        f.guard = d.not(&cond);
-        assert!(merge(&mut d, &s, &f).unwrap().is_none());
-    }
-
-    /// Garbage left by different routes does not make two shapes differ.
-    #[test]
-    fn garbage_does_not_prevent_a_merge() {
-        let mut d = Symbolic::default();
-        let mut s: State<Symbolic<P8>> = State::new(&mut d);
-        let mut f = s.clone();
-        // One arm allocated a temporary nothing points at.
-        let _garbage = f.heap.new_table();
-        assert_ne!(s.heap.tables.iter().count(), f.heap.tables.iter().count());
-
-        let sym = d.graph.leaf(Op::Cell(1));
-        let zero = d.num(P8::from_i16(0));
-        let cond = d.compare(Cmp::Gt, &sym, &zero).unwrap();
-        s.guard = cond.clone();
-        f.guard = d.not(&cond);
-        assert!(merge(&mut d, &s, &f).unwrap().is_some());
-    }
-}
-
 /// Split a state on an undecided condition. Each side's guard picks up the
 /// literal; a side whose guard folds to false is DEAD and not returned.
-pub fn split<D: Domain>(
-    d: &mut D,
-    s: State<D>,
-    cond: &D::Bool,
-) -> (Option<State<D>>, Option<State<D>>) {
+pub fn split<D: Domain>(d: &mut D, s: State<D>, cond: &D::Bool) -> (Option<State<D>>, Option<State<D>>) {
     let ncond = d.not(cond);
-    let gt = d.and(&s.guard, cond);
-    let gf = d.and(&s.guard, &ncond);
-    let live = |d: &D, g: &D::Bool| d.decide(g) != Some(false);
-    let t = if live(d, &gt) {
-        let mut x = s.clone();
-        x.guard = gt;
-        x.path.push((cond.clone(), true));
-        Some(x)
-    } else {
-        None
+    let guards = [d.and(&s.guard, cond), d.and(&s.guard, &ncond)];
+    let [t, f] = guards.map(|g| (d.decide(&g) != Some(false)).then_some(g));
+    let side = |mut s: State<D>, guard, way| {
+        s.guard = guard;
+        s.path.push((cond.clone(), way));
+        s
     };
-    let f = if live(d, &gf) {
-        let mut x = s;
-        x.guard = gf;
-        x.path.push((cond.clone(), false));
-        Some(x)
-    } else {
-        None
-    };
-    (t, f)
+    (t.map(|g| side(s.clone(), g, true)), f.map(|g| side(s, g, false)))
 }

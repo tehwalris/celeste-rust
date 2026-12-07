@@ -4,13 +4,12 @@
 //! the running kernel's, `Kernels::digest_of`), its fused graph evaluated on
 //! the row (`eval::eval`, one lane), and per body that declines it (`live` and
 //! `error` both may hold, as the kernel reads them) the error's disjuncts
-//! that are not false, each followed down to its first undecided condition,
-//! and its FAILING premises.
+//! that are not false and their FAILING premises.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use celeste_engine::runtime2::{Rt2, AV};
 
 use crate::compiled::{KernelLanes, Kernels};
@@ -41,14 +40,7 @@ pub fn explain_row<N: KernelLanes>(run: &Run, row: &Rt2<N>) -> Result<String> {
     let kernels = Kernels::<N>::new(run)?;
     let digest = kernels.digest_of(key).ok_or_else(|| anyhow::anyhow!("shape {:#x} region {region:?}: no kernel of the set ({}) takes the row: a miss, not a decline", row.shape_hash(), run.level))?;
     // The walk recurses deeply (as the kernel build does).
-    std::thread::scope(|sc| {
-        std::thread::Builder::new()
-            .stack_size(256 << 20)
-            .spawn_scoped(sc, || rebuilt_explains::<N>(run, row, key, digest))
-            .context("spawn the explanation")?
-            .join()
-            .map_err(|_| anyhow::anyhow!("the explanation panicked"))?
-    })
+    Ok(crate::par::Pool::new(1).stack(256 << 20).map(1, |_| rebuilt_explains::<N>(run, row, key, digest))?.remove(0))
 }
 
 /// `explain_row`'s rebuild and evaluation (a big-stack thread).
@@ -87,10 +79,9 @@ fn rebuilt_explains<N: KernelLanes>(run: &Run, row: &Rt2<N>, key: (u64, Option<c
     Ok(out)
 }
 
-/// Why `error_node` holds under `vals`: its disjuncts not false, each
-/// followed down to its first undecided condition, and its failing
-/// premises - a bound's check named by the `Restrict` it checks (its
-/// assumption on the same operand: `trace::error`'s own error of a
+/// Why `error_node` holds under `vals`: its disjuncts not false, and each
+/// one's failing premises - a bound's check named by the `Restrict` it checks
+/// (its assumption on the same operand: `trace::error`'s own error of a
 /// `Restrict`).
 fn explain_error<N: KernelLanes>(g: &Graph<N>, vals: &[Val<N>], error_node: NodeId, out: &mut String) -> std::fmt::Result {
     let why = crate::transpile::why::Explain { g, vals: Some(vals) };
@@ -107,37 +98,8 @@ fn explain_error<N: KernelLanes>(g: &Graph<N>, vals: &[Val<N>], error_node: Node
         _ => a,
     };
     for n in why.disjuncts(error_node).into_iter().filter(|&n| val(n) != Val::Bool(Some(false))).take(6) {
-        writeln!(out, "[explain]   error disjunct {}", why.with_args(n))?;
-        // Down Sels (and undecided booleans) to the first undecided condition.
-        let chain = why.chain(n, 12, |cur| {
-            let nd = g.get(cur);
-            match nd.op {
-                Op::Sel => match val(nd.args[0]) {
-                    Val::Bool(Some(b)) => Some(nd.args[if b { 1 } else { 2 }]),
-                    _ => None,
-                },
-                Op::Le | Op::Ge | Op::Lt | Op::Gt | Op::Eq | Op::Same | Op::ForkOk(..) => nd.args.iter().copied().find(|&a| g.get(a).op == Op::Sel),
-                Op::And | Op::Or | Op::Not => nd.args.iter().copied().find(|&a| val(a) == Val::Bool(None)),
-                _ => None,
-            }
-        });
-        let end = chain[chain.len() - 1];
-        if chain.len() <= 12 {
-            let nd = g.get(end);
-            if nd.op == Op::Sel {
-                // Its condition is undecided, and one level into the comparison's operands.
-                let c = nd.args[0];
-                writeln!(out, "[explain]     undecided condition {}", why.with_args(c))?;
-                for &a in g.get(c).args.iter().filter(|&&a| g.get(a).op == Op::Sel) {
-                    writeln!(out, "[explain]       operand {}", why.with_args(a))?;
-                }
-            } else {
-                writeln!(out, "[explain]     undecided at {}", why.with_args(end))?;
-                writeln!(out, "[explain]       = {}", why.tree(end, 6))?;
-            }
-        }
-        // The FAILING premise: false conjuncts through the strict merges
-        // down to the leaves decided false.
+        writeln!(out, "[explain]   error disjunct {}", why.tree(n, 6))?;
+        // False conjuncts through the strict merges down to the leaves.
         let mut stack = vec![n];
         let mut walked = std::collections::HashSet::new();
         let mut leaves = 0;
@@ -146,31 +108,15 @@ fn explain_error<N: KernelLanes>(g: &Graph<N>, vals: &[Val<N>], error_node: Node
                 continue;
             }
             let nd = g.get(x);
-            match nd.op {
-                Op::And | Op::Or => stack.extend(nd.args.iter().copied().filter(|&a| val(a) == Val::Bool(Some(false)))),
-                Op::Sel => {
-                    if let Val::Bool(Some(b)) = val(nd.args[0]) {
-                        stack.push(nd.args[if b { 1 } else { 2 }]);
-                    }
-                }
+            match (&nd.op, nd.args.first().map(|&c| val(c))) {
+                (Op::And | Op::Or, _) => stack.extend(nd.args.iter().copied().filter(|&a| val(a) == Val::Bool(Some(false)))),
+                (Op::Sel, Some(Val::Bool(Some(b)))) => stack.push(nd.args[if b { 1 } else { 2 }]),
                 _ => {
                     leaves += 1;
-                    writeln!(out, "[explain]     failing premise {}", why.with_args(x))?;
+                    writeln!(out, "[explain]     failing premise {}", why.tree(x, 6))?;
                     if matches!(nd.op, Op::Lt | Op::Le | Op::Gt | Op::Ge) {
                         for r in nd.args.iter().filter_map(|&a| restricts.get(&operand(a))).flatten() {
                             writeln!(out, "[explain]       the bound it checks: {}", why.with_args(*r))?;
-                        }
-                    }
-                    // A `Known` premise: its undecided operands.
-                    if nd.op == Op::Known {
-                        let mut todo = vec![(nd.args[0], 0usize)];
-                        let mut shown = std::collections::HashSet::new();
-                        while let Some((y, depth)) = todo.pop() {
-                            if depth > 6 || !shown.insert(y) || val(y) != Val::Bool(None) {
-                                continue;
-                            }
-                            writeln!(out, "[explain]       undecided {}{}", "  ".repeat(depth), why.with_args(y))?;
-                            todo.extend(g.get(y).args.iter().map(|&a| (a, depth + 1)));
                         }
                     }
                 }

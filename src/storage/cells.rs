@@ -58,13 +58,7 @@ pub(crate) fn cell(slot: u32, local: u32) -> u32 {
 pub fn cell_of(x: i32, y: i32) -> Result<u32> {
     let (gx, gy) = (x - ORIGIN, y - ORIGIN);
     if !(0..GRID).contains(&gx) || !(0..GRID).contains(&gy) {
-        return Err(anyhow!(
-            "position ({}, {}) is outside the position grid ({}..{} in both axes)",
-            x,
-            y,
-            ORIGIN,
-            ORIGIN + GRID - 1
-        ));
+        return Err(anyhow!("position ({x}, {y}) is outside the position grid ({ORIGIN}..{} in both axes)", ORIGIN + GRID - 1));
     }
     Ok((gy * GRID + gx) as u32)
 }
@@ -79,42 +73,17 @@ pub fn cell_xy(cell: u32) -> Option<(i32, i32)> {
     (cell != NO_CELL).then(|| (cell as i32 % GRID + ORIGIN, cell as i32 / GRID + ORIGIN))
 }
 
-/// A numeric column's whole parts per lane (`None` if a lane is neither a
-/// number nor an interval). An INTERVAL's cell is its low corner: ONE rule,
-/// shared with the kernel's `pos_sources`.
-pub(crate) fn whole_i16_col<N: Arithmetic>(rt2: &Rt2<N>, cell: u32) -> Option<Vec<i16>> {
-    match &rt2.cols[cell as usize] {
-        Col::U(AV::Num(n)) => Some(vec![n.whole_i16()?; rt2.width]),
-        Col::U(AV::Ival(a, _)) => Some(vec![a.whole_i16()?; rt2.width]),
-        Col::N(vs) => vs.iter().map(|n| n.whole_i16()).collect(),
-        Col::I(vs) => vs.iter().map(|(a, _)| a.whole_i16()).collect(),
-        Col::V(vs) => vs
-            .iter()
-            .map(|v| match v {
-                AV::Num(n) => n.whole_i16(),
-                AV::Ival(a, _) => a.whole_i16(),
-                _ => None,
-            })
-            .collect(),
-        _ => None,
-    }
-}
-
 /// A position column's whole-pixel RANGE per lane (`None` if a lane is
-/// neither number nor interval), for the win tests.
+/// neither number nor interval).
 pub(crate) fn whole_range_col<N: Arithmetic>(rt2: &Rt2<N>, cell: u32) -> Option<Vec<(i16, i16)>> {
-    let one = |v: AV<N>| -> Option<(i16, i16)> {
-        match v {
-            AV::Num(n) => Some((n.whole_i16()?, n.whole_i16()?)),
-            AV::Ival(a, b) => Some((a.whole_i16()?, b.whole_i16()?)),
-            _ => None,
-        }
+    let range = |v: AV<N>| match v {
+        AV::Num(n) => Some((n.whole_i16()?, n.whole_i16()?)),
+        AV::Ival(a, b) => Some((a.whole_i16()?, b.whole_i16()?)),
+        _ => None,
     };
     match &rt2.cols[cell as usize] {
-        Col::U(v) => one(*v).map(|r| vec![r; rt2.width]),
-        Col::N(vs) => vs.iter().map(|n| Some((n.whole_i16()?, n.whole_i16()?))).collect(),
-        Col::I(vs) => vs.iter().map(|(a, b)| Some((a.whole_i16()?, b.whole_i16()?))).collect(),
-        Col::V(vs) => vs.iter().map(|v| one(*v)).collect(),
+        Col::U(v) => Some(vec![range(*v)?; rt2.width]),
+        col => (0..rt2.width).map(|l| range(col.at(l))).collect(),
     }
 }
 
@@ -124,7 +93,8 @@ pub fn block_cells<N: Arithmetic>(rt2: &Rt2<N>) -> Result<Vec<u32>> {
     let anchors = celeste_engine::shape::Anchors::of(rt2);
     let start = (rt2.room.x, rt2.room.y);
     let lanes = rt2.width;
-    let axis = |c: u32| whole_i16_col(rt2, c);
+    // An INTERVAL's cell is its low corner, as the kernel's `pos_sources`.
+    let axis = |c: u32| whole_range_col(rt2, c).map(|r| r.into_iter().map(|r| r.0).collect::<Vec<i16>>());
     let [rxc, ryc] = anchors.room.ok_or_else(|| anyhow!("block_cells: no readable `room` global with `x` and `y`"))?;
     let (Some(rx), Some(ry)) = (axis(rxc), axis(ryc)) else {
         return Err(anyhow!("block_cells: room.x/room.y are not numbers"));

@@ -2,7 +2,7 @@
 //! (`check::explain`), the binder's and the emitter's refusals. A node is
 //! rendered with its value where one evaluation is at hand (else its type);
 //! around that, the moves they all make: the disjuncts of an `Or`-tree, a
-//! chain followed down the graph, a subtree, the path from a root to a node.
+//! chain followed down the graph, a subtree.
 
 use std::collections::HashSet;
 
@@ -80,32 +80,5 @@ impl<'a, A: GraphArith> Explain<'a, A> {
     /// The nodes of `chain` as text, `<-` between.
     pub fn show_chain(&self, chain: &[NodeId]) -> String {
         chain.iter().map(|&n| self.node(n)).collect::<Vec<_>>().join(" <- ")
-    }
-
-    /// How the first of `roots` that reaches `target` does so:
-    /// `root #k: op -> op -> ...`.
-    pub fn path(&self, roots: &[NodeId], target: NodeId) -> String {
-        for (k, r) in roots.iter().enumerate() {
-            let mut parent: std::collections::HashMap<NodeId, NodeId> = Default::default();
-            let mut seen: HashSet<NodeId> = HashSet::from([*r]);
-            let mut stack = vec![*r];
-            while let Some(n) = stack.pop() {
-                if n == target {
-                    let mut chain = vec![target];
-                    while let Some(p) = parent.get(&chain[chain.len() - 1]) {
-                        chain.push(*p);
-                    }
-                    let ops: Vec<String> = chain.iter().rev().map(|n| format!("{:?}", self.g.get(*n).op)).collect();
-                    return format!("root #{k}: {}", ops.join(" -> "));
-                }
-                for a in self.g.get(n).args.iter().copied() {
-                    if seen.insert(a) {
-                        parent.insert(a, n);
-                        stack.push(a);
-                    }
-                }
-            }
-        }
-        "no root".to_string()
     }
 }

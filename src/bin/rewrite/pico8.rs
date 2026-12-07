@@ -41,9 +41,6 @@ pub enum Command {
     /// --dump-start` under the boot chain's J against the chain's room
     /// entry on PICO-8, field by field (exit 1 on a difference).
     CheckStart(P8Args),
-    /// `--room`'s entry state after every category's boot chain, and the
-    /// fields that differ between them.
-    Vary(P8Args),
     /// The tracer's probe corpora (`lua/probe/*.lua`) on PICO-8: their
     /// goldens rewritten where PICO-8 now says something else. READ THE DIFF.
     ProbeGoldens(P8Args),
@@ -175,20 +172,6 @@ pub fn run(cfg: &Settings, c: Command) -> Result<()> {
                 println!("    (not compared, one cart only: {})", only.join(", "));
             }
             anyhow::ensure!(diffs.is_empty(), "the search's start differs from the boot chain's entry");
-            Ok(())
-        }
-        Command::Vary(a) => {
-            let cats: Vec<Cat> = Cat::all().filter(|c| c.name() != "gemskip100").collect();
-            let (runs, differ) = chain::vary(&a.runner()?, level, &cats)?;
-            for (c, st, _) in &runs {
-                println!("{c}: {st}");
-            }
-            let first = runs.iter().find(|r| r.2.is_some()).map(|r| r.0.to_string());
-            for (field, cs) in &differ {
-                let mut w = field.split_whitespace();
-                let kind = if w.next() == Some("globals") && w.next().is_some_and(|g| chain::COSMETIC.contains(&g)) { "cosmetic" } else { "STATE" };
-                println!("varies ({kind}): {field}  [{} differ from {}]", cs.iter().cloned().collect::<Vec<_>>().join(", "), first.as_deref().unwrap_or(""));
-            }
             Ok(())
         }
         Command::Align(a) => {

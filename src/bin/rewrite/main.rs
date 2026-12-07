@@ -202,13 +202,6 @@ enum Command {
     /// search's settings (the category; `--balloon-seeds` for a room with
     /// balloons), not `--loading-jank` (what it enumerates).
     Room,
-    /// A WITNESS as the tools need it (`concrete::witness`), as JSON on
-    /// stdout: `--inputs` replayed on the reference engine (the minimal
-    /// cart) from the room's start, its balloons and chests seeded by
-    /// `--balloon-seeds` as the TAS tools seed them: the frame it leaves
-    /// the room (`exit`), and in a 100% category the chest seed lists to
-    /// try (`chest_seed_variants`).
-    Witness(run::WitnessArgs),
     /// A REAL PICO-8, headless: one room replayed, a room in real play
     /// through the chain of rooms before it, the start real play enters a
     /// room with, the probe goldens (`tools::pico8`, `tools::chain`).
@@ -440,7 +433,7 @@ impl Rows {
     pub(crate) fn states<N: celeste_core::arith::Arithmetic>(&self, t: &TreeDir) -> Result<(Tree<N>, u32, Vec<Sk>)> {
         let (frame, cell) = self.of(t)?;
         let tree = Tree::<N>::open(&t.dir, frame)?;
-        let all: Vec<Sk> = tree.layer(frame, None, t.run.settings.threads())?.0.states_iter().filter(|s| cell.is_none_or(|c| s.cell() == c)).collect();
+        let all: Vec<Sk> = tree.layer(frame, None, t.run.settings.threads())?.states_iter().filter(|s| cell.is_none_or(|c| s.cell() == c)).collect();
         anyhow::ensure!(!all.is_empty(), "{}: no states at step {frame}{}", t.dir.display(), self.cell.map_or(String::new(), |(x, y)| format!(" at ({x}, {y})")));
         Ok((tree, frame, all))
     }
@@ -575,7 +568,6 @@ fn main() -> Result<()> {
             })
         }
         Command::Run(a) => run::run(&cfg, a),
-        Command::Witness(a) => run::witness(&cfg, a),
         Command::Pico8(c) => pico8::run(&cfg, c),
         Command::Validate(c) => validate::run(c),
         Command::Golden(a) => validate::golden(a),

@@ -1,16 +1,13 @@
 //! A KNOWN INPUT FILE REPLAYED: stepped through the reference engine under
 //! the run's concrete settings (`Settings::concrete`: its seeds), every
-//! `rnd` leaf followed, a step's states deduplicated by exact state
-//! (`concrete::exact_state`), up to the first step a leaf wins. The one
-//! stepper of the known-route check (`known`), the dual witness's replay
-//! and path (`dual`) and the level -1 check of a known solution
-//! (`level_minus_one::check_route`).
+//! `rnd` leaf followed, a step's states deduplicated by exact state, up to
+//! the first step a leaf wins.
 
 use anyhow::Result;
 use celeste_engine::exact::ExactRow;
 use celeste_engine::runtime2::Rt2;
 
-use super::concrete::{exact_state, layers, Concrete, Next, Policy};
+use super::concrete::{identity, layers, Concrete, Next, Policy};
 use super::rem::Rem;
 use crate::engines::reference::ReferenceEngine;
 use crate::frame::wins_of;
@@ -27,8 +24,6 @@ pub(crate) struct Replay<N: Arithmetic> {
     /// The step a leaf first wins at, and the winning leaves with their
     /// parents (`None`: no win by the horizon or the inputs' end).
     pub(crate) exit: Option<(u32, Vec<(u32, Rt2<N>)>)>,
-    /// Whether the run is seeded (`Settings::concrete`).
-    pub(crate) seeded: bool,
 }
 
 /// A route stepped as a layered search (`concrete::layers`): a SEARCH STEP
@@ -54,18 +49,14 @@ impl<N: Rem> Concrete for Route<'_, N> {
         let mut out = Vec::new();
         for c in eng.step(st, byte)? {
             *steps += 1;
-            if wins_of(&c, self.0)?.iter().any(|&x| x) {
-                out.push(Next::Win(c, ()));
-                continue;
-            }
-            let key = exact_state(&c, crate::storage::cells::block_cells(&c)?[0]);
-            out.push(Next::State(c, key, ()));
+            out.push(if wins_of(&c, self.0)?.iter().any(|&x| x) {
+                Next::Win(c, ())
+            } else {
+                let key = identity(&c)?;
+                Next::State(c, key, ())
+            });
         }
         Ok((out, u8::MAX))
-    }
-
-    fn budget(&self) -> u64 {
-        0
     }
 }
 
@@ -84,7 +75,7 @@ impl<N: Rem> Replay<N> {
         let ls = layers(&route, &mut engines, start, last, &policy, |_, _, _, _, _| {})?;
         let layers = ls.states.into_iter().enumerate().map(|(k, st)| st.into_iter().enumerate().map(|(i, b)| (if k == 0 { 0 } else { ls.back[k - 1][i].0 }, b)).collect()).collect();
         let exit = ls.won.map(|(step, wins)| (step, wins.into_iter().map(|(p, _, _, leaf)| (p, leaf)).collect()));
-        Ok(Replay { layers, merged: ls.merged, exit, seeded: s.concrete().1 })
+        Ok(Replay { layers, merged: ls.merged, exit })
     }
 
     /// The first frame a leaf wins in (`None`: none).

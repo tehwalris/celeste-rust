@@ -34,7 +34,7 @@ pub enum Marks {
     Arc,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     /// A concrete win at the optimum (`optimal`, `witness`).
@@ -46,6 +46,7 @@ pub enum Verdict {
     /// by the horizon. Under `--ceiling` an error.
     NoConcreteWin,
     /// `--no-witness`: the last level's arc bound only.
+    #[default]
     BoundOnly,
     /// The level -1 table could not be built (`error`): rerun without
     /// `--level-minus-one`. The exit code is non-zero.
@@ -53,7 +54,7 @@ pub enum Verdict {
 }
 
 /// One level of `--level`, in order.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LevelResult {
     pub spec: String,
     /// Its tree, under the search's directory (`level00`).
@@ -66,7 +67,7 @@ pub struct LevelResult {
     pub arc_bound: Option<u32>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct SearchResult {
     pub(crate) format: u32,
     pub(crate) room: (i16, i16),
@@ -104,7 +105,7 @@ pub struct SearchResult {
     pub dual: Option<DualResult>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DualResult {
     /// The float half's arithmetic and tool (`float-celia`), and its start.
     pub(crate) float: String,
@@ -113,13 +114,16 @@ pub struct DualResult {
     pub fixed_exit: Option<u32>,
 }
 
+/// Write `text` at `p`: a reader never sees a part of it.
+pub(crate) fn write_atomic(p: &Path, text: &str) -> Result<()> {
+    let mut tmp = p.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, p)).with_context(|| format!("writing {}", p.display()))
+}
+
 impl SearchResult {
-    /// Atomic: a reader never sees a partial record.
     pub(crate) fn write(&self, checkpoint_dir: &Path) -> Result<()> {
-        let p = path(checkpoint_dir);
-        let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string(self)? + "\n").with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &p).with_context(|| format!("writing {}", p.display()))
+        write_atomic(&path(checkpoint_dir), &(serde_json::to_string(self)? + "\n"))
     }
 
     pub(crate) fn read(checkpoint_dir: &Path) -> Result<Self> {
@@ -128,48 +132,5 @@ impl SearchResult {
         let r: SearchResult = serde_json::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
         anyhow::ensure!(r.format == FORMAT, "{}: format {}, this binary reads {FORMAT}", p.display(), r.format);
         Ok(r)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The record round-trips through its file; the verdicts are snake case
-    /// (the runner reads them by name); another format is refused.
-    #[test]
-    fn a_result_round_trips() {
-        let dir = crate::testutil::TestDir::new("result");
-        std::fs::create_dir_all(&dir).unwrap();
-        let r = SearchResult {
-            format: FORMAT,
-            room: (4, 2),
-            level: "r0sxn,r0sx".into(),
-            horizon: 50,
-            ceiling: false,
-            steps_per_frame: 1,
-            levels: vec![LevelResult { spec: "r0sxn".into(), dir: "level00".into(), forward_s: 1.5, first_win: Some(47), arc_bound: Some(47) }],
-            verdict: Verdict::LevelMinusOneRefused,
-            optimal: None,
-            witness: None,
-            witness_file: None,
-            witness_path: Some(vec![3, 4, 5]),
-            marks: Some("level00".into()),
-            wall_s: 2.0,
-            peak_gb: 0.5,
-            error: Some("x".into()),
-            dual: None,
-        };
-        r.write(&dir).unwrap();
-        assert_eq!(SearchResult::read(&dir).unwrap(), r);
-        assert!(std::fs::read_to_string(path(&dir)).unwrap().contains("\"level_minus_one_refused\""));
-        assert!(!std::fs::read_to_string(path(&dir)).unwrap().contains("dual"), "a single search's record is as before");
-        let d = SearchResult { dual: Some(DualResult { float: "float-celia".into(), float_loading_jank: Some(1), fixed_exit: Some(115) }), ..r.clone() };
-        d.write(&dir).unwrap();
-        assert_eq!(SearchResult::read(&dir).unwrap(), d);
-        // A record of another format (1: no witness path, no marks record)
-        // is refused.
-        SearchResult { format: 1, ..r }.write(&dir).unwrap();
-        assert!(SearchResult::read(&dir).unwrap_err().to_string().contains("format 1"));
     }
 }

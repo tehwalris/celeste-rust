@@ -11,9 +11,9 @@
 //!     the skeleton (a `Template`) keeps each value column's representation
 //!     (`ColRepr::decoded`).
 //!
-//! A row its key does not determine is FATAL, never stored lossy: checked
-//! on a shape's first emission per worker and wave (`check keys`: every
-//! one; `Skeletons::check_decodes`) and on the start (`check_piece`).
+//! A row its key does not determine is FATAL, never stored lossy
+//! (`check_decodes`): checked on a shape's first emission per worker and
+//! wave (`check keys`: every one) and on the start.
 
 use anyhow::{anyhow, ensure, Context, Result};
 use celeste_core::arith::Arithmetic;
@@ -195,13 +195,8 @@ fn values<T: Copy + PartialEq>(runs: usize, end: impl Fn(usize) -> usize, value:
 /// template, `asm_kernel::unify`, or a `reference_skeleton`), as its
 /// `layer::SkelRecord` and that record's template. Another record under one
 /// shape (it would decode otherwise) is FATAL.
+#[derive(Default)]
 pub(crate) struct Skeletons<N: Arithmetic>(std::sync::RwLock<rustc_hash::FxHashMap<u64, (super::layer::SkelRecord<N>, std::sync::Arc<Template<N>>)>>);
-
-impl<N: Arithmetic> Default for Skeletons<N> {
-    fn default() -> Self {
-        Skeletons(Default::default())
-    }
-}
 
 impl<N: Arithmetic> Skeletons<N> {
     /// Register `skel` for its shape (checked against the shape's).
@@ -230,28 +225,29 @@ impl<N: Arithmetic> Skeletons<N> {
     pub(crate) fn get(&self, shape: u64) -> Result<std::sync::Arc<Template<N>>> {
         self.0.read().expect("skeletons").get(&shape).map(|x| x.1.clone()).ok_or_else(|| anyhow!("ROWS FROM KEYS: no skeleton of shape {shape:016x} (it was never emitted)"))
     }
+}
 
-    /// THE GUARD: `rows` (keys, `cells`) decode to exactly themselves, row
-    /// by row, representation included (`Col::at`: `Num` vs `Ival`).
-    pub(crate) fn check_decodes(&self, keys: &KeySpace<N>, rows: &Rt2<N>, cells: &[u32]) -> Result<()> {
-        let skel = self.get(rows.shape_hash())?;
-        let keyed: Vec<(Key, u32)> = rows.row_keys.iter().copied().zip(cells.iter().copied()).collect();
-        let d = decode_rows(keys, &skel, &keyed)?;
-        let lossy = |what: String| anyhow!("ROWS FROM KEYS: an emitted row of shape {:016x} is not what its key and cell decode to ({what}): the new layer would hold another state", rows.shape_hash());
-        if d.shape != rows.shape || d.strings != rows.strings {
-            return Err(lossy("structure, globals or strings".into()));
-        }
-        for (c, (a, b)) in rows.cols.iter().zip(&d.cols).enumerate() {
-            for r in 0..rows.width {
-                let (x, y) = (a.at(r), b.at(r));
-                if x != y {
-                    let how = if Code::of(x) == Code::of(y) { "same code, other representation" } else { "other value" };
-                    return Err(lossy(format!("cell {c} row {r}: emitted {x:?}, decoded {y:?} ({how})")));
-                }
+/// THE GUARD: `rows` (with their keys, at `cells`) decode with `skel` to
+/// exactly themselves, row by row, representation included (`Col::at`: `Num`
+/// vs `Ival`).
+pub(crate) fn check_decodes<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>, rows: &Rt2<N>, cells: &[u32]) -> Result<()> {
+    ensure!(rows.row_keys.len() == rows.width && cells.len() == rows.width, "check_decodes: a block without its keys or cells");
+    let keyed: Vec<(Key, u32)> = rows.row_keys.iter().copied().zip(cells.iter().copied()).collect();
+    let d = decode_rows(keys, skel, &keyed)?;
+    let lossy = |what: String| anyhow!("ROWS FROM KEYS: a row of shape {:016x} is not what its key and cell decode to ({what}): it would be stored as another state", rows.shape_hash());
+    if d.shape != rows.shape || d.strings != rows.strings {
+        return Err(lossy("structure, globals or strings".into()));
+    }
+    for (c, (a, b)) in rows.cols.iter().zip(&d.cols).enumerate() {
+        for r in 0..rows.width {
+            let (x, y) = (a.at(r), b.at(r));
+            if x != y {
+                let how = if Code::of(x) == Code::of(y) { "same code, other representation" } else { "other value" };
+                return Err(lossy(format!("cell {c} row {r}: {x:?}, decoded {y:?} ({how})")));
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// A reference row's skeleton: every value cell left to the decode (`Other`),
@@ -259,57 +255,4 @@ impl<N: Arithmetic> Skeletons<N> {
 pub(crate) fn reference_skeleton<N: Arithmetic>(row: &Rt2<N>) -> Template<N> {
     let cols = row.cells().iter().zip(&row.cols).map(|(cell, c)| if *cell == Cell::Val { ColRepr::Other } else { ColRepr::Uniform(c.at(0)) }).collect();
     Template { shape: row.shape.clone(), strings: celeste_engine::runtime2::static_strings(), room: row.room, cols }
-}
-
-/// THE GUARD on the start's rows (`wave::seed`): they decode to exactly
-/// themselves, representation included, and no per-row column holds one
-/// value throughout (a load collapses it: `collapse_uniform`).
-pub(crate) fn check_piece<N: Arithmetic>(keys: &KeySpace<N>, rt2: &Rt2<N>, cells: &[u32]) -> Result<()> {
-    const CHUNK: usize = 1 << 15;
-    ensure!(rt2.row_keys.len() == rt2.width && cells.len() == rt2.width, "check_piece: a block without its keys or cells");
-    let lossy = |what: String| anyhow!("ROWS FROM KEYS: a piece of shape {:016x} does not decode from its keys and cells ({what}); its rows would be stored lossy", rt2.shape_hash());
-    for (c, col) in rt2.cols.iter().enumerate() {
-        let one = match col {
-            Col::U(_) => false,
-            Col::N(v) => v.iter().all(|x| *x == v[0]),
-            Col::I(v) => v.iter().all(|x| *x == v[0]),
-            Col::V(v) => v.iter().all(|x| *x == v[0]),
-        };
-        if one {
-            return Err(lossy(format!("cell {c}: a per-row column holds one value")));
-        }
-    }
-    // At most 32 chunks a piece (pieces are checked in parallel too).
-    let size = CHUNK.max(rt2.width.div_ceil(32));
-    let skel = Template::of_block(rt2);
-    let chunk = |lo: usize| -> Result<()> {
-        let hi = (lo + size).min(rt2.width);
-        let rows: Vec<(Key, u32)> = (lo..hi).map(|r| (rt2.row_keys[r], cells[r])).collect();
-        let d = decode_rows(keys, &skel, &rows)?;
-        for (c, (a, b)) in rt2.cols.iter().zip(&d.cols).enumerate() {
-            // The common cases whole; else row by row.
-            let same = match (a, b) {
-                (Col::U(x), Col::U(y)) => Some(x == y),
-                (Col::N(v), Col::N(w)) => Some(v[lo..hi] == w[..]),
-                (Col::I(v), Col::I(w)) => Some(v[lo..hi] == w[..]),
-                (Col::V(v), Col::V(w)) => Some(v[lo..hi] == w[..]),
-                _ => None,
-            };
-            if same == Some(true) {
-                continue;
-            }
-            if let Some(r) = (lo..hi).find(|&r| a.at(r) != b.at(r - lo)) {
-                let (x, y) = (a.at(r), b.at(r - lo));
-                let how = if Code::of(x) == Code::of(y) { "same code, other representation" } else { "other value" };
-                return Err(lossy(format!("cell {c} row {r}: stored {x:?}, decoded {y:?} ({how})")));
-            }
-        }
-        Ok(())
-    };
-    if rt2.width <= size {
-        return chunk(0);
-    }
-    let n = rt2.width.div_ceil(size);
-    crate::par::Pool::new(n).map(n, |k| chunk(k * size))?;
-    Ok(())
 }

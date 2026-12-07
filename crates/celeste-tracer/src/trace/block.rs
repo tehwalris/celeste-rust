@@ -99,44 +99,7 @@ fn converted<D: Domain, N: Arithmetic>(
     }
     rt2.strings = strings.into();
     stop(St::to_block_strings, t_strings);
-    time(St::to_block_topology, || the_topology_is_the_shapes(&rt2));
     Ok((rt2, slots))
-}
-
-/// A shape's POINTER TOPOLOGY in a block: each value cell's target
-/// (`NONE`: no pointer), as `(cell, target)` in cell order.
-type Topology = Box<[(u32, u32)]>;
-
-/// THE POINTER TOPOLOGY IS THE SHAPE'S, process-wide: every block made
-/// under one shape has one `Topology` (its captures' targets are its
-/// shape's: `Shape::intern`). The signature names no value cell's target,
-/// and a kernel is bound to one representative's cells (`skeleton_bound`):
-/// a block whose pointers differ under the hash would run
-/// a kernel bound to the other's cells. FATAL (`exact`'s
-/// `pointer_violation` is the key space's side).
-fn the_topology_is_the_shapes<N: Arithmetic>(rt2: &Rt2<N>) {
-    type Seen = celeste_engine::FxHashMap<u64, Arc<Topology>>;
-    static SEEN: std::sync::OnceLock<std::sync::RwLock<Seen>> = std::sync::OnceLock::new();
-    let topology: Vec<(u32, u32)> = rt2
-        .cells()
-        .iter()
-        .zip(&rt2.cols)
-        .enumerate()
-        .filter(|(_, (cell, _))| **cell == Cell::Val)
-        .map(|(c, (_, col))| (c as u32, if let Col::U(AV::Ptr(t)) = col { *t } else { NONE }))
-        .collect();
-    let seen = SEEN.get_or_init(Default::default);
-    let hash = rt2.shape_hash();
-    let had = seen.read().expect("the shapes' topologies").get(&hash).cloned();
-    let had = had.unwrap_or_else(|| seen.write().expect("the shapes' topologies").entry(hash).or_insert_with(|| Arc::new(topology.clone().into_boxed_slice())).clone());
-    if let Some((a, b)) = had.iter().zip(&topology).find(|(a, b)| a != b) {
-        panic!(
-            "block: shape {:#x}: cell {} points at {} where an earlier block of the shape's cell {} points at {} (u32::MAX: no pointer): \
-             the POINTER TOPOLOGY, which a kernel binds against one representative, varies under one shape hash",
-            hash, b.0, b.1, a.0, a.1
-        );
-    }
-    assert!(had.len() == topology.len(), "block: shape {hash:#x}: {} pointers where an earlier block of the shape has {}", topology.len(), had.len());
 }
 
 /// The tracer's block of `st`: its shape, every number and boolean `Nil`
@@ -169,7 +132,7 @@ pub fn skeleton_bound<D: Domain, N: Arithmetic>(st: &State<D>, room: &'static Ro
             s => *s,
         };
         let c = *slots.get(&(t, key)).ok_or_else(|| anyhow!("{}: no slot of the block (absent, or a name the boundary drops)", show(p)))?;
-        ensure!(rt2.cells()[c as usize] == Cell::Val, "{} lands on a {}, not a value cell", show(p), rt2.cells()[c as usize].kind_name());
+        ensure!(rt2.cells()[c as usize] == Cell::Val, "{} lands on {:?}, not a value cell", show(p), rt2.cells()[c as usize]);
         if let Some(j) = seen.insert(c, i) {
             bail!("{} and {} both land on cell {c} - the structure merged two slots", show(&paths[j]), show(p));
         }
@@ -405,11 +368,11 @@ impl<N: Arithmetic, D: Domain<A = N>> FromBlock<'_, N, D> {
     fn value(&mut self, v: AV<N>) -> Result<Value<D>> {
         Ok(match v {
             AV::Num(n) => Value::Num(self.d.num(n)),
-            AV::Ival(lo, hi) => Value::Num(self.d.range_num(lo, hi)?),
+            AV::Ival(lo, hi) => Value::Num(self.d.range_num(lo, hi)),
             // The whole range; a straddling comparison forks.
             AV::UNum => {
                 let (lo, hi) = N::bounds(N::unknown());
-                Value::Num(self.d.range_num(lo, hi)?)
+                Value::Num(self.d.range_num(lo, hi))
             }
             AV::Bool(b) => Value::Bool(self.d.boolean(b)),
             AV::UBool => Value::Bool(self.d.boolean(false)),

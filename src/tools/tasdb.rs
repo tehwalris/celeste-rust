@@ -142,10 +142,6 @@ const CATS: &[(&str, &[&str])] = &[
 ];
 
 impl Cat {
-    /// Every category with a full run, in the database's order.
-    pub fn all() -> impl Iterator<Item = Cat> {
-        CATS.iter().map(|(c, _)| Cat(c))
-    }
     pub fn name(self) -> &'static str {
         self.0
     }

@@ -1,11 +1,10 @@
-//! THE TREE FILES' ONE CONTAINER (frame and edge files; value
-//! files: the marks): a 4-byte magic (the file's kind, in
-//! its arithmetic: `magic`; a marks file's too, its keys the tree's), a u32 version (`FORMAT_VERSION`; the edge
-//! files' their own), the header's length (u64; both little-endian), the
-//! header (bincode 1), then the BLOCKS back to back, zstd -1, placed by the
-//! header (`At`). A value file is a header and no block. Written once, to a
-//! `NAME.tmp` renamed into place (a crash never leaves a loadable-looking
-//! half file); read mapped (`Mapped`), magic, version and length checked.
+//! THE TREE FILES' ONE CONTAINER (frame and edge files; value files: the
+//! marks): a 4-byte magic (the file's kind, in its arithmetic: `magic`), a
+//! u32 version (`FORMAT_VERSION`; the edge files' their own), the header's
+//! length (u64; both little-endian), the header (bincode 1), then the BLOCKS
+//! back to back, zstd -1, placed by the header (`At`). A value file is a
+//! header and no block. Written once, to a `NAME.tmp` renamed into place (a
+//! crash never leaves a loadable-looking half file).
 
 use anyhow::{ensure, Context, Result};
 use serde::{de::DeserializeOwned, Serialize};
@@ -56,25 +55,26 @@ impl At {
     }
 }
 
-/// The tree files' zstd context (level 1: "zstd -1").
-pub(crate) fn compressor() -> Result<zstd::bulk::Compressor<'static>> {
-    Ok(zstd::bulk::Compressor::new(1)?)
+thread_local! {
+    /// The thread's zstd contexts (level 1: "zstd -1").
+    static ZSTD: std::cell::RefCell<(zstd::bulk::Compressor<'static>, zstd::bulk::Decompressor<'static>)> =
+        std::cell::RefCell::new((zstd::bulk::Compressor::new(1).expect("a zstd compressor"), zstd::bulk::Decompressor::new().expect("a zstd decompressor")));
 }
 
 /// zstd -1 of a raw block, shrunk to its size (the compressor's buffer is
 /// the raw bound: held to the frame's end, segments took 5x their bytes).
-pub(crate) fn compress(raw: &[u8], z: &mut zstd::bulk::Compressor<'static>) -> Result<Vec<u8>> {
+pub(crate) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
     ensure!(raw.len() < u32::MAX as usize, "a block of {} bytes", raw.len());
-    let mut v = z.compress(raw)?;
+    let mut v = ZSTD.with_borrow_mut(|z| z.0.compress(raw))?;
     v.shrink_to_fit();
     Ok(v)
 }
 
 /// A stored block's raw bytes (`raw_len` from its header) into `out`.
-pub(crate) fn decompress(stored: &[u8], raw_len: usize, z: &mut zstd::bulk::Decompressor<'static>, out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn decompress(stored: &[u8], raw_len: usize, out: &mut Vec<u8>) -> Result<()> {
     out.clear();
     out.reserve(raw_len);
-    let n = z.decompress_to_buffer(stored, out)?;
+    let n = ZSTD.with_borrow_mut(|z| z.1.decompress_to_buffer(stored, out))?;
     ensure!(n == raw_len, "a block decompressed to {n} bytes, its header says {raw_len}");
     Ok(())
 }
@@ -148,8 +148,11 @@ impl Mapped {
         &self.map[self.data + at.offset as usize..self.data + at.end() as usize]
     }
 
-    pub(crate) fn block(&self, at: At, z: &mut zstd::bulk::Decompressor<'static>, out: &mut Vec<u8>) -> Result<()> {
-        decompress(self.stored(at), at.raw as usize, z, out).with_context(|| self.path.display().to_string())
+    /// The block at `at`, raw.
+    pub(crate) fn block(&self, at: At) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        decompress(self.stored(at), at.raw as usize, &mut out).with_context(|| self.path.display().to_string())?;
+        Ok(out)
     }
 
     /// Drop the resident pages of `bytes`, a part of this file (the page

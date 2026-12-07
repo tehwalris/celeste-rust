@@ -653,7 +653,13 @@ fn rebuild_all<A: GraphArith>(d: &mut Symbolic<A>, roots: &[NodeId], subst: &[(N
         }
         let op = d.graph.get(i).op.clone();
         // The orderings (`compare` folds an equality by its literals only).
-        let cmp = Cmp::of(&op).filter(|c| *c != Cmp::Eq);
+        let cmp = match op {
+            Op::Lt => Some(Cmp::Lt),
+            Op::Le => Some(Cmp::Le),
+            Op::Gt => Some(Cmp::Gt),
+            Op::Ge => Some(Cmp::Ge),
+            _ => None,
+        };
         let by_range = cmp.and_then(|k| d.compare(k, &mapped[0], &mapped[1]).ok()).filter(|r| matches!(d.graph.get(*r).op, Op::ConstBool(_)));
         let n = match by_range {
             Some(r) => r,

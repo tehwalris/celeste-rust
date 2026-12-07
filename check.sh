@@ -214,10 +214,10 @@ arccheck() {
     ./safe-run.sh --memory "$MEM" -- "$B" check arcs --tree "$F/$name" --from-step 56 --to-step 56 --samples 32 --threads "$TH" --path-cap 4096 "$@"
 }
 
-# faultcheck NAME: `arccheck` with a corrupted transfer (`--fault action`)
+# faultcheck NAME: `arccheck` with a corrupted transfer (`--fault`)
 # must FAIL, on a disagreement: the check is live.
 faultcheck() {
-    if arccheck "$1" --fault action 2> "$C/fault-$1.err"; then
+    if arccheck "$1" --fault 2> "$C/fault-$1.err"; then
         echo "check arcs passed a corrupted transfer" >&2
         return 1
     fi

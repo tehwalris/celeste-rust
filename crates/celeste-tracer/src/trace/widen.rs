@@ -200,7 +200,7 @@ impl<A: GraphArith> Widener for Out<'_, A> {
     fn at_least(&mut self, ei: usize, p: &Path, m: A) -> Result<Value<Symbolic<A>>> {
         let v = self.num(ei, p)?;
         let m = self.d.num(m);
-        Ok(Value::Num(self.d.fun2(super::domain::Fun2::Max, &v, &m)?))
+        Ok(Value::Num(self.d.arith(super::domain::Arith::Max, &v, &m)?))
     }
     fn owe_inside(&mut self, ei: usize, p: &Path, lo: A, hi: A) -> Result<()> {
         let v = self.num(ei, p)?;
@@ -260,7 +260,7 @@ fn contain<A: GraphArith>(d: &mut Symbolic<A>, v: NodeId, (lo, hi): (A, A)) -> O
 
 /// THE INPUT SIDE: every entry of `level` read as its slots' `Input` says,
 /// in table order, before the frame reads anything: by the kernels, and so
-/// by the reference engine at a level (`Domain::read_both_ways` ..).
+/// by the reference engine at a level (`Domain::read_unknown` ..).
 pub fn read_inputs<D: Domain>(st: &mut State<D>, d: &mut D, level: Level) -> Result<()> {
     read_entries(st, d, level, |_| true)
 }
@@ -295,8 +295,8 @@ fn read_slot<D: Domain>(st: &mut State<D>, d: &mut D, e: &Entry, s: &Slot, p: &P
         (Input::Stored, _) => return Ok(()),
         (Input::Hook, _) => bail!("{}: widening {:?} reads it in a hook it does not have", iface::show(p), e.name),
         (_, None) if s.optional => return Ok(()),
-        (Input::BothWays, Some(Value::Bool(_))) => Value::Bool(d.read_both_ways(s.field.last().expect("a field"))?),
-        (Input::Atom, Some(Value::Bool(_))) => Value::Bool(d.read_atom()?),
+        (Input::BothWays, Some(Value::Bool(_))) => Value::Bool(d.unknown_bool()),
+        (Input::Atom, Some(Value::Bool(_))) => Value::Bool(d.undecided_atom()),
         (Input::BothWays | Input::Atom, _) => return Err(what("boolean")),
         (Input::Unknown, Some(Value::Num(_))) => Value::Num(d.read_unknown(matches!(s.stored, Stored::UnknownNum { countdown: true }))),
         (Input::Literal, Some(Value::Num(v))) => {
@@ -341,7 +341,7 @@ fn read_near_floors<D: Domain>(st: &mut State<D>, d: &mut D, e: &Entry, mid: boo
         match &two {
             None => {
                 let Some(Value::Bool(c)) = iface::get(st, pc) else { bail!("{}: not a boolean", iface::show(pc)) };
-                let v = d.read_known_else_both(&c, &format!("{} unknown", iface::show(pc)))?;
+                let v = d.read_known_else_both(&c)?;
                 iface::set(st, pc, Value::Bool(v))?;
             }
             Some(two) => {

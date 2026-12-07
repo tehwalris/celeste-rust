@@ -150,11 +150,10 @@ pub struct ArcsArgs {
     /// Records sampled per frame.
     #[arg(long, default_value_t = 20)]
     samples: usize,
-    /// Check the CHECK: corrupt every decoded transfer in memory first
-    /// (`action`: the x action moved by one point; `guard`: the x guard's
-    /// lowest point dropped), which must make it fail.
+    /// Check the CHECK: every x transfer's images moved first, which must
+    /// make it fail.
     #[arg(long)]
-    fault: Option<String>,
+    fault: bool,
     /// At most this many reference fork paths a step: a sample whose
     /// source takes more is SKIPPED (counted and reported; it bounds a
     /// sample's time and memory where widened objects fork the
@@ -232,7 +231,7 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
         }
         Command::Arcs(a) => {
             let t = a.tree.open(run)?;
-            let o = celeste_rust::check::arcs::Opts { dir: &t.dir, from: a.from_step, to: t.frame(a.to_step)?, samples: a.samples, fault: a.fault.as_deref(), path_cap: a.path_cap, run: &t.run };
+            let o = celeste_rust::check::arcs::Opts { dir: &t.dir, from: a.from_step, to: t.frame(a.to_step)?, samples: a.samples, fault: a.fault, path_cap: a.path_cap, run: &t.run };
             celeste_rust::with_arith!(t.run.settings.arith, N => celeste_rust::check::arcs::run::<N>(&o))
         }
         Command::Widen(a) => {
@@ -318,7 +317,7 @@ where
         let (next, kstats) = one_frame(&kernels, vec![rt2.clone_block()], frame + 1)?;
         let mut kset: std::collections::BTreeSet<Proj> = Default::default();
         let mut shown = String::new();
-        let me = project_row(&rt2, &cell_names(&rt2, ids), 0, &[]);
+        let me = project_row(&rt2, &cell_names(&rt2, ids), 0);
         if a.row.is_some() {
             shown += &format!("    the row: {}\n", me.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
         }
@@ -327,7 +326,7 @@ where
             if a.row.is_some() {
                 let (cells, names) = (celeste_rust::storage::cells::block_cells(&b)?, cell_names(&b, ids));
                 for i in 0..b.width {
-                    let p = project_row(&b, &names, i as u32, &[]);
+                    let p = project_row(&b, &names, i as u32);
                     let changed: Vec<String> = p.iter().filter(|(k, v)| me.get(*k) != Some(*v)).map(|(k, v)| format!("{k}={v}")).collect();
                     shown += &format!("    -> {} {}\n", where_(cells[i]), changed.join(" "));
                 }

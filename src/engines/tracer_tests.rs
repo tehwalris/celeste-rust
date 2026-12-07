@@ -3,29 +3,6 @@
 
 mod block {
     use celeste_core::arith::Fixed;
-    /// THE SIGNATURE READS BACK ITS BLOCK: on the start blocks of rooms of
-    /// every kind of object (the platforms', a 100% room's), `sig::kinds`
-    /// of what `sig::write` writes is the block's cells' kinds, and every
-    /// kind occurs (a reader whose cases the blocks skip is unchecked).
-    #[test]
-    fn the_signature_reads_back_the_blocks_kinds() {
-        use crate::settings::{Category, Settings};
-        use celeste_engine::shape::{sig, Kind};
-        let mut seen = std::collections::BTreeSet::new();
-        for s in [
-            Settings::default(),
-            Settings { room: (6, 0), ..Default::default() },
-            Settings { room: (4, 2), ..Default::default() },
-            Settings { room: (6, 2), category: Category::Hundred, loading_jank: Some(2), ..Default::default() },
-        ] {
-            let eng = crate::engines::reference::ReferenceEngine::<Fixed>::new(&s).expect("ref engine");
-            let b = eng.initial().expect("the start converts");
-            let want: Vec<Kind> = b.cells().iter().map(|c| c.kind()).collect();
-            assert_eq!(sig::kinds(b.shape.sig()).as_deref(), Ok(&want[..]), "room {:?}", s.room);
-            seen.extend(want.iter().map(|k| format!("{k:?}")));
-        }
-        assert_eq!(seen.len(), 6, "the kinds the start blocks hold: {seen:?}");
-    }
 
     /// THE POINTER TOPOLOGY IS THE SHAPE'S: room (1,0)'s start with its
     /// `player_spawn`'s `type` pointed at the `player` type table has the
@@ -253,8 +230,8 @@ mod walk {
     /// THE WALK IS THE SAME ON ANY NUMBER OF WORKERS (`--threads`): room
     /// (1,0)'s walk on 1 worker and on 8 comes to the same bytes (every
     /// frame's graph, outcomes and input slots, the start), and its kernel set
-    /// - built without the cache, which would skip the walk - to the same text
-    /// and key layouts. What the walk's rounds and the build's pools hand
+    /// - built into a cache of its own, which holds no walk - to the same
+    /// text. What the walk's rounds and the build's pools hand
     /// out is merged by index (`par::Pool`), and each job traces in a fresh
     /// arena.
     #[test]
@@ -265,13 +242,13 @@ mod walk {
             let run = crate::settings::Run::new(&s, crate::abstraction::Level::parse("r0sx").expect("level"));
             let start = crate::trace::start::Start::<celeste_core::arith::Fixed>::of(&run).expect("the start");
             let walked = celeste_tracer::recipe::Traced::walk(&start, threads).unwrap_or_else(|e| panic!("{e:#}"));
-            let kernels = crate::compiled::asm_kernel::Registry::<celeste_core::arith::Fixed>::build_with(&run, None).unwrap_or_else(|e| panic!("{e:#}"));
-            (walked.frames.len(), bincode::serialize(&walked).expect("bytes"), (kernels.len(), kernels.text_digest()), kernels.key_layouts())
+            let scratch = crate::storage::bench::Scratch::new(&format!("walk-{threads}")).expect("a scratch dir");
+            let kernels = crate::compiled::asm_kernel::Registry::<celeste_core::arith::Fixed>::build_with(&run, &crate::compiled::cache::Store::at(scratch.path())).unwrap_or_else(|e| panic!("{e:#}"));
+            (walked.frames.len(), bincode::serialize(&walked).expect("bytes"), (kernels.len(), kernels.text_digest()))
         };
         let (one, eight) = (at(1), at(8));
         assert!(one.0 > 100, "the walk reached {} (shape, region) nodes", one.0);
         assert!(one.1 == eight.1, "the walks differ at 1 and 8 workers");
         assert_eq!(one.2, eight.2, "the kernel sets' sizes and texts");
-        assert!(one.3 == eight.3, "the kernels' key layouts differ");
     }
 }

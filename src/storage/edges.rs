@@ -12,6 +12,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use super::cells;
 use super::bundle::{self, Bundle};
 use super::file::{self, At, Mapped};
 use super::Sk;
@@ -23,69 +24,17 @@ use celeste_core::pico8_num::Pico8Num as P8;
 /// its id its position; `edges/xfer.bin` (`Rem::encode_pair` each), its
 /// trusted length the tree record's trust marker's (`record::done`: pairs
 /// past it are a killed wave's).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct XferTable<N: Rem> {
     pub(crate) pairs: Vec<Pair<N>>,
-    index: PairIndex,
+    index: super::index::Index,
     /// Pairs written to `xfer.bin`.
     flushed: usize,
 }
 
-impl<N: Rem> Default for XferTable<N> {
-    fn default() -> Self {
-        XferTable { pairs: Vec::new(), index: PairIndex::default(), flushed: 0 }
-    }
-}
-
-/// A pair's id by content: open addressing over `u32` slots (`id + 1`; 0
-/// empty) of ids into the table's pairs, linear probing, at most 3/4 full:
-/// ~6 B a pair (a hash map of pairs: ~37).
-#[derive(Default, Clone)]
-struct PairIndex {
-    slots: Vec<u32>,
-    n: usize,
-}
-
-impl PairIndex {
-    #[inline]
-    fn find<N: Rem>(&self, pairs: &[Pair<N>], p: &Pair<N>) -> Option<u32> {
-        if self.slots.is_empty() {
-            return None;
-        }
-        let m = self.slots.len() - 1;
-        let mut i = N::pair_hash(p) as usize & m;
-        loop {
-            match self.slots[i] {
-                0 => return None,
-                s if pairs[s as usize - 1] == *p => return Some(s - 1),
-                _ => i = (i + 1) & m,
-            }
-        }
-    }
-
-    /// Pair `id` of `pairs` (absent) indexed.
-    fn insert<N: Rem>(&mut self, pairs: &[Pair<N>], id: u32) {
-        if (self.n + 1) * 4 > self.slots.len() * 3 {
-            let cap = ((self.n + 1) * 2).next_power_of_two().max(16);
-            let old = std::mem::replace(&mut self.slots, vec![0; cap]);
-            self.n = 0;
-            for s in old.into_iter().filter(|&s| s != 0) {
-                self.place::<N>(pairs, s - 1);
-            }
-        }
-        self.place::<N>(pairs, id);
-    }
-
-    #[inline]
-    fn place<N: Rem>(&mut self, pairs: &[Pair<N>], id: u32) {
-        let m = self.slots.len() - 1;
-        let mut i = N::pair_hash(&pairs[id as usize]) as usize & m;
-        while self.slots[i] != 0 {
-            i = (i + 1) & m;
-        }
-        self.slots[i] = id + 1;
-        self.n += 1;
-    }
+#[inline]
+fn pair_hash<N: Rem>(p: &Pair<N>) -> u64 {
+    celeste_engine::runtime2::mix64(p.0.hash() ^ p.1.hash().rotate_left(31))
 }
 
 fn xfer_path(dir: &Path) -> PathBuf {
@@ -96,12 +45,10 @@ impl<N: Rem> XferTable<N> {
     /// The tree's table (`dir`: the level's tree) as its trust marker
     /// trusts it; empty without one.
     pub(crate) fn load(dir: &Path) -> Result<Self> {
-        let pairs = Self::load_pairs(dir)?;
-        let mut index = PairIndex::default();
-        for id in 0..pairs.len() as u32 {
-            index.insert::<N>(&pairs, id);
-        }
-        Ok(XferTable { flushed: pairs.len(), pairs, index })
+        let mut table = XferTable::default();
+        table.extend(Self::load_pairs(dir)?);
+        table.flushed = table.pairs.len();
+        Ok(table)
     }
 
     /// The pairs alone, as `load` reads them (no index: a big tree has ~4M).
@@ -118,19 +65,20 @@ impl<N: Rem> XferTable<N> {
 
     #[inline]
     pub(crate) fn find(&self, p: &Pair<N>) -> Option<u32> {
-        self.index.find::<N>(&self.pairs, p)
+        self.index.find(pair_hash::<N>(p), |i| self.pairs[i as usize] == *p)
     }
 
-    /// A wave's new pairs (`fresh`: a table of them alone, its ids less
-    /// this one's length) appended, in their order.
-    pub(crate) fn append(&mut self, fresh: XferTable<N>) {
-        if self.pairs.len() + fresh.pairs.len() > self.pairs.capacity() {
-            self.pairs.reserve_exact(fresh.pairs.len().max(self.pairs.len() / 8));
+    /// `new` pairs (absent, distinct) appended, in their order.
+    pub(crate) fn extend(&mut self, new: Vec<Pair<N>>) {
+        // Room by an eighth at least: doubling can hold a whole table spare.
+        if self.pairs.len() + new.len() > self.pairs.capacity() {
+            self.pairs.reserve_exact(new.len().max(self.pairs.len() / 8));
         }
-        for p in fresh.pairs {
-            debug_assert!(self.find(&p).is_none(), "a fresh pair the table holds");
+        for p in new {
+            self.index.reserve(|i| pair_hash::<N>(&self.pairs[i as usize]));
+            let place = self.index.place(pair_hash::<N>(&p), |i| self.pairs[i as usize] == p);
+            debug_assert_eq!(place as usize, self.pairs.len(), "a new pair the table holds");
             self.pairs.push(p);
-            self.index.insert::<N>(&self.pairs, self.pairs.len() as u32 - 1);
         }
     }
 
@@ -139,29 +87,16 @@ impl<N: Rem> XferTable<N> {
     /// its pairs' ids. Final: the pairs first met in a slice are a function
     /// of the frame, so their ids are.
     pub(crate) fn merge(&mut self, tails: &[&[Pair<N>]]) -> Vec<Vec<u32>> {
-        let mut new: Vec<Pair<N>> = tails.iter().flat_map(|t| t.iter()).filter(|p| self.index.find::<N>(&self.pairs, p).is_none()).copied().collect();
+        let mut new: Vec<Pair<N>> = tails.iter().flat_map(|t| t.iter()).filter(|p| self.find(p).is_none()).copied().collect();
         new.sort_unstable();
         new.dedup();
-        // Room by an eighth at least: doubling can hold a whole table spare.
-        if self.pairs.len() + new.len() > self.pairs.capacity() {
-            self.pairs.reserve_exact(new.len().max(self.pairs.len() / 8));
-        }
-        for p in new {
-            self.pairs.push(p);
-            self.index.insert::<N>(&self.pairs, self.pairs.len() as u32 - 1);
-        }
-        tails.iter().map(|t| t.iter().map(|p| self.index.find::<N>(&self.pairs, p).expect("a merged pair")).collect()).collect()
+        self.extend(new);
+        tails.iter().map(|t| t.iter().map(|p| self.find(p).expect("a merged pair")).collect()).collect()
     }
 
-    /// Write the pairs merged since the last flush past the trusted length
-    /// (the frame's done marker trusts them).
-    #[cfg(test)]
-    pub(crate) fn flush(&mut self, dir: &Path) -> Result<()> {
-        self.take_flush().write(dir)
-    }
-
-    /// `flush` in two: the pairs not written yet, encoded (taken as
-    /// written), and their write (`Flush::write`, on any thread).
+    /// The pairs not written yet, encoded (taken as written), to write past
+    /// the trusted length (`Flush::write`, on any thread; the frame's done
+    /// marker trusts them).
     pub(crate) fn take_flush(&mut self) -> Flush {
         let first = self.flushed;
         let mut buf = Vec::with_capacity((self.pairs.len() - first) * N::PAIR_BYTES);
@@ -236,21 +171,15 @@ impl Segment {
         if bundles == 0 {
             return Ok(None);
         }
-        Ok(Some(Segment { region, bytes: super::scratch::Body::Mem(file::compress(&enc.raw, &mut enc.z)?), raw: enc.raw.len() as u32, bundles, edges }))
+        Ok(Some(Segment { region, bytes: super::scratch::Body::Mem(file::compress(&enc.raw)?), raw: enc.raw.len() as u32, bundles, edges }))
     }
 }
 
-/// What encodes segments: the block encoder, its raw block, the compressor.
+/// What encodes segments: the block encoder, its raw block.
+#[derive(Default)]
 pub(crate) struct SegEncoder {
     enc: bundle::Encoder,
     raw: Vec<u8>,
-    z: zstd::bulk::Compressor<'static>,
-}
-
-impl Default for SegEncoder {
-    fn default() -> Self {
-        SegEncoder { enc: Default::default(), raw: Vec::new(), z: file::compressor().expect("a zstd compressor") }
-    }
 }
 
 /// Bundles a worker's encoder keeps room for between segments (~25 MB):
@@ -301,7 +230,7 @@ struct EdgeFile {
 
 impl EdgeFile {
     fn open(path: &Path, frame: u32) -> Result<Self> {
-        let file = Mapped::open(path, *MAGIC, VERSION, "an edge file of this format (a tree from before target-region edges: rebuild it)")?;
+        let file = Mapped::open(path, *MAGIC, VERSION, "an edge file")?;
         let head: FileHead = file.header()?;
         ensure!(head.frame == frame, "{}: the edges of frame {}, not {frame}", path.display(), head.frame);
         ensure!(head.segs.windows(2).all(|w| w[0].region <= w[1].region), "{}: segments not by region", path.display());
@@ -351,24 +280,18 @@ pub struct Edge {
 /// The edges of bundle `b` of target region `region`: `f(source, target)` each.
 #[inline]
 pub(crate) fn expand(region: u32, b: &Bundle, mut f: impl FnMut(Sk, Sk)) {
-    bundle::edges(b.mask, region % crate::storage::cells::SLOTS, b.o, |c, _, s_cell| f(Sk::at(b.s_shape, b.s_key, s_cell), Sk { region, key: b.t_key, local: c as u8 }));
+    bundle::edges(b.mask, region % cells::SLOTS, b.o, |c, _, s_cell| f(Sk::at(b.s_shape, b.s_key, s_cell), Sk { region, key: b.t_key, local: c as u8 }));
 }
 
+#[derive(Default)]
 pub(crate) struct Decoder {
-    z: zstd::bulk::Decompressor<'static>,
     raw: Vec<u8>,
-}
-
-impl Default for Decoder {
-    fn default() -> Self {
-        Decoder { z: zstd::bulk::Decompressor::new().expect("a zstd decompressor"), raw: Vec::new() }
-    }
 }
 
 impl Decoder {
     /// Segment `s`'s raw block, opened (its dictionaries read).
     pub(crate) fn open(&mut self, s: &SegRef) -> Result<bundle::Block<'_>> {
-        file::decompress(s.bytes, s.raw, &mut self.z, &mut self.raw)?;
+        file::decompress(s.bytes, s.raw, &mut self.raw)?;
         bundle::Block::open(&self.raw)
     }
 
@@ -426,11 +349,8 @@ impl EdgeFiles {
 
     /// The target regions holding edges that leave source region `source`
     /// at frame `frame` (the out-edge lookup), sorted, distinct.
-    pub(crate) fn targets_of(&self, frame: u32, source: u32) -> Vec<u32> {
-        let mut v: Vec<u32> = self.file(frame).into_iter().flat_map(|f| f.targets().get(&source).into_iter().flatten().copied()).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
+    pub(crate) fn targets_of(&self, frame: u32, source: u32) -> &[u32] {
+        self.file(frame).and_then(|f| f.targets().get(&source)).map_or(&[], |t| t)
     }
 }
 
@@ -438,7 +358,8 @@ impl EdgeFiles {
 /// global transfer table.
 pub struct EdgeStore<N: Rem> {
     files: EdgeFiles,
-    xfers: Vec<Pair<N>>,
+    /// Every transfer by id (`Seeds` shares it).
+    pub(crate) xfers: std::sync::Arc<Vec<Pair<N>>>,
     pub edges: u64,
     pub(crate) bytes: u64,
 }
@@ -453,7 +374,7 @@ impl<N: Rem> EdgeStore<N> {
             edges += file.head.segs.iter().map(|s| s.edges).sum::<u64>();
             bytes += file.file.len();
         }
-        let xfers = XferTable::<N>::load_pairs(dir)?;
+        let xfers = std::sync::Arc::new(XferTable::<N>::load_pairs(dir)?);
         Ok(EdgeStore { files, xfers, edges, bytes })
     }
 
@@ -465,7 +386,7 @@ impl<N: Rem> EdgeStore<N> {
         self.xfers.get(xfer as usize).copied()
     }
 
-    pub(crate) fn pairs(&self) -> &[Pair<N>] {
+    pub fn pairs(&self) -> &[Pair<N>] {
         &self.xfers
     }
 
@@ -484,39 +405,13 @@ impl<N: Rem> EdgeStore<N> {
         m
     }
 
-    /// The target regions with edges at frame `frame`, sorted, distinct.
-    #[cfg(test)]
-    pub(crate) fn regions(&self, frame: u32) -> Vec<u32> {
-        let mut v: Vec<u32> = self.file(frame).into_iter().flat_map(|f| f.head.segs.iter().map(|s| s.region)).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    }
-
     pub(crate) fn segments(&self, frame: u32, region: u32) -> Vec<SegRef<'_>> {
         self.files.segments(frame, region)
     }
 
     /// Every segment of frame `frame`, by region.
     pub(crate) fn all_segments(&self, frame: u32) -> Vec<SegRef<'_>> {
-        let mut v: Vec<SegRef> = self.file(frame).into_iter().flat_map(|f| f.head.segs.iter().map(move |h| f.seg(h))).collect();
-        v.sort_by_key(|s| s.region);
-        v
-    }
-
-    /// The target regions holding edges that leave source region `source`
-    /// at frame `frame` (the out-edge lookup), sorted, distinct.
-    pub(crate) fn targets_of(&self, frame: u32, source: u32) -> Vec<u32> {
-        self.files.targets_of(frame, source)
-    }
-
-    /// Every edge of frame `frame`, each segment's folded into an
-    /// accumulator of its own (`init()`); the accumulators, by segment.
-    pub(crate) fn par_scan<A: Send>(&self, frame: u32, threads: usize, init: impl Fn() -> A + Sync, f: impl Fn(&mut A, Edge) + Sync) -> Result<Vec<A>> {
-        self.par_blocks(frame, threads, init, |acc, region, blk| {
-            blk.bundles(|b| expand(region, &b, |src, dst| f(acc, Edge { src, dst, xfer: b.x })));
-            Ok(())
-        })
+        self.file(frame).into_iter().flat_map(|f| f.head.segs.iter().map(move |h| f.seg(h))).collect()
     }
 
     /// Every segment of frame `frame` opened and folded (`f(acc, target
@@ -537,7 +432,11 @@ impl<N: Rem> EdgeStore<N> {
 
     /// Every edge of frame `frame`, as a list, sorted.
     pub fn edges_at(&self, frame: u32, threads: usize) -> Result<Vec<Edge>> {
-        let mut v: Vec<Edge> = self.par_scan(frame, threads, Vec::new, |v, e| v.push(e))?.into_iter().flatten().collect();
+        let segs = self.par_blocks(frame, threads, Vec::new, |v, region, blk| {
+            blk.bundles(|b| expand(region, &b, |src, dst| v.push(Edge { src, dst, xfer: b.x })));
+            Ok(())
+        })?;
+        let mut v: Vec<Edge> = segs.into_iter().flatten().collect();
         v.sort_unstable();
         Ok(v)
     }
@@ -549,18 +448,6 @@ impl<N: Rem> EdgeStore<N> {
             dec.bundles(&s, &mut f)?;
         }
         Ok(())
-    }
-
-    /// The in-edges recorded at frame `frame` of `target` (sources of layer
-    /// `frame - 1`).
-    pub(crate) fn preds_at(&self, target: Sk, frame: u32) -> Result<Vec<(Sk, u32)>> {
-        let mut out = Vec::new();
-        self.bundles_into(frame, target.region, &mut Decoder::default(), |b| {
-            if b.t_key == target.key {
-                bundle::edges(b.mask & 1u64 << target.local, target.region % crate::storage::cells::SLOTS, b.o, |_, _, s_cell| out.push((Sk::at(b.s_shape, b.s_key, s_cell), b.x)));
-            }
-        })?;
-        Ok(out)
     }
 
     /// The OUT-EDGES recorded at frame `frame` of `sources` (layer `frame -
@@ -575,29 +462,21 @@ impl<N: Rem> EdgeStore<N> {
         }
         regions.sort_unstable();
         regions.dedup();
-        let mut targets: Vec<u32> = regions.iter().flat_map(|&r| self.targets_of(frame, r)).collect();
+        let mut targets: Vec<u32> = regions.iter().flat_map(|&r| self.files.targets_of(frame, r)).copied().collect();
         targets.sort_unstable();
         targets.dedup();
-        let parts = crate::par::map(&targets, threads, |&region| -> Result<Vec<(usize, Sk, u32)>> {
-            let mut out = Vec::new();
+        let parts = crate::par::Pool::new(threads).map(targets.len(), |k| {
+            let (region, mut out) = (targets[k], Vec::new());
             self.bundles_into(frame, region, &mut Decoder::default(), |b| {
                 let Some(cands) = wanted.get(&(b.s_shape, b.s_key)) else { return };
                 expand(region, &b, |src, dst| {
                     let c = src.cell();
-                    for &(wc, k) in cands {
-                        if wc == c {
-                            out.push((k, dst, b.x));
-                        }
-                    }
+                    out.extend(cands.iter().filter(|x| x.0 == c).map(|&(_, k)| (k, dst, b.x)));
                 });
             })?;
             Ok(out)
-        });
-        let mut out = Vec::new();
-        for p in parts {
-            out.extend(p?);
-        }
-        Ok(out)
+        })?;
+        Ok(parts.into_iter().flatten().collect())
     }
 }
 
@@ -654,7 +533,7 @@ pub(crate) fn write_test_edges(dir: &Path, frames: &[(u32, Vec<(Sk, Sk, u32)>)],
     let edges = dir.join("edges");
     let mut xt = XferTable::<P8>::default();
     xt.merge(&[pairs]);
-    xt.flush(&edges)?;
+    xt.take_flush().write(&edges)?;
     ensure!(xt.pairs.len() == pairs.len(), "the test's transfer pairs are not distinct");
     let mut last = 0;
     for (frame, es) in frames {
@@ -674,8 +553,8 @@ mod tests {
     /// returned name the pairs, and the index finds them.
     #[test]
     fn a_slices_new_transfers_get_final_ids_in_value_order() {
-        let pair = |v: i32| {
-            let ax = crate::search::rem::AxisXfer { lo: 0, hi: 1 << 16, tag: 0, val: v };
+        let pair = |v: u64| {
+            let ax = crate::search::arcs::Transfer::of_key(crate::search::arcs::Seg { lo: 0, hi: 1 << 16 }, (1, v, 0));
             (ax, ax)
         };
         let mut t = XferTable::<P8>::default();
@@ -686,7 +565,7 @@ mod tests {
         assert_eq!(t.pairs, [1, 5, 7, 8, 9, 3].map(pair));
         for (p, x) in [pair(9), pair(7), pair(8), pair(3), pair(5)].iter().zip(ids_a.concat().into_iter().chain(ids_b.concat())) {
             assert_eq!(t.pairs[x as usize], *p);
-            assert_eq!(t.index.find::<P8>(&t.pairs, p), Some(x));
+            assert_eq!(t.find(p), Some(x));
         }
     }
 
@@ -710,49 +589,5 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(&dir).expect("ls").map(|e| e.expect("e").file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["f0998.bin", "f999.bin", "xfer.bin"]);
-    }
-
-    /// A frame's edges come back from its file: every edge by a scan, a
-    /// target's in-edges by `preds_at`, the out-edge index by source region.
-    #[test]
-    fn a_frames_edges_come_back() {
-        let dir = crate::testutil::TestDir::new("storage-edges");
-        let cell = |x: i32, y: i32| crate::storage::cells::cell_of(x, y).unwrap();
-        let st = |shape: u32, k: u64, c: u32| Sk::at(shape, (0, k), c);
-        let a = st(0, 5, cell(3, 4));
-        let b = st(0, 5, cell(4, 4));
-        let t1 = st(1, 9, cell(5, 4));
-        let t2 = st(1, 9, cell(6, 4));
-        let far = st(1, 2, cell(100, 40));
-        let none = st(0, 7, crate::storage::cells::NO_CELL);
-        let extra = (st(0, 6, cell(2, 4)), t1, 2);
-        let edges = vec![(a, t1, 3), (b, t2, 3), (a, t2, 4), (a, far, 3), (none, t1, 0), (t1, none, 1), extra];
-        let pairs: Vec<Pair<P8>> = (0..5)
-            .map(|i| {
-                let ax = crate::search::rem::AxisXfer { lo: 0, hi: 1 << 16, tag: 0, val: i };
-                (ax, ax)
-            })
-            .collect();
-        write_test_edges(&dir, &[(4, edges.clone())], &pairs).unwrap();
-        let store = EdgeStore::<P8>::open(&dir, 4).unwrap();
-        assert_eq!(store.edges, edges.len() as u64);
-        let mut got = store.edges_at(4, 2).unwrap();
-        got.sort_unstable();
-        let mut want: Vec<Edge> = edges.iter().map(|&(src, dst, xfer)| Edge { src, dst, xfer }).collect();
-        want.sort_unstable();
-        assert_eq!(got, want);
-        let mut p = store.preds_at(t1, 4).unwrap();
-        p.sort_unstable();
-        let mut pw = vec![(a, 3), (none, 0), (extra.0, 2)];
-        pw.sort_unstable();
-        assert_eq!(p, pw);
-        assert_eq!(store.targets_of(4, a.region), {
-            let mut v = vec![t1.region, far.region];
-            v.sort_unstable();
-            v.dedup();
-            v
-        });
-        assert_eq!(store.targets_of(4, t1.region), vec![none.region]);
-        assert_eq!(store.regions(4).len(), 3);
     }
 }

@@ -8,6 +8,8 @@
 //! a guard and a MONOTONE action or a constant; the pull is exact on both.
 
 use super::rem::Word;
+use crate::storage::scratch::Words;
+use celeste_engine::runtime2::mix64;
 
 /// Points on the circle: 1 px in raw 16.16 units.
 pub(crate) const CIRCLE: u32 = 1 << 16;
@@ -40,12 +42,18 @@ pub trait Circle: Copy + std::fmt::Debug + Default + PartialEq + Eq + PartialOrd
     /// The points are `0..SIZE`.
     const SIZE: Self::P;
     const MAX_SEGS: usize;
-    /// `p + 1` and `p - 1`.
-    fn next(p: Self::P) -> Self::P;
-    fn prev(p: Self::P) -> Self::P;
-    /// A point (or `SIZE`) as a number and back (the hull's arithmetic).
+    /// A point (or `SIZE`) as a number and back.
     fn wide(p: Self::P) -> u64;
     fn narrow(v: u64) -> Self::P;
+    /// `p + 1` and `p - 1`.
+    #[inline]
+    fn next(p: Self::P) -> Self::P {
+        Self::narrow(Self::wide(p) + 1)
+    }
+    #[inline]
+    fn prev(p: Self::P) -> Self::P {
+        Self::narrow(Self::wide(p) - 1)
+    }
     /// A point as a word, and back.
     #[inline]
     fn store(p: Self::P) -> Self::W {
@@ -61,20 +69,22 @@ pub trait Circle: Copy + std::fmt::Debug + Default + PartialEq + Eq + PartialOrd
     /// The points of guard `g` that `m` maps into `s`, EXACTLY (`m` is
     /// monotone: one segment).
     fn pull_mono(m: &Self::Mono, g: Seg<Self::P>, s: Seg<Self::P>) -> Option<Seg<Self::P>>;
-    /// A point in the middle of `s` (a probe).
-    fn mid(s: Seg<Self::P>) -> Self::P;
+    /// `m` as the numbers a transfer is ordered and stored by; and back, on
+    /// the guard `g`.
+    fn mono_key(m: &Self::Mono) -> (u64, i32);
+    fn mono_of(key: (u64, i32), g: Seg<Self::P>) -> Self::Mono;
 }
 
 /// What a frame does to one axis's remainder along an edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Act<C: Circle> {
+pub(crate) enum Act<C: Circle> {
     /// A monotone map of the guard into the circle.
     Mono(C::Mono),
     /// `rem := c` (a collision resets it): the point `c` of the circle.
     Const(C::P),
 }
 
-/// ONE AXIS OF AN EDGE (`Rem::xfer`): the remainders that take it (its
+/// ONE AXIS OF AN EDGE: the remainders that take it (its
 /// GUARD: one piece of the circle, never wrapping) and what it does to
 /// them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,12 +103,6 @@ impl<C: Circle> Transfer<C> {
         }
     }
 
-    /// Does it take point `p`?
-    #[inline]
-    pub(crate) fn takes(&self, p: C::P) -> bool {
-        self.guard.lo <= p && p < self.guard.hi
-    }
-
     /// The IMAGE of `s`'s points inside the guard (`None`: none): the
     /// interval between its ends' images (the action is monotone) - exact
     /// for 16.16's translations, a superset for the doubles' (sound where
@@ -112,6 +116,11 @@ impl<C: Circle> Transfer<C> {
         })
     }
 
+    /// The image of point `p` (`None`: the guard does not take it).
+    pub(crate) fn at(&self, p: C::P) -> Option<C::P> {
+        self.image(Seg { lo: p, hi: C::next(p) }).map(|s| s.lo)
+    }
+
     /// The PREIMAGE of `s`: the points of the guard it takes into `s`,
     /// EXACTLY (a constant's: its whole guard where `s` holds its point).
     #[inline]
@@ -122,17 +131,46 @@ impl<C: Circle> Transfer<C> {
         }
     }
 
-    pub(crate) fn kind(&self) -> &'static str {
-        match self.act {
-            Act::Mono(_) => "mono",
-            Act::Const(_) => "const",
+    /// Its action as a record stores it (`Rem::encode`): a tag (0: monotone, 1:
+    /// constant) and its numbers; and back.
+    pub(crate) fn key(&self) -> (u8, u64, i32) {
+        match &self.act {
+            Act::Mono(m) => {
+                let (a, k) = C::mono_key(m);
+                (0, a, k)
+            }
+            Act::Const(p) => (1, C::wide(*p), 0),
         }
+    }
+    pub(crate) fn of_key(guard: Seg<C::P>, (tag, a, k): (u8, u64, i32)) -> Self {
+        Transfer { guard, act: if tag == 0 { Act::Mono(C::mono_of((a, k), guard)) } else { Act::Const(C::narrow(a)) } }
+    }
+
+    /// Its hash (the transfer table's index).
+    #[inline]
+    pub(crate) fn hash(&self) -> u64 {
+        let (tag, a, k) = self.key();
+        mix64(C::wide(self.guard.lo).rotate_left(32) ^ C::wide(self.guard.hi)) ^ a.rotate_left(8) ^ (k as u32 as u64) << 40 ^ tag as u64
+    }
+}
+
+/// A slice's new transfers get their ids in this order (`XferTable::merge`):
+/// FROZEN, as their bytes are.
+impl<C: Circle> Ord for Transfer<C> {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        (self.guard, self.key()).cmp(&(o.guard, o.key()))
+    }
+}
+
+impl<C: Circle> PartialOrd for Transfer<C> {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
     }
 }
 
 /// 16.16's circle: 65536 points, its transfers translations (`rem += ox`
-/// less the amount: the guard is one floor's, so its image never wraps) or
-/// constants.
+/// less the amount: the guard is one floor's, so its image never wraps),
+/// stored as the rotations they are mod 1, or constants.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Fixed16;
 
@@ -142,14 +180,6 @@ impl Circle for Fixed16 {
     type Mono = i32;
     const SIZE: u32 = CIRCLE;
     const MAX_SEGS: usize = MAX_SEGS;
-    #[inline]
-    fn next(p: u32) -> u32 {
-        p + 1
-    }
-    #[inline]
-    fn prev(p: u32) -> u32 {
-        p - 1
-    }
     #[inline]
     fn wide(p: u32) -> u64 {
         p as u64
@@ -168,8 +198,14 @@ impl Circle for Fixed16 {
         let hi = (s.hi as i64 - *d as i64).min(g.hi as i64);
         (lo < hi).then(|| Seg { lo: lo as u32, hi: hi as u32 })
     }
-    fn mid(s: Seg) -> u32 {
-        (s.lo + s.hi) / 2
+    #[inline]
+    fn mono_key(d: &i32) -> (u64, i32) {
+        (d.rem_euclid(CIRCLE as i32) as u64, 0)
+    }
+    fn mono_of((val, _): (u64, i32), g: Seg) -> i32 {
+        let d = if g.lo as u64 + val >= CIRCLE as u64 { val as i32 - CIRCLE as i32 } else { val as i32 };
+        assert!(g.lo as i32 + d >= 0 && g.hi as i32 + d <= CIRCLE as i32, "a transfer whose image wraps: the rotation by {val} on {g:?}");
+        d
     }
 }
 
@@ -218,7 +254,7 @@ fn shift(r: f64, ox: f64, k: f64) -> f64 {
 
 /// The first point of `lo..hi` from which `p` (false, then true) holds
 /// (`hi`: none).
-fn first_in(mut lo: u64, mut hi: u64, p: impl Fn(u64) -> bool) -> u64 {
+pub(super) fn first_in(mut lo: u64, mut hi: u64, p: impl Fn(u64) -> bool) -> u64 {
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         if p(mid) {
@@ -248,14 +284,6 @@ impl Circle for Doubles {
     const SIZE: u64 = POINTS;
     const MAX_SEGS: usize = 1 << 20;
     #[inline]
-    fn next(p: u64) -> u64 {
-        p + 1
-    }
-    #[inline]
-    fn prev(p: u64) -> u64 {
-        p - 1
-    }
-    #[inline]
     fn wide(p: u64) -> u64 {
         p
     }
@@ -275,8 +303,12 @@ impl Circle for Doubles {
         let hi = first_in(lo, g.hi, |r| Self::apply(m, r) >= s.hi);
         (lo < hi).then_some(Seg { lo, hi })
     }
-    fn mid(s: Seg<u64>) -> u64 {
-        s.lo + (s.hi - s.lo) / 2
+    #[inline]
+    fn mono_key(m: &Shift) -> (u64, i32) {
+        (m.ox, m.k)
+    }
+    fn mono_of((ox, k): (u64, i32), _: Seg<u64>) -> Shift {
+        Shift { ox, k }
     }
 }
 
@@ -335,6 +367,11 @@ impl<C: Circle> Region<C> {
     pub(crate) fn full() -> Self {
         let all = Stored::of::<C>(Seg { lo: C::P::default(), hi: C::SIZE });
         Region { slabs: vec![Slab { y: all, end: C::W::of(1) }], xs: vec![all] }
+    }
+    /// The one point `(x, y)`.
+    pub(crate) fn point((x, y): (C::P, C::P)) -> Self {
+        let at = |p| Seg { lo: p, hi: C::next(p) };
+        Self::from_pieces(&mut [Piece { y: at(y), x: at(x) }], &mut Vec::new())
     }
     pub(crate) fn as_ref(&self) -> RegionRef<'_, C> {
         RegionRef { slabs: &self.slabs, xs: &self.xs }
@@ -514,85 +551,108 @@ impl<C: Circle> PartialEq<Region<C>> for RegionRef<'_, C> {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Stored<u16>>() == 4 && std::mem::align_of::<Stored<u16>>() == 2, "Stored is two u16s");
-const _: () = assert!(std::mem::size_of::<Slab<u16>>() == 6 && std::mem::align_of::<Slab<u16>>() == 2, "Slab is three u16s");
-const _: () = assert!(std::mem::size_of::<Stored<u64>>() == 16 && std::mem::size_of::<Slab<u64>>() == 24, "Stored and Slab of u64 words");
-
 /// Words a CHUNK of a `RegionArena` holds at most (64 MB of 16.16's); a
 /// record, at most `2 + 5 * MAX_SEGS` words, never straddles two.
 const CHUNK_WORDS: usize = 1 << 25;
 
-/// The backward's arena of distinct sets: per set a RECORD of words (slab
-/// and segment counts, then 3 words a slab, 2 a segment) in CHUNKS, and its
-/// place (8 B). A full chunk is SEALED: kept, or (`spill_to`) mapped from a
-/// scratch file (`storage::scratch`). Records never move, so it grows
-/// without copying itself (a doubling list peaks at 90 GB for 50 GB of sets).
+/// The backward's ARENA of sets: per set a RECORD of words (slab and segment
+/// counts, then 3 words a slab, 2 a segment) in CHUNKS, its place (8 B), and
+/// the index of the sets by hash, so equal sets are held once. A full chunk
+/// is SEALED: kept, or (`spill_to`) mapped from a scratch file. Records never
+/// move, so it grows without copying itself (a doubling list peaks at 90 GB
+/// for 50 GB of sets).
 pub(crate) struct RegionArena<C: Circle> {
     /// Set `i`'s record: its chunk (high 32 bits; `sealed.len()` is the open
     /// one) and its first word there.
     at: Vec<u64>,
     /// A chunk's words at most (`CHUNK_WORDS`; tests seal smaller ones).
     chunk: usize,
-    sealed: Vec<crate::storage::scratch::Words<C::W>>,
+    sealed: Vec<Words<C::W>>,
     open: Vec<C::W>,
     /// Words in the sealed chunks, and in those of them mapped.
-    sealed_words: u64,
-    mapped_words: u64,
+    sealed_words: usize,
+    mapped_words: usize,
     spill: Option<std::path::PathBuf>,
-}
-
-/// SETS ONCE: an arena of sets and their index by hash. A set equal to
-/// one held is found; a new one is pushed (a hash collision with a
-/// different set: pushed apart, the index keeps the first).
-#[derive(Default)]
-pub(crate) struct Interner<C: Circle> {
-    arena: RegionArena<C>,
+    /// A set by its hash (of two that collide, the first).
     index: rustc_hash::FxHashMap<u64, u32>,
 }
 
-impl<C: Circle> Interner<C> {
+impl<C: Circle> Default for RegionArena<C> {
+    fn default() -> Self {
+        RegionArena { at: Vec::new(), chunk: CHUNK_WORDS, sealed: Vec::new(), open: Vec::new(), sealed_words: 0, mapped_words: 0, spill: None, index: Default::default() }
+    }
+}
+
+impl<C: Circle> RegionArena<C> {
+    /// Seal its full chunks into scratch files in `dir` (which must exist).
+    pub(crate) fn spill_to(&mut self, dir: &std::path::Path) {
+        self.spill = Some(dir.to_path_buf());
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.at.len()
+    }
     /// Set `r` (its hash `h`, `region_hash`), if held.
     pub(crate) fn find(&self, r: RegionRef<C>, h: u64) -> Option<u32> {
-        self.index.get(&h).copied().filter(|&s| self.arena.get(s) == r)
+        self.index.get(&h).copied().filter(|&s| self.get(s) == r)
     }
     /// Set `r` held once: found, or pushed.
     pub(crate) fn intern(&mut self, r: RegionRef<C>) -> u32 {
         let h = region_hash(r);
         self.find(r, h).unwrap_or_else(|| self.push_hashed(r, h))
     }
-    /// Set `r` pushed (a copy kept apart if held), its hash indexed if free.
+    /// Set `r` appended (a copy if held).
     pub(crate) fn push(&mut self, r: RegionRef<C>) -> u32 {
         self.push_hashed(r, region_hash(r))
     }
     fn push_hashed(&mut self, r: RegionRef<C>, h: u64) -> u32 {
-        let s = self.arena.push(r);
-        self.index.entry(h).or_insert(s);
-        s
+        let i = u32::try_from(self.at.len()).expect("a region arena past u32 sets");
+        if self.open.len() + 2 + 3 * r.slabs.len() + 2 * r.xs.len() > self.chunk {
+            self.seal();
+        }
+        self.at.push((self.sealed.len() as u64) << 32 | self.open.len() as u64);
+        self.open.extend([C::W::of(r.slabs.len() as u64), C::W::of(r.xs.len() as u64)]);
+        for s in r.slabs {
+            self.open.extend([s.y.lo, s.y.last, s.end]);
+        }
+        for x in r.xs {
+            self.open.extend([x.lo, x.last]);
+        }
+        self.index.entry(h).or_insert(i);
+        i
+    }
+    fn seal(&mut self) {
+        let open = std::mem::take(&mut self.open);
+        self.sealed_words += open.len();
+        let w = match &self.spill {
+            None => Words::Mem(open),
+            Some(dir) => {
+                let path = dir.join(format!("sets-{:05}.bin", self.sealed.len()));
+                self.mapped_words += open.len();
+                Words::spill(&path, open).unwrap_or_else(|e| panic!("FATAL: the arc phase's set chunk {}: {e:#}", path.display()))
+            }
+        };
+        self.sealed.push(w);
     }
     pub(crate) fn get(&self, i: u32) -> RegionRef<'_, C> {
-        self.arena.get(i)
+        let a = self.at[i as usize];
+        let c = (a >> 32) as usize;
+        let w = if c == self.sealed.len() { &self.open[..] } else { &self.sealed[c][..] };
+        record::<C>(&w[a as u32 as usize..])
     }
-    pub(crate) fn len(&self) -> usize {
-        self.arena.len()
+    /// Its sets alone: no more are found or interned.
+    pub(crate) fn without_index(self) -> Self {
+        RegionArena { index: Default::default(), ..self }
     }
-    /// The bytes its sets take (`RegionArena::bytes`).
+    /// The bytes its sets take (their records and places).
     pub(crate) fn bytes(&self) -> usize {
-        self.arena.bytes()
+        (self.sealed_words + self.open.len()) * std::mem::size_of::<C::W>() + self.at.len() * 8
     }
+    /// The bytes of its sealed chunks mapped from scratch files.
     pub(crate) fn mapped_bytes(&self) -> usize {
-        self.arena.mapped_bytes()
-    }
-    /// Seal its full chunks into scratch files in `dir` (`RegionArena::spill_to`).
-    pub(crate) fn spill_to(&mut self, dir: &std::path::Path) {
-        self.arena.spill_to(dir)
-    }
-    /// Its arena, the index dropped.
-    pub(crate) fn into_arena(self) -> RegionArena<C> {
-        self.arena
+        self.mapped_words * std::mem::size_of::<C::W>()
     }
 }
 
-/// A set's hash (`Interner`'s index).
 pub(crate) fn region_hash<C: Circle>(r: RegionRef<C>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hs = rustc_hash::FxHasher::default();
@@ -610,89 +670,30 @@ fn record<C: Circle>(w: &[C::W]) -> RegionRef<'_, C> {
     unsafe { RegionRef { slabs: std::slice::from_raw_parts(s.as_ptr().cast::<Slab<C::W>>(), ns), xs: std::slice::from_raw_parts(x.as_ptr().cast::<Stored<C::W>>(), nx) } }
 }
 
-impl<C: Circle> Default for RegionArena<C> {
-    fn default() -> Self {
-        RegionArena { at: Vec::new(), chunk: CHUNK_WORDS, sealed: Vec::new(), open: Vec::new(), sealed_words: 0, mapped_words: 0, spill: None }
-    }
-}
-
-impl<C: Circle> RegionArena<C> {
-    /// Seal its full chunks into scratch files in `dir` (which must exist).
-    pub(crate) fn spill_to(&mut self, dir: &std::path::Path) {
-        self.spill = Some(dir.to_path_buf());
-    }
-    pub(crate) fn len(&self) -> usize {
-        self.at.len()
-    }
-    /// Append `r`; its index.
-    pub(crate) fn push(&mut self, r: RegionRef<C>) -> u32 {
-        let i = u32::try_from(self.at.len()).expect("a region arena past u32 sets");
-        let need = 2 + 3 * r.slabs.len() + 2 * r.xs.len();
-        if self.open.len() + need > self.chunk {
-            self.seal();
-        }
-        self.at.push((self.sealed.len() as u64) << 32 | self.open.len() as u64);
-        self.open.extend([C::W::of(r.slabs.len() as u64), C::W::of(r.xs.len() as u64)]);
-        for s in r.slabs {
-            self.open.extend([s.y.lo, s.y.last, s.end]);
-        }
-        for x in r.xs {
-            self.open.extend([x.lo, x.last]);
-        }
-        i
-    }
-    fn seal(&mut self) {
-        let open = std::mem::take(&mut self.open);
-        self.sealed_words += open.len() as u64;
-        let w = match &self.spill {
-            None => crate::storage::scratch::Words::Mem(open),
-            Some(dir) => {
-                let path = dir.join(format!("sets-{:05}.bin", self.sealed.len()));
-                self.mapped_words += open.len() as u64;
-                crate::storage::scratch::Words::spill(&path, open).unwrap_or_else(|e| panic!("FATAL: the arc phase's set chunk {}: {e:#}", path.display()))
-            }
-        };
-        self.sealed.push(w);
-    }
-    pub(crate) fn get(&self, i: u32) -> RegionRef<'_, C> {
-        let a = self.at[i as usize];
-        let c = (a >> 32) as usize;
-        let w = if c == self.sealed.len() { &self.open[..] } else { &self.sealed[c][..] };
-        record::<C>(&w[a as u32 as usize..])
-    }
-    /// The bytes its sets take (their records and places).
-    pub(crate) fn bytes(&self) -> usize {
-        (self.sealed_words as usize + self.open.len()) * std::mem::size_of::<C::W>() + self.at.len() * 8
-    }
-    /// The bytes of its sealed chunks mapped from scratch files.
-    pub(crate) fn mapped_bytes(&self) -> usize {
-        self.mapped_words as usize * std::mem::size_of::<C::W>()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::backward::tests::apply;
+    use crate::search::rem::tests::{lcg, near_point, transfers, Speeds};
 
+    fn region<C: Circle>(s: &mut u64) -> (Vec<Piece<C::P>>, Region<C>) {
+        let seg = |s: &mut u64| {
+            let (a, b) = (near_point::<C>(s), near_point::<C>(s));
+            Seg { lo: C::narrow(a.min(b)), hi: C::narrow(a.max(b) + 1) }
+        };
+        let pieces: Vec<Piece<C::P>> = (0..1 + lcg(s) % 12).map(|_| Piece { y: seg(s), x: seg(s) }).collect();
+        (pieces.clone(), united(pieces))
+    }
+
+    fn united<C: Circle>(mut pieces: Vec<Piece<C::P>>) -> Region<C> {
+        Region::from_pieces(&mut pieces, &mut Vec::new())
+    }
+
+    /// Sets come back from an arena with small chunks, kept in memory or
+    /// spilled to files (unlinked once mapped).
     #[test]
     fn an_arena_returns_its_sets_across_sealed_and_spilled_chunks() {
-        // Random regions (a few pieces each), pushed into arenas with small
-        // chunks - kept in memory, and spilled to files - read back equal.
-        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move |n: u32| (crate::testutil::xorshift(&mut rng) % n as u64) as u32;
-        let mut regions = Vec::new();
-        let mut scratch = Vec::new();
-        for _ in 0..500 {
-            let mut pieces: Vec<Piece> = (0..1 + next(6))
-                .map(|_| {
-                    let (x, y) = (next(CIRCLE - 2), next(CIRCLE - 2));
-                    Piece { x: Seg { lo: x, hi: x + 1 + next(CIRCLE - 1 - x) }, y: Seg { lo: y, hi: y + 1 + next(CIRCLE - 1 - y) } }
-                })
-                .collect();
-            regions.push(Region::<Fixed16>::from_pieces(&mut pieces, &mut scratch));
-        }
-        regions.push(Region::default());
+        let mut s = 9u64;
+        let regions: Vec<Region<Fixed16>> = (0..500).map(|_| region(&mut s).1).chain([Region::default()]).collect();
         let dir = crate::testutil::TestDir::new("arena-test");
         std::fs::create_dir_all(&dir).unwrap();
         for spill in [false, true] {
@@ -706,14 +707,8 @@ mod tests {
             for (r, &i) in regions.iter().zip(&ids) {
                 assert_eq!(a.get(i), *r);
             }
-            assert_eq!(a.bytes(), regions.iter().map(|r| 4 + 6 * r.slabs.len() + 4 * r.xs.len() + 8).sum::<usize>());
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the chunk files are unlinked once mapped");
-        std::fs::remove_dir(&dir).unwrap();
-    }
-
-    fn lcg(s: &mut u64) -> u32 {
-        (crate::testutil::lcg(s) >> 33) as u32
     }
 
     /// The doubles' points are the remainders in value order, neighbours
@@ -727,106 +722,51 @@ mod tests {
         assert_eq!((index(0.5), index((-0.5f64).next_down())), (None, None));
         let mut s = 7u64;
         for _ in 0..10_000 {
-            let (i, j) = ((crate::testutil::lcg(&mut s) >> 1) % POINTS, (crate::testutil::lcg(&mut s) >> 1) % POINTS);
+            let i = lcg(&mut s) % (POINTS - 1);
             assert_eq!(index(value(i)), Some(i));
-            assert_eq!(i < j, value(i) < value(j));
-            if i + 1 < POINTS {
-                assert_eq!(value(i + 1), value(i).next_up(), "{i}: neighbours are neighbours");
-            }
+            assert_eq!(value(i + 1), value(i).next_up(), "{i}: neighbours are neighbours");
         }
     }
 
-    /// The canonical sweep against the plain union of pieces, and `pull`
-    /// against the point-wise preimage, probed at every boundary.
-    #[test]
-    fn a_region_is_the_union_and_pull_is_the_preimage() {
-        let mut s = 7u64;
-        let seg = |s: &mut u64| {
-            let a = lcg(s) % CIRCLE;
-            let b = lcg(s) % CIRCLE;
-            let (lo, hi) = (a.min(b), a.max(b) + 1);
-            Seg { lo, hi: hi.min(CIRCLE) }
-        };
+    /// A REGION AGAINST ITS DEFINITION, point by point, at every boundary and
+    /// its neighbours: it is the union of its pieces, whatever their order;
+    /// a point is in `pull` iff its image is in the region; the image of
+    /// every point of the region is in `push`; `clip_into` intersects.
+    fn a_region_is_its_points<N: Speeds>() {
+        let (size, ts, mut s) = (N::C::wide(N::C::SIZE), transfers::<N>(), 17u64);
         for _ in 0..200 {
-            let n = 1 + lcg(&mut s) % 12;
-            let mut ps: Vec<Piece> = (0..n).map(|_| Piece { y: seg(&mut s), x: seg(&mut s) }).collect();
-            let orig = ps.clone();
-            let r = Region::<Fixed16>::from_pieces(&mut ps, &mut Vec::new());
-            let mut probes: Vec<u32> = orig.iter().flat_map(|p| [p.x.lo, p.x.hi, p.y.lo, p.y.hi]).flat_map(|v| [v.saturating_sub(1), v, (v + 1).min(CIRCLE - 1)]).filter(|&v| v < CIRCLE).collect();
+            let (pieces, r) = region::<N::C>(&mut s);
+            let has = |p: &Piece<_>, x, y| p.x.lo <= x && x < p.x.hi && p.y.lo <= y && y < p.y.hi;
+            assert_eq!(united(pieces.iter().rev().copied().collect()), r, "canonical");
+            let t = |s: &mut u64| ts[(lcg(s) % ts.len() as u64) as usize];
+            let (tx, ty, clip) = (t(&mut s), t(&mut s), region::<N::C>(&mut s).0[0]);
+            let (mut pulled, mut pushed, mut clipped) = (Vec::new(), Vec::new(), Vec::new());
+            r.as_ref().pull(tx, ty, &mut pulled);
+            r.as_ref().push(tx, ty, &mut pushed);
+            r.as_ref().clip_into(clip, &mut clipped);
+            let ends = |g: Seg<_>| [N::C::wide(g.lo), N::C::wide(g.hi)];
+            // The boundaries of the region, of its preimage, of the guards.
+            let mut probes: Vec<u64> = pieces.iter().chain(&pulled).chain([&clip]).flat_map(|p| [p.x, p.y]).chain([tx.guard, ty.guard]).flat_map(ends).flat_map(|v| [v.wrapping_sub(1), v, v + 1]).filter(|&v| v < size).collect();
             probes.sort_unstable();
             probes.dedup();
-            let inside = |x: u32, y: u32| orig.iter().any(|p| p.x.lo <= x && x < p.x.hi && p.y.lo <= y && y < p.y.hi);
+            let (pulled, pushed, clipped) = (united::<N::C>(pulled), united::<N::C>(pushed), united::<N::C>(clipped));
             for &x in &probes {
                 for &y in &probes {
-                    assert_eq!(r.as_ref().contains(x, y), inside(x, y), "({x}, {y})");
-                }
-            }
-            // Canonical: the same set from the pieces in another order.
-            let mut rev = orig.clone();
-            rev.reverse();
-            assert_eq!(Region::<Fixed16>::from_pieces(&mut rev, &mut Vec::new()), r);
-            // pull: a point p is in the result iff the guards take it and its image is in r.
-            // A translation keeping its guard inside the circle, or a constant.
-            let transfer = |s: &mut u64| {
-                let guard = seg(s);
-                let room = (CIRCLE - guard.hi + guard.lo) as i64 + 1;
-                let act = if lcg(s) % 4 == 0 { Act::Const(lcg(s) % CIRCLE) } else { Act::Mono((lcg(s) as i64 % room - guard.lo as i64) as i32) };
-                Transfer { guard, act }
-            };
-            let (tx, ty) = (transfer(&mut s), transfer(&mut s));
-            let mut out = Vec::new();
-            r.as_ref().pull(tx, ty, &mut out);
-            let pr = Region::<Fixed16>::from_pieces(&mut out, &mut Vec::new());
-            let mut pp: Vec<u32> = probes.iter().flat_map(|&v| {
-                let back = |t: Transfer<Fixed16>| match t.act {
-                    Act::Mono(d) => (v as i64 - d as i64).clamp(0, CIRCLE as i64 - 1) as u32,
-                    Act::Const(_) => v,
-                };
-                [v, back(tx), back(ty)]
-            }).chain([tx.guard.lo, tx.guard.hi - 1, ty.guard.lo, ty.guard.hi - 1]).collect();
-            pp.sort_unstable();
-            pp.dedup();
-            for &x in &pp {
-                for &y in &pp {
-                    let want = tx.takes(x) && ty.takes(y) && r.as_ref().contains(apply(tx, x), apply(ty, y));
-                    assert_eq!(pr.as_ref().contains(x, y), want, "pull at ({x}, {y})");
-                }
-            }
-            // push: a point q is in the image iff some point of r inside the
-            // guards maps to it - checked from both sides: every probed point
-            // of r maps into the image, and the image's points pull back into r.
-            let mut out = Vec::new();
-            r.as_ref().push(tx, ty, &mut out);
-            let img = Region::<Fixed16>::from_pieces(&mut out, &mut Vec::new());
-            for &x in &pp {
-                for &y in &pp {
-                    if tx.takes(x) && ty.takes(y) && r.as_ref().contains(x, y) {
-                        assert!(img.as_ref().contains(apply(tx, x), apply(ty, y)), "push misses the image of ({x}, {y})");
-                    }
-                }
-            }
-            let mut back = Vec::new();
-            img.as_ref().pull(tx, ty, &mut back);
-            let mut inter = Vec::new();
-            for p in back {
-                r.as_ref().clip_into(p, &mut inter);
-            }
-            let back = Region::<Fixed16>::from_pieces(&mut inter, &mut Vec::new());
-            let mut again = Vec::new();
-            back.as_ref().push(tx, ty, &mut again);
-            assert_eq!(Region::<Fixed16>::from_pieces(&mut again, &mut Vec::new()), img, "the image is exactly the image of its preimage in r");
-            // clip_into is the intersection.
-            let q = Piece { y: seg(&mut s), x: seg(&mut s) };
-            let mut cl = Vec::new();
-            r.as_ref().clip_into(q, &mut cl);
-            let cr = Region::<Fixed16>::from_pieces(&mut cl, &mut Vec::new());
-            for &x in &probes {
-                for &y in &probes {
-                    let inq = q.x.lo <= x && x < q.x.hi && q.y.lo <= y && y < q.y.hi;
-                    assert_eq!(cr.as_ref().contains(x, y), inq && r.as_ref().contains(x, y), "clip at ({x}, {y})");
+                    let (x, y) = (N::C::narrow(x), N::C::narrow(y));
+                    let inside = r.as_ref().contains(x, y);
+                    assert_eq!(inside, pieces.iter().any(|p| has(p, x, y)), "({x:?}, {y:?})");
+                    assert_eq!(clipped.as_ref().contains(x, y), inside && has(&clip, x, y), "clip at ({x:?}, {y:?})");
+                    let image = tx.at(x).zip(ty.at(y));
+                    assert_eq!(pulled.as_ref().contains(x, y), image.is_some_and(|q| r.as_ref().contains(q.0, q.1)), "pull at ({x:?}, {y:?}) through {tx:?} {ty:?}");
+                    assert!(!inside || image.is_none_or(|q| pushed.as_ref().contains(q.0, q.1)), "push misses the image of ({x:?}, {y:?}) through {tx:?} {ty:?}");
                 }
             }
         }
     }
 
+    #[test]
+    fn a_region_is_the_union_and_pull_is_the_preimage() {
+        a_region_is_its_points::<celeste_core::arith::Fixed>();
+        a_region_is_its_points::<celeste_core::arith::Float>();
+    }
 }

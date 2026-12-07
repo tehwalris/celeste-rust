@@ -17,6 +17,7 @@ pub(crate) mod decode;
 pub mod edges;
 pub(crate) mod file;
 pub mod hulls;
+pub(crate) mod index;
 pub mod layer;
 pub(crate) mod record;
 pub(crate) mod route;
@@ -26,7 +27,6 @@ pub mod stats;
 pub(crate) mod unit;
 pub(crate) mod visited;
 pub mod wave;
-
 
 /// THE TREE'S FINGERPRINT (`rewrite ckhash`), over CONTENT
 /// (`exact::ContentHash`: any dictionary order): per frame its states'
@@ -42,7 +42,7 @@ pub fn fingerprint<N: crate::search::rem::Rem>(dir: &std::path::Path, frames: &[
     let mut out = Vec::new();
     for &frame in frames {
         // Past a dead frontier: empty layers.
-        let (layer, _) = tree.layer(frame, None, threads)?;
+        let layer = tree.layer(frame, None, threads)?;
         let (n, acc) = layer.content_fingerprint(&tree.space, &tree.shapes)?;
         out.push(format!("f{frame:03} {n} {acc:016x}"));
     }
@@ -58,7 +58,7 @@ pub fn fingerprint<N: crate::search::rem::Rem>(dir: &std::path::Path, frames: &[
         for &frame in frames {
             // Past a dead frontier: no files.
             let Some(file) = tree.file(frame) else { break };
-            let (new, _) = tree.layer(frame, None, threads)?;
+            let new = tree.layer(frame, None, threads)?;
             let (n, acc) = hulls::fingerprint(file.frontier_states(&new, threads)?.into_iter(), &tree.space, &tree.shapes)?;
             out.push(format!("h{frame:03} {n} {acc:016x}"));
         }

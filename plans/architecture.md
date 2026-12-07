@@ -441,8 +441,8 @@ difference). The DECODE GUARD checks a shape's first emitted row per
 worker and wave against its decode.
 
 **The pruning** (`prune`): every row the forward drops or leaves
-unexpanded is one PRUNE's, each with its projection (what of the level's
-row it decides by), its record line and its horizon. FILTERS drop a row
+unexpanded is one `Prune`'s: a name, a horizon, and its verdict per row of
+the level's. FILTERS drop a row
 where it is made, at every step but the start: level -1 (at emission and
 re-push), the objects ladder (at emission and the frame's end). CUTS keep
 a row and never expand it. `Prunes` holds a forward's, the wave reading
@@ -491,7 +491,7 @@ state first reached later, or never (its push was empty or dropped).
   leave (the edge file's header), inverted for the out-edge lookups: the
   re-pushes (by target, "The forward" above) and `reach`.
 - **`EdgeStore`**: segments by (frame, region), the target regions a
-  source region reaches, a state's in-edges (diagnostics).
+  source region reaches, states' out-edges.
 
 ## Arcs: the rotation graph
 
@@ -507,9 +507,9 @@ player's own `rem` and decoded by ONE rule for both arithmetics
 guard = the piece, action = the translation or `Const(fin)`; identity on
 an axis without a split. One model for both arithmetics
 (`arcs::Transfer`): a guard and a MONOTONE action (16.16's translation,
-the doubles' `Mono(ox, k)`) or a constant; the tree's table keeps 16.16's
-as the rotation it is mod 1 (`rem::AxisXfer`, converted at load and
-checked not to wrap). A second player split on an axis in one path is refused (and cannot
+the doubles' `Mono(ox, k)`) or a constant; the tree's table stores 16.16's
+as the rotation it is mod 1 (`Rem::encode`; read back, it is checked not to
+wrap). A second player split on an axis in one path is refused (and cannot
 happen: `move` is the only splitter). A platform carry blocked by a wall
 sets `rem.x = 0` before the move: a split of one point, decoded as a
 constant. A body without transfer roots is refused at the kernel build.
@@ -686,23 +686,3 @@ plans/refactor.md: `git show c4dd3241:plans/refactor.md`).
     writers, the backward's budgeted read round, the big-stack builder
     threads (a panic becomes a recorded refusal), the memory sampler,
     level -1's `observe` pool and condvar queue.
-
-## Where the old plans went
-
-The plans were merged on 2026-10-04 and again on 2026-10-16. Code comments
-still cite the old names; the originals are in git history (`git show
-5eff48f5:plans/NAME.md`).
-
-| old doc | its live content now |
-|---|---|
-| storage-v2, storage-unify, rows-from-keys, keys-only, exact-keys, edges-target, emit-batch, arc-memory | this file ("Keys", "The forward", "The recorded graph", "The search"); measurements: plans/lessons.md |
-| format-study, forward, fwd-bench, kernel-mix, kernel-opt-decisions | this file ("The kernels' code"); the benchmark: plans/devloop.md |
-| footguns | CLAUDE.md (the rules); this file ("Per-tree records") |
-| widen-table | plans/abstractions.md; its open to-do: "Open issues" above |
-| jank-trace, jank-tools | "Open issues" above (`git show c4dd3241:plans/refactor.md`) |
-| nodiag, hundred, gemskip | plans/results.md |
-| float-solver | plans/float.md |
-| waves, buckets, arcs, graph-model, memory, parallel, regions, held-buttons, fly-fruit, fall-floors, platforms-unknown, room30, ... (merged 2026-10-04) | this file, plans/abstractions.md, plans/lessons.md (`git show arc-sets:plans/NAME.md`) |
-
-Also cited in code but never on develop (their branches' history only):
-`fwd-perf`, `visited-packed`, `speed-bundles`, `edge-bundles`.

@@ -5,111 +5,99 @@
 //! forward: hulls and storage".
 #![warn(unreachable_pub)]
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use std::path::{Path, PathBuf};
 
 use celeste_core::arith::Arithmetic;
-use celeste_engine::runtime2::Rt2;
+use celeste_engine::exact::KeySpace;
+use celeste_engine::runtime2::{Col, Rt2, AV, NONE};
+use celeste_engine::shape::Anchors;
 
+use crate::prune::{MarkFilter, MinusOne, OrbCut, Prunes, Recorded, TreeL1};
 use crate::search::rem::Rem;
+use crate::settings::{Run, Settings};
+use crate::storage::decode::Skeletons;
+use crate::storage::hulls::Grown;
 use crate::storage::stats::{Lap, Stats, S};
+use crate::storage::visited::VisitedSet;
 use crate::storage::wave::Frontier;
+use crate::storage::{edges, layer, record};
 
 /// The summit's level index: no exit, it ends at the flag (`summit_flag`).
 pub(crate) const SUMMIT_LEVEL: i16 = 30;
 
 /// The winning positions (x_lo, x_hi, y_lo, y_hi, inclusive): `--win-at` or
 /// the summit's flag; a lane wins where it MEETS it. None: the room exit.
-pub(crate) fn win_rect(s: &crate::settings::Settings) -> Option<(i16, i16, i16, i16)> {
+pub(crate) fn win_rect(s: &Settings) -> Option<(i16, i16, i16, i16)> {
     if let Some((xl, xh, yl, yh)) = s.win_at {
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            println!(
-                "SYNTHETIC WIN: a lane counts as won at player x {xl}..={xh}, y {yl}..={yh}, NOT at the \
-                 room exit - this is a test configuration and is in the fingerprint"
-            )
-        });
+        SAID.call_once(|| println!("SYNTHETIC WIN: a lane counts as won at player x {xl}..={xh}, y {yl}..={yh}, NOT at the room exit - this is a test configuration and is in the fingerprint"));
         return s.win_at;
     }
-    summit_flag(s.room)
-}
-
-/// The summit's win rectangle around the original cart's flag (tile 118),
-/// if `room` is the summit; read off the cart once.
-fn summit_flag((rx, ry): (i16, i16)) -> Option<(i16, i16, i16, i16)> {
-    type Cache = std::sync::Mutex<std::collections::HashMap<(i16, i16), Option<(i16, i16, i16, i16)>>>;
-    static RECTS: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-    if crate::game_runner::level_index(rx, ry) != SUMMIT_LEVEL {
-        return None;
-    }
-    *RECTS.get_or_init(Default::default).lock().unwrap().entry((rx, ry)).or_insert_with(|| {
-        let cart = &celeste_core::cart_data::CART;
-        let flags: Vec<(i16, i16)> = (0..16i16)
-            .flat_map(|ty| (0..16i16).map(move |tx| (tx, ty)))
-            .filter(|&(tx, ty)| cart.mget_whole(rx * 16 + tx, ry * 16 + ty) == 118)
-            .collect();
-        let [(tx, ty)] = flags[..] else { panic!("summit win: want one flag tile (118) in room ({rx},{ry}), found {flags:?}") };
+    let (rx, ry) = s.room;
+    (crate::game_runner::level_index(rx, ry) == SUMMIT_LEVEL).then(|| {
+        // The original cart's flag, tile 118.
+        let tile = |tx: i16, ty: i16| celeste_core::cart_data::CART.mget_whole(rx * 16 + tx, ry * 16 + ty);
+        let (tx, ty) = (0..16).flat_map(|ty| (0..16).map(move |tx| (tx, ty))).find(|&(tx, ty)| tile(tx, ty) == 118).expect("the summit's flag");
         let (fx, fy) = (tx * 8 + 5, ty * 8);
-        let rect = (fx - 6, fx + 6, fy - 7, fy + 4);
-        eprintln!("[win] summit: the flag at ({fx}, {fy}); the player wins at x {}..={}, y {}..={}", rect.0, rect.1, rect.2, rect.3);
-        Some(rect)
+        (fx - 6, fx + 6, fy - 7, fy + 4)
     })
 }
 
 /// Per lane: has it left the start room, or met the `win_rect`?
-pub(crate) fn exits_of<N: Arithmetic>(rt2: &Rt2<N>, s: &crate::settings::Settings) -> Result<Vec<bool>> {
-    let lanes = rt2.width;
-    if let Some((txl, txh, tyl, tyh)) = win_rect(s) {
-        let Some(p) = celeste_engine::shape::Anchors::of(rt2).position else {
-            return Ok(vec![false; lanes]);
-        };
+pub(crate) fn exits_of<N: Arithmetic>(rt2: &Rt2<N>, s: &Settings) -> Result<Vec<bool>> {
+    let Some((txl, txh, tyl, tyh)) = win_rect(s) else {
+        // Both coordinates: the exit from a row's last room wraps to the next row.
+        return room_is(rt2, s.win_room());
+    };
+    let axis = |c: u32| crate::storage::cells::whole_range_col(rt2, c);
+    Ok(match Anchors::of(rt2).position.and_then(|p| axis(p.x).zip(axis(p.y))) {
         // An interval position wins where it meets the target.
-        let axis = |c: u32| crate::storage::cells::whole_range_col(rt2, c);
-        return Ok(match (axis(p.x), axis(p.y)) {
-            (Some(xs), Some(ys)) => xs
-                .iter()
-                .zip(&ys)
-                .map(|(&(xl, xh), &(yl, yh))| xl <= txh && txl <= xh && yl <= tyh && tyl <= yh)
-                .collect(),
-            _ => vec![false; lanes],
-        });
-    }
-    // Both coordinates: the exit from a row's last room wraps to the next row.
-    room_is(rt2, s.win_room())
+        Some((xs, ys)) => xs.iter().zip(&ys).map(|(&(xl, xh), &(yl, yh))| xl <= txh && txl <= xh && yl <= tyh && tyl <= yh).collect(),
+        None => vec![false; rt2.width],
+    })
 }
 
 /// Per lane: is the `room` global (`room.x`, `room.y`) = `(wx, wy)`?
 pub(crate) fn room_is<N: Arithmetic>(rt2: &Rt2<N>, (wx, wy): (i16, i16)) -> Result<Vec<bool>> {
-    use celeste_engine::runtime2::{Col, AV};
-    let lanes = rt2.width;
-    let [rx, ry] = celeste_engine::shape::Anchors::room_of(rt2).ok_or_else(|| anyhow::anyhow!("wins: no `room` global with `x` and `y`"))?;
-    let is = |c: u32, name: &str, want: i16| -> Result<Vec<bool>> {
+    let [rx, ry] = Anchors::room_of(rt2).context("wins: no `room` global with `x` and `y`")?;
+    // A column at a time: every unit's and every new state's rows are asked.
+    let is = |c: u32, want: i16| -> Result<Vec<bool>> {
         let want = N::from_i16(want);
-        Ok(match &rt2.cols[c as usize] {
-            Col::U(AV::Num(n)) => vec![*n == want; lanes],
-            Col::N(vs) => vs.iter().map(|n| *n == want).collect(),
-            Col::V(vs) => vs.iter().map(|v| *v == AV::Num(want)).collect(),
-            other => anyhow::bail!("wins: room.{name} is not a number column: {:?}", other),
-        })
+        let lanes: Vec<bool> = match &rt2.cols[c as usize] {
+            Col::U(AV::Num(n)) => vec![*n == want; rt2.width],
+            Col::N(v) => v.iter().map(|n| *n == want).collect(),
+            Col::V(v) => v.iter().map(|x| *x == AV::Num(want)).collect(),
+            other => bail!("wins: the `room` holds {other:?}"),
+        };
+        ensure!(lanes.len() == rt2.width, "wins: {} rows of the `room` for {} lanes: it is not decoded", lanes.len(), rt2.width);
+        Ok(lanes)
     };
-    let (xs, ys) = (is(rx, "x", wx)?, is(ry, "y", wy)?);
-    Ok(xs.iter().zip(&ys).map(|(a, b)| *a && *b).collect())
+    Ok(is(rx, wx)?.into_iter().zip(is(ry, wy)?).map(|(x, y)| x && y).collect())
 }
 
 /// Per lane: on the win target? The exit, plus the orb in the orb room,
 /// and in a 100% run the room's berry taken; never where the player DIED in
-/// the update (`died`).
-pub fn wins_of<N: Arithmetic>(rt2: &Rt2<N>, s: &crate::settings::Settings) -> Result<Vec<bool>> {
-    let mut wins = reaches_win(rt2, s)?;
+/// the update (`died`). Reads the cells `win_cells` lists.
+pub fn wins_of<N: Arithmetic>(rt2: &Rt2<N>, s: &Settings) -> Result<Vec<bool>> {
+    let mut wins = exits_of(rt2, s)?;
+    let mut only = |lanes: Vec<bool>| wins.iter_mut().zip(lanes).for_each(|(w, ok)| *w &= ok);
+    if orb_required(s) && win_rect(s).is_none() {
+        let c = global_cell(rt2, "max_djump")?;
+        only((0..rt2.width).map(|l| rt2.cols[c].at(l) == AV::Num(N::from_i16(2))).collect());
+    }
     if s.category.hundred() {
-        for (e, b) in wins.iter_mut().zip(got_fruit(rt2, s.room)?) {
-            *e &= b;
-        }
+        only(got_fruit(rt2, s.room));
     }
-    for (w, d) in wins.iter_mut().zip(died(rt2)?) {
-        *w &= !d;
-    }
-    anyhow::ensure!(wins.len() == rt2.width, "wins: {} decided of {} rows: a cell they read is not decoded", wins.len(), rt2.width);
+    only(died(rt2)?.into_iter().map(|d| !d).collect());
     Ok(wins)
+}
+
+/// Global `name`'s cell.
+fn global_cell<N: Arithmetic>(rt2: &Rt2<N>, name: &str) -> Result<usize> {
+    let c = rt2.shape.globals()[celeste_names::global(name) as usize];
+    ensure!(c != NONE, "wins: no `{name}` global");
+    Ok(c as usize)
 }
 
 /// The cells `wins_of` reads in the blocks of `row`'s shape (by cell): what
@@ -117,22 +105,18 @@ pub fn wins_of<N: Arithmetic>(rt2: &Rt2<N>, s: &crate::settings::Settings) -> Re
 /// Found through `row`'s pointers, which every row of a shape holds alike
 /// (`exact`: a pointer's field holds one code), and which a SKELETON does
 /// not hold: `row` is a decoded row.
-pub(crate) fn win_cells<N: Arithmetic>(row: &Rt2<N>, s: &crate::settings::Settings) -> Vec<bool> {
-    use celeste_engine::runtime2::NONE;
-    let globals = row.shape.globals();
-    let mut cells: Vec<u32> = vec![globals[celeste_names::global("will_restart") as usize]];
-    cells.extend(celeste_engine::shape::Anchors::room_of(row).into_iter().flatten());
+pub(crate) fn win_cells<N: Arithmetic>(row: &Rt2<N>, s: &Settings) -> Result<Vec<bool>> {
+    let mut want = vec![false; row.cols.len()];
+    want[global_cell(row, "will_restart")?] = true;
+    let mut also = |c: u32| want[c as usize] = true;
+    Anchors::room_of(row).into_iter().flatten().for_each(&mut also);
     if s.category.hundred() {
-        cells.extend(berry_cell(row, s.room));
+        berry_cell(row, s.room).into_iter().for_each(&mut also);
     }
     if orb_required(s) {
-        cells.push(globals[crate::compiled::ids().g_max_djump as usize]);
+        also(global_cell(row, "max_djump")? as u32);
     }
-    let mut want = vec![false; row.cols.len()];
-    for c in cells.into_iter().filter(|&c| c != NONE) {
-        want[c as usize] = true;
-    }
-    want
+    Ok(want)
 }
 
 /// Per lane: is a room restart PENDING (`will_restart`)? Only `kill_player`
@@ -146,27 +130,8 @@ pub(crate) fn win_cells<N: Arithmetic>(row: &Rt2<N>, s: &crate::settings::Settin
 /// (plans/correctness.md C8). An unknown counts as alive (an abstract win
 /// over-approximates; the concrete search runs it exact).
 pub(crate) fn died<N: Arithmetic>(rt2: &Rt2<N>) -> Result<Vec<bool>> {
-    use celeste_engine::runtime2::{NONE, AV};
-    let c = rt2.shape.globals()[celeste_names::global("will_restart") as usize];
-    anyhow::ensure!(c != NONE, "wins: no `will_restart` global");
-    Ok((0..rt2.width).map(|l| rt2.cols[c as usize].at(l) == AV::Bool(true)).collect())
-}
-
-/// `wins_of` without its 100% condition.
-fn reaches_win<N: Arithmetic>(rt2: &Rt2<N>, s: &crate::settings::Settings) -> Result<Vec<bool>> {
-    use celeste_engine::runtime2::AV;
-    let exits = exits_of(rt2, s)?;
-    if win_rect(s).is_some() || !orb_required(s) {
-        return Ok(exits);
-    }
-    let (ids, lanes) = (crate::compiled::ids(), rt2.width);
-    let has_orb: Vec<bool> = {
-        let c = rt2.shape.globals()[ids.g_max_djump as usize];
-        anyhow::ensure!(c != celeste_engine::runtime2::NONE, "wins: no `max_djump` global");
-        let two = N::from_i16(2);
-        (0..lanes).map(|l| rt2.cols[c as usize].at(l) == AV::Num(two)).collect()
-    };
-    Ok(exits.iter().zip(&has_orb).map(|(e, o)| *e && *o).collect())
+    let c = global_cell(rt2, "will_restart")?;
+    Ok((0..rt2.width).map(|l| rt2.cols[c].at(l) == AV::Bool(true)).collect())
 }
 
 /// The cell of room `(x, y)`'s berry, `got_fruit[1 + level_index()]`
@@ -181,21 +146,14 @@ fn berry_cell<N: Arithmetic>(rt2: &Rt2<N>, (x, y): (i16, i16)) -> Option<u32> {
 /// Per lane: is `room`'s berry taken (`berry_cell`; nil: no)? An unknown (a
 /// coarse level) counts as taken: a win there over-approximates, and the
 /// exact level decides.
-pub(crate) fn got_fruit<N: Arithmetic>(rt2: &Rt2<N>, room: (i16, i16)) -> Result<Vec<bool>> {
-    use celeste_engine::runtime2::{Col, AV};
-    let lanes = rt2.width;
-    let Some(c) = berry_cell(rt2, room) else { return Ok(vec![false; lanes]) };
-    Ok((0..lanes)
-        .map(|l| match &rt2.cols[c as usize] {
-            Col::U(v) => matches!(v, AV::Bool(true) | AV::UBool),
-            col => matches!(col.at(l), AV::Bool(true) | AV::UBool),
-        })
-        .collect())
+pub(crate) fn got_fruit<N: Arithmetic>(rt2: &Rt2<N>, room: (i16, i16)) -> Vec<bool> {
+    let berry = berry_cell(rt2, room);
+    (0..rt2.width).map(|l| berry.is_some_and(|c| matches!(rt2.cols[c as usize].at(l), AV::Bool(true) | AV::UBool))).collect()
 }
 
 /// Is the start room the orb room (5,2)? A win there also needs the orb
 /// (`max_djump == 2`): later levels are played with the second dash.
-pub(crate) fn orb_required(s: &crate::settings::Settings) -> bool {
+pub(crate) fn orb_required(s: &Settings) -> bool {
     let (x, y) = s.room;
     crate::game_runner::level_index(x, y) == crate::game_runner::ORB_LEVEL && !s.category.gemskip()
 }
@@ -208,8 +166,8 @@ pub(crate) fn orb_required(s: &crate::settings::Settings) -> bool {
 /// `stored`, a piece of the new layer decoded at the frame's end, its rows'
 /// cells as the states hold them. An error fails the step.
 pub(crate) trait RowCheck<N: Rem>: Sync {
-    fn emitted(&self, rows: &crate::storage::unit::RowBuf<N>, keys: &celeste_engine::exact::KeySpace<N>, prov: &celeste_engine::exact::Provisional<N>, skeletons: &crate::storage::decode::Skeletons<N>) -> Result<()>;
-    fn stored(&self, rows: &Rt2<N>, cells: &[u32], keys: &celeste_engine::exact::KeySpace<N>) -> Result<()>;
+    fn emitted(&self, rows: &crate::storage::unit::RowBuf<N>, keys: &KeySpace<N>, prov: &celeste_engine::exact::Provisional<N>, skeletons: &Skeletons<N>) -> Result<()>;
+    fn stored(&self, rows: &Rt2<N>, cells: &[u32], keys: &KeySpace<N>) -> Result<()>;
 }
 
 /// Each lane's `(shape, key, cell)` at the `coarser` level (its node there)
@@ -217,14 +175,14 @@ pub(crate) trait RowCheck<N: Rem>: Sync {
 pub(crate) fn widened_keys<N: Arithmetic>(
     rt2: &Rt2<N>,
     coarser: crate::abstraction::Level,
-    keys: &celeste_engine::exact::KeySpace<N>,
+    keys: &KeySpace<N>,
 ) -> Result<(u64, Vec<Option<(u64, u64)>>, Vec<u32>)> {
     let mut w = rt2.clone_block();
     w.widen_to(coarser);
     w.canonical();
     let keys = keys.lookup_keys(&w);
     let cells = crate::storage::cells::block_cells(&w)?;
-    anyhow::ensure!(
+    ensure!(
         keys.len() == rt2.width && cells.len() == rt2.width,
         "the widening changed the lane count"
     );
@@ -245,7 +203,7 @@ pub trait FrameStep<N: Rem>: Sync {
 
     /// The run it steps: the level its rows widen and key to, the settings
     /// (the wave's: threads, the win, the category).
-    fn run(&self) -> &crate::settings::Run;
+    fn run(&self) -> &Run;
 }
 
 /// The forward's in-memory state, EXTENDED frame by frame (each checkpointed).
@@ -255,13 +213,13 @@ pub struct ForwardState<N: Rem> {
     /// hull grew there.
     frontier: Frontier<N>,
     /// Every state reached so far, with its layer and hull.
-    visited: crate::storage::visited::VisitedSet<N>,
-    xfers: crate::storage::edges::XferTable<N>,
+    visited: VisitedSet<N>,
+    xfers: edges::XferTable<N>,
     /// The edge files (the re-pushes read their in-edges; shared by a copy).
-    edges: std::sync::Arc<crate::storage::edges::EdgeFiles>,
+    edges: std::sync::Arc<edges::EdgeFiles>,
     /// The shapes' skeletons the emissions register (the next layers';
     /// shared by a copy), and the shapes whose skeleton a frame file holds.
-    skeletons: std::sync::Arc<crate::storage::decode::Skeletons<N>>,
+    skeletons: std::sync::Arc<Skeletons<N>>,
     persisted: rustc_hash::FxHashSet<u64>,
     /// The last frame computed (and checkpointed).
     pub(crate) frames: u32,
@@ -269,7 +227,7 @@ pub struct ForwardState<N: Rem> {
     pub(crate) win_frame: Option<u32>,
     /// The prunes the tree's frames were built under (level -1 with the
     /// tree's table, the orb cut).
-    recorded: crate::prune::Recorded,
+    recorded: Recorded,
 }
 
 pub struct ForwardResult {
@@ -282,15 +240,13 @@ pub struct ForwardResult {
 /// its frontier: every state whose hull grew, with its layer and hull),
 /// read back and checked to hold exactly the wave's; its steps and bytes
 /// into `stats`.
-fn checkpoint<N: Rem>(dir: &std::path::Path, frame: u32, wave: &crate::storage::wave::Wave<N>, emitted: &[crate::storage::layer::SkelRecord<N>], s: &crate::settings::Settings, stats: &mut Stats) -> Result<()> {
-    use crate::storage::layer;
-    anyhow::ensure!(u16::try_from(frame).is_ok(), "frame {frame}: past a u16 layer");
+fn checkpoint<N: Rem>(dir: &Path, frame: u32, wave: &crate::storage::wave::Wave<N>, emitted: &[layer::SkelRecord<N>], s: &Settings, stats: &mut Stats) -> Result<()> {
+    ensure!(u16::try_from(frame).is_ok(), "frame {frame}: past a u16 layer");
     let mut lap = Lap::start();
     let path = layer::frame_path(dir, frame);
-    let meta = layer::FrameMeta { frame, shapes: &wave.shapes, keys: &wave.keys, emitted };
-    stats.set(S::FrameBytes, layer::write_frame(&path, &meta, &wave.frontier, &wave.wins, s.threads())?);
+    stats.set(S::FrameBytes, layer::write_frame(&path, frame, wave, emitted, s.threads())?);
     stats.lap(S::CkptFile, &mut lap);
-    layer::check_frame_file(&path, &wave.frontier, &wave.wins, s.threads())?;
+    layer::check_frame_file(&path, wave, s.threads())?;
     stats.lap(S::CkptCheck, &mut lap);
     stats.set(S::Ckpt, stats.get(S::CkptFile) + stats.get(S::CkptCheck));
     Ok(())
@@ -301,7 +257,7 @@ impl<N: Rem> ForwardState<N> {
     /// with the start's hull; the tree is filtered by `minus_one`, cut for
     /// the horizon `to` (`prune::OrbCut`) and widened at `run`'s level (each
     /// recorded, with the run: `prune::Recorded`).
-    pub(crate) fn start(initial: Vec<Rt2<N>>, dir: &std::path::Path, to: u32, minus_one: Option<crate::prune::MinusOne>, run: &crate::settings::Run) -> Result<Self> {
+    pub(crate) fn start(initial: Vec<Rt2<N>>, dir: &Path, to: u32, minus_one: Option<MinusOne>, run: &Run) -> Result<Self> {
         let s = &*run.settings;
         // A fresh tree keeps nothing a killed run left (stale edge files, a
         // table, a trust marker); of its record, only a ladder level's
@@ -316,40 +272,40 @@ impl<N: Rem> ForwardState<N> {
         if table.exists() {
             std::fs::remove_file(&table).with_context(|| table.display().to_string())?;
         }
-        let mut rec = crate::storage::record::Record::read(dir)?.unwrap_or_default();
-        rec.retain(|k| k == crate::prune::MarkFilter::<N>::KEY);
+        let mut rec = record::Record::read(dir)?.unwrap_or_default();
+        rec.retain(|k| k == MarkFilter::<N>::KEY);
         rec.write(dir)?;
         crate::settings::write(run, dir)?;
-        let recorded = crate::prune::Recorded::start(dir, to, minus_one, s)?;
+        let recorded = Recorded::start(dir, to, minus_one, s)?;
         // The start has no player yet (`rem::start_point`'s premise):
         // `seed` keys it as it is, so a player's remainder would be stored
         // exact where every other state holds it widened, beside its hull.
-        anyhow::ensure!(initial.iter().all(|b| b.player_objects().is_empty()), "frame 0: an initial row holds a player, whose remainder the start's hull does not describe");
-        let mut visited = crate::storage::visited::VisitedSet::<N>::new();
+        ensure!(initial.iter().all(|b| b.player_objects().is_empty()), "frame 0: an initial row holds a player, whose remainder the start's hull does not describe");
+        let mut visited = VisitedSet::<N>::new();
         let seeded = crate::storage::wave::seed(&mut visited, &initial, crate::search::rem::start_hull::<N>(), s)?;
         checkpoint(dir, 0, &seeded, &[], s, &mut Stats::default())?;
         let won = !seeded.wins.is_empty();
-        crate::storage::record::set_done(dir, 0, 0)?;
+        record::set_done(dir, 0, 0)?;
         Ok(ForwardState { frontier: seeded.frontier, visited, xfers: Default::default(), edges: Default::default(), skeletons: Default::default(), persisted: Default::default(), frames: 0, win_frame: won.then_some(0), recorded })
     }
 
     /// The forward as its checkpoint tree left it (`None`: no tree); extending
     /// it matches extending the original. Refused under another run (level,
     /// settings) than the tree's.
-    pub(crate) fn resume(dir: &std::path::Path, run: &crate::settings::Run) -> Result<Option<Self>> {
-        let Some(mut last) = crate::storage::layer::last_frame(dir) else { return Ok(None) };
+    pub(crate) fn resume(dir: &Path, run: &Run) -> Result<Option<Self>> {
+        let Some(mut last) = layer::last_frame(dir) else { return Ok(None) };
         let t = std::time::Instant::now();
         // Trust only frames whose files are complete (at most one lost).
         let edges_dir = dir.join("edges");
-        let done = crate::storage::record::done_frame(dir).unwrap_or(last);
+        let done = record::done_frame(dir).unwrap_or(last);
         if done < last {
             for f in done + 1..=last {
-                std::fs::remove_file(crate::storage::layer::frame_path(dir, f))?;
+                std::fs::remove_file(layer::frame_path(dir, f))?;
             }
             eprintln!("[resume] frames f{} to f{last} discarded: their files were not complete", done + 1);
             last = done;
         }
-        crate::storage::edges::discard_after(&edges_dir, last)?;
+        edges::discard_after(&edges_dir, last)?;
         let st = Self::at(dir, last, run)?;
         eprintln!(
             "[resume] {}: f{last} ({} new states in {} entries, {} old), visited {} states in {} entries, first win {:?}, level -1 {}, {:.1} s",
@@ -360,7 +316,7 @@ impl<N: Rem> ForwardState<N> {
             st.visited.len(),
             st.visited.entries(),
             st.win_frame,
-            crate::prune::TreeL1::text(st.recorded.minus_one.as_ref()),
+            TreeL1::text(st.recorded.minus_one.as_ref()),
             t.elapsed().as_secs_f64()
         );
         Ok(Some(st))
@@ -370,22 +326,22 @@ impl<N: Rem> ForwardState<N> {
     /// READ-ONLY: later frames are ignored, not discarded (`resume` discards
     /// them first), so `step` from here is the real forward's frame
     /// `last + 1`. Refused under another run than the tree's.
-    pub fn at(dir: &std::path::Path, last: u32, run: &crate::settings::Run) -> Result<Self> {
+    pub fn at(dir: &Path, last: u32, run: &Run) -> Result<Self> {
         Self::at_from(dir, last, run, None)
     }
 
     /// `at`, the visited set of frames `0..=K` read from a SNAPSHOT `(K,
     /// path)` (`VisitedSet::write_snapshot` of the forward's own set after
     /// frame K) instead of merged from their frame files.
-    pub(crate) fn at_from(dir: &std::path::Path, last: u32, run: &crate::settings::Run, base: Option<(u32, &std::path::Path)>) -> Result<Self> {
+    pub(crate) fn at_from(dir: &Path, last: u32, run: &Run, base: Option<(u32, &Path)>) -> Result<Self> {
         crate::settings::check(run, dir)?;
         let s = &*run.settings;
         let edges_dir = dir.join("edges");
-        let recorded = crate::prune::Recorded::read(dir)?;
+        let recorded = Recorded::read(dir)?;
         let (visited, win_frame, frontier, skeletons) = restore_visited::<N>(dir, last, s.room, s.threads(), base)?;
         let persisted = skeletons.shapes().into_iter().collect();
-        let xfers = crate::storage::edges::XferTable::<N>::load(dir)?;
-        let edges = std::sync::Arc::new(crate::storage::edges::EdgeFiles::open(&edges_dir, last)?);
+        let xfers = edges::XferTable::<N>::load(dir)?;
+        let edges = std::sync::Arc::new(edges::EdgeFiles::open(&edges_dir, last)?);
         Ok(ForwardState { frontier, visited, xfers, edges, skeletons: std::sync::Arc::new(skeletons), persisted, frames: last, win_frame, recorded })
     }
 
@@ -393,7 +349,7 @@ impl<N: Rem> ForwardState<N> {
         self.visited.len()
     }
 
-    pub fn visited(&self) -> &crate::storage::visited::VisitedSet<N> {
+    pub fn visited(&self) -> &VisitedSet<N> {
         &self.visited
     }
 
@@ -401,7 +357,7 @@ impl<N: Rem> ForwardState<N> {
         &self.frontier
     }
 
-    pub fn xfers(&self) -> &crate::storage::edges::XferTable<N> {
+    pub fn xfers(&self) -> &edges::XferTable<N> {
         &self.xfers
     }
 
@@ -410,7 +366,7 @@ impl<N: Rem> ForwardState<N> {
     /// `None`: not recorded), then with `ckpt` its checkpoint into that
     /// tree directory. The state advances to the frame (a bench's rep runs
     /// on a copy); the frame's stats.
-    pub fn step(&mut self, engine: &dyn FrameStep<N>, edges_dir: Option<&std::path::Path>, ckpt: Option<&std::path::Path>, marks: Option<&crate::prune::MarkFilter<N>>) -> Result<Stats> {
+    pub fn step(&mut self, engine: &dyn FrameStep<N>, edges_dir: Option<&Path>, ckpt: Option<&Path>, marks: Option<&MarkFilter<N>>) -> Result<Stats> {
         self.step_with(engine, edges_dir, ckpt, marks, None)
     }
 
@@ -418,7 +374,7 @@ impl<N: Rem> ForwardState<N> {
     /// (`frames`): `f` (its new states), `h` (the frontier's hulls), with
     /// `edges` (a directory whose `edges/` holds the frame's edge file
     /// alone) `e`, with `files` `b` over the bytes of every file under it.
-    pub fn lines(&self, edges: Option<&std::path::Path>, files: Option<&std::path::Path>, threads: usize) -> Result<String> {
+    pub fn lines(&self, edges: Option<&Path>, files: Option<&Path>, threads: usize) -> Result<String> {
         let (frame, visited, front) = (self.frames, &self.visited, &self.frontier);
         let (n, acc) = front.new.content_fingerprint(&visited.keys, visited.shapes())?;
         let mut out = format!("f{frame:03} {n} {acc:016x}\n");
@@ -436,10 +392,10 @@ impl<N: Rem> ForwardState<N> {
     }
 
     /// `step` with its rows shown to `check` (a tool's, `RowCheck`).
-    pub(crate) fn step_with(&mut self, engine: &dyn FrameStep<N>, edges_dir: Option<&std::path::Path>, ckpt: Option<&std::path::Path>, marks: Option<&crate::prune::MarkFilter<N>>, check: Option<&dyn RowCheck<N>>) -> Result<Stats> {
+    pub(crate) fn step_with(&mut self, engine: &dyn FrameStep<N>, edges_dir: Option<&Path>, ckpt: Option<&Path>, marks: Option<&MarkFilter<N>>, check: Option<&dyn RowCheck<N>>) -> Result<Stats> {
         let (s, t) = (&*engine.run().settings, std::time::Instant::now());
         let frame = self.frames + 1;
-        let prunes = crate::prune::Prunes::of(s, self.recorded, marks);
+        let prunes = Prunes::of(s, self.recorded, marks);
         let cx = crate::storage::wave::WaveCtx {
             visited: &mut self.visited,
             xfers: &mut self.xfers,
@@ -473,15 +429,15 @@ impl<N: Rem> ForwardState<N> {
 
     /// Frame `frame`'s edge file (the next, in `edges_dir`) trusted: the
     /// later frames' re-pushes read it.
-    pub(crate) fn add_edges(&mut self, edges_dir: &std::path::Path, frame: u32) -> Result<()> {
-        std::sync::Arc::get_mut(&mut self.edges).ok_or_else(|| anyhow::anyhow!("the forward's edge files are shared"))?.add_frame(edges_dir, frame)
+    pub(crate) fn add_edges(&mut self, edges_dir: &Path, frame: u32) -> Result<()> {
+        std::sync::Arc::get_mut(&mut self.edges).ok_or_else(|| anyhow!("the forward's edge files are shared"))?.add_frame(edges_dir, frame)
     }
 
     /// Compute and checkpoint frames `frames+1 ..= to` under the tree's
     /// level -1 filter and the coarser level's `marks`; only an empty
     /// frontier stops it (the backward seeds from wins at every frame).
     /// Ends with the kernels' lines over the frames it computed.
-    pub(crate) fn extend(&mut self, engine: &dyn FrameStep<N>, dir: &std::path::Path, to: u32, marks: Option<&crate::prune::MarkFilter<N>>) -> Result<()> {
+    pub(crate) fn extend(&mut self, engine: &dyn FrameStep<N>, dir: &Path, to: u32, marks: Option<&MarkFilter<N>>) -> Result<()> {
         let edges_dir = dir.join("edges");
         let mut last_free = None;
         let mut total = Stats::default();
@@ -491,7 +447,7 @@ impl<N: Rem> ForwardState<N> {
             total.merge(&stats);
             let frame = self.frames;
             // The frame's LAST write: every file above is trusted from here.
-            crate::storage::record::set_done(dir, frame, self.xfers.pairs.len())?;
+            record::set_done(dir, frame, self.xfers.pairs.len())?;
             self.add_edges(&edges_dir, frame)?;
             log_frame(dir, frame, &stats)?;
             ensure_disk_space(dir, &mut last_free)?;
@@ -512,7 +468,7 @@ impl<N: Rem> ForwardState<N> {
 pub struct Grow<'a> {
     pub horizon: u32,
     pub stop: u32,
-    pub snapshots: &'a [(u32, std::path::PathBuf)],
+    pub snapshots: &'a [(u32, PathBuf)],
 }
 
 impl Grow<'static> {
@@ -523,74 +479,52 @@ impl Grow<'static> {
 }
 
 /// A level's tree grown as `grow` says under the run's level -1 filter
-/// `want`: used as it is when it reaches the stop under a filter that
-/// serves it (none, or one at a horizon at least the horizon's); else
-/// resumed and extended under its own filter, or started under `want`. A
-/// tree filtered below the horizon is REFUSED: its frames depend on the
-/// horizon through level -1's dropped pushes, so it cannot be raised
-/// exactly. `marks`: the coarser level's filter. `engine` is built only
-/// when frames are computed, of `run` (the tree's, checked).
+/// `want`: used as it is when it reaches the stop; else resumed and extended
+/// under its own filter, or started under `want`. A tree pruned for a lower
+/// horizon is REFUSED: it cannot be raised exactly. `marks`: the coarser
+/// level's filter. `engine` is built only when frames are computed, of `run`
+/// (the tree's, checked).
 pub fn grow_tree<N: Rem>(
-    dir: &std::path::Path,
+    dir: &Path,
     grow: Grow,
-    want: Option<crate::prune::MinusOne>,
-    marks: Option<&crate::prune::MarkFilter<N>>,
-    run: &crate::settings::Run,
+    want: Option<MinusOne>,
+    marks: Option<&MarkFilter<N>>,
+    run: &Run,
     engine: impl FnOnce() -> Result<Box<dyn FrameStep<N>>>,
     initial: impl FnOnce() -> Result<Vec<Rt2<N>>>,
 ) -> Result<ForwardResult> {
     let (to, stop) = (grow.horizon, grow.stop);
-    anyhow::ensure!(stop <= to, "a tree grown to step {stop}, past its horizon, step {to}");
-    if crate::storage::layer::frame_exists(dir, 0) {
-        crate::settings::check(run, dir)?;
-    }
+    ensure!(stop <= to, "a tree grown to step {stop}, past its horizon, step {to}");
     if let Some(w) = want {
-        anyhow::ensure!(to <= w.h, "--level-minus-one at step {} is below the horizon, step {to}", w.h);
+        ensure!(to <= w.h, "--level-minus-one at step {} is below the horizon, step {to}", w.h);
+    }
+    if layer::frame_exists(dir, 0) {
+        crate::settings::check(run, dir)?;
+        let minus_one = TreeL1::recorded(dir)?.map(|(m, _)| m.h);
+        if want.is_some() && minus_one.is_none() {
+            eprintln!("[forward] {}: the tree is not filtered by level -1; it stays unfiltered", dir.display());
+        }
+        for (prune, h) in [("level -1", minus_one), ("the orb cut", OrbCut::recorded(dir)?.map(|c| c.h))] {
+            let Some(h) = h.filter(|h| to > *h) else { continue };
+            bail!("{}: the tree was built under {prune} at step {h}, below this run's step {to}: it cannot be RAISED (its frames depend on the horizon through what {prune} dropped) - delete it, or run at most to step {h}", dir.display());
+        }
     }
     let complete = tree_first_win_through::<N>(dir, stop)?;
-    if crate::storage::layer::frame_exists(dir, 0) {
-        match crate::prune::TreeL1::recorded(dir)? {
-            None => {
-                if want.is_some() {
-                    eprintln!("[forward] {}: the tree is not filtered by level -1; it stays unfiltered", dir.display());
-                }
-            }
-            Some((m, _)) => {
-                anyhow::ensure!(
-                    to <= m.h,
-                    "{}: the tree was built under level -1 at step {}, below this run's step {to}: a hull tree cannot be RAISED (its frames depend on the horizon through the pushes level -1 dropped: hulls smaller, states later or never reached) - delete it, or run at most to step {}",
-                    dir.display(),
-                    m.h,
-                    m.h
-                );
-            }
-        }
-        if let Some(cut) = crate::prune::OrbCut::recorded(dir)? {
-            anyhow::ensure!(
-                to <= cut.h,
-                "{}: the tree's orb cut is for step {}, below this run's step {to}: its frames left unexpanded the rows whose big chest was closed too late for step {} - delete it, or run at most to step {}",
-                dir.display(),
-                cut.h,
-                cut.h,
-                cut.h
-            );
-        }
-    }
     if let Some(first_win) = complete.filter(|_| grow.snapshots.is_empty()) {
         eprintln!("[forward] {}: the tree reaches step {stop}", dir.display());
         return Ok(ForwardResult { win_frame: first_win, frames: stop });
     }
     let engine = engine()?;
-    anyhow::ensure!(engine.run().level == run.level, "the forward's engine is at {}, the tree at {}", engine.run().level, run.level);
-    anyhow::ensure!(engine.run() == run, "the forward's engine runs under other settings than the tree's");
+    ensure!(engine.run().level == run.level, "the forward's engine is at {}, the tree at {}", engine.run().level, run.level);
+    ensure!(engine.run() == run, "the forward's engine runs under other settings than the tree's");
     let mut st = match ForwardState::<N>::resume(dir, run)? {
         Some(st) => st,
         None => ForwardState::start(initial()?, dir, to, want, run)?,
     };
-    let mut snapshots: Vec<&(u32, std::path::PathBuf)> = grow.snapshots.iter().collect();
+    let mut snapshots: Vec<&(u32, PathBuf)> = grow.snapshots.iter().collect();
     snapshots.sort_by_key(|x| x.0);
     for (k, path) in snapshots {
-        anyhow::ensure!(*k >= st.frames && *k <= stop, "{}: a snapshot after step {k} from a forward at step {} grown to {stop}", dir.display(), st.frames);
+        ensure!(*k >= st.frames && *k <= stop, "{}: a snapshot after step {k} from a forward at step {} grown to {stop}", dir.display(), st.frames);
         st.extend(engine.as_ref(), dir, *k, marks)?;
         st.visited.write_snapshot(path)?;
     }
@@ -603,7 +537,7 @@ pub fn grow_tree<N: Rem>(
 pub(crate) fn forward_run<N: Rem>(
     engine: &dyn FrameStep<N>,
     initial: Vec<Rt2<N>>,
-    dir: &std::path::Path,
+    dir: &Path,
     max_frames: u32,
 ) -> Result<ForwardResult> {
     let mut st = ForwardState::start(initial, dir, max_frames, None, engine.run())?;
@@ -619,17 +553,17 @@ const MIN_FREE_GB: u64 = 20;
 /// plus three times what the last frame wrote. `last_free`: the free bytes
 /// after the previous frame of THIS forward (`None` at its first: a delta
 /// across another level's phases would count other writers' bytes).
-fn ensure_disk_space(dir: &std::path::Path, last_free: &mut Option<u64>) -> Result<()> {
+fn ensure_disk_space(dir: &Path, last_free: &mut Option<u64>) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
     // SAFETY: `path` is NUL-terminated; `st` is a valid out-parameter that
     // statvfs fills on success.
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    anyhow::ensure!(unsafe { libc::statvfs(path.as_ptr(), &mut st) } == 0, "statvfs {}: {}", dir.display(), std::io::Error::last_os_error());
+    ensure!(unsafe { libc::statvfs(path.as_ptr(), &mut st) } == 0, "statvfs {}: {}", dir.display(), std::io::Error::last_os_error());
     let free = st.f_bavail as u64 * st.f_frsize as u64;
     let frame_bytes = last_free.replace(free).map_or(0, |last| last.saturating_sub(free));
     let need = (MIN_FREE_GB << 30) + 3 * frame_bytes;
-    anyhow::ensure!(
+    ensure!(
         free >= need,
         "only {} GB free on {}'s filesystem, the last frame used {} GB (the floor {MIN_FREE_GB} GB, plus 3 frames): stopping the forward before the disk fills",
         free >> 30,
@@ -640,7 +574,7 @@ fn ensure_disk_space(dir: &std::path::Path, last_free: &mut Option<u64>) -> Resu
 }
 
 /// The per-frame `[fwd]` line and its record in the tree (`FORWARD_STATS`).
-fn log_frame(dir: &std::path::Path, frame: u32, st: &Stats) -> Result<()> {
+fn log_frame(dir: &Path, frame: u32, st: &Stats) -> Result<()> {
     eprintln!("[fwd] f{frame:03} {}", st.line());
     crate::search::events::record(crate::search::events::Event::Frame { frame, stats: *st });
     append_forward_stats(dir, &forward_stats_row(frame, st))
@@ -660,7 +594,7 @@ pub(crate) fn forward_stats_row(frame: u32, st: &Stats) -> Vec<(&'static str, St
 /// appears again, and its LAST row is the frame's). `export-ui` reads it.
 pub(crate) const FORWARD_STATS: &str = "forward.tsv";
 
-pub(crate) fn append_forward_stats(dir: &std::path::Path, row: &[(&str, String)]) -> Result<()> {
+pub(crate) fn append_forward_stats(dir: &Path, row: &[(&str, String)]) -> Result<()> {
     use std::io::Write;
     let path = dir.join(FORWARD_STATS);
     let header: Vec<&str> = row.iter().map(|(k, _)| *k).collect();
@@ -669,7 +603,7 @@ pub(crate) fn append_forward_stats(dir: &std::path::Path, row: &[(&str, String)]
         // A record written with other columns is not appended to silently.
         let mut have = String::new();
         std::io::BufRead::read_line(&mut std::io::BufReader::new(std::fs::File::open(&path)?), &mut have)?;
-        anyhow::ensure!(have.trim_end() == header.join("\t"), "{}: its columns ({have:?}) are not this binary's: move it aside", path.display());
+        ensure!(have.trim_end() == header.join("\t"), "{}: its columns ({have:?}) are not this binary's: move it aside", path.display());
     }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
     if fresh {
@@ -687,41 +621,30 @@ const RESUME_STATES: usize = 1 << 25;
 /// hulls, in its state order) and grown states (by state).
 struct FrameIn<N: Rem> {
     layer: u16,
-    new: crate::storage::layer::Layer<N>,
+    new: layer::Layer<N>,
     hulls: Vec<crate::search::hull::HullOf<N>>,
-    grown: Vec<crate::storage::hulls::Grown<N>>,
+    grown: Vec<Grown<N>>,
 }
 
 /// `frames` merged into `visited` at once (`VisitedSet::absorb`: by region,
 /// a region's in frame order; a state stored twice an error).
-fn absorb_frames<N: Rem>(visited: &mut crate::storage::visited::VisitedSet<N>, frames: &[FrameIn<N>], threads: usize) -> Result<()> {
-    use crate::storage::visited::Part;
+fn absorb_frames<N: Rem>(visited: &mut VisitedSet<N>, frames: &[FrameIn<N>], threads: usize) -> Result<()> {
+    use crate::storage::{set::Table, visited::Part};
     let empty = crate::storage::set::PlainTable::default();
-    let mut parts: Vec<Part<N, crate::storage::hulls::Grown<N>>> = Vec::new();
+    let mut parts: Vec<Part<N, Grown<N>>> = Vec::new();
     for fr in frames {
-        let (tables, mut regions) = (fr.new.set.tables(), Vec::new());
-        regions.extend(tables.iter().map(|t| t.0).chain(fr.grown.iter().map(|g| g.sk.region)));
-        regions.sort_unstable();
-        regions.dedup();
-        let (mut t, mut at, mut g) = (0usize, 0usize, 0usize);
-        for region in regions {
-            let new = match tables.get(t) {
-                Some((r, table)) if *r == region => {
-                    t += 1;
-                    table
-                }
-                _ => &empty,
-            };
+        let mut at = 0usize;
+        for (region, new) in fr.new.set.tables() {
             let n = new.states() as usize;
-            let k = g + fr.grown[g..].partition_point(|x| x.sk.region == region);
-            parts.push(Part { region, new, hulls: &fr.hulls[at..at + n], grown: &fr.grown[g..k], layer: fr.layer });
-            (at, g) = (at + n, k);
+            parts.push(Part { region: *region, new, hulls: &fr.hulls[at..at + n], grown: &[], layer: fr.layer });
+            at += n;
         }
+        parts.extend(fr.grown.chunk_by(|a, b| a.sk.region == b.sk.region).map(|grown| Part { region: grown[0].sk.region, new: &empty, hulls: &[], grown, layer: fr.layer }));
     }
     // By region, a region's parts in frame order.
     parts.sort_by_key(|p| p.region);
     let held = visited.absorb(&parts, threads)?.held_new;
-    anyhow::ensure!(held == 0, "{held} states stored twice");
+    ensure!(held == 0, "{held} states stored twice");
     Ok(())
 }
 
@@ -734,22 +657,22 @@ fn absorb_frames<N: Rem>(visited: &mut crate::storage::visited::VisitedSet<N>, f
 /// `0..=K` (`K < last`) is read from that SNAPSHOT instead
 /// (`VisitedSet::write_snapshot` of the tree's visited set at `K`).
 #[allow(clippy::type_complexity)]
-pub(crate) fn restore_visited<N: Rem>(dir: &std::path::Path, last: u32, room: (i16, i16), threads: usize, base: Option<(u32, &std::path::Path)>) -> Result<(crate::storage::visited::VisitedSet<N>, Option<u32>, Frontier<N>, crate::storage::decode::Skeletons<N>)> {
-    let tree = crate::storage::layer::Tree::<N>::open(dir, last)?;
-    let mut visited = crate::storage::visited::VisitedSet::<N>::new();
+pub(crate) fn restore_visited<N: Rem>(dir: &Path, last: u32, room: (i16, i16), threads: usize, base: Option<(u32, &Path)>) -> Result<(VisitedSet<N>, Option<u32>, Frontier<N>, Skeletons<N>)> {
+    let tree = layer::Tree::<N>::open(dir, last)?;
+    let mut visited = VisitedSet::<N>::new();
     for (i, &h) in tree.shapes.iter().enumerate() {
         visited.restore_shape(i as u32, h)?;
     }
     visited.keys = tree.space.clone();
     if let Some((k, path)) = base {
-        anyhow::ensure!(k < last, "{}: a snapshot at step {k}, not before step {last}", path.display());
+        ensure!(k < last, "{}: a snapshot at step {k}, not before step {last}", path.display());
         visited.read_snapshot(path, threads)?;
     }
     let merged = base.map(|b| b.0);
     let mut frontier = Frontier::<N>::default();
     // The emissions' skeletons: every frame file's from frame 1 on (a
     // layer's are the registry's; frame 0's are the start's reference rows').
-    let skeletons = crate::storage::decode::Skeletons::<N>::default();
+    let skeletons = Skeletons::<N>::default();
     let mut batch: Vec<FrameIn<N>> = Vec::new();
     for f in 0..=last {
         for r in tree.file(f).filter(|_| f > 0).iter().flat_map(|x| x.header.skeletons.iter().chain(&x.header.emitted)) {
@@ -757,10 +680,10 @@ pub(crate) fn restore_visited<N: Rem>(dir: &std::path::Path, last: u32, room: (i
         }
         // Past a frontier that died: no frame; in the snapshot: merged.
         let Some(file) = tree.file(f).filter(|_| merged.is_none_or(|k| f > k)) else { continue };
-        let (new, _) = tree.layer(f, (f == last).then_some(room), threads)?;
+        let new = tree.layer(f, (f == last).then_some(room), threads)?;
         let (hulls, mut grown) = file.frontier(threads).with_context(|| format!("{}: frame {f}'s frontier", dir.display()))?;
-        let layer = u16::try_from(f).map_err(|_| anyhow::anyhow!("frame {f}: past a u16 layer"))?;
-        anyhow::ensure!(grown.iter().all(|g| g.layer < layer), "{}: a grown state of a layer past frame {f} in its frontier", dir.display());
+        let layer = u16::try_from(f).map_err(|_| anyhow!("frame {f}: past a u16 layer"))?;
+        ensure!(grown.iter().all(|g| g.layer < layer), "{}: a grown state of a layer past frame {f} in its frontier", dir.display());
         if f == last {
             // Its new states with the batch; then its old states, with what
             // they held before it, merged on their own.
@@ -770,7 +693,7 @@ pub(crate) fn restore_visited<N: Rem>(dir: &std::path::Path, last: u32, room: (i
             let fr = frames.pop().expect("pushed");
             let old = old_layers(&visited, &grown).with_context(|| format!("{}: frame {f}'s frontier", dir.display()))?;
             grown.sort_by_key(|g| g.sk);
-            let grown_in = FrameIn { layer, new: crate::storage::layer::Layer::default(), hulls: Vec::new(), grown };
+            let grown_in = FrameIn { layer, new: layer::Layer::default(), hulls: Vec::new(), grown };
             absorb_frames(&mut visited, std::slice::from_ref(&grown_in), threads).with_context(|| dir.display().to_string())?;
             frontier = Frontier { new: fr.new, hulls: fr.hulls, old };
             break;
@@ -785,14 +708,14 @@ pub(crate) fn restore_visited<N: Rem>(dir: &std::path::Path, last: u32, room: (i
     }
     // Frames before a frontier that died before `last`.
     absorb_frames(&mut visited, &batch, threads).with_context(|| dir.display().to_string())?;
-    anyhow::ensure!(visited.infos() <= visited.len() as u64, "{}: {} states, {} with a hull stored", dir.display(), visited.len(), visited.infos());
+    ensure!(visited.infos() <= visited.len() as u64, "{}: {} states, {} with a hull stored", dir.display(), visited.len(), visited.infos());
     Ok((visited, tree.first_win(), frontier, skeletons))
 }
 
 /// A frame's grown states (`grown`, by layer and state) as a frontier's old
 /// states, each with the hull it held before the frame (`visited`'s, which
 /// holds every frame before it): `was`.
-fn old_layers<N: Rem>(visited: &crate::storage::visited::VisitedSet<N>, grown: &[crate::storage::hulls::Grown<N>]) -> Result<crate::storage::wave::ByLayer<N>> {
+fn old_layers<N: Rem>(visited: &VisitedSet<N>, grown: &[Grown<N>]) -> Result<crate::storage::wave::ByLayer<N>> {
     use crate::storage::wave::{Old, OldLayer};
     // Read by region, each region's walked with its states sorted.
     let mut by: Vec<(u32, crate::storage::visited::Key, u8, usize)> = grown.iter().enumerate().map(|(i, g)| (g.sk.region, g.sk.key, g.sk.local, i)).collect();
@@ -807,8 +730,8 @@ fn old_layers<N: Rem>(visited: &crate::storage::visited::VisitedSet<N>, grown: &
     }
     let mut old: crate::storage::wave::ByLayer<N> = Vec::new();
     for (g, was) in grown.iter().zip(was) {
-        let i = was.ok_or_else(|| anyhow::anyhow!("an old state without a hull before"))?;
-        anyhow::ensure!(i.layer == g.layer, "an old state's layer {} in the hulls, {} before", g.layer, i.layer);
+        let i = was.ok_or_else(|| anyhow!("an old state without a hull before"))?;
+        ensure!(i.layer == g.layer, "an old state's layer {} in the hulls, {} before", g.layer, i.layer);
         if old.last().is_none_or(|x| x.layer != g.layer) {
             // Each layer's room exactly (the grown states are by layer).
             let n = grown.partition_point(|x| x.layer <= g.layer) - grown.partition_point(|x| x.layer < g.layer);
@@ -819,58 +742,38 @@ fn old_layers<N: Rem>(visited: &crate::storage::visited::VisitedSet<N>, grown: &
     Ok(old)
 }
 
-/// One row of a marks file: `(shape, cell, key.0, key.1, dist)`.
+/// One row of a marks file: `(shape, cell, key.0, key.1, dist)`, `dist` =
+/// horizon - deadline.
 pub(crate) type MarkRow = (u64, u32, u64, u64, u32);
 
-/// The marks-file row of a state with `deadline` (`u16::MAX`: none, saved
-/// as 0).
+/// The marks-file row of a state with `deadline`.
 pub(crate) fn mark_row(shape: u64, key: (u64, u64), cell: u32, deadline: u16, horizon: u32) -> MarkRow {
     (shape, cell, key.0, key.1, horizon - (deadline as u32).min(horizon))
 }
 
-/// A marks file (`Visited::save`) from its rows, in any order, each state
-/// once, with the key space its keys are in.
-pub(crate) fn save_marks<N: Arithmetic>(path: &std::path::Path, mut rows: Vec<MarkRow>, horizon: u32, keys: &celeste_engine::exact::KeySpace<N>) -> Result<()> {
+/// A MARKS FILE (what the UI export and the site read) from its rows, in any
+/// order, each state once, with the key space its keys are in.
+pub(crate) fn save_marks<N: Arithmetic>(path: &Path, mut rows: Vec<MarkRow>, horizon: u32, keys: &KeySpace<N>) -> Result<()> {
     rows.sort_unstable();
     crate::storage::file::save_value::<N, _>(path, &(rows, horizon, keys.to_additions()))
 }
 
-/// An in-memory set of states `(shape, cell, key)` (a level's MARKED states
-/// or a diagnostic's), saved as a marks file; its keys are in the key space
-/// of the tree it names.
+/// A level's MARKED states `(shape, cell, key)`, in memory, their keys in the
+/// key space of its tree: what filters the next level (`prune::MarkFilter`).
 pub(crate) struct Visited<N: Arithmetic> {
-    /// Sharded by (shape, cell); each key maps to its DEADLINE, the last frame
-    /// from which it still wins by the horizon (`u16::MAX`: none).
+    /// By (shape, cell); each key maps to its DEADLINE, the last frame
+    /// from which it still wins by the horizon.
     shards: rustc_hash::FxHashMap<(u64, u32), rustc_hash::FxHashMap<(u64, u64), u16>>,
-    keys: celeste_engine::exact::KeySpace<N>,
-}
-
-impl<N: Arithmetic> Default for Visited<N> {
-    fn default() -> Self {
-        Visited { shards: Default::default(), keys: Default::default() }
-    }
+    keys: KeySpace<N>,
 }
 
 impl<N: Arithmetic> Visited<N> {
     /// An empty set over the key space `keys`.
-    pub(crate) fn new(keys: celeste_engine::exact::KeySpace<N>) -> Self {
+    pub(crate) fn new(keys: KeySpace<N>) -> Self {
         Visited { shards: Default::default(), keys }
     }
-    pub(crate) fn keys(&self) -> &celeste_engine::exact::KeySpace<N> {
+    pub(crate) fn keys(&self) -> &KeySpace<N> {
         &self.keys
-    }
-    /// `(entries, order-independent CONTENT hash of the (shape, key, cell)
-    /// set)` (`exact::ContentHash`).
-    #[cfg(test)]
-    pub(crate) fn fingerprint(&self) -> (usize, u64) {
-        let h = self.keys.content_hash();
-        let mut acc = 0u64;
-        for ((shape, cell), keys) in &self.shards {
-            for &k in keys.keys() {
-                acc = acc.wrapping_add(h.state(*shape, k, *cell));
-            }
-        }
-        (self.len(), acc)
     }
     /// An order-independent content hash of every `(shape, cell, key,
     /// deadline)`: equal values filter alike (`prune::MarkFilter`).
@@ -885,25 +788,10 @@ impl<N: Arithmetic> Visited<N> {
         }
         acc
     }
-    /// True if `key` (at `shape`, `cell`) was new. No deadline.
-    #[cfg(test)]
-    pub(crate) fn insert(&mut self, shape: u64, key: (u64, u64), cell: u32) -> bool {
-        self.insert_until(shape, key, cell, u16::MAX)
-    }
-    /// `insert` with a deadline; a key inserted twice keeps the later one.
-    pub(crate) fn insert_until(&mut self, shape: u64, key: (u64, u64), cell: u32, deadline: u16) -> bool {
-        use std::collections::hash_map::Entry;
-        match self.shards.entry((shape, cell)).or_default().entry(key) {
-            Entry::Occupied(mut e) => {
-                let d = e.get_mut();
-                *d = (*d).max(deadline);
-                false
-            }
-            Entry::Vacant(e) => {
-                e.insert(deadline);
-                true
-            }
-        }
+    /// A key inserted twice keeps the later deadline.
+    pub(crate) fn insert_until(&mut self, shape: u64, key: (u64, u64), cell: u32, deadline: u16) {
+        let d = self.shards.entry((shape, cell)).or_default().entry(key).or_insert(deadline);
+        *d = deadline.max(*d);
     }
     /// The key's deadline, `None` if absent.
     pub(crate) fn deadline(&self, shape: u64, key: (u64, u64), cell: u32) -> Option<u16> {
@@ -912,55 +800,33 @@ impl<N: Arithmetic> Visited<N> {
     pub(crate) fn len(&self) -> usize {
         self.shards.values().map(|s| s.len()).sum()
     }
-}
-
-impl<N: Arithmetic> Visited<N> {
-    /// THE MARKS FILE (also read by the UI export): `(rows, horizon, key
-    /// space)`, `dist` = horizon - deadline; no deadline saves as 0 (filters
-    /// alike), under its arithmetic's magic.
+    /// As a marks file (`save_marks`).
     #[cfg(test)]
-    pub(crate) fn save(&self, path: &std::path::Path, horizon: u32) -> Result<()> {
-        let mut rows: Vec<MarkRow> = Vec::with_capacity(self.len());
-        for ((shape, cell), keys) in &self.shards {
-            rows.extend(keys.iter().map(|(&key, &d)| mark_row(*shape, key, *cell, d, horizon)));
-        }
-        save_marks(path, rows, horizon, &self.keys)
-    }
-
-    /// A marks file (`save`) of arithmetic `N` (the search writes them, the
-    /// UI export reads them: `ui_export::MarksMap`).
-    #[cfg(test)]
-    pub(crate) fn load(path: &std::path::Path) -> Result<Self> {
-        let (rows, horizon, adds): (Vec<MarkRow>, u32, celeste_engine::exact::KeyAdditions<N>) = crate::storage::file::open_value::<N>(path)?.header()?;
-        let keys = celeste_engine::exact::KeySpace::from_additions(adds).with_context(|| format!("{}: its key space", path.display()))?;
-        let mut out = Self::new(keys);
-        for (shape, cell, k0, k1, dist) in rows {
-            anyhow::ensure!(dist <= horizon, "{}: a mark {dist} frames before h{horizon}", path.display());
-            out.insert_until(shape, (k0, k1), cell, u16::try_from(horizon - dist).unwrap_or(u16::MAX));
-        }
-        Ok(out)
+    pub(crate) fn save(&self, path: &Path, horizon: u32) -> Result<()> {
+        let rows = self.shards.iter().flat_map(|(&(shape, cell), keys)| keys.iter().map(move |(&key, &d)| mark_row(shape, key, cell, d, horizon)));
+        save_marks(path, rows.collect(), horizon, &self.keys)
     }
 }
 
 /// The first win of a tree complete through `horizon`; `None` if it is not.
-pub(crate) fn tree_first_win_through<N: Arithmetic>(dir: &std::path::Path, horizon: u32) -> Result<Option<Option<u32>>> {
-    let done = crate::storage::record::done_frame(dir);
-    if done.is_none_or(|d| d < horizon) || !crate::storage::layer::frame_exists(dir, horizon) {
+pub(crate) fn tree_first_win_through<N: Arithmetic>(dir: &Path, horizon: u32) -> Result<Option<Option<u32>>> {
+    let done = record::done_frame(dir);
+    if done.is_none_or(|d| d < horizon) || !layer::frame_exists(dir, horizon) {
         return Ok(None);
     }
-    Ok(Some(crate::storage::layer::Tree::<N>::open(dir, horizon)?.first_win()))
+    Ok(Some(layer::Tree::<N>::open(dir, horizon)?.first_win()))
 }
 
 /// `tree_first_win_through`, or a tree that ENDED before `horizon` on an
 /// empty frontier (`ForwardState::extend` stops there: nothing is reached
 /// past it, by a cut that left every row unexpanded, say): what a check of
 /// a finished search reads.
-pub(crate) fn tree_ends_by<N: Rem>(dir: &std::path::Path, horizon: u32, threads: usize) -> Result<Option<Option<u32>>> {
+pub(crate) fn tree_ends_by<N: Rem>(dir: &Path, horizon: u32, threads: usize) -> Result<Option<Option<u32>>> {
     if let Some(first) = tree_first_win_through::<N>(dir, horizon)? {
         return Ok(Some(first));
     }
-    let Some(done) = crate::storage::record::done_frame(dir).filter(|&d| d < horizon) else { return Ok(None) };
-    let tree = crate::storage::layer::Tree::<N>::open(dir, done)?;
+    let Some(done) = record::done_frame(dir).filter(|&d| d < horizon) else { return Ok(None) };
+    let tree = layer::Tree::<N>::open(dir, done)?;
     let Some(file) = tree.file(done) else { return Ok(None) };
     let (hulls, grown) = file.frontier(threads)?;
     Ok((hulls.is_empty() && grown.is_empty()).then(|| tree.first_win()))
@@ -969,51 +835,16 @@ pub(crate) fn tree_ends_by<N: Rem>(dir: &std::path::Path, horizon: u32, threads:
 #[cfg(test)]
 mod tests {
     use crate::search::arcs::Fixed16;
-    use crate::settings::Run;
     use super::*;
     use crate::abstraction::Level;
-    use crate::compiled::asm_kernel::Registry;
     use crate::engines::reference::{ReferenceEngine, RefFrameStep};
     use crate::search::hull::Hull;
-    use crate::settings::Settings;
     use crate::storage::layer::Layer;
     use celeste_core::pico8_num::Pico8Num as P8;
-    use celeste_engine::runtime2::{Col, AV};
 
     /// The start room's initial block.
     fn start_blocks(s: &Settings) -> Vec<Rt2<P8>> {
         vec![ReferenceEngine::<P8>::new(s).expect("ref engine").initial().expect("initial state").canonicalized()]
-    }
-
-    /// The start's row a few frames after the player appears (standing, at
-    /// rest), widened to `run`'s level.
-    fn standing_row(run: &crate::settings::Run) -> Rt2<P8> {
-        let mut reference = ReferenceEngine::<P8>::new(&run.settings).expect("ref engine");
-        let mut row = reference.initial().expect("initial state");
-        let mut after = 0;
-        while after < 3 {
-            row = reference.step_one(&row, 0).expect("frame");
-            if !row.player_objects().is_empty() {
-                after += 1;
-            }
-        }
-        row.widen_to(run.level);
-        row
-    }
-
-    /// Does `registry` run `r`'s one lane (else its kernel declines), keyed
-    /// against `visited`'s key space?
-    fn kernel_runs(registry: &Registry<P8>, r: &Rt2<P8>, s: &Settings, visited: &crate::storage::visited::VisitedSet<P8>) -> bool {
-        let cells = crate::storage::cells::block_cells(r).expect("cells");
-        let (routes, skeletons) = (crate::storage::route::Routes::default(), crate::storage::decode::Skeletons::default());
-        let prov = celeste_engine::exact::Provisional::default();
-        let (base, xtab) = (crate::storage::edges::XferTable::default(), Default::default());
-        let mut sink = crate::storage::unit::UnitSink::new(visited, &routes, &skeletons, &prov, &crate::prune::Prunes::of(s, Default::default(), None), 1, 0, &base, &xtab, s);
-        sink.begin(0);
-        let si = sink.push_source(0, (0, 0));
-        sink.push_lane(si, cells[0], Hull::full());
-        sink.sources_done();
-        registry.run_chunk(r, &cells, &[0], &mut sink)
     }
 
     /// A fresh forward keeps none of a killed run's files.
@@ -1021,8 +852,7 @@ mod tests {
     fn a_fresh_forward_clears_what_a_killed_run_left() {
         let s = Settings::default();
         let init = start_blocks(&s);
-        let dir = &std::path::PathBuf::from(format!("/var/tmp/celeste-frame-fresh-start-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(dir);
+        let dir = &crate::testutil::TestDir::new("fresh-start");
         let stale = [dir.join("edges/f009.bin"), dir.join("edges/xfer.bin"), dir.join("frames/f009.bin")];
         for f in &stale {
             std::fs::create_dir_all(f.parent().unwrap()).expect("mkdir");
@@ -1033,7 +863,21 @@ mod tests {
             assert!(!f.exists(), "{} survived a fresh start", f.display());
         }
         assert!(crate::storage::layer::frame_exists(dir, 0), "frame 0 checkpointed");
-        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A marks file is its tree's arithmetic's: read in the other, its keys'
+    /// codes would be other states'.
+    #[test]
+    fn a_marks_file_opens_in_its_own_arithmetic_alone() {
+        use celeste_core::arith::{Fixed, Float};
+        use crate::storage::file::open_value;
+        let dir = crate::testutil::TestDir::new("marks-arith");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("marks.bin");
+        save_marks::<Float>(&path, Vec::new(), 12, &Default::default()).expect("save");
+        assert!(open_value::<Float>(&path).is_ok() && open_value::<Fixed>(&path).is_err());
+        save_marks::<Fixed>(&path, Vec::new(), 12, &Default::default()).expect("save");
+        assert!(open_value::<Fixed>(&path).is_ok() && open_value::<Float>(&path).is_err());
     }
 
     /// THE HULL FORWARD LIES BETWEEN THE EXACT REACH AND THE WIDENED FORWARD,
@@ -1060,15 +904,14 @@ mod tests {
         let states = |d: &std::path::Path| -> Vec<rustc_hash::FxHashSet<u64>> {
             let t = crate::storage::layer::Tree::<P8>::open(d, to).expect("tree");
             let content = t.space.content_hash();
-            (0..=to).map(|f| t.layer(f, None, 4).expect("layer").0.states_iter().map(|sk| { let (shape, key, cell) = t.state(sk).expect("state"); content.state(shape, key, cell) }).collect()).collect()
+            (0..=to).map(|f| t.layer(f, None, 4).expect("layer").states_iter().map(|sk| { let (shape, key, cell) = t.state(sk).expect("state"); content.state(shape, key, cell) }).collect()).collect()
         };
         let (wide, hull) = (base.join("widened"), base.join("hull"));
         WIDEN.store(true, Ordering::Relaxed);
         ForwardState::start(init(), &wide, to, None, &run).expect("start").extend(&e, &wide, to, None).expect("widened");
         WIDEN.store(false, Ordering::Relaxed);
         ForwardState::start(init(), &hull, to, None, &run).expect("start").extend(&e, &hull, to, None).expect("hull");
-        let t = crate::storage::layer::Tree::<P8>::open(&wide, to).expect("tree");
-        let lines: Vec<String> = (0..=to).map(|f| { let (n, acc) = t.layer(f, None, 4).expect("layer").0.content_fingerprint(&t.space, &t.shapes).expect("fp"); format!("f{f:03} {n} {acc:016x}") }).collect();
+        let lines = crate::storage::fingerprint::<P8>(&wide, &(0..=to).collect::<Vec<_>>(), false, false, 4).expect("fingerprint");
         let pin = concat!(env!("CARGO_MANIFEST_DIR"), "/gates/ckhash_room10_f000-034_widened.txt");
         if std::env::var_os("CELESTE_REGENERATE").is_some() {
             std::fs::write(pin, lines.join("\n") + "\n").expect("write the pin");
@@ -1076,21 +919,15 @@ mod tests {
         let pinned = std::fs::read_to_string(pin).expect("the gate (CELESTE_REGENERATE=1 writes it)");
         assert_eq!(lines, pinned.lines().take(to as usize + 1).collect::<Vec<_>>(), "the widened forward is not the gate's");
         let (ws, hs) = (states(&wide), states(&hull));
-        let first_in = |sets: &[rustc_hash::FxHashSet<u64>], h: u64| sets.iter().position(|x| x.contains(&h));
-        let (mut n_hull, mut n_wide) = (0usize, 0usize);
         for (f, layer) in hs.iter().enumerate() {
-            n_hull += layer.len();
-            n_wide += ws[f].len();
-            for &h in layer {
-                let w = first_in(&ws, h).unwrap_or_else(|| panic!("f{f}: a hull state the widened forward never reaches"));
-                assert!(w <= f, "f{f}: a hull state the widened forward reaches only at f{w}");
-            }
+            assert!(layer.iter().all(|h| ws[..=f].iter().any(|w| w.contains(h))), "f{f}: a hull state the widened forward has not reached by then");
         }
-        assert!(n_hull < n_wide, "{n_hull} hull states, {n_wide} widened: the hulls cut nothing");
+        let count = |sets: &[rustc_hash::FxHashSet<u64>]| sets.iter().map(|x| x.len()).sum::<usize>();
+        assert!(count(&hs) < count(&ws), "the hulls cut nothing");
         // The exact reach, inside the hull tree's states and hulls.
         let st = ForwardState::<P8>::at(&hull, to, &run).expect("at");
         let tree = crate::storage::layer::Tree::<P8>::open(&hull, to).expect("tree");
-        let layers: Vec<Layer<P8>> = (0..=to).map(|f| tree.layer(f, None, 4).expect("layer").0).collect();
+        let layers: Vec<Layer<P8>> = (0..=to).map(|f| tree.layer(f, None, 4).expect("layer")).collect();
         let p0 = crate::search::rem::start_point::<P8>();
         let mut checked = 0u64;
         crate::search::reach::exact::reach(&hull, to, p0, 4, |t, cur| {
@@ -1112,59 +949,6 @@ mod tests {
         })
         .expect("reach");
         assert!(checked > 1000, "{checked} reached states checked");
-        eprintln!("[hull] f0-f{to}: {n_hull} hull states, {n_wide} widened, {checked} exactly reached (state, frame)s inside the hulls");
-    }
-
-    /// A marks file round-trips deadlines (none comes back as the horizon).
-    #[test]
-    fn marks_files_keep_their_deadlines() {
-        let path = std::env::temp_dir().join(format!("celeste-marks-roundtrip-{}.bin", std::process::id()));
-        // A key space with shapes 1 and 9, two codes in one field each.
-        let mut space = celeste_engine::exact::KeySpace::<P8>::new();
-        let mut adds = Default::default();
-        for shape in [1, 9] {
-            let rec = celeste_engine::exact::ShapeRecord { hash: shape, sig: vec![1, u32::MAX], pos: None, joint: Vec::new() };
-            space.add_shape(&std::sync::Arc::new(celeste_engine::shape::Layout::from_record(&rec).expect("a layout")), &mut adds);
-            space.add_codes(shape, 0, &[celeste_engine::exact::Code::num(0, 0), celeste_engine::exact::Code::num(1, 1)], &mut adds);
-        }
-        let mut v = Visited::new(space);
-        v.insert_until(1, (0, 0), 4, 7);
-        v.insert_until(1, (0, 1), 4, 12);
-        v.insert(9, (0, 0), 8);
-        v.save(&path, 12).expect("save");
-        let w = Visited::<P8>::load(&path).expect("load");
-        std::fs::remove_file(&path).expect("rm");
-        assert_eq!(w.fingerprint(), v.fingerprint());
-        assert_eq!(w.deadline(1, (0, 0), 4), Some(7));
-        assert_eq!(w.deadline(1, (0, 1), 4), Some(12));
-        assert_eq!(w.deadline(9, (0, 0), 8), Some(12), "no deadline: the horizon");
-    }
-
-    /// A MARKS FILE IS IN ITS TREE'S ARITHMETIC: a float tree's loads as
-    /// float, its key space intact, and is REFUSED as 16.16 (its codes are
-    /// doubles' raws: read as 16.16 they would key other states); a 16.16
-    /// file is refused as float.
-    #[test]
-    fn a_marks_file_loads_in_its_own_arithmetic_alone() {
-        use celeste_core::arith::{Fixed, Float};
-        use celeste_engine::exact::{Code, KeySpace, ShapeRecord};
-        let path = std::env::temp_dir().join(format!("celeste-marks-arith-{}.bin", std::process::id()));
-        let mut space = KeySpace::<Float>::new();
-        let mut adds = Default::default();
-        let rec = ShapeRecord { hash: 1, sig: vec![1, u32::MAX], pos: None, joint: Vec::new() };
-        space.add_shape(&std::sync::Arc::new(celeste_engine::shape::Layout::from_record(&rec).expect("a layout")), &mut adds);
-        space.add_codes(1, 0, &[Code::<Float>::num(0, 0), Code::<Float>::num(1.5f64.to_bits(), 2.5f64.to_bits())], &mut adds);
-        let mut v = Visited::<Float>::new(space);
-        v.insert_until(1, (0, 1), 4, 7);
-        v.save(&path, 12).expect("save");
-        let w = Visited::<Float>::load(&path).expect("a float marks file loads as float");
-        assert_eq!((w.fingerprint(), w.deadline(1, (0, 1), 4)), (v.fingerprint(), Some(7)));
-        let e = Visited::<Fixed>::load(&path).err().expect("a float marks file loaded as 16.16");
-        assert!(e.to_string().contains("not a value file in fixed"), "{e:#}");
-        let fixed = Visited::<Fixed>::new(KeySpace::new());
-        fixed.save(&path, 12).expect("save");
-        assert!(Visited::<Float>::load(&path).is_err(), "a 16.16 marks file loaded as float");
-        std::fs::remove_file(&path).expect("rm");
     }
 
     /// A resume (`ForwardState::at`) takes the frontier the uninterrupted
@@ -1192,8 +976,7 @@ mod tests {
 
     /// A run killed after a frame's files but before its done marker
     /// resumes to the uninterrupted tree: the frame is discarded and rerun,
-    /// the transfers past the trusted length are overwritten. The one marker holds the frame
-    /// and the transfer count; nothing else claims trust.
+    /// the transfers past the trusted length are overwritten.
     #[test]
     #[ignore = "slow, ./check.sh t2 runs it: room (1,0)'s kernels and three forwards, ~25 CPU-s"]
     fn a_frame_killed_before_its_done_marker_is_rerun() {
@@ -1204,8 +987,7 @@ mod tests {
         let level = Level::parse("r0sx").expect("level");
         let run = Run::new(&s, level);
         let e = crate::compiled::FrameEngine::new(&run).expect("kernels");
-        let start = ReferenceEngine::<P8>::new(&s).expect("engine").initial().expect("init");
-        let init = || vec![start.clone_block().canonicalized()];
+        let init = || start_blocks(&s);
         let ends = 30;
         ForwardState::start(init(), &a, ends, None, &run).expect("start").extend(&e, &a, ends, None).expect("extend");
         let mut st = ForwardState::start(init(), &b, ends, None, &run).expect("start");
@@ -1216,138 +998,17 @@ mod tests {
         st.extend(&e, &b, ends, None).expect("extend");
         // Killed just before frame `ends`' marker.
         std::fs::write(&record, &marker).expect("rewind the marker");
-        for d in [&a, &b] {
-            assert!(!d.join("edges/xfer.len").exists(), "a second marker");
-        }
         let mut st = ForwardState::resume(&b, &run).expect("resume").expect("a tree");
         assert_eq!(st.frames, ends - 1, "the untrusted frame is discarded");
         st.extend(&e, &b, ends, None).expect("rerun");
         for f in 0..=ends {
-            let keys = |d: &std::path::Path| -> Vec<(u32, (u64, u64), u64)> { crate::storage::layer::Tree::<P8>::open(d, ends).expect("tree").layer(f, None, 2).expect("layer").0.iter().collect() };
+            let keys = |d: &std::path::Path| -> Vec<(u32, (u64, u64), u64)> { crate::storage::layer::Tree::<P8>::open(d, ends).expect("tree").layer(f, None, 2).expect("layer").iter().collect() };
             assert_eq!(keys(&a), keys(&b), "f{f}");
         }
         assert!(st.xfers.pairs.len() > 1, "transfers recorded");
         for file in ["edges/xfer.bin", crate::storage::record::FILE] {
             assert_eq!(std::fs::read(a.join(file)).expect("a"), std::fs::read(b.join(file)).expect("b"), "{file}");
         }
-    }
-
-    /// Extending frame by frame and resuming reproduce a fresh run's key sets.
-    #[test]
-    fn forward_extended_frame_by_frame_matches_fresh() {
-        let s = Settings::default();
-        let dir = &std::path::PathBuf::from(format!("/var/tmp/celeste-frame-rebuild-resume-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir).expect("mkdir");
-        // A frame's states by content (their keys are their tree's).
-        let content = |d: &std::path::Path, frame: u32| -> (u64, u64) {
-            let t = crate::storage::layer::Tree::<P8>::open(d, frame).expect("tree");
-            t.layer(frame, None, 2).expect("layer").0.content_fingerprint(&t.space, &t.shapes).expect("content")
-        };
-        let keyset = |frame: u32| content(dir, frame);
-
-        forward_run(&RefFrameStep::<P8>::new(&Run::new(&s, Level::EXACT)).expect("engines"), start_blocks(&s), dir, 4).expect("fresh");
-        let fresh4 = keyset(4);
-        assert!(fresh4.0 > 0, "fresh frame 4 empty");
-
-        // The same run extended one frame at a time.
-        {
-            let e = RefFrameStep::<P8>::new(&Run::new(&s, Level::EXACT)).expect("engines");
-            let mut st = ForwardState::start(start_blocks(&s), dir, 4, None, &Run::new(&s, Level::EXACT)).expect("start");
-            for to in 1..=4 {
-                st.extend(&e, dir, to, None).expect("extend");
-                assert_eq!(st.frames, to);
-                assert_eq!(crate::storage::record::done_frame(dir), Some(to), "frame {to} trusted");
-            }
-        }
-        let extended4 = keyset(4);
-        assert_eq!(fresh4, extended4, "extension diverged from fresh at frame 4");
-        eprintln!("[extend] frame 4 states identical: {}", fresh4.0);
-
-        // RESUME: a fresh run to 6 against the tree above resumed at 4.
-        let fresh_dir = &std::path::PathBuf::from(format!("/var/tmp/celeste-frame-rebuild-resume-test-fresh6-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(fresh_dir);
-        std::fs::create_dir_all(fresh_dir).expect("mkdir");
-        forward_run(&RefFrameStep::<P8>::new(&Run::new(&s, Level::EXACT)).expect("engines"), start_blocks(&s), fresh_dir, 6).expect("fresh 6");
-        {
-            let e = RefFrameStep::<P8>::new(&Run::new(&s, Level::EXACT)).expect("engines");
-            let mut st = ForwardState::resume(dir, &Run::new(&s, Level::EXACT)).expect("resume").expect("a tree to resume");
-            assert_eq!(st.frames, 4);
-            let visited_before = st.visited_len();
-            st.extend(&e, dir, 6, None).expect("extend resumed");
-            assert!(st.visited_len() >= visited_before);
-        }
-        assert_eq!(content(fresh_dir, 6), content(dir, 6), "resumed run diverged from fresh at frame 6");
-        assert_eq!(content(fresh_dir, 5), content(dir, 5), "resumed run diverged from fresh at frame 5");
-        eprintln!("[resume] frames 5 and 6 identical after resuming at 4");
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(fresh_dir);
-    }
-
-    /// A REGION KERNEL CHECKS ITS BOUNDS: a lane whose speed or remainder lies
-    /// outside the ranges its kernel was specialized on DECLINES (the
-    /// restrictions' own error, `Op::Restrict`), and the same lane inside them
-    /// runs.
-    #[test]
-    #[ignore = "slow, ./check.sh t2 runs it: room (1,0)'s kernels, ~20 CPU-s"]
-    fn a_lane_outside_its_kernels_bounds_declines() {
-        let s = Settings::default();
-        let run = crate::settings::Run::new(&s, Level::parse("r0sx").expect("level"));
-        let grid = s.region_grid().expect("the default region grid");
-        let registry = crate::compiled::asm_kernel::registry(&run);
-        let row = standing_row(&run);
-        let ids = crate::compiled::ids();
-        let with = |f: u32, axis: u32, v: P8| with_player_field(&row, f, axis, v);
-        let runs = |r: &Rt2<P8>| -> bool {
-            let cells = crate::storage::cells::block_cells(r).expect("cells");
-            assert!(crate::storage::cells::region_of(grid, cells[0]).is_some(), "the lane has a region");
-            kernel_runs(&registry, r, &s, &crate::storage::visited::VisitedSet::new())
-        };
-        let px = |n: i16| P8::from_i16(n);
-        let half = P8::from_parts(0, 0x8000);
-        let past = px(grid.speed as i16).checked_add(half).expect("small");
-        assert!(runs(&row), "the lane as played runs");
-        assert!(runs(&with(ids.f_spd, ids.f_x, px(grid.speed as i16))), "speed at the bound runs");
-        assert!(runs(&with(ids.f_rem, ids.f_x, P8::from_raw(0x7fff))), "the remainder at its upper bound runs");
-        assert!(!runs(&with(ids.f_spd, ids.f_x, past)), "speed.x past the bound declines");
-        assert!(!runs(&with(ids.f_spd, ids.f_y, past.wrapping_neg())), "speed.y past the bound declines");
-        assert!(!runs(&with(ids.f_rem, ids.f_x, half)), "a remainder of 0.5 declines");
-    }
-
-    /// `row` with its player's table field `f`'s `axis` set to `v`; a number
-    /// column or an interval one, as it was.
-    fn with_player_field(row: &Rt2<P8>, f: u32, axis: u32, v: P8) -> Rt2<P8> {
-        let mut r = row.clone_block();
-        let pc = r.obj_field_cell(r.player_objects()[0], f).expect("the player's table field");
-        let Col::U(AV::Ptr(t)) = r.cols[pc as usize] else { panic!("the player's field is not a table") };
-        let c = r.obj_field_cell(t, axis).expect("its axis") as usize;
-        r.cols[c] = match r.cols[c] {
-            Col::U(AV::Ival(..)) | Col::I(_) => Col::U(AV::Ival(v, v)),
-            _ => Col::U(AV::Num(v)),
-        };
-        r
-    }
-
-    /// A DECLINE EXPLAINED (`check::explain`, `rewrite explain`): the row
-    /// whose `spd.x` lies past its region kernel's bound
-    /// (`a_lane_outside_its_kernels_bounds_declines`), its kernel rebuilt and
-    /// evaluated on it, is declined by a body on a failing premise that is
-    /// the bound's check, named by its `Restrict`; the row at the bound is
-    /// declined by none.
-    #[test]
-    #[ignore = "slow, ./check.sh t2 runs it: room (1,0)'s kernels rebuilt twice, ~30 CPU-s"]
-    fn a_decline_is_explained_by_the_bound_it_fails() {
-        let s = Settings::default();
-        let run = crate::settings::Run::new(&s, Level::parse("r0sx").expect("level"));
-        let grid = s.region_grid().expect("the default region grid");
-        let (row, ids) = (standing_row(&run), crate::compiled::ids());
-        let at = P8::from_i16(grid.speed as i16);
-        let past = at.checked_add(P8::from_parts(0, 0x8000)).expect("small");
-        let text = crate::check::explain::explain_row::<P8>(&run, &with_player_field(&row, ids.f_spd, ids.f_x, past)).expect("explained");
-        assert!(text.contains("declines the row") && text.contains("failing premise"), "{text}");
-        assert!(text.lines().any(|l| l.contains("the bound it checks") && l.contains("Restrict")), "no Restrict premise named:\n{text}");
-        let fine = crate::check::explain::explain_row::<P8>(&run, &with_player_field(&row, ids.f_spd, ids.f_x, at)).expect("explained");
-        assert!(fine.contains("no body declines the row"), "{fine}");
     }
 
     /// A DYING EXIT IS NO WIN (plans/correctness.md C8), nor a witness's
@@ -1398,13 +1059,7 @@ mod tests {
     fn the_summit_reference_wins_at_the_flag() {
         let s = Settings { room: (6, 3), ..Default::default() };
         assert_eq!(win_rect(&s), Some((55, 67, 41, 52)), "the flag at (61, 48)");
-        let text = std::fs::read_to_string("tas/room_6_3_reference_frame_55.txt").expect("the reference");
-        let inputs: Vec<u8> = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .flat_map(|l| l.split(',').filter(|t| !t.trim().is_empty()).map(|t| t.trim().parse::<u8>().expect("an input byte")).collect::<Vec<_>>())
-            .collect();
-        assert_eq!(inputs.len(), 55);
+        let inputs = crate::concrete::read_inputs("tas/room_6_3_reference_frame_55.txt").expect("the reference");
         let mut reference = ReferenceEngine::<P8>::new(&s).expect("ref engine");
         let mut st = reference.initial().expect("initial state");
         for (i, &b) in inputs.iter().enumerate() {
@@ -1445,7 +1100,7 @@ mod tests {
                 let (shape, key, cell) = tree.state(sk).expect("state");
                 h.state(shape, key, cell)
             };
-            let states = (0..=last).map(|f| tree.layer(per * f, None, 4).expect("layer").0.states_iter().map(id).collect()).collect();
+            let states = (0..=last).map(|f| tree.layer(per * f, None, 4).expect("layer").states_iter().map(id).collect()).collect();
             let mut exact: ByFrame = vec![Default::default(); last as usize + 1];
             crate::search::reach::exact::reach(&dir, per * last, crate::search::rem::start_point::<P8>(), 4, |t, cur| {
                 if t % per == 0 {

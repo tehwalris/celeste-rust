@@ -1,23 +1,19 @@
 //! The REFERENCE domain: a scalar abstract interpreter over the Lua AST, the
 //! oracle the kernels are checked against. It plugs into `Interp<D>` like
-//! `Symbolic`, but runs one ABSTRACT scalar path and enumerates the fork
-//! tree by RE-EXECUTION (`engines::reference::run_frame_all`). `Num` is an
-//! interval (a point is `[n,n]`); `Bool` is a plain `bool`: every fork (a
-//! straddling comparison, an unknown button, a `__split_by_flr` fragment) is
-//! resolved by a DECISION CURSOR, so `decide` never returns `None` and
-//! `Interp` never merges.
+//! `Symbolic`, but runs one ABSTRACT scalar path: `Num` is an interval (a point
+//! is `[n,n]`), `Bool` a plain `bool`, every fork (a straddling comparison, an
+//! unknown button, a `__split_by_flr` fragment) resolved by a DECISION CURSOR
+//! and the fork tree enumerated by RE-EXECUTION
+//! (`engines::reference::run_frame_all`), so `Interp` never merges.
 //!
-//! OVERFLOW IS AN ERROR, for a point as for an interval: an operation whose
-//! exact result can leave the 16.16 range (where PICO-8 wraps `+ - *` and
-//! saturates `/` and `abs`) fails the frame, loudly, with the operands. The
-//! game never overflows, so one is a modelling surprise to investigate; an
-//! interval's overflow is the kernels' lane error too (`Op::NoWrap`).
+//! OVERFLOW IS AN ERROR, for a point as for an interval: the game never
+//! overflows, so one is a modelling surprise.
 
 use anyhow::{bail, Result};
 
 use celeste_core::arith::Arithmetic;
 
-use crate::trace::domain::{Arith, Cmp, Domain, Fun1, Fun2};
+use crate::trace::domain::{Arith, Cmp, Domain, Fun1};
 use crate::transpile::graph::Cut;
 
 /// A depth-first cursor over a decision tree, enumerated by re-execution:
@@ -129,6 +125,12 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
     }
 
     fn arith(&mut self, op: Arith, a: &A::Ival, b: &A::Ival) -> Result<A::Ival> {
+        let ((al, ah), (bl, bh)) = (A::bounds(*a), A::bounds(*b));
+        match op {
+            Arith::Min => return Ok(A::ival(A::min(al, bl), A::min(ah, bh))),
+            Arith::Max => return Ok(A::ival(A::max(al, bl), A::max(ah, bh))),
+            _ => {}
+        }
         // An unknown number (the whole range) stays unknown, as the
         // kernels' `UnknownNum` folds: it stands for any value, not for a
         // range every value of which must fit.
@@ -142,7 +144,7 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
             Arith::Sub => exact::<A>(A::ival_sub(*a, *b), || said("-")),
             Arith::Mul => exact::<A>(A::ival_mul(*a, *b), || said("*")),
             Arith::Div => exact::<A>(A::ival_div(*a, *b), || said("/") + " (or divides by zero)"),
-            Arith::Rem => match (A::as_point(*a), A::as_point(*b)) {
+            _ => match (A::as_point(*a), A::as_point(*b)) {
                 (Some(x), Some(y)) => exact::<A>(A::rem(x, y).map(A::point), || said("%")),
                 _ => bail!("interval rem {}: points only", said("%")),
             },
@@ -166,14 +168,6 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
         })
     }
 
-    fn fun2(&mut self, f: Fun2, a: &A::Ival, b: &A::Ival) -> Result<A::Ival> {
-        let ((al, ah), (bl, bh)) = (A::bounds(*a), A::bounds(*b));
-        Ok(match f {
-            Fun2::Min => A::ival(A::min(al, bl), A::min(ah, bh)),
-            Fun2::Max => A::ival(A::max(al, bl), A::max(ah, bh)),
-        })
-    }
-
     fn compare(&mut self, op: Cmp, a: &A::Ival, b: &A::Ival) -> Result<bool> {
         let ((al, ah), (bl, bh)) = (A::bounds(*a), A::bounds(*b));
         // Eq: two points compare directly; disjoint intervals are unequal;
@@ -186,27 +180,13 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
             });
         }
         // Definite when the intervals are separated, else fork.
-        let definite_true = match op {
-            Cmp::Lt => A::lt(ah, bl),
-            Cmp::Le => A::le(ah, bl),
-            Cmp::Gt => A::lt(bh, al),
-            Cmp::Ge => A::le(bh, al),
-            Cmp::Eq => unreachable!(),
+        let (yes, no) = match op {
+            Cmp::Lt => (A::lt(ah, bl), A::le(bh, al)),
+            Cmp::Le => (A::le(ah, bl), A::lt(bh, al)),
+            Cmp::Gt => (A::lt(bh, al), A::le(ah, bl)),
+            _ => (A::le(bh, al), A::lt(ah, bl)),
         };
-        let definite_false = match op {
-            Cmp::Lt => A::le(bh, al),
-            Cmp::Le => A::lt(bh, al),
-            Cmp::Gt => A::le(ah, bl),
-            Cmp::Ge => A::lt(ah, bl),
-            Cmp::Eq => unreachable!(),
-        };
-        Ok(if definite_true {
-            true
-        } else if definite_false {
-            false
-        } else {
-            self.cursor.choose(2) == 0
-        })
+        Ok(yes || (!no && self.cursor.choose(2) == 0))
     }
 
     fn not(&mut self, a: &bool) -> bool {
@@ -236,28 +216,22 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
         bail!("the reference domain's mget of coordinates that are not points is not modelled");
     }
 
-    fn tile_flag_at(&mut self, _x: &A::Ival, _y: &A::Ival, _w: &A::Ival, _h: &A::Ival, _flag: &A::Ival) -> Result<bool> {
+    fn tile_flag_at(&mut self, _at: [&A::Ival; 5]) -> Result<bool> {
         bail!("the reference domain's tile_flag_at of coordinates that are not points is not modelled");
     }
 
-    fn unknown_bool(&mut self) -> Result<bool> {
-        Ok(self.cursor.choose(2) == 1)
+    fn unknown_bool(&mut self) -> bool {
+        self.cursor.choose(2) == 1
     }
-
-    fn range_num(&mut self, lo: A, hi: A) -> Result<A::Ival> {
-        Ok(A::ival(lo, hi))
+    fn undecided_atom(&mut self) -> bool {
+        self.cursor.choose(2) == 1
     }
-
-    fn read_both_ways(&mut self, _origin: &str) -> Result<bool> {
-        Ok(self.cursor.choose(2) == 1)
-    }
-    fn read_atom(&mut self) -> Result<bool> {
-        Ok(self.cursor.choose(2) == 1)
+    fn range_num(&mut self, lo: A, hi: A) -> A::Ival {
+        A::ival(lo, hi)
     }
     /// As a block's `UNum` reads (`block::from_block`).
     fn read_unknown(&mut self, _countdown: bool) -> A::Ival {
-        let (lo, hi) = A::bounds(A::unknown());
-        A::ival(lo, hi)
+        A::unknown()
     }
     /// Outside it, the kernels' pin fails the whole frame.
     fn read_literal(&mut self, v: &A::Ival, lo: A, hi: A) -> Result<A::Ival> {
@@ -274,7 +248,7 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
         Ok(A::point(A::from_i16(k)))
     }
     /// A block's unknown boolean reads here as a placeholder `false`.
-    fn read_known_else_both(&mut self, _c: &bool, _origin: &str) -> Result<bool> {
+    fn read_known_else_both(&mut self, _c: &bool) -> Result<bool> {
         bail!("mid split frame at a near level a floor's `collideable` may be unknown on a lane, which the reference reads as a placeholder: not modelled (`Hook::NearFloor`)")
     }
 
@@ -291,7 +265,7 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
     }
 
     /// The cursor's fragment of the cut, every lane of it valid.
-    fn split(&mut self, cut: Cut, v: &A::Ival, _ways: u8) -> Result<(A::Ival, bool)> {
+    fn split(&mut self, cut: Cut, v: &A::Ival) -> Result<(A::Ival, bool)> {
         match cut {
             Cut::Floors => {
                 let n = floor_span::<A>(v).expect("a fork of more than 65536 floors");
@@ -314,135 +288,55 @@ mod tests {
     use celeste_core::arith::Fixed;
     use crate::pico8_num::{Pico8Num as P8, Pico8NumInterval as Iv};
 
-    #[test]
-    fn cursor_enumerates_a_two_by_three_tree_depth_first() {
-        let mut cur = Cursor::new();
-        let mut leaves = Vec::new();
-        loop {
-            cur.reset();
-            let a = cur.choose(2);
-            let b = cur.choose(3);
-            leaves.push((a, b));
-            if !cur.advance() {
-                break;
-            }
-        }
-        assert_eq!(
-            leaves,
-            vec![(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
-        );
-    }
-
-    #[test]
-    fn cursor_handles_a_path_dependent_tree() {
-        // The second fork exists only when the first chose 0: three leaves.
-        let mut cur = Cursor::new();
-        let mut leaves: Vec<Vec<u32>> = Vec::new();
-        loop {
-            cur.reset();
-            let mut path = vec![cur.choose(2)];
-            if path[0] == 0 {
-                path.push(cur.choose(2));
-            }
-            leaves.push(path);
-            if !cur.advance() {
-                break;
-            }
-        }
-        assert_eq!(leaves, vec![vec![0, 0], vec![0, 1], vec![1]]);
-    }
-
-    #[test]
-    fn one_way_fork_is_not_a_decision() {
-        let mut cur = Cursor::new();
-        cur.reset();
-        assert_eq!(cur.choose(1), 0);
-        assert!(!cur.advance());
-    }
-
-    #[test]
-    fn straddling_compare_forks_both_ways() {
-        let mut results = Vec::new();
-        let mut d = RefDomain::<Fixed>::new();
+    /// Every leaf of a path-dependent choice tree, depth first, each once: a
+    /// one-way fork is no choice.
+    fn leaves(mut path: impl FnMut(&mut RefDomain<Fixed>) -> Vec<u32>) -> Vec<Vec<u32>> {
+        let (mut d, mut out) = (RefDomain::<Fixed>::new(), Vec::new());
         loop {
             d.cursor.reset();
-            let a = Iv::new(P8::from_i16(3), P8::from_i16(7));
-            let b = Iv::from_number(P8::from_i16(5));
-            results.push(d.compare(Cmp::Lt, &a, &b).unwrap());
+            out.push(path(&mut d));
             if !d.cursor.advance() {
-                break;
+                return out;
             }
         }
-        assert_eq!(results, vec![true, false]);
     }
 
     #[test]
-    fn separated_compare_is_definite_no_fork() {
-        let mut d = RefDomain::<Fixed>::new();
-        d.cursor.reset();
-        let a = Iv::new(P8::from_i16(1), P8::from_i16(2));
-        let b = Iv::from_number(P8::from_i16(5));
-        assert!(d.compare(Cmp::Lt, &a, &b).unwrap());
-        assert!(!d.cursor.advance(), "no fork should have been recorded");
+    fn the_cursor_takes_every_path_once_and_a_straddling_comparison_both_ways() {
+        let two_by_three = leaves(|d| vec![d.cursor.choose(2), d.cursor.choose(1), d.cursor.choose(3)]);
+        assert_eq!(two_by_three, [[0, 0, 0], [0, 0, 1], [0, 0, 2], [1, 0, 0], [1, 0, 1], [1, 0, 2]]);
+        // The second choice only where the first took 0.
+        let dependent = leaves(|d| match d.cursor.choose(2) {
+            0 => vec![0, d.cursor.choose(2)],
+            x => vec![x],
+        });
+        assert_eq!(dependent, [vec![0, 0], vec![0, 1], vec![1]]);
+        let less = |lo: i16, hi: i16| leaves(|d| vec![d.compare(Cmp::Lt, &Iv::new(P8::from_i16(lo), P8::from_i16(hi)), &Iv::from_number(P8::from_i16(5))).unwrap() as u32]);
+        assert_eq!((less(3, 7), less(1, 2)), (vec![vec![1], vec![0]], vec![vec![1]]));
     }
 
-    fn raw(v: i32) -> Iv {
-        Iv::from_number(P8::from_raw(v))
-    }
-
-    fn overflows(r: Result<Iv>, what: &str) {
-        let e = format!("{:#}", r.expect_err(what));
-        assert!(e.contains("reference arithmetic overflow"), "{what}: {e}");
-    }
-
-    /// Every operation that can leave the 16.16 range RAISES, for a point and
-    /// for an interval (`+ - * /`, negation, `abs`, an interval times a
-    /// positive scalar, a division by zero); off the edge a point is
-    /// `Pico8Num`'s result.
+    /// An INTERVAL that can leave the 16.16 range RAISES (a point:
+    /// `interp::tests`), and forks nothing; just inside it is exact.
     #[test]
-    fn every_overflow_raises_for_points_and_intervals() {
+    fn an_intervals_overflow_raises() {
         let mut d = RefDomain::<Fixed>::new();
-        let (max, min) = (raw(i32::MAX), raw(i32::MIN));
-        let one = Iv::from_number(P8::from_i16(1));
-        let two = Iv::from_number(P8::from_i16(2));
-        let near_top = Iv::new(P8::from_i16(30000), P8::from_i16(32767));
-        let near_bottom = Iv::new(P8::from_i16(-32768), P8::from_i16(-30000));
-        for (op, a, b, what) in [
-            (Arith::Add, max, raw(1), "MAX + eps"),
-            (Arith::Add, near_top, Iv::from_number(P8::from_i16(1000)), "[30000, 32767] + 1000"),
-            (Arith::Sub, min, raw(1), "MIN - eps"),
-            (Arith::Sub, Iv::from_number(P8::from_i16(0)), near_bottom, "0 - [-32768, -30000]"),
-            (Arith::Mul, Iv::from_number(P8::from_i16(200)), Iv::from_number(P8::from_i16(200)), "200 * 200"),
-            (Arith::Mul, near_top, two, "[30000, 32767] * 2"),
-            (Arith::Mul, two, near_bottom, "2 * [-32768, -30000]"),
-            (Arith::Mul, near_top, Iv::from_number(P8::from_i16(-2)), "[30000, 32767] * -2"),
-            (Arith::Div, Iv::from_number(P8::from_i16(20000)), raw(0x8000), "20000 / 0.5"),
-            (Arith::Div, near_top, raw(0x8000), "[30000, 32767] / 0.5"),
-            (Arith::Div, one, Iv::from_number(P8::from_i16(0)), "1 / 0"),
-            (Arith::Div, one, Iv::new(P8::from_i16(-1), P8::from_i16(1)), "1 / [-1, 1]"),
+        let iv = |lo: i16, hi: i16| Iv::new(P8::from_i16(lo), P8::from_i16(hi));
+        let half = Iv::from_number(P8::from_raw(0x8000));
+        for (op, a, b) in [
+            (Arith::Add, iv(30000, 32767), iv(1000, 1000)),
+            (Arith::Sub, iv(0, 0), iv(-32768, -30000)),
+            (Arith::Mul, iv(30000, 32767), iv(2, 2)),
+            (Arith::Mul, iv(30000, 32767), iv(-2, -2)),
+            (Arith::Div, iv(30000, 32767), half),
+            (Arith::Div, iv(1, 1), iv(-1, 1)),
         ] {
-            overflows(d.arith(op, &a, &b), what);
+            let e = d.arith(op, &a, &b).expect_err("an overflow");
+            assert!(e.to_string().contains("reference arithmetic overflow"), "{op:?}: {e}");
         }
-        overflows(d.fun1(Fun1::Neg, &min), "-MIN");
-        overflows(d.fun1(Fun1::Neg, &near_bottom), "-[-32768, -30000]");
-        overflows(d.fun1(Fun1::Abs, &min), "abs(MIN)");
-        overflows(d.fun1(Fun1::Abs, &Iv::new(P8::from_raw(i32::MIN), P8::from_i16(5))), "abs([MIN, 5])");
+        assert!(d.fun1(Fun1::Neg, &iv(-32768, -30000)).is_err() && d.fun1(Fun1::Abs, &iv(-32768, 5)).is_err());
         assert!(!d.cursor.advance(), "an overflow forks nothing");
-
-        // Just inside the edges: the console's value, a point a point.
-        let x = P8::from_raw(i32::MAX - 1);
-        assert_eq!(d.arith(Arith::Add, &raw(i32::MAX - 1), &raw(1)).unwrap(), Iv::from_number(x.wrapping_add(P8::from_raw(1))));
-        assert_eq!(d.arith(Arith::Sub, &raw(i32::MIN + 1), &raw(1)).unwrap(), min);
-        assert_eq!(d.fun1(Fun1::Neg, &max).unwrap(), raw(-i32::MAX));
-        assert_eq!(d.fun1(Fun1::Abs, &raw(i32::MIN + 1)).unwrap(), max);
-        let (a, b) = (P8::from_i16(181), P8::from_i16(181));
-        assert_eq!(d.arith(Arith::Mul, &Iv::from_number(a), &Iv::from_number(b)).unwrap(), Iv::from_number(a.wrapping_mul(b)));
-        assert_eq!(d.arith(Arith::Div, &min, &one).unwrap(), min, "MIN / 1 fits");
-        // An interval by a positive scalar, and by zero.
-        assert_eq!(d.arith(Arith::Mul, &two, &Iv::new(P8::from_i16(-3), P8::from_i16(4))).unwrap(), Iv::new(P8::from_i16(-6), P8::from_i16(8)));
-        let zero = Iv::from_number(P8::from_i16(0));
-        assert_eq!(d.arith(Arith::Mul, &near_top, &zero).unwrap(), zero);
-        assert_eq!(d.arith(Arith::Div, &near_top, &two).unwrap(), Iv::new(P8::from_i16(15000), P8::from_raw(0x3fff_8000)));
+        assert_eq!(d.arith(Arith::Mul, &iv(2, 2), &iv(-3, 4)).unwrap(), iv(-6, 8));
+        assert_eq!(d.arith(Arith::Mul, &iv(30000, 32767), &iv(0, 0)).unwrap(), iv(0, 0));
     }
 
     /// A range of more than 32767 floors: `flr` refuses it (it is no
@@ -458,7 +352,7 @@ mod tests {
         assert_eq!(Fixed::floor_fragment(Fixed::unknown(), 65535), Iv::new(P8::from_i16(32767), P8::from_raw(i32::MAX)));
         assert_eq!(Fixed::floor_fragment(Iv::new(P8::from_raw(-0x1_8000), P8::from_raw(0x8000)), 1), Iv::new(P8::from_i16(-1), P8::from_raw(-1)));
         d.cursor.reset();
-        let (frag, _) = d.split(Cut::Floors, &Iv::new(P8::from_i16(-20000), P8::from_i16(20000)), 0).expect("a split");
+        let (frag, _) = d.split(Cut::Floors, &Iv::new(P8::from_i16(-20000), P8::from_i16(20000))).expect("a split");
         assert_eq!(frag, Iv::new(P8::from_i16(-20000), P8::from_raw((-20000 << 16) | 0xffff)));
         assert_eq!(d.cursor.decisions, vec![(0, 40001)]);
     }

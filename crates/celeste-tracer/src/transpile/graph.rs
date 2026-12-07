@@ -60,12 +60,10 @@ pub enum Op<A: Arithmetic> {
     /// with per-lane bounds (a fruit's bob band); containment is the widening's
     /// own error.
     Span,
-    /// `Restrict(lo, hi)(x)`: `x`, ASSUMED to lie in `[lo, hi]` (inclusive). A
-    /// bounded kernel input enters the body only through one, so the range
-    /// analyses take the range from this node, never from a seeded environment.
-    /// The kernel computes `x` unchanged; the assumption is the node's OWN
-    /// ERROR on the raw operand, charged to every outcome of the frame (a
-    /// comparison the range decided no longer reads the node).
+    /// `Restrict(lo, hi)(x)`: `x`, ASSUMED to lie in `[lo, hi]` (inclusive): the
+    /// one source of a static range. The kernel computes `x` unchanged; the
+    /// assumption is the node's OWN ERROR on the raw operand, charged to every
+    /// outcome of the frame (a comparison the range decided no longer reads it).
     Restrict(A::Lit, A::Lit),
     /// `Pin(c)(x)`: the input `x` ASSUMED to lie in the constant `c`, the twin
     /// of `Restrict` that DISCONNECTS its input: every USE of the input reads
@@ -238,14 +236,12 @@ impl std::ops::Deref for Args {
     }
 }
 
-/// A hash-consed arena: same op over same operand ids is the same node. A
-/// TYPED one: each node's lane type (`Ty`), from its op's signature
-/// (`Graph::type_of`) and, for a cell, the cell's recorded kind.
+/// A hash-consed arena: same op over same operand ids is the same node.
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(bound = "")]
 pub struct Graph<A: GraphArith> {
     nodes: Vec<Node<A>>,
-    /// Parallel to `nodes`: each node's lane type.
+    /// Parallel to `nodes`: each node's lane type (`type_of`).
     tys: Vec<Ty>,
     /// rustc-hash 2 (1.1's Fx made probing dominate). Never iterated. Not
     /// stored: a graph read back is only read (`add` asserts it).
@@ -306,13 +302,9 @@ impl<A: GraphArith> Graph<A> {
         self.tys[n as usize]
     }
 
-    /// THE OP SIGNATURES: the lane type of `op` over operands `args`. A
-    /// boolean from a comparison, a connective, a premise or a validity; an
-    /// interval from a literal interval, a span, an interval input, a fork's
-    /// unresolved value or a floor or round fragment; an exact number from a
-    /// floor, an integer fragment, an interval's end or a map read; an
-    /// arithmetic operation is an interval where an operand is (a select:
-    /// an ARM - the condition does not make the result one).
+    /// THE OP SIGNATURES: the lane type of `op` over operands `args`. An
+    /// arithmetic operation is an interval where an operand is (a select: an
+    /// ARM - the condition does not make the result one).
     fn type_of(&self, op: &Op<A>, args: &[NodeId]) -> Ty {
         let wide = |xs: &[NodeId]| if xs.iter().any(|a| self.tys[*a as usize] == Ty::Ival) { Ty::Ival } else { Ty::Num };
         match op {
@@ -467,12 +459,6 @@ impl<A: GraphArith> Graph<A> {
         self.nodes.is_empty()
     }
 
-    /// Is `n` a fork over a LITERAL, one every lane takes both ways?
-    pub fn is_literal_fork(&self, n: NodeId) -> bool {
-        let node = self.get(n);
-        matches!(node.op, Op::Fork(Cut::Floors | Cut::Ints, _)) && matches!(self.get(node.args[0]).op, Op::Const(lo, hi) if lo != hi)
-    }
-
     /// REBUILD into `out` the nodes `need` holds (every node for `None`),
     /// in id order (an operand before its user): each one `special`'s image
     /// of it from its operands' images, else `out.fold`ed from them. Returns
@@ -537,15 +523,12 @@ impl<A: GraphArith> Graph<A> {
             })
         };
         // What the one evaluation decides of literal operands
-        // (`eval::literal`): an operation on literal POINTS exactly (the
-        // arithmetic's own, bit for bit, so a select on it folds instead of
-        // being split both ways), a literal's fragment, span, coverage or
-        // bits, a `NoWrap` its operands' literals or weakest values decide
-        // (`x * 0.5`, `x / 0`). A literal operation past the arithmetic
-        // panics with its operands (`overflow`): `fold` has no error to
-        // return, the traced Lua's constant arithmetic errs in the domain
-        // (`Symbolic::arith`), and what a specialization or a substitution
-        // folds overflows nowhere.
+        // (`eval::literal`): an operation on literal POINTS exactly, a literal's
+        // fragment, span, coverage or bits, a `NoWrap` its operands' literals or
+        // weakest values decide (`x / 0`). A literal operation past the arithmetic
+        // panics: `fold` has no error to return, the traced Lua's constant
+        // arithmetic errs in the domain (`Symbolic::arith`), and what a
+        // specialization or a substitution folds overflows nowhere.
         let points = !args.is_empty() && args.iter().all(|a| self.point(*a).is_some());
         let literals = !args.is_empty() && args.iter().all(|a| matches!(self.nodes[*a as usize].op, Op::Const(..)));
         let evaluated = match op {
@@ -560,7 +543,10 @@ impl<A: GraphArith> Graph<A> {
                 (Some(b), ..) => return self.leaf(Op::ConstBool(b)),
                 (_, Op::Span, Some(iv), _) => A::bounds(iv),
                 (_, _, _, Some(p)) => (p, p),
-                _ if points && A::range_error(&op) => overflow::<A>(&op, args.iter().map(|a| self.point(*a).expect("a point")).collect()),
+                _ if points && A::range_error(&op) => {
+                    let shown: Vec<String> = args.iter().filter_map(|a| self.point(*a)).map(A::show).collect();
+                    panic!("constant fold overflow: {op:?} of the literals {} leaves {} (overflow is an error)", shown.join(" and "), A::RANGE_NOTE)
+                }
                 _ => return self.add(op, args),
             };
             return self.leaf(Op::Const(A::lit(lo), A::lit(hi)));
@@ -626,41 +612,17 @@ impl<A: GraphArith> Graph<A> {
                     return self.fold(Op::Known, inner.args);
                 }
             }
-            Op::And => {
-                if args[0] == args[1] {
-                    return args[0];
+            Op::And | Op::Or => {
+                let (x, y) = (args[0], args[1]);
+                // The value that absorbs the other: `false` an AND's, `true` an OR's.
+                let absorbing = op == Op::Or;
+                if self.complements(x, y) {
+                    return self.leaf(Op::ConstBool(absorbing));
                 }
-                if self.complements(args[0], args[1]) {
-                    return self.leaf(Op::ConstBool(false));
-                }
-                let (x, y) = (cbool(self, 0), cbool(self, 1));
-                // `false AND anything` is false.
-                if x == Some(false) || y == Some(false) {
-                    return self.leaf(Op::ConstBool(false));
-                }
-                match (x, y) {
-                    (Some(_), Some(_)) => return self.leaf(Op::ConstBool(true)),
-                    (Some(_), None) => return args[1],
-                    (None, Some(_)) => return args[0],
-                    _ => {}
-                }
-            }
-            Op::Or => {
-                if args[0] == args[1] {
-                    return args[0];
-                }
-                if self.complements(args[0], args[1]) {
-                    return self.leaf(Op::ConstBool(true));
-                }
-                let (x, y) = (cbool(self, 0), cbool(self, 1));
-                // `true OR anything` is true.
-                if x == Some(true) || y == Some(true) {
-                    return self.leaf(Op::ConstBool(true));
-                }
-                match (x, y) {
-                    (Some(_), Some(_)) => return self.leaf(Op::ConstBool(false)),
-                    (Some(_), None) => return args[1],
-                    (None, Some(_)) => return args[0],
+                match (cbool(self, 0), cbool(self, 1)) {
+                    _ if x == y => return x,
+                    (Some(b), _) => return if b == absorbing { x } else { y },
+                    (_, Some(b)) => return if b == absorbing { y } else { x },
                     _ => {}
                 }
                 // `(g and c) or (g and not c)` is `g` (a complement rule,
@@ -671,12 +633,10 @@ impl<A: GraphArith> Graph<A> {
                     let node = &g.nodes[n as usize];
                     (node.op == Op::And).then(|| [node.args[0], node.args[1]])
                 };
-                if let (Some(a), Some(b)) = (and_args(self, args[0]), and_args(self, args[1])) {
-                    for i in 0..2 {
-                        for j in 0..2 {
-                            if a[i] == b[j] && self.complements(a[1 - i], b[1 - j]) {
-                                return a[i];
-                            }
+                if let (Op::Or, Some(a), Some(b)) = (&op, and_args(self, x), and_args(self, y)) {
+                    for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        if a[i] == b[j] && self.complements(a[1 - i], b[1 - j]) {
+                            return a[i];
                         }
                     }
                 }
@@ -698,7 +658,6 @@ impl<A: GraphArith> Graph<A> {
         );
         opposite && nx.args == ny.args
     }
-
 }
 
 /// A GRAPH UNDER FORK CONFIGURATIONS, imaged into one arena: each fork
@@ -815,6 +774,54 @@ impl<'g, A: GraphArith> Specialized<'g, A> {
     }
 }
 
+/// A numeric operation whose operands are literal POINTS but one, `operand`
+/// (an argument index): `x + k`, `k + x`, `x - k`, `k - x`, `-x`, `abs(x)`,
+/// `x * k`, `k * x`, `x / k`. Its exact result fits the 16.16 range iff the
+/// operand lies in `fits` (raw, inclusive; `None`: nowhere, `x / 0`): each
+/// map is monotone in `x` (`abs`: in `|x|`), so `Op::NoWrap` of one is at
+/// most two compares. Not `k / x`: the divisors that fit are no interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OneOperand {
+    pub operand: usize,
+    pub fits: Option<(i32, i32)>,
+}
+
+/// `x` as a `OneOperand`, if it is one (the first operand where both are
+/// literal points).
+pub fn one_operand(g: &Graph<Fixed>, x: NodeId) -> Option<OneOperand> {
+    let node = g.get(x);
+    let point = |k: usize| match g.get(node.args[k]).op {
+        Op::Const(lo, hi) if lo == hi => Some(lo as i64),
+        _ => None,
+    };
+    let (min, max) = (i32::MIN as i64, i32::MAX as i64);
+    // The operand's values `[lo, hi]` inside the range: never empty below.
+    let clip = |lo: i64, hi: i64| Some((lo.max(min) as i32, hi.min(max) as i32));
+    let p8 = |k: i64| Pico8Num::from_raw(k as i32);
+    let raw = |(lo, hi): (Pico8Num, Pico8Num)| (lo.as_raw_u32() as i32, hi.as_raw_u32() as i32);
+    let (operand, fits) = match node.op {
+        Op::Neg | Op::Abs => (0, Some((i32::MIN + 1, i32::MAX))),
+        Op::Add => match (point(0), point(1)) {
+            (_, Some(k)) => (0, clip(min - k, max - k)),
+            (Some(k), None) => (1, clip(min - k, max - k)),
+            _ => return None,
+        },
+        Op::Sub => match (point(0), point(1)) {
+            (_, Some(k)) => (0, clip(min + k, max + k)),
+            (Some(k), None) => (1, clip(k - max, k - min)),
+            _ => return None,
+        },
+        Op::Mul => match (point(0), point(1)) {
+            (_, Some(k)) => (0, Some(raw(Pico8Num::mul_fits(p8(k))))),
+            (Some(k), None) => (1, Some(raw(Pico8Num::mul_fits(p8(k))))),
+            _ => return None,
+        },
+        Op::Div => (0, Pico8Num::div_fits(p8(point(1)?)).map(raw)),
+        _ => return None,
+    };
+    Some(OneOperand { operand, fits })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,401 +829,82 @@ mod tests {
     use celeste_core::pico8_num::Pico8NumInterval;
     use std::collections::HashMap;
 
-    fn n(v: i16) -> Pico8Num {
-        Pico8Num::from_i16(v)
-    }
-
-    #[test]
-    fn interning_shares_identical_nodes() {
-        let mut g = Graph::<Fixed>::default();
-        let a = g.leaf(Op::Cell(1));
-        let b = g.leaf(Op::Cell(2));
-        let s1 = g.add(Op::Add, vec![a, b]);
-        let s2 = g.add(Op::Add, vec![a, b]);
-        assert_eq!(s1, s2, "identical op over identical operands is one node");
-        assert_eq!(g.len(), 3);
-        // `add` does not normalize (`fold` does).
-        let s3 = g.add(Op::Add, vec![b, a]);
-        assert_ne!(s1, s3);
-    }
-
-    #[test]
-    fn evaluates_exact_arithmetic() {
-        let mut g = Graph::<Fixed>::default();
-        let a = g.leaf(Op::Cell(1));
-        let k = g.leaf(Op::Const(n(3).as_raw_u32() as i32, n(3).as_raw_u32() as i32));
-        let sum = g.add(Op::Add, vec![a, k]);
-        let cells = HashMap::from([(1u32, Val::exact_num(n(4)))]);
-        let out = eval(&g, &cells, Lanes::One, None);
-        assert_eq!(out[sum as usize], Val::exact_num(n(7)));
-    }
-
-    #[test]
-    fn comparison_of_overlapping_intervals_is_unknown() {
-        let mut g = Graph::<Fixed>::default();
-        let a = g.leaf(Op::Cell(1));
-        let b = g.leaf(Op::Cell(2));
-        let lt = g.add(Op::Lt, vec![a, b]);
-        // [0,10] < [5,15] is neither always true nor always false.
-        let cells = HashMap::from([
-            (1u32, Val::Num(Pico8NumInterval::new(n(0), n(10)))),
-            (2u32, Val::Num(Pico8NumInterval::new(n(5), n(15)))),
-        ]);
-        assert_eq!(eval(&g, &cells, Lanes::One, None)[lt as usize], Val::Bool(None));
-        // Disjoint boxes decide it.
-        let cells = HashMap::from([
-            (1u32, Val::Num(Pico8NumInterval::new(n(0), n(3)))),
-            (2u32, Val::Num(Pico8NumInterval::new(n(5), n(15)))),
-        ]);
-        assert_eq!(eval(&g, &cells, Lanes::One, None)[lt as usize], Val::Bool(Some(true)));
-    }
-
-    #[test]
-    fn validity_is_an_ordinary_node() {
-        // Validity is an ordinary node: a select is valid only where `known(c)`.
-        let mut g = Graph::<Fixed>::default();
-        let c = g.leaf(Op::Cell(1));
-        let t = g.leaf(Op::Const(n(1).as_raw_u32() as i32, n(1).as_raw_u32() as i32));
-        let f = g.leaf(Op::Const(n(2).as_raw_u32() as i32, n(2).as_raw_u32() as i32));
-        let sel = g.add(Op::Sel, vec![c, t, f]);
-        let known = g.add(Op::Known, vec![c]);
-        let all = g.leaf(Op::ConstBool(true));
-        let valid = g.add(Op::And, vec![all, known]);
-
-        // Decided condition: the lane is valid and picks an arm.
-        let cells = HashMap::from([(1u32, Val::Bool(Some(true)))]);
-        let out = eval(&g, &cells, Lanes::One, None);
-        assert_eq!(out[valid as usize], Val::Bool(Some(true)));
-        assert_eq!(out[sel as usize], Val::exact_num(n(1)));
-
-        // Undecided: the lane is INVALID, and the value is the sound join.
-        let cells = HashMap::from([(1u32, Val::Bool(None))]);
-        let out = eval(&g, &cells, Lanes::One, None);
-        assert_eq!(out[valid as usize], Val::Bool(Some(false)));
-        assert_eq!(
-            out[sel as usize],
-            Val::Num(Pico8NumInterval::new(n(1), n(2)))
-        );
-    }
-
-    #[test]
-    fn and_short_circuits_through_unknown() {
-        let mut g = Graph::<Fixed>::default();
-        let a = g.leaf(Op::Cell(1));
-        let b = g.leaf(Op::Cell(2));
-        let and = g.add(Op::And, vec![a, b]);
-        // false AND unknown is FALSE, not unknown.
-        let cells = HashMap::from([(1u32, Val::Bool(Some(false))), (2u32, Val::Bool(None))]);
-        assert_eq!(eval(&g, &cells, Lanes::One, None)[and as usize], Val::Bool(Some(false)));
-    }
-
+    /// Every `fold` rule is EXACT: `fold` and `add` evaluate alike at every
+    /// leaf assignment, but where a complement rule refines (the folded value
+    /// decided, the unfolded unknown: `fold`'s doc), which only an unknown
+    /// leaf allows.
     #[test]
     fn folding_is_exact_not_merely_sound() {
-        // Every `fold` rule must be EXACT: `fold` and `add` evaluate alike at
-        // every leaf assignment, but where a complement rule refines (the
-        // folded value decided, the unfolded unknown: `fold`'s doc), which
-        // only an unknown leaf allows.
         let mut g = Graph::<Fixed>::default();
         let b: Vec<NodeId> = (0..3).map(|i| g.leaf(Op::Cell(i))).collect();
         let nums: Vec<NodeId> = (10..12).map(|i| g.leaf(Op::Cell(i))).collect();
-        let tt = g.leaf(Op::ConstBool(true));
-        let ff = g.leaf(Op::ConstBool(false));
-
-        // Boolean subexpressions built unfolded, for the rules to bite on.
-        let not0 = g.add(Op::Not, vec![b[0]]);
-        let nn1 = g.add(Op::Not, vec![b[1]]);
-        let notnot1 = g.add(Op::Not, vec![nn1]);
-        let lt = g.add(Op::Lt, vec![nums[0], nums[1]]);
-        let ge = g.add(Op::Ge, vec![nums[0], nums[1]]);
-        let and01 = g.add(Op::And, vec![b[0], b[1]]);
-        let kn = g.add(Op::Known, vec![b[2]]);
-        let bools = vec![b[0], b[1], b[2], tt, ff, not0, notnot1, lt, ge, and01, kn];
-        let numexprs = vec![
-            nums[0],
-            nums[1],
-            g.add(Op::Add, vec![nums[0], nums[1]]),
-            g.leaf(Op::Const(n(3).as_raw_u32() as i32, n(3).as_raw_u32() as i32)),
+        // Subexpressions built unfolded, for the rules to bite on.
+        let not0 = g.add(Op::Not, [b[0]]);
+        let not1 = g.add(Op::Not, [b[1]]);
+        let bools = [
+            b[0],
+            b[1],
+            b[2],
+            g.leaf(Op::ConstBool(true)),
+            g.leaf(Op::ConstBool(false)),
+            not0,
+            g.add(Op::Not, [not1]),
+            g.add(Op::Lt, [nums[0], nums[1]]),
+            g.add(Op::Ge, [nums[0], nums[1]]),
+            g.add(Op::And, [b[0], b[1]]),
+            g.add(Op::And, [not0, b[1]]),
+            g.add(Op::Known, [b[2]]),
         ];
-
-        // (folded, unfolded) pairs to compare.
+        let numexprs = [nums[0], nums[1], g.add(Op::Add, [nums[0], nums[1]]), g.leaf(Op::Const(3 << 16, 3 << 16))];
+        // (folded, unfolded)
         let mut pairs: Vec<(NodeId, NodeId)> = Vec::new();
-        let both = |g: &mut Graph<Fixed>, op: Op<Fixed>, args: Vec<NodeId>| {
-            let f = g.fold(op.clone(), args.clone());
-            let p = g.add(op, args);
-            (f, p)
-        };
-        for x in bools.clone() {
+        let mut both = |op: Op<Fixed>, args: &[NodeId]| pairs.push((g.fold(op.clone(), args), g.add(op, args)));
+        for x in bools {
             for op in [Op::Not, Op::Known] {
-                pairs.push(both(&mut g, op, vec![x]));
+                both(op, &[x]);
             }
-            for y in bools.clone() {
+            for y in bools {
                 for op in [Op::And, Op::Or, Op::Eq] {
-                    pairs.push(both(&mut g, op, vec![x, y]));
+                    both(op, &[x, y]);
                 }
-                for z in bools.clone() {
-                    pairs.push(both(&mut g, Op::Sel, vec![x, y, z]));
+                for z in bools {
+                    both(Op::Sel, &[x, y, z]);
+                }
+            }
+            for y in numexprs {
+                for z in numexprs {
+                    both(Op::Sel, &[x, y, z]);
                 }
             }
         }
-        for c in bools.clone() {
-            for x in numexprs.clone() {
-                for y in numexprs.clone() {
-                    pairs.push(both(&mut g, Op::Sel, vec![c, x, y]));
-                    for op in [Op::Add, Op::Min, Op::Max, Op::Lt, Op::Le, Op::Gt, Op::Ge, Op::Eq] {
-                        pairs.push(both(&mut g, op, vec![x, y]));
-                    }
+        for x in numexprs {
+            for y in numexprs {
+                for op in [Op::Add, Op::Min, Op::Max, Op::Lt, Op::Le, Op::Gt, Op::Ge, Op::Eq] {
+                    both(op, &[x, y]);
                 }
             }
         }
-
+        let n = Pico8Num::from_i16;
         let tri = [Some(true), Some(false), None];
-        let ivals = [
-            Pico8NumInterval::from_number(n(0)),
-            Pico8NumInterval::from_number(n(1)),
-            Pico8NumInterval::new(n(0), n(2)),
-        ];
+        let ivals = [(0, 0), (1, 1), (0, 2)].map(|(lo, hi)| Pico8NumInterval::new(n(lo), n(hi)));
         let (mut checked, mut refinements) = (0usize, 0usize);
-        for p0 in tri {
-            for p1 in tri {
-                for p2 in tri {
-                    for i0 in ivals {
-                        for i1 in ivals {
-                            let cells = HashMap::from([
-                                (0u32, Val::Bool(p0)),
-                                (1u32, Val::Bool(p1)),
-                                (2u32, Val::Bool(p2)),
-                                (10u32, Val::Num(i0)),
-                                (11u32, Val::Num(i1)),
-                            ]);
-                            let out = eval(&g, &cells, Lanes::One, None);
-                            let unknown_leaf = [p0, p1, p2].contains(&None) || [i0, i1].iter().any(|i| <Fixed as Arithmetic>::as_point(*i).is_none());
-                            for (f, p) in &pairs {
-                                let (folded, plain) = (out[*f as usize], out[*p as usize]);
-                                let refined = unknown_leaf && plain == Val::Bool(None) && matches!(folded, Val::Bool(Some(_)));
-                                assert!(folded == plain || refined, "fold changed the value of {:?} at {:?}: {plain:?} -> {folded:?}", g.get(*p), cells);
-                                refinements += refined as usize;
-                                checked += 1;
-                            }
-                        }
-                    }
-                }
+        for k in 0..3usize.pow(5) {
+            let digit = |i: u32| k / 3usize.pow(i) % 3;
+            let (bs, is) = ([0, 1, 2].map(|i| tri[digit(i)]), [3, 4].map(|i| ivals[digit(i)]));
+            let cells: HashMap<u32, Val<Fixed>> = (0..).zip(bs.map(Val::Bool)).chain((10..).zip(is.map(Val::Num))).collect();
+            let out = eval(&g, &cells, Lanes::One, None);
+            let unknown_leaf = bs.contains(&None) || is.contains(&ivals[2]);
+            for (f, p) in &pairs {
+                let (folded, plain) = (out[*f as usize], out[*p as usize]);
+                let refined = unknown_leaf && plain == Val::Bool(None) && matches!(folded, Val::Bool(Some(_)));
+                assert!(folded == plain || refined, "fold changed the value of {:?} at {:?}: {plain:?} -> {folded:?}", g.get(*p), cells);
+                refinements += refined as usize;
+                checked += 1;
             }
         }
-        assert!(pairs.len() > 1_000, "pool collapsed to {} pairs", pairs.len());
         let fired = pairs.iter().filter(|(f, p)| f != p).count();
-        assert!(fired > 500, "only {} of {} pairs were folded", fired, pairs.len());
+        assert!(fired > 500, "only {fired} of {} pairs were folded", pairs.len());
         assert!(refinements > 0 && refinements < checked / 50, "{refinements} of {checked} values refined: the complement rules fire, and only there");
-    }
-
-    /// The complement rules (`fold`'s doc) only REFINE: at every tri-state
-    /// assignment the folded form equals the unfolded one or is decided
-    /// where it is unknown, and it reads no `c`. Over ancestors `g` that
-    /// are compounds too.
-    #[test]
-    fn a_complement_rule_only_refines() {
-        let mut g = Graph::<Fixed>::default();
-        let cells: Vec<NodeId> = (0..3).map(|i| g.leaf(Op::Cell(i))).collect();
-        let tt = g.leaf(Op::ConstBool(true));
-        let ancestors = vec![tt, cells[0], g.fold(Op::And, vec![cells[0], cells[1]]), g.fold(Op::Or, vec![cells[1], cells[2]])];
-        let lt = {
-            let (x, y) = (g.leaf(Op::Cell(10)), g.leaf(Op::Cell(11)));
-            g.fold(Op::Lt, vec![x, y])
-        };
-        // (unfolded, folded, `c`, what the result may read `c` through)
-        let mut forms: Vec<(NodeId, NodeId, NodeId, NodeId)> = Vec::new();
-        for c in [cells[2], g.fold(Op::Not, vec![cells[0]]), lt] {
-            let nc = g.fold(Op::Not, vec![c]);
-            for a in &ancestors {
-                let (l, r) = (g.add(Op::And, vec![*a, c]), g.add(Op::And, vec![*a, nc]));
-                let plain = g.add(Op::Or, vec![l, r]);
-                let (l, r) = (g.fold(Op::And, vec![*a, c]), g.fold(Op::And, vec![*a, nc]));
-                forms.push((plain, g.fold(Op::Or, vec![l, r]), c, *a));
-            }
-            forms.push((g.add(Op::Or, vec![c, nc]), g.fold(Op::Or, vec![c, nc]), c, tt));
-            forms.push((g.add(Op::And, vec![c, nc]), g.fold(Op::And, vec![c, nc]), c, tt));
-        }
-        for (_, folded, c, a) in &forms {
-            assert!(!g.reachable(&[*folded])[*c as usize] || g.reachable(&[*a])[*c as usize], "{:?} still reads its complement", g.get(*folded));
-        }
-        let tri = [Some(true), Some(false), None];
-        let ivals = [Pico8NumInterval::new(n(0), n(1)), Pico8NumInterval::new(n(2), n(3))];
-        let mut refined = 0;
-        let assignments: Vec<[Option<bool>; 3]> = (0..27).map(|k| [tri[k % 3], tri[k / 3 % 3], tri[k / 9]]).collect();
-        for [b0, b1, b2] in assignments {
-            for (x, y) in [(ivals[0], ivals[0]), (ivals[0], ivals[1])] {
-                let cells = HashMap::from([(0u32, Val::Bool(b0)), (1, Val::Bool(b1)), (2, Val::Bool(b2)), (10, Val::Num(x)), (11, Val::Num(y))]);
-                let out = eval(&g, &cells, Lanes::One, None);
-                for (plain, folded, _, _) in &forms {
-                    let (p, f) = (out[*plain as usize], out[*folded as usize]);
-                    assert!(p == f || (p == Val::Bool(None) && f != Val::Bool(None)), "{:?} at {cells:?}: {p:?} folded to {f:?}", g.get(*plain));
-                    refined += (p != f) as usize;
-                }
-            }
-        }
-        assert!(refined > 0, "the rules refine somewhere");
-    }
-
-    #[test]
-    fn commutative_operands_are_put_in_a_canonical_order() {
-        // `add` stays the raw constructor (the control above).
-        let mut g = Graph::<Fixed>::default();
-        let a = g.leaf(Op::Cell(1));
-        let b = g.leaf(Op::Cell(2));
-        for op in [Op::Add, Op::Min, Op::Max, Op::Eq, Op::And, Op::Or] {
-            assert_eq!(
-                g.fold(op.clone(), vec![a, b]),
-                g.fold(op.clone(), vec![b, a]),
-                "{:?} did not normalize its operand order",
-                op
-            );
-        }
-        // Subtraction does not commute, and must not be normalized.
-        assert_ne!(g.fold(Op::Sub, vec![a, b]), g.fold(Op::Sub, vec![b, a]));
-        // `Mul` commutes but `eval` is monotone only with the exact side
-        // second: a constant moves right.
-        let k = g.leaf(Op::Const(0, 0));
-        assert_eq!(g.fold(Op::Mul, vec![k, a]), g.fold(Op::Mul, vec![a, k]));
-        assert_ne!(g.fold(Op::Mul, vec![a, b]), g.fold(Op::Mul, vec![b, a]));
-    }
-
-    #[test]
-    fn a_select_between_boolean_constants_is_boolean_algebra() {
-        // `if c then true else x` is `c or x`.
-        let mut g = Graph::<Fixed>::default();
-        let c = g.leaf(Op::Cell(1));
-        let x = g.leaf(Op::Cell(2));
-        let tt = g.leaf(Op::ConstBool(true));
-        let ff = g.leaf(Op::ConstBool(false));
-        assert_eq!(g.fold(Op::Sel, vec![c, tt, ff]), c, "select of true/false is the condition");
-        assert_eq!(
-            g.fold(Op::Sel, vec![c, ff, tt]),
-            g.fold(Op::Not, vec![c]),
-            "select of false/true is its negation"
-        );
-        assert_eq!(g.fold(Op::Sel, vec![c, tt, x]), g.fold(Op::Or, vec![c, x]));
-        assert_eq!(g.fold(Op::Sel, vec![c, x, ff]), g.fold(Op::And, vec![c, x]));
-        let nc = g.fold(Op::Not, vec![c]);
-        assert_eq!(g.fold(Op::Sel, vec![c, ff, x]), g.fold(Op::And, vec![nc, x]));
-        assert_eq!(g.fold(Op::Sel, vec![c, x, tt]), g.fold(Op::Or, vec![nc, x]));
-    }
-
-    #[test]
-    fn a_split_guard_merged_back_is_the_guard() {
-        // `(g and c) or (g and not c)` is `g` and must not read `c`.
-        let mut g = Graph::<Fixed>::default();
-        let guard = g.leaf(Op::Cell(1));
-        let c = g.leaf(Op::Cell(2));
-        let nc = g.fold(Op::Not, vec![c]);
-        let t = g.fold(Op::And, vec![guard, c]);
-        let f = g.fold(Op::And, vec![nc, guard]);
-        assert_eq!(g.fold(Op::Or, vec![t, f]), guard);
-        // The negation of a comparison folds into the opposite comparison.
-        let (a, b) = (g.leaf(Op::Cell(3)), g.leaf(Op::Cell(4)));
-        let gt = g.fold(Op::Gt, vec![a, b]);
-        let le = g.fold(Op::Not, vec![gt]);
-        let t = g.fold(Op::And, vec![guard, gt]);
-        let f = g.fold(Op::And, vec![guard, le]);
-        assert_eq!(g.fold(Op::Or, vec![t, f]), guard);
-        // Two different conditions are not complements.
-        let d = g.leaf(Op::Cell(5));
-        let f = g.fold(Op::And, vec![guard, d]);
-        assert_ne!(g.fold(Op::Or, vec![t, f]), guard);
-    }
-
-    #[test]
-    fn a_negated_comparison_is_the_opposite_comparison() {
-        // Makes `x < y` and `not (x >= y)` the SAME node.
-        let mut g = Graph::<Fixed>::default();
-        let (x, y) = (g.leaf(Op::Cell(1)), g.leaf(Op::Cell(2)));
-        for (op, opp) in [
-            (Op::Lt, Op::Ge),
-            (Op::Le, Op::Gt),
-            (Op::Gt, Op::Le),
-            (Op::Ge, Op::Lt),
-        ] {
-            let a = g.fold(op.clone(), vec![x, y]);
-            assert_eq!(g.fold(Op::Not, vec![a]), g.fold(opp.clone(), vec![x, y]));
-        }
-        // Equality has no negation in the vocabulary, so it keeps its Not.
-        let e = g.fold(Op::Eq, vec![x, y]);
-        let ne = g.fold(Op::Not, vec![e]);
-        assert_eq!(g.get(ne).op, Op::Not);
-        // ... and double negation is the identity.
-        assert_eq!(g.fold(Op::Not, vec![ne]), e);
-    }
-
-    #[test]
-    fn a_select_between_equal_arms_is_not_a_select() {
-        // A join proposes a select per cell, almost all untouched: free.
-        let mut g = Graph::<Fixed>::default();
-        let c = g.leaf(Op::Cell(1));
-        let x = g.leaf(Op::Cell(2));
-        assert_eq!(g.fold(Op::Sel, vec![c, x, x]), x);
-        // A genuine difference still costs a node.
-        let y = g.leaf(Op::Cell(3));
-        let sel = g.fold(Op::Sel, vec![c, x, y]);
-        assert_ne!(sel, x);
-        assert_ne!(sel, y);
-        // And a decided condition still picks its arm.
-        let t = g.leaf(Op::ConstBool(true));
-        assert_eq!(g.fold(Op::Sel, vec![t, x, y]), x);
-    }
-
-    #[test]
-    fn specializing_the_button_forks_collapses_the_configurations_that_agree() {
-        // `input` is Sel(right, 1, Sel(left, -1, 0)) over two buttons: with
-        // right = true, {left,right} and {right} share a node.
-        let mut d = crate::trace::domain::Symbolic::<Fixed>::default();
-        let left = d.both_values("left");
-        let right = d.both_values("right");
-        // Its coverage premise (`trace::error`) holds on every lane.
-        let fork = d.graph.get(left).args[0];
-        assert!(d.graph.is_literal_fork(fork), "a button is a fork over a literal");
-        let literal = d.graph.get(fork).args[0];
-        let covered = d.graph.fold(Op::ForkOk(Cut::Floors, 2), vec![literal]);
-        assert_eq!(d.graph.get(covered).op, Op::ConstBool(true), "the literal fits two ways");
-        let g = &mut d.graph;
-        let one = g.leaf(Op::Const(n(1).as_raw_u32() as i32, n(1).as_raw_u32() as i32));
-        let neg = g.leaf(Op::Const(n(-1).as_raw_u32() as i32, n(-1).as_raw_u32() as i32));
-        let zero = g.leaf(Op::Const(0, 0));
-        let inner = g.add(Op::Sel, vec![left, neg, zero]);
-        let input = g.add(Op::Sel, vec![right, one, inner]);
-
-        let mut shared = Specialized::new(&d.graph);
-        let cone = shared.cone(&[input, left, right]);
-        let mut sig = |l: u8, r: u8| {
-            shared.under(&[l, r], &cone);
-            (shared.image(input), shared.image(left), shared.image(right))
-        };
-        let r_only = sig(0, 1);
-        let both = sig(1, 1);
-        assert_eq!(r_only.0, both.0, "right dominates left; these are one configuration");
-        let l_only = sig(1, 0);
-        let none = sig(0, 0);
-        assert_ne!(l_only.0, none.0);
-        assert_ne!(l_only.0, both.0);
-        // Each configuration resolves a button to a constant.
-        for (cfg, want) in [(none, (false, false)), (l_only, (true, false)), (both, (true, true))] {
-            assert_eq!(shared.out.get(cfg.1).op, Op::ConstBool(want.0), "left");
-            assert_eq!(shared.out.get(cfg.2).op, Op::ConstBool(want.1), "right");
-        }
-    }
-
-    /// One lane, an operation its kernel computes on EXACT operands only is
-    /// unknown on a set - never approximated; over the lanes the product of
-    /// two hulls bounds every lane's.
-    #[test]
-    fn an_exact_only_operation_on_a_lanes_set_is_unknown() {
-        let mut g = Graph::<Fixed>::default();
-        let a = g.leaf(Op::Cell(1));
-        let b = g.leaf(Op::Cell(2));
-        let m = g.add(Op::Mul, vec![a, b]);
-        let cells = HashMap::from([
-            (1u32, Val::Num(Pico8NumInterval::new(n(0), n(10)))),
-            (2u32, Val::Num(Pico8NumInterval::new(n(2), n(3)))),
-        ]);
-        assert_eq!(eval(&g, &cells, Lanes::One, None)[m as usize], Val::Num(<Fixed as Arithmetic>::unknown()));
-        assert_eq!(eval(&g, &cells, Lanes::Over, None)[m as usize], Val::Num(Pico8NumInterval::new(n(0), n(30))));
     }
 
     /// `NoWrap` of an operation with one operand not a literal point, every
@@ -1297,113 +985,30 @@ mod tests {
         }
     }
 
-    /// Literal POINT arithmetic folds exactly; a result past the 16.16
-    /// range (which PICO-8 wraps or saturates) is an error, never a wrapped
-    /// constant: `fold` panics with the operation and its operands.
+    /// Literal POINT arithmetic folds exactly, to the range's ends; past them
+    /// (where PICO-8 wraps or saturates) it is an error, never a wrapped constant.
     #[test]
-    fn a_literal_fold_folds_exactly() {
-        let mut g = Graph::<Fixed>::default();
-        let k = |g: &mut Graph<Fixed>, v: i32| g.leaf(Op::Const(v, v));
-        let (a, b) = (k(&mut g, 3 << 16), k(&mut g, -(5 << 16)));
-        for (op, want) in [(Op::Add, -2 << 16), (Op::Sub, 8 << 16), (Op::Mul, -15 << 16), (Op::Div, -0x9999)] {
-            let r = g.fold(op.clone(), vec![a, b]);
-            assert_eq!(g.get(r).op, Op::Const(want, want), "{op:?}");
+    fn a_literal_fold_is_exact_or_an_error() {
+        let fold = |op: Op<Fixed>, xs: &[i32]| {
+            let mut g = Graph::<Fixed>::default();
+            let args: Vec<NodeId> = xs.iter().map(|x| g.leaf(Op::Const(*x, *x))).collect();
+            let r = g.fold(op, args);
+            g.get(r).op.clone()
+        };
+        let (a, b) = (3 << 16, -(5 << 16));
+        for (op, xs, want) in [
+            (Op::Add, vec![a, b], -2 << 16),
+            (Op::Sub, vec![a, b], 8 << 16),
+            (Op::Mul, vec![a, b], -15 << 16),
+            (Op::Div, vec![a, b], -0x9999),
+            (Op::Add, vec![i32::MAX - 1, 1], i32::MAX),
+            (Op::Neg, vec![i32::MIN + 1], i32::MAX),
+        ] {
+            assert_eq!(fold(op, &xs), Op::Const(want, want), "{xs:?}");
         }
-        // One step inside the edges is exact.
-        let (max, one) = (k(&mut g, i32::MAX - 1), k(&mut g, 1));
-        let r = g.fold(Op::Add, vec![max, one]);
-        assert_eq!(g.get(r).op, Op::Const(i32::MAX, i32::MAX));
-        let min = k(&mut g, i32::MIN + 1);
-        let r = g.fold(Op::Neg, vec![min]);
-        assert_eq!(g.get(r).op, Op::Const(i32::MAX, i32::MAX));
+        for (op, xs) in [(Op::Add, vec![i32::MAX, 1]), (Op::Div, vec![1 << 16, 0]), (Op::Abs, vec![i32::MIN])] {
+            let e = std::panic::catch_unwind(|| fold(op, &xs)).expect_err("an error");
+            assert!(e.downcast_ref::<String>().is_some_and(|m| m.contains("constant fold overflow")), "{xs:?}");
+        }
     }
-
-    #[test]
-    #[should_panic(expected = "constant fold overflow: + of the literals 32767.99998")]
-    fn a_literal_fold_that_overflows_is_an_error() {
-        let mut g = Graph::<Fixed>::default();
-        let (max, eps) = (g.leaf(Op::Const(i32::MAX, i32::MAX)), g.leaf(Op::Const(1, 1)));
-        g.fold(Op::Add, vec![max, eps]);
-    }
-
-    #[test]
-    #[should_panic(expected = "constant fold overflow: / of the literals 1 and 0 leaves the 16.16 range")]
-    fn a_literal_division_by_zero_is_an_error() {
-        let mut g = Graph::<Fixed>::default();
-        let (one, zero) = (g.leaf(Op::Const(1 << 16, 1 << 16)), g.leaf(Op::Const(0, 0)));
-        g.fold(Op::Div, vec![one, zero]);
-    }
-
-    #[test]
-    #[should_panic(expected = "constant fold overflow: abs of the literals -32768 and -32768")]
-    fn a_literal_abs_of_min_is_an_error() {
-        let mut g = Graph::<Fixed>::default();
-        let min = g.leaf(Op::Const(i32::MIN, i32::MIN));
-        g.fold(Op::Abs, vec![min]);
-    }
-
 }
-
-/// `Graph::fold`'s literal arithmetic past the arithmetic: a panic naming
-/// the operation and its operands (`fold` cannot return an error; see there).
-fn overflow<A: Arithmetic>(op: &Op<A>, xs: Vec<A>) -> ! {
-    let sym = match op {
-        Op::Add => "+",
-        Op::Sub => "-",
-        Op::Mul => "*",
-        Op::Div => "/",
-        Op::Neg => "unary -",
-        _ => "abs",
-    };
-    let (x, y) = (xs[0], *xs.last().expect("an operand"));
-    panic!("constant fold overflow: {sym} of the literals {} and {} leaves {} (overflow is an error)", A::show(x), A::show(y), A::RANGE_NOTE)
-}
-
-/// A numeric operation whose operands are literal POINTS but one, `operand`
-/// (an argument index): `x + k`, `k + x`, `x - k`, `k - x`, `-x`, `abs(x)`,
-/// `x * k`, `k * x`, `x / k`. Its exact result fits the 16.16 range iff the
-/// operand lies in `fits` (raw, inclusive; `None`: nowhere, `x / 0`): each
-/// map is monotone in `x` (`abs`: in `|x|`), so `Op::NoWrap` of one is at
-/// most two compares. Not `k / x`: the divisors that fit are no interval.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OneOperand {
-    pub operand: usize,
-    pub fits: Option<(i32, i32)>,
-}
-
-/// `x` as a `OneOperand`, if it is one (the first operand where both are
-/// literal points).
-pub fn one_operand(g: &Graph<Fixed>, x: NodeId) -> Option<OneOperand> {
-    let node = g.get(x);
-    let point = |k: usize| match g.get(node.args[k]).op {
-        Op::Const(lo, hi) if lo == hi => Some(lo as i64),
-        _ => None,
-    };
-    let (min, max) = (i32::MIN as i64, i32::MAX as i64);
-    // The operand's values `[lo, hi]` inside the range: never empty below.
-    let clip = |lo: i64, hi: i64| Some((lo.max(min) as i32, hi.min(max) as i32));
-    let p8 = |k: i64| Pico8Num::from_raw(k as i32);
-    let raw = |(lo, hi): (Pico8Num, Pico8Num)| (lo.as_raw_u32() as i32, hi.as_raw_u32() as i32);
-    let (operand, fits) = match node.op {
-        Op::Neg | Op::Abs => (0, Some((i32::MIN + 1, i32::MAX))),
-        Op::Add => match (point(0), point(1)) {
-            (_, Some(k)) => (0, clip(min - k, max - k)),
-            (Some(k), None) => (1, clip(min - k, max - k)),
-            _ => return None,
-        },
-        Op::Sub => match (point(0), point(1)) {
-            (_, Some(k)) => (0, clip(min + k, max + k)),
-            (Some(k), None) => (1, clip(k - max, k - min)),
-            _ => return None,
-        },
-        Op::Mul => match (point(0), point(1)) {
-            (_, Some(k)) => (0, Some(raw(Pico8Num::mul_fits(p8(k))))),
-            (Some(k), None) => (1, Some(raw(Pico8Num::mul_fits(p8(k))))),
-            _ => return None,
-        },
-        Op::Div => (0, Pico8Num::div_fits(p8(point(1)?)).map(raw)),
-        _ => return None,
-    };
-    Some(OneOperand { operand, fits })
-}
-

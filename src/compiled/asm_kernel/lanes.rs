@@ -15,7 +15,6 @@ use celeste_core::lua_f64::LuaF64;
 use celeste_core::pico8_num::Pico8Num as P8;
 use celeste_engine::runtime2::POS_WHOLE;
 
-
 /// The lanes of an arithmetic the kernels compute in (one the assembler
 /// compiles).
 pub trait KernelLanes: crate::search::rem::Rem + celeste_tracer::recipe::Traced + crate::transpile::asm::CallLanes {
@@ -41,8 +40,6 @@ pub trait KernelLanes: crate::search::rem::Rem + celeste_tracer::recipe::Traced 
     fn whole(r: Self::Raw) -> i16;
     /// This arithmetic's per-thread scratch pools (one static each).
     fn scratch() -> &'static LocalKey<RefCell<Vec<super::Scratch<Self>>>>;
-    /// This arithmetic's resident kernel set (`registry`).
-    fn resident() -> &'static std::sync::Mutex<super::Resident<Self>>;
     /// Before every call of a kernel of this arithmetic: the doubles check
     /// the floating-point environment (`asm::check_mxcsr`), FATAL if wrong.
     fn before_call();
@@ -52,8 +49,6 @@ thread_local! {
     static SCRATCH_FIXED: RefCell<Vec<super::Scratch<P8>>> = const { RefCell::new(Vec::new()) };
     static SCRATCH_FLOAT: RefCell<Vec<super::Scratch<LuaF64>>> = const { RefCell::new(Vec::new()) };
 }
-static RESIDENT_FIXED: std::sync::Mutex<super::Resident<P8>> = std::sync::Mutex::new(None);
-static RESIDENT_FLOAT: std::sync::Mutex<super::Resident<LuaF64>> = std::sync::Mutex::new(None);
 
 // The kernels are AVX-512, and so are the lane compares below.
 #[cfg(not(target_feature = "avx512f"))]
@@ -137,9 +132,6 @@ impl KernelLanes for P8 {
     fn scratch() -> &'static LocalKey<RefCell<Vec<super::Scratch<P8>>>> {
         &SCRATCH_FIXED
     }
-    fn resident() -> &'static std::sync::Mutex<super::Resident<P8>> {
-        &RESIDENT_FIXED
-    }
     #[inline]
     fn before_call() {}
 }
@@ -211,9 +203,6 @@ impl KernelLanes for LuaF64 {
     }
     fn scratch() -> &'static LocalKey<RefCell<Vec<super::Scratch<LuaF64>>>> {
         &SCRATCH_FLOAT
-    }
-    fn resident() -> &'static std::sync::Mutex<super::Resident<LuaF64>> {
-        &RESIDENT_FLOAT
     }
     #[inline]
     fn before_call() {

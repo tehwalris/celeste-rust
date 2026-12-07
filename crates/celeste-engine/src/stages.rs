@@ -20,7 +20,7 @@ stages! {
     // `ReferenceEngine::step_reads`: the block into the interpreter's
     // heap, each fork path's copy of it, the interpreter, the leaves into
     // blocks (`trace::block::to_rt2`'s walk, canonical renumbering and its
-    // shape's interning, strings, topology check), the heaps freed.
+    // shape's interning, strings), the heaps freed.
     from_block,
     path_clone,
     exec,
@@ -29,7 +29,6 @@ stages! {
     to_block_canonical_ids,
     to_block_intern,
     to_block_strings,
-    to_block_topology,
     drop_leaves,
     drop_state,
     // `concrete::expand`: per successor its cell, the win test, its identity.

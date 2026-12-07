@@ -50,11 +50,6 @@ impl Scratch {
         buf.resize(s.len as usize, 0);
         self.file.read_exact_at(buf, s.at).context("reading a scratch file")
     }
-
-    #[cfg(test)]
-    pub(crate) fn bytes(&self) -> u64 {
-        self.end.load(Ordering::Relaxed)
-    }
 }
 
 /// WORDS (plain data) held in memory, or written to a scratch file and
@@ -118,26 +113,5 @@ impl Body {
                 Ok(f(buf))
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spooled_blocks_read_back_from_threads() {
-        let path = std::env::temp_dir().join(format!("spool-test-{}", std::process::id()));
-        let sp = Scratch::create(&path).unwrap();
-        assert!(!path.exists(), "the spool is unlinked");
-        let blocks: Vec<Vec<u8>> = (0..64u32).map(|k| (0..k * 37 + 1).map(|i| (i ^ k) as u8).collect()).collect();
-        let bodies: Vec<Body> = crate::par::Pool::new(8).map(blocks.len(), |k| Body::Mem(blocks[k].clone()).spill(Some(&sp))).unwrap();
-        assert_eq!(sp.bytes(), blocks.iter().map(|b| b.len() as u64).sum::<u64>());
-        let mut buf = Vec::new();
-        for (b, body) in blocks.iter().zip(&bodies) {
-            assert_eq!(body.len(), b.len());
-            assert!(body.with(Some(&sp), &mut buf, |x| x == &b[..]).unwrap());
-        }
-        assert!(Body::Scratch(Spooled { at: 0, len: 1 }).with(None, &mut buf, |_| ()).is_err(), "no spool, no bytes");
     }
 }

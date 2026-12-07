@@ -27,7 +27,7 @@ byte-identical, or re-pins them on evidence.
   `[gate]` line, and its UI export.
 - **The float and dual gates** (t2), and the float twins' frames (t1).
 - **The differential checks against the reference engine**:
-  - t1: `check ref`, `check arcs` (and `check arcs --fault action` must fail),
+  - t1: `check ref`, `check arcs` (and `check arcs --fault` must fail),
     `check keys` and `check widen`; `keycheck-r60s`, the fixture whose keys
     hold a JOINT field (room (6,0)'s ten platforms, `shape::JOINT`), every
     row's key recomputed at the boundary;
@@ -113,7 +113,7 @@ them from its records (and refuse them as flags).
 | frame-f10, -f42n | the same in float |
 | keycheck-r10, -r42n, -f42n | `check keys`: every emitted row's key recomputed from its fields, and decoded back; every stored row's key the boundary's; the f/h/e lines against the frame pins |
 | refcheck-r10, -r42x, -f10, -f42x | `check ref`: 32 rows through the kernels and the reference engine; the converters agree |
-| arccheck-, arcfault- (r10, f10; arccheck also r42x, f42x) | `check arcs`: 32 recorded transfers against the reference; with `--fault action` it must fail |
+| arccheck-, arcfault- (r10, f10; arccheck also r42x, f42x) | `check arcs`: 32 recorded transfers against the reference; with `--fault` it must fail |
 | widen-r10, -r62h, -r42n, -f10, -f42n | `check widen`: the widening table's two sides agree on every stored row and 64 rows' emissions |
 | backward-r10arc, -f10arc | one arc backward step, W f45 of h56 |
 | replay-r42n, -f42n | `check replay`: the tree replayed from its recorded graph under its prunes (level -1: r42n) reaches exactly its states, and its frontiers by content (states, layers, hulls), at every frame |
@@ -214,8 +214,7 @@ of `src/`):
 - Unit tests: `cargo nextest run <filter>` (debug, incremental) after a
   storage edit builds its test binary in ~2.5 s (`-p celeste-rust --lib`:
   2 s; `-p celeste-tracer` for the tracer's own tests: 4.6 s after a tracer
-  edit). The run is the cost then: `absorbing_frames_at_once` takes 15 s
-  unoptimized; such a test belongs under `--cargo-profile quick`.
+  edit). A test slow unoptimized belongs under `--cargo-profile quick`.
 - Tried and dropped (2026-12-05): the command line moved into the library
   (the binary a thin `main`; a storage edit 8.3 s against 11.0) moved the
   RELEASE step by +0.55% (r62h, r62h57) and +1.9% (f42n), over the perf
@@ -248,13 +247,12 @@ The steps run in four lanes:
   platform an update behind the other nine, a fresh forward to step 52 and
   `check keys` of its last step; plans/correctness.md C15);
 - **slow**: the `slow, ` tests. These are the hull forward between the exact
-  reach and the widened forward (f34), the bounds the region and platform
-  kernels check, the split frame at a near level, a run killed before its
-  done marker, the respawn and near-floor walks, the float goldens (UCT,
-  Celia), the fly fruit's pin, the reference at the fruit level and a
-  fault it catches, the exact reach of the known route, a wrong cut
-  `check known` names, the
-  maps' tile scans, and the concrete and dual searches' breadth-first
+  reach and the widened forward (f34), the exact reach of the known route,
+  the split frame at a near level, a run killed before its done marker, a
+  cached kernel set and one built at 1 and 8 workers, the float goldens (UCT,
+  Celia), the fly fruit's and the floors' pins, the reference at the fruit
+  level, level -1's tables on known routes, a wrong cut `check known` names,
+  the maps' tile scans, and the concrete and dual searches' breadth-first
   layers (room (1,0)'s arc gate with the depth-first try skipped: the
   witnesses pinned, the same at 3 and 32 threads).
 
@@ -306,7 +304,7 @@ The steps run in four lanes:
   witness replayed in the fixed engine from the start it was found at (its
   listing line's `jank=J|-`), its first input on the frame the player is
   created (plans/correctness.md C16).
-  `engines::probe::tests::the_golden_files_are_current` runs every probe
+  `engines::probe::the_golden_files_are_current` runs every probe
   corpus on a real PICO-8 (`rewrite pico8 probe-goldens`) and fails where
   its golden moved (rewritten in `lua/probe/`: read the diff). Where the
   store or PICO-8 is absent, its test passes and prints SKIPPED, the run's

@@ -13,6 +13,7 @@ use std::sync::RwLock;
 
 use super::bundle::{self, Ub};
 use super::edges::{SegEncoder, Segment};
+use super::index::Index;
 use super::set::{PackedTable, PlainTable};
 use super::visited::{Key, StateInfo, VisitedSet};
 use super::Sk;
@@ -61,7 +62,6 @@ impl<T: Copy> Arena<T> {
         &mut self.chunks[i as usize >> CHUNK_BITS][i as usize & (CHUNK - 1)]
     }
 
-    /// The run of `n` items at place `i`.
     #[inline]
     fn slice(&self, i: u32, n: usize) -> &[T] {
         let o = i as usize & (CHUNK - 1);
@@ -75,24 +75,18 @@ impl<T: Copy> Arena<T> {
     }
 }
 
-/// A route's TOUCHED states this frame: per key (open addressing in
-/// `index`, at most 3/4 full) its cells and the RUN of their hulls in
-/// `slots`, by cell (a new run when the key gains a cell; compacted once the
+/// A route's TOUCHED states this frame: per key its cells and the RUN of
+/// their hulls in `slots`, by cell (a new run when the key gains a cell; compacted once the
 /// dead pass half the live): ~30 B a state.
+#[derive(Default)]
 pub(crate) struct Touched<N: Rem> {
-    index: Vec<u32>,
+    index: Index,
     /// By place (runs of one: no gaps).
     keys: Arena<TouchedKey>,
     n: usize,
     slots: Arena<AccOf<N>>,
     states: usize,
     dead: usize,
-}
-
-impl<N: Rem> Default for Touched<N> {
-    fn default() -> Self {
-        Touched { index: Vec::new(), keys: Arena::default(), n: 0, slots: Arena::default(), states: 0, dead: 0 }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,33 +105,13 @@ impl<N: Rem> Touched<N> {
     /// Key `key`'s place in `keys`, made (no cell yet) if absent.
     #[inline]
     fn place(&mut self, key: Key) -> u32 {
-        if (self.n + 1) * 4 > self.index.len() * 3 {
-            let cap = ((self.n + 1) * 2).next_power_of_two().max(64);
-            self.index.clear();
-            self.index.resize(cap, 0);
-            let m = cap - 1;
-            for e in 0..self.n as u32 {
-                let mut i = key_hash(self.keys.at(e).key) as usize & m;
-                while self.index[i] != 0 {
-                    i = (i + 1) & m;
-                }
-                self.index[i] = e + 1;
-            }
+        self.index.reserve(|e| key_hash(self.keys.at(e).key));
+        let e = self.index.place(key_hash(key), |e| self.keys.at(e).key == key);
+        if e as usize == self.n {
+            self.keys.run(1, TouchedKey { key, cells: 0, start: 0 });
+            self.n += 1;
         }
-        let m = self.index.len() - 1;
-        let mut i = key_hash(key) as usize & m;
-        loop {
-            match self.index[i] {
-                0 => {
-                    let e = self.keys.run(1, TouchedKey { key, cells: 0, start: 0 });
-                    self.n += 1;
-                    self.index[i] = e + 1;
-                    return e;
-                }
-                s if self.keys.at(s - 1).key == key => return s - 1,
-                _ => i = (i + 1) & m,
-            }
-        }
+        e
     }
 
     /// Merge `cells` (a chunk's pushes of one target, by cell) into key `key`'s.
@@ -191,7 +165,6 @@ impl<N: Rem> Touched<N> {
         self.n == 0
     }
 
-    /// States pushed into.
     pub(crate) fn len(&self) -> usize {
         self.states
     }
@@ -236,7 +209,6 @@ impl Routes {
         r
     }
 
-    /// Every route's (shape, slot), by id.
     pub(crate) fn list(&self) -> Vec<(u64, u32)> {
         self.list.read().expect("routes").clone()
     }
@@ -269,12 +241,9 @@ pub(crate) struct RouteState<N: Rem> {
     /// job (slice) a segment, re-encoded with the final keys (`reencode`).
     /// Compressed: a frame can hold ~100M.
     pub(crate) prov: Vec<(u32, Segment)>,
-    /// Its segments by (kind (0: a job's, 1: waited, made final), slice):
-    /// jobs run out of slice order; the edge file sorts them by this.
-    pub(crate) segs: Vec<((u8, u32), Segment)>,
-    /// The source regions its edges leave.
+    /// Its segments, per job (slice): jobs run out of slice order.
+    pub(crate) segs: Vec<(u32, Segment)>,
     pub(crate) sources: FxHashSet<u32>,
-    /// Edge pushes merged.
     pub(crate) pushes: u64,
 }
 
@@ -328,37 +297,6 @@ struct Met {
 /// Bundles a route's buffer keeps room for between units.
 const MET_KEEP: usize = 1 << 14;
 
-/// Open addressing over a list (at most half full): per slot a place in the
-/// list + 1 (0: empty).
-#[derive(Default)]
-struct Index(Vec<u32>);
-
-impl Index {
-    /// Empty, for a list of at most `n`.
-    fn reset(&mut self, n: usize) {
-        self.0.clear();
-        self.0.resize((2 * n).next_power_of_two().max(2), 0);
-    }
-
-    /// The place of what hashes to `h` and `is` so in the list; `n` (its
-    /// length, the place it is now taken to be at) if none does.
-    #[inline]
-    fn place(&mut self, h: u64, n: u32, is: impl Fn(u32) -> bool) -> u32 {
-        let m = self.0.len() - 1;
-        let mut i = (h >> (64 - self.0.len().trailing_zeros())) as usize;
-        loop {
-            match self.0[i] {
-                0 => {
-                    self.0[i] = n + 1;
-                    return n;
-                }
-                e if is(e - 1) => return e - 1,
-                _ => i = (i + 1) & m,
-            }
-        }
-    }
-}
-
 impl UnitBundles {
     pub(crate) fn clear(&mut self) {
         for (route, met) in &mut self.routes[..self.n] {
@@ -411,16 +349,17 @@ impl UnitBundles {
                         continue;
                     }
                 }
-                let t = self.by_key.place((t_key.1 ^ t_key.0.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15), targets.len() as u32, |t| targets[t as usize].0 == t_key);
+                let t = self.by_key.place((t_key.1 ^ t_key.0.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15), |t| targets[t as usize].0 == t_key);
                 if t as usize == targets.len() {
                     targets.push((t_key, 0));
                 }
                 targets[t as usize].1 |= mask;
                 let h = ((t as u64) << 32 | s as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((x as u64) << 32 | o as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
-                let b = self.by_bundle.place(h, bundles.len() as u32, |b| {
+                let same = |b: u32| {
                     let b = &bundles[b as usize];
                     (b.t, b.s, b.x, b.o) == (t, s, x, o)
-                });
+                };
+                let b = self.by_bundle.place(h, same);
                 match bundles.get_mut(b as usize) {
                     Some(b) => b.mask |= mask,
                     None => bundles.push(Ub { t, s, x, o, mask }),
@@ -469,7 +408,7 @@ pub(crate) fn run_route<N: Rem>(st: &mut RouteState<N>, slice: u32, chunks: &[&C
         .collect();
     if let Some(mut seg) = Segment::encode(st.region.unwrap_or(u32::MAX), &parts, |k| !is_provisional(k), enc)? {
         seg.bytes = seg.bytes.spill(cx.spool)?;
-        st.segs.push(((0, slice), seg));
+        st.segs.push((slice, seg));
     }
     if waits {
         st.prov.extend(Segment::encode(u32::MAX, &parts, is_provisional, enc)?.map(|seg| (slice, seg)));
@@ -577,15 +516,15 @@ pub(crate) fn sealed<N: Rem>(touch: Touch<N>, parts: Vec<SealPart<N>>) -> Result
         grown.extend(p.grown);
         t_compare += p.t;
     }
-    let table = PlainTable::from_sorted(&keys, &masks)?;
+    let table = PlainTable::from_sorted(keys, masks)?;
     Ok(Sealed { region: touch.region, table, hulls, grown, t: [touch.t_sort, t_compare, t.elapsed()], waited: touch.waited })
 }
 
 /// A WAITED segment re-encoded for `region` with final keys.
 pub(crate) fn reencode(seg: &Segment, region: u32, finals: &FxHashMap<Key, Key>) -> Result<Segment> {
-    let (mut dz, mut raw) = (zstd::bulk::Decompressor::new()?, Vec::new());
+    let mut raw = Vec::new();
     let super::scratch::Body::Mem(bytes) = &seg.bytes else { anyhow::bail!("a waiting segment spooled") };
-    super::file::decompress(bytes, seg.raw as usize, &mut dz, &mut raw)?;
+    super::file::decompress(bytes, seg.raw as usize, &mut raw)?;
     let blk = bundle::Block::open(&raw)?;
     let final_key = |k: &Key| finals.get(k).map(|&k| (k, 0)).ok_or_else(|| anyhow::anyhow!("a provisional target key without its final key"));
     let targets = blk.t_keys.iter().map(final_key).collect::<Result<Vec<_>>>()?;

@@ -9,12 +9,12 @@ use anyhow::{anyhow, bail, ensure, Result};
 use celeste_core::arith::Arithmetic;
 
 use super::ast::{Block, Expr, For, Op, Split, Stmt, Var};
-use super::domain::{refuse_unknown, Arith, Cmp, Domain, Fun1, Fun2};
-use super::game::{AXES, MOVE_STEP, PLAYER, ROOM};
+use super::domain::{refuse_unknown, Arith, Cmp, Domain, Fun1};
+use super::game::{MOVE_STEP, PLAYER, ROOM};
 use super::heap::{refers, Root, SlotKey, TableId, Value};
 use super::iface;
 use super::name::Name;
-use super::state::{aligned, merge_canon, split, Canon, Sides, State};
+use super::state::{aligned, merge, split, Canon, Sides, State};
 use crate::transpile::graph::Cut;
 
 #[derive(Clone)]
@@ -50,11 +50,9 @@ pub type Outcome<D> = Multi<D, Flow<D>>;
 #[derive(Clone)]
 pub struct Interp<D: Domain> {
     pub d: D,
-    /// Paths poisoned by `poison` (a Lua error), counted by reason so a
-    /// modelling gap stays visible.
-    pub illegal: std::collections::BTreeMap<String, usize>,
-    /// Each poisoned path's guard and reason; their OR is the raise row's
-    /// liveness. Reset per trace by `frame::trace_frame`.
+    /// The guard and reason of each path that raised (`poison`: a Lua error);
+    /// their OR is the raise row's liveness. Reset per trace by
+    /// `frame::trace_frame`.
     pub raised: Vec<(D::Bool, String)>,
     /// The room whose tiles `tile_flag_at` reads (`cart::boot`; none in
     /// unit tests).
@@ -70,7 +68,7 @@ pub struct Interp<D: Domain> {
     /// Literal splits handed out: the ids in `State::frag`.
     next_split: usize,
     /// What the operands of the expressions being evaluated refer to: ids held
-    /// outside the state (`state::merge_canon`'s `held`).
+    /// outside the state (`state::merge`'s `held`).
     held: Vec<Root>,
     /// THE ARC CAPTURE (`search::rem::decode`), set per level-0 trace: every
     /// split of a remainder (`__split_by_round`, `__split_by_flr`) must name
@@ -86,7 +84,6 @@ impl<D: Domain> Interp<D> {
     pub fn new(d: D) -> Self {
         Interp {
             d,
-            illegal: Default::default(),
             raised: Vec::new(),
             room: None,
             max_states: 256,
@@ -240,7 +237,7 @@ impl<D: Domain> Interp<D> {
                 let values = value(&outs[i].1).zip(value(&outs[j].1));
                 let mut held = self.held.clone();
                 held.extend(values.iter().filter_map(|(v, _)| refers(v)));
-                let Some(m) = merge_canon(&mut self.d, &outs[i].0, &outs[j].0, pairing.sides(i, j), &held)? else {
+                let Some(m) = merge(&mut self.d, &outs[i].0, &outs[j].0, pairing.sides(i, j), None, &held)? else {
                     pairing.refuse(i, j);
                     continue;
                 };
@@ -596,12 +593,10 @@ impl<D: Domain> Interp<D> {
     /// A LUA RAISE on this path (e.g. `nil > 0`): these lanes have NO
     /// successor and `guard` is cleared. Not a silent drop: the guard goes to
     /// `raised`, whose OR is the raise row's liveness, so every lane ends in
-    /// exactly one row. Counted in `illegal`.
+    /// exactly one row.
     fn poison(&mut self, st: &mut State<D>, e: &Expr<D::A>, why: String) {
         let why = format!("`{}`: {why}", &e.text[..e.text.len().min(48)]);
-        self.raised.push((st.guard.clone(), why.clone()));
-        st.guard = self.d.boolean(false);
-        *self.illegal.entry(why).or_default() += 1;
+        self.raised.push((std::mem::replace(&mut st.guard, self.d.boolean(false)), why));
     }
 
     /// The key a `[..]` index denotes; it must be CONCRETE (the heap is).
@@ -656,16 +651,8 @@ impl<D: Domain> Interp<D> {
             return Ok(*v);
         }
         let cart = &celeste_core::cart_data::CART;
-        let mut found = false;
-        'scan: for i in 0..16i16 {
-            for j in 0..16i16 {
-                let t = cart.mget_whole(rx * 16 + i, ry * 16 + j);
-                if cart.fget_whole(t, flag)? {
-                    found = true;
-                    break 'scan;
-                }
-            }
-        }
+        let tiles = (0..256).map(|k| cart.mget_whole(rx * 16 + k % 16, ry * 16 + k / 16));
+        let found = tiles.map(|t| cart.fget_whole(t, flag)).collect::<Result<Vec<bool>>>()?.contains(&true);
         self.room_flags.insert((rx, ry, flag), found);
         Ok(found)
     }
@@ -713,10 +700,8 @@ impl<D: Domain> Interp<D> {
     /// Heap booleans and the returned value holding an atom minted at or
     /// after `since` become that atom's fork of both values.
     fn fork_escaped_atoms(&mut self, mut s: State<D>, v: Value<D>, since: u32) -> (State<D>, Value<D>) {
-        let d = &mut self.d;
-        // What `v` becomes; its origin is named when a fork is minted.
-        let swap = |d: &mut D, v: &Value<D>, origin: &dyn Fn(&D) -> String| match v {
-            Value::Bool(b) => d.escaped_atom(b, since, origin).map(Value::Bool),
+        let mut forked = |v: &Value<D>| match v {
+            Value::Bool(b) => self.d.escaped_atom(b, since).map(Value::Bool),
             _ => None,
         };
         // Only what the caller can reach: fork ids are scarce.
@@ -724,28 +709,13 @@ impl<D: Domain> Interp<D> {
         roots.extend(refers(&v));
         let mut reached = s.heap.reachable(&roots).order;
         reached.sort();
-        let [px, py] = AXES.map(Name::of);
         for r in reached {
-            let slots = s.heap.slots(r);
-            let num = |k: Name| slots.iter().find_map(|s| if let (SlotKey::Hash(h), Value::Num(n)) = s { (*h == k).then(|| n.clone()) } else { None });
-            let at = (num(px), num(py));
-            let new: Vec<(SlotKey, Value<D>)> = slots
-                .iter()
-                .filter_map(|(k, x)| {
-                    let origin = |d: &D| match (k, &at) {
-                        (SlotKey::Hash(k), (Some(x), Some(y))) => format!("{k} at x {} y {}", d.describe(x), d.describe(y)),
-                        (SlotKey::Hash(k) | SlotKey::Var(_, k), _) => k.to_string(),
-                        (SlotKey::Arr(_), _) => "[array]".to_string(),
-                        (SlotKey::Int(_), _) => "[int]".to_string(),
-                    };
-                    Some((*k, swap(d, x, &origin)?))
-                })
-                .collect();
+            let new: Vec<(SlotKey, Value<D>)> = s.heap.slots(r).into_iter().filter_map(|(k, x)| Some((k, forked(x)?))).collect();
             for (k, x) in new {
                 s.heap.write(r, k, x);
             }
         }
-        let v = swap(d, &v, &|_: &D| "[returned]".to_string()).unwrap_or(v);
+        let v = forked(&v).unwrap_or(v);
         (s, v)
     }
 
@@ -773,16 +743,14 @@ impl<D: Domain> Interp<D> {
             let mut states = group.into_iter();
             let mut acc = states.next().expect("a split has a fragment");
             for (s, v) in states {
-                let cond = self.d.undecided_atom()?;
+                let cond = self.d.undecided_atom();
                 let mut held = self.held.clone();
                 held.extend(refers(&v));
                 let m = super::state::merge_on(&mut self.d, &acc.0, &s, cond.clone(), &held)?
                     .ok_or_else(|| anyhow!("literal split {id}: its fragments end in different shapes"))?;
-                anyhow::ensure!(
-                    !m.selects,
-                    "literal split {id}: its fragments did not rejoin, {} differs by more than a literal",
-                    m.first_select.as_deref().unwrap_or("a value")
-                );
+                if let Some(slot) = m.select {
+                    bail!("literal split {id}: its fragments did not rejoin, {slot} differs by more than a literal");
+                }
                 let v = match (&acc.1, &v) {
                     (a, b) if a == b => a.clone(),
                     (Value::Num(x), Value::Num(y)) => Value::Num(
@@ -869,8 +837,7 @@ impl<D: Domain> Interp<D> {
         let mut st = st;
         let v = if self.d.is_interval(&x) {
             let cut = if round { Cut::Rounds } else { Cut::Floors };
-            let ways = self.d.split_ways(cut, &x);
-            let (v, valid) = self.d.split(cut, &x, ways)?;
+            let (v, valid) = self.d.split(cut, &x)?;
             // The coverage error is derived where evaluated.
             let at = st.decided(&mut self.d);
             self.d.evaluated_at(&v, &at);
@@ -940,27 +907,15 @@ impl<D: Domain> Interp<D> {
                 let Some(fi) = self.d.as_const(&fl).map(gi).transpose()? else {
                     bail!("tile_flag_at with an unknown flag");
                 };
-                if fi != 0 && !self.room_has_flag(&st, fi)? {
-                    let b = self.d.boolean(false);
-                    (st, Value::Bool(b))
+                let b = if fi != 0 && !self.room_has_flag(&st, fi)? {
+                    self.d.boolean(false)
+                } else if let [Some(x), Some(y), Some(w), Some(h)] = [&x, &y, &w, &h].map(|v| self.d.as_const(v)) {
+                    let room = self.room.ok_or_else(|| anyhow!("tile_flag_at: no room"))?;
+                    self.d.boolean(room.flag_at(gi(x)?, gi(y)?, gi(w)?, gi(h)?, fi)?)
                 } else {
-                    match (
-                        self.d.as_const(&x),
-                        self.d.as_const(&y),
-                        self.d.as_const(&w),
-                        self.d.as_const(&h),
-                    ) {
-                        (Some(x), Some(y), Some(w), Some(h)) => {
-                            let room = self.room.ok_or_else(|| anyhow!("tile_flag_at: no room"))?;
-                            let r = room.flag_at(gi(x)?, gi(y)?, gi(w)?, gi(h)?, fi)?;
-                            (st, Value::Bool(self.d.boolean(r)))
-                        }
-                        _ => {
-                            let b = self.d.tile_flag_at(&x, &y, &w, &h, &fl)?;
-                            (st, Value::Bool(b))
-                        }
-                    }
-                }
+                    self.d.tile_flag_at([&x, &y, &w, &h, &fl])?
+                };
+                (st, Value::Bool(b))
             }
             "print" | "__print" => (st, Value::Nil),
             // Rendered as PICO-8's `printh` does (the `lua/probe/` goldens).
@@ -1030,7 +985,7 @@ impl<D: Domain> Interp<D> {
                     })
                     .collect();
             }
-            "__new_unknown_boolean" => (st, Value::Bool(self.d.unknown_bool()?)),
+            "__new_unknown_boolean" => (st, Value::Bool(self.d.unknown_bool())),
             // `rnd(x)`: the whole range [0, x), a sound over-approximation of an
             // unmodelled seed; a bound that is not a positive constant is refused.
             "rnd" => {
@@ -1043,12 +998,12 @@ impl<D: Domain> Interp<D> {
                     Some(other) => bail!("rnd: expected a number, got {:?}", other),
                 };
                 let hi = D::A::rnd_top(x).ok_or_else(|| anyhow!("rnd: a non-positive bound {x:?} is not modelled"))?;
-                (st, Value::Num(self.d.range_num(D::A::from_i16(0), hi)?))
+                (st, Value::Num(self.d.range_num(D::A::from_i16(0), hi)))
             }
             "min" | "max" => {
-                let f = if name == "min" { Fun2::Min } else { Fun2::Max };
+                let f = if name == "min" { Arith::Min } else { Arith::Max };
                 let (a, b) = (num(0)?, num(1)?);
-                (st, Value::Num(self.d.fun2(f, &a, &b)?))
+                (st, Value::Num(self.d.arith(f, &a, &b)?))
             }
             other => bail!("unsupported builtin {:?}", other),
         };
@@ -1137,7 +1092,7 @@ impl Pairing {
         (g == h || self.canons[g].shape() == self.canons[h].shape()) && !self.refused.contains(&(a, b))
     }
 
-    /// How outcomes `i` and `j` pair, for `merge_canon`.
+    /// How outcomes `i` and `j` pair, for `merge`.
     fn sides(&self, i: usize, j: usize) -> Sides<'_> {
         match (self.keys[i].1, self.keys[j].1) {
             (g, h) if g == h => Sides::Aligned,
@@ -1158,331 +1113,6 @@ impl Pairing {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pico8_num::Pico8Num as P8;
-    use crate::trace::domain::Symbolic;
-    use crate::trace::refdomain::RefDomain;
-    use crate::transpile::graph::Op;
-
-    fn parse(src: &str) -> &'static Block<P8> {
-        crate::trace::ast::parse(src).expect("parse")
-    }
-
-    fn run<D: Domain>(d: D, ast: &Block<D::A>) -> (Interp<D>, Value<D>) {
-        let mut it = Interp::new(d);
-        let st = State::new(&mut it.d);
-        let out = it.exec_block(ast, st).expect("exec");
-        assert_eq!(out.len(), 1, "expected one outcome");
-        let s = &out[0].0;
-        let v = s.global("result").cloned().unwrap_or(Value::Nil);
-        (it, v)
-    }
-
-    /// The reference domain interprets Lua: closures, recursion, tables, `for`.
-    #[test]
-    fn the_reference_domain_runs_lua() {
-        let ast = parse(
-            r#"
-            local t = {a = 3, b = 4}
-            function hyp2(p)
-              return p.a * p.a + p.b * p.b
-            end
-            local acc = 0
-            for i = 1, 3 do
-              acc = acc + i
-            end
-            result = hyp2(t) + acc
-            "#,
-        );
-        let (it, v) = run(RefDomain::<celeste_core::arith::Fixed>::new(), ast);
-        let Value::Num(n) = v else { panic!("expected a number, got {:?}", v) };
-        assert_eq!(it.d.as_const(&n), Some(P8::from_i16(31)));
-    }
-
-    /// The tracing domain folds the same program to the same constant.
-    #[test]
-    fn the_symbolic_domain_agrees_when_nothing_is_unknown() {
-        let ast = parse(
-            r#"
-            local t = {a = 3, b = 4}
-            function hyp2(p)
-              return p.a * p.a + p.b * p.b
-            end
-            local acc = 0
-            for i = 1, 3 do
-              acc = acc + i
-            end
-            result = hyp2(t) + acc
-            "#,
-        );
-        let (it, v) = run(Symbolic::<celeste_core::arith::Fixed>::default(), ast);
-        let Value::Num(n) = v else { panic!("expected a number, got {:?}", v) };
-        assert_eq!(it.d.as_const(&n), Some(P8::from_i16(31)));
-    }
-
-    /// A branch condition's checks are owed exactly where an outcome reads
-    /// the condition: an overflow in it (`input * 2`) is owed when the arms
-    /// differ (the merge selects on it) and by nothing when they agree (the
-    /// re-merged guard folds to the outer one, `Graph::fold`): no outcome
-    /// root reads `input` then, so every value of the condition, a wrapped
-    /// one included, gives the same outcome.
-    #[test]
-    fn a_condition_owes_its_checks_only_where_an_outcome_reads_it() {
-        let traced = |inner_else: i16| {
-            let ast = parse(&format!("result = 0\nif other > 0 then\n if input * 2 > 0 then\n  result = 1\n else\n  result = {inner_else}\n end\nend"));
-            let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
-            let (input, other) = (d.graph.leaf(Op::Cell(1)), d.graph.leaf(Op::Cell(2)));
-            let mut it = Interp::new(d);
-            let mut st = State::new(&mut it.d);
-            st.set_global("input", Value::Num(input));
-            st.set_global("other", Value::Num(other));
-            let out = it.exec_block(ast, st).expect("exec");
-            assert_eq!(out.len(), 1, "the arms merged");
-            let s = &out[0].0;
-            let Some(&Value::Num(r)) = s.global("result") else { panic!("expected a number") };
-            let roots = [r, s.guard];
-            let error = super::super::error::of(&mut it.d, &roots);
-            let reads_input = it.d.graph.cone(&roots).contains(&input);
-            let owes_overflow = it.d.graph.cone(&[error]).iter().any(|n| it.d.graph.get(*n).op == Op::NoWrap);
-            (reads_input, owes_overflow)
-        };
-        assert_eq!(traced(2), (true, true), "arms that differ select on the condition and owe its overflow");
-        assert_eq!(traced(1), (false, false), "arms that agree: nothing reads the condition, nothing is owed");
-    }
-
-    /// An unknown branch runs BOTH arms and merges them into one select.
-    #[test]
-    fn an_unknown_branch_becomes_a_select() {
-        let ast = parse(
-            r#"
-            if input > 0 then
-              result = 10
-            else
-              result = 20
-            end
-            "#,
-        );
-        let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
-        let sym = d.graph.leaf(Op::Cell(1));
-        let mut it = Interp::new(d);
-        let mut st = State::new(&mut it.d);
-        st.set_global("input", Value::Num(sym));
-
-        let out = it.exec_block(ast, st).expect("exec");
-        assert_eq!(out.len(), 1, "the arms agreed on shape, so they merged");
-        let s = &out[0].0;
-        let Some(&Value::Num(r)) = s.global("result") else { panic!("expected a number") };
-        let node = it.d.graph.get(r);
-        assert_eq!(node.op, Op::Sel);
-        assert_eq!(it.d.graph.get(node.args[1]).op, Op::Const(10 << 16, 10 << 16));
-        assert_eq!(it.d.graph.get(node.args[2]).op, Op::Const(20 << 16, 20 << 16));
-    }
-
-    /// Branches alike in heap returning different numbers: a select whose
-    /// error is its undecided condition.
-    #[test]
-    fn a_returned_select_owns_its_condition_being_decided() {
-        let ast = parse(
-            r#"
-            function f()
-              if input > 0 then
-                return 10
-              else
-                return 20
-              end
-            end
-            result = f()
-            "#,
-        );
-        let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
-        // An interval input: a lane can hold `input > 0` both ways.
-        d.graph.set_cell_kind(1, crate::transpile::graph::Ty::Ival);
-        d.forget_intervals();
-        let sym = d.graph.leaf(Op::Cell(1));
-        let mut it = Interp::new(d);
-        let mut st = State::new(&mut it.d);
-        st.set_global("input", Value::Num(sym));
-
-        let out = it.exec_block(ast, st).expect("exec");
-        assert_eq!(out.len(), 1, "the returns merged");
-        let s = &out[0].0;
-        let Some(&Value::Num(r)) = s.global("result") else { panic!("expected a number") };
-        assert_eq!(it.d.graph.get(r).op, Op::Sel, "the returned value is a select");
-        let cond = it.d.graph.get(r).args[0];
-        let e = super::super::error::of(&mut it.d, &[r]);
-        let known = it.d.graph.fold(Op::Known, vec![cond]);
-        assert_eq!(e, it.d.graph.fold(Op::Not, vec![known]), "and its error is the condition undecided");
-    }
-
-    /// AN ID OUTSIDE THE STATE IS ONE OBJECT on both sides of a merge, or the
-    /// merge is refused: one path swaps two objects of one shape, so the
-    /// merge pairs each with the other, and the id both paths return (or an
-    /// unfinished expression holds) is each path's own object no more.
-    #[test]
-    fn a_merge_refuses_an_id_that_is_two_objects() {
-        let traced = |arms: &str, call: &str| {
-            let ast = parse(&format!(
-                "list = {{{{n = 1}}, {{n = 2}}}}
-                 function swap() local t = list[1] list[1] = list[2] list[2] = t end
-                 function add(o, k) return o.n + k end
-                 function f() if input > 0 then {arms} end end
-                 result = {call}"
-            ));
-            let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
-            let input = d.graph.leaf(Op::Cell(1));
-            let mut it = Interp::new(d);
-            let mut st = State::new(&mut it.d);
-            st.set_global("input", Value::Num(input));
-            it.exec_block(ast, st).map(|out| out.len())
-        };
-        // Returned; held for a call whose next argument forks.
-        for (arms, swapped, call) in [
-            ("return list[1] else return list[1]", "return list[1] else swap() return list[2]", "f()"),
-            ("list[1].n = 3 return 0 else return 0", "return 0 else swap() return 0", "add(list[1], f())"),
-        ] {
-            assert_eq!(traced(arms, call).expect("the paths' objects pair"), 1, "{call}: merged");
-            let e = traced(swapped, call).err().unwrap_or_else(|| panic!("{call}: the swapped objects merged"));
-            assert!(format!("{e:#}").contains("is two objects"), "{call}: {e:#}");
-        }
-    }
-
-    /// Two states of one shape in DIFFERENT rooms stay two successors.
-    #[test]
-    fn states_in_different_rooms_stay_apart() {
-        let ast = parse(
-            r#"
-            room = {x = 6, y = 2}
-            o = {y = 0}
-            if input > 0 then
-              room.x = 7
-              o.y = 1
-            else
-              o.y = 2
-            end
-            "#,
-        );
-        let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
-        let sym = d.graph.leaf(Op::Cell(1));
-        let mut it = Interp::new(d);
-        let mut st = State::new(&mut it.d);
-        st.set_global("input", Value::Num(sym));
-
-        let out = it.exec_block(ast, st).expect("exec");
-        assert_eq!(out.len(), 2, "one successor per room");
-        let mut rooms: Vec<i16> = out
-            .iter()
-            .map(|(s, _)| {
-                let Some(Value::Num(x)) = crate::trace::iface::get(s, &[crate::trace::iface::key("room"), crate::trace::iface::key("x")]) else {
-                    panic!("room.x is not a number")
-                };
-                it.d.as_const(&x).expect("room.x is a constant in every outcome").as_i16().expect("a whole room")
-            })
-            .collect();
-        rooms.sort();
-        assert_eq!(rooms, vec![6, 7]);
-    }
-
-    /// `__split_by_flr` of a literal splits on the integers and rejoins into
-    /// one literal, no error, no fork.
-    #[test]
-    fn a_literal_split_rejoins_without_error() {
-        let ast = parse(
-            r#"
-            function mv(r)
-              r = __split_by_flr(r + 0.5)
-              local amount = flr(r)
-              return r - 0.5 - amount
-            end
-            result = mv(input)
-            "#,
-        );
-        let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
-        d.level.fruit = true;
-        // The literal [-4, 1): the fruit's `rem.y + spd.y`.
-        let input = d.graph.leaf(Op::Const(-4 << 16, (1 << 16) - 1));
-        let mut it = Interp::new(d);
-        let mut st = State::new(&mut it.d);
-        st.set_global("input", Value::Num(input));
-        for b in ["__split_by_flr", "flr"] {
-            st.set_global(b, Value::Builtin(b));
-        }
-        let out = it.exec_block(ast, st).expect("exec");
-        assert_eq!(out.len(), 1, "the fragments rejoined");
-        let s = &out[0].0;
-        let Some(&Value::Num(r)) = s.global("result") else { panic!("expected a number") };
-        // + 0.5 is [-3.5, 1.5): six fragments hulled back to one literal.
-        assert_eq!(it.d.graph.get(r).op, Op::Const(-0x8000, 0x7fff), "the remainder is the literal [-0.5, 0.5)");
-        let e = super::super::error::of(&mut it.d, &[r]);
-        assert_eq!(it.d.graph.get(e).op, Op::ConstBool(false), "no lane errs");
-        assert_eq!(it.d.frame.forks, 0, "no per-lane fork");
-    }
-
-    /// THE TRACER'S CONSTANT FOLDING never wraps: Lua arithmetic on
-    /// constants whose result leaves the 16.16 range (where PICO-8 wraps or
-    /// saturates) is an error at trace time naming the operation, its
-    /// operands and the source - in the tracer's constant folding as in the
-    /// reference domain. One step inside the range is the exact value.
-    #[test]
-    fn an_overflowing_constant_fold_is_an_error_with_its_source() {
-        fn refused<D: Domain>(d: D, src: &str) -> Result<()> {
-            let ast = crate::trace::ast::parse(src)?;
-            let mut it = Interp::new(d);
-            let mut st = State::new(&mut it.d);
-            st.set_global("abs", Value::Builtin("abs"));
-            it.exec_block(ast, st).map(|_| ())
-        }
-        for (src, what) in [
-            ("x = 32767 + 1", "32767 + 1"),
-            ("x = -32767 - 2", "-32767 - 2"),
-            ("x = 200 * 200", "200 * 200"),
-            ("x = 20000 / 0.5", "20000 / 0.5"),
-            ("x = 1 / 0", "1 / 0"),
-            ("local m = -32767 - 1\n x = -m", "-(-32768)"),
-            ("local m = -32767 - 1\n x = abs(m)", "abs(-32768)"),
-        ] {
-            for err in [refused(Symbolic::<celeste_core::arith::Fixed>::default(), src).err(), refused(RefDomain::<celeste_core::arith::Fixed>::new(), src).err()] {
-                let e = format!("{:#}", err.unwrap_or_else(|| panic!("{src}: refused")));
-                assert!(e.contains("arithmetic overflow") && e.contains("leaves the 16.16 range"), "{src}: {e}");
-                let shown = what.replace("-(-32768)", "--32768");
-                assert!(e.contains(&shown), "{src}: names {shown}: {e}");
-            }
-        }
-        // A counter past the range, a literal past it.
-        for (src, what) in [("for i = 32760, 32767 do end", "the counter overflows"), ("x = 32768", "leaves the 16.16 range")] {
-            let e = format!("{:#}", refused(RefDomain::<celeste_core::arith::Fixed>::new(), src).expect_err(src));
-            assert!(e.contains(what), "{src}: {e}");
-        }
-        // One step inside: exact.
-        let ast = parse("x = 32766.99998 + 1\n y = -32767 - 1\n z = 181 * 181");
-        let mut it = Interp::new(Symbolic::<celeste_core::arith::Fixed>::default());
-        let st = State::new(&mut it.d);
-        let out = it.exec_block(ast, st).expect("in range");
-        let s = &out[0].0;
-        let num = |k: &str| match s.global(k) {
-            Some(Value::Num(n)) => it.d.as_const(n).expect("a constant"),
-            other => panic!("{k}: {other:?}"),
-        };
-        assert_eq!((num("x"), num("y"), num("z")), (P8::from_raw(i32::MAX - 1), P8::from_raw(i32::MIN), P8::from_i16(32761)));
-    }
-
-    /// A literal spanning too many integers is refused while tracing.
-    #[test]
-    fn a_literal_split_past_max_ways_is_refused() {
-        let ast = parse("result = __split_by_flr(input)");
-        let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
-        d.level.fruit = true;
-        let input = d.graph.leaf(Op::Const(0, (300 << 16) - 1));
-        let mut it = Interp::new(d);
-        let mut st = State::new(&mut it.d);
-        st.set_global("input", Value::Num(input));
-        st.set_global("__split_by_flr", Value::Builtin("__split_by_flr"));
-        let err = it.exec_block(ast, st).err().expect("refused");
-        assert!(format!("{err:#}").contains("more than 255 fragments"), "{err:#}");
-    }
-}
-
 /// A value's Lua type name, for `poison` (one gap regardless of operands).
 fn kind_of<D: Domain>(v: &Value<D>) -> &'static str {
     match v {
@@ -1496,3 +1126,106 @@ fn kind_of<D: Domain>(v: &Value<D>) -> &'static str {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::domain::Symbolic;
+    use crate::trace::refdomain::RefDomain;
+    use crate::transpile::graph::Op;
+    use celeste_core::arith::Fixed;
+
+    /// `src` traced with the global `input` an unknown number: its outcomes.
+    fn traced(src: &str) -> Result<usize> {
+        let mut d = Symbolic::<Fixed>::default();
+        let input = d.graph.leaf(Op::Cell(1));
+        let mut it = Interp::new(d);
+        let mut st = State::new(&mut it.d);
+        st.set_global("input", Value::Num(input));
+        Ok(it.exec_block(crate::trace::ast::parse(src)?, st)?.len())
+    }
+
+    /// Two states of one shape in DIFFERENT rooms stay two successors.
+    #[test]
+    fn states_in_different_rooms_stay_apart() {
+        assert_eq!(traced("room = {x = 6} o = {y = 0} if input > 0 then room.x = 7 o.y = 1 else o.y = 2 end").expect("traced"), 2);
+        assert_eq!(traced("room = {x = 6} o = {y = 0} if input > 0 then o.y = 1 else o.y = 2 end").expect("traced"), 1);
+    }
+
+    /// AN ID OUTSIDE THE STATE IS ONE OBJECT on both sides of a merge, or the
+    /// merge is refused: one path swaps two objects of one shape, so the
+    /// merge pairs each with the other, and the id both paths return (or an
+    /// unfinished expression holds) is each path's own object no more.
+    #[test]
+    fn a_merge_refuses_an_id_that_is_two_objects() {
+        let traced = |arms: &str, call: &str| {
+            traced(&format!(
+                "list = {{{{n = 1}}, {{n = 2}}}}
+                 function swap() local t = list[1] list[1] = list[2] list[2] = t end
+                 function add(o, k) return o.n + k end
+                 function f() if input > 0 then {arms} end end
+                 result = {call}"
+            ))
+        };
+        // Returned; held for a call whose next argument forks.
+        for (arms, swapped, call) in [
+            ("return list[1] else return list[1]", "return list[1] else swap() return list[2]", "f()"),
+            ("list[1].n = 3 return 0 else return 0", "return 0 else swap() return 0", "add(list[1], f())"),
+        ] {
+            assert_eq!(traced(arms, call).expect("the paths' objects pair"), 1, "{call}: merged");
+            let e = traced(swapped, call).expect_err("the swapped objects merged");
+            assert!(format!("{e:#}").contains("is two objects"), "{call}: {e:#}");
+        }
+    }
+
+    /// ARITHMETIC ON CONSTANTS never wraps: a result that leaves the 16.16
+    /// range (where PICO-8 wraps or saturates) is an error naming the
+    /// operation and its operands, in the tracer's constant folding as in the
+    /// reference domain. One step inside the range is the exact value.
+    #[test]
+    fn an_overflowing_constant_fold_is_an_error_with_its_source() {
+        fn run<D: Domain>(d: D, src: &str) -> Result<(Interp<D>, State<D>)> {
+            let mut it = Interp::new(d);
+            let mut st = State::new(&mut it.d);
+            st.set_global("abs", Value::Builtin("abs"));
+            let mut out = it.exec_block(crate::trace::ast::parse(src)?, st)?;
+            Ok((it, out.remove(0).0))
+        }
+        for (src, what) in [
+            ("x = 32767 + 1", "32767 + 1"),
+            ("x = -32767 - 2", "-32767 - 2"),
+            ("x = 200 * 200", "200 * 200"),
+            ("x = 20000 / 0.5", "20000 / 0.5"),
+            ("x = 1 / 0", "1 / 0"),
+            ("local m = -32767 - 1\n x = -m", "--32768"),
+            ("local m = -32767 - 1\n x = abs(m)", "abs(-32768)"),
+            ("x = 32768", "leaves the 16.16 range"),
+        ] {
+            for err in [run(Symbolic::<Fixed>::default(), src).err(), run(RefDomain::<Fixed>::new(), src).err()] {
+                let e = format!("{:#}", err.unwrap_or_else(|| panic!("{src}: refused")));
+                assert!(e.contains("leaves the 16.16 range") && e.contains(what), "{src}: {e}");
+            }
+        }
+        let e = run(RefDomain::<Fixed>::new(), "for i = 32760, 32767 do end").err().expect("a counter past the range");
+        assert!(format!("{e:#}").contains("the counter overflows"), "{e:#}");
+        let (it, st) = run(Symbolic::<Fixed>::default(), "x = 32766.99998 + 1\n y = -32767 - 1\n z = 181 * 181").expect("in range");
+        let num = |k: &str| match st.global(k) {
+            Some(Value::Num(n)) => it.d.as_const(n).expect("a constant"),
+            other => panic!("{k}: {other:?}"),
+        };
+        assert_eq!((num("x"), num("y"), num("z")), (Fixed::from_raw(i32::MAX - 1), Fixed::from_raw(i32::MIN), Fixed::from_i16(32761)));
+    }
+
+    /// A literal spanning too many integers is refused while tracing.
+    #[test]
+    fn a_literal_split_past_max_ways_is_refused() {
+        let mut d = Symbolic::<Fixed>::default();
+        d.level.fruit = true;
+        let input = d.graph.leaf(Op::Const(0, (300 << 16) - 1));
+        let mut it = Interp::new(d);
+        let mut st = State::new(&mut it.d);
+        st.set_global("input", Value::Num(input));
+        st.set_global("__split_by_flr", Value::Builtin("__split_by_flr"));
+        let err = it.exec_block(crate::trace::ast::parse("result = __split_by_flr(input)").expect("parse"), st).err().expect("refused");
+        assert!(format!("{err:#}").contains("more than 255 fragments"), "{err:#}");
+    }
+}

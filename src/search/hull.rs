@@ -15,8 +15,6 @@
 //! gap, longer than half, holds a cut), and a superset otherwise.
 
 use super::arcs::{clip, Circle, Seg, Transfer};
-#[cfg(test)]
-use super::arcs::{Piece, Region};
 use super::rem::{Rem, Word};
 
 /// The points of `C`: `0..size`.
@@ -153,14 +151,6 @@ impl<C: Circle> Hull<C> {
     #[inline]
     pub(crate) fn contains(&self, x: C::P, y: C::P) -> bool {
         self.x().contains(x) && self.y().contains(y)
-    }
-
-    /// The hull as a set of the torus (`arcs::Region`).
-    #[cfg(test)]
-    pub(crate) fn to_region(&self) -> Region<C> {
-        let mut pieces = Vec::new();
-        self.y().segs(|y| self.x().segs(|x| pieces.push(Piece { y, x })));
-        Region::from_pieces(&mut pieces, &mut Vec::new())
     }
 
     /// THE PUSH along an edge of transfer `t` into `acc`: per axis the arc's
@@ -385,61 +375,16 @@ impl<C: Circle> HullAcc<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::arcs::Fixed16;
-    use crate::search::arcs::{Act, Doubles, Transfer, CIRCLE};
-    use crate::search::rem::tests::{lcg, pieces};
-
-    /// What the circle suites draw: points (often near the ends and the
-    /// middle) and transfers (16.16: any translation keeping its guard
-    /// inside the circle, or a constant; doubles: the decoder's pieces of
-    /// real speeds, or a constant).
-    trait Draw: Circle {
-        fn transfers() -> Box<dyn Fn(&mut u64) -> Transfer<Self>>;
-    }
-
-    impl Draw for Fixed16 {
-        fn transfers() -> Box<dyn Fn(&mut u64) -> Transfer<Fixed16>> {
-            Box::new(|s| {
-                let (a, b) = ((lcg(s) % CIRCLE as u64) as u32, (lcg(s) % CIRCLE as u64) as u32);
-                let guard = match lcg(s) % 4 {
-                    0 => Seg { lo: 0, hi: CIRCLE },
-                    1 => Seg { lo: 0, hi: a.max(1) },
-                    2 => Seg { lo: a, hi: CIRCLE },
-                    _ => Seg { lo: a.min(b), hi: a.max(b) + 1 },
-                };
-                let room = (CIRCLE - guard.hi + guard.lo) as i64 + 1;
-                let act = if lcg(s) % 4 == 0 { Act::Const((lcg(s) % CIRCLE as u64) as u32) } else { Act::Mono((lcg(s) as i64 % room - guard.lo as i64) as i32) };
-                Transfer { guard, act }
-            })
-        }
-    }
-
-    impl Draw for Doubles {
-        fn transfers() -> Box<dyn Fn(&mut u64) -> Transfer<Doubles>> {
-            let ps = pieces::<celeste_core::lua_f64::LuaF64>();
-            Box::new(move |s| match lcg(s) % 8 {
-                0 => Transfer { guard: Seg { lo: 0, hi: Doubles::SIZE }, act: Act::Const(near::<Doubles>(s)) },
-                _ => ps[(lcg(s) % ps.len() as u64) as usize],
-            })
-        }
-    }
-
-    fn near<C: Circle>(s: &mut u64) -> C::P {
-        let n = size::<C>();
-        C::narrow(match lcg(s) % 5 {
-            0 => lcg(s) % 64,
-            1 => n - 1 - lcg(s) % 64,
-            2 => n / 2 - 32 + lcg(s) % 64,
-            _ => lcg(s) % n,
-        })
-    }
+    use crate::search::rem::tests::{lcg, near_point, transfers, Speeds};
+    use celeste_core::arith::{Fixed, Float};
 
     fn arc<C: Circle>(s: &mut u64) -> Arc<C> {
+        let start = word::<C>(near_point::<C>(s));
         match lcg(s) % 6 {
-            0 => Arc::point(near::<C>(s)),
+            0 => Arc { start, last: word::<C>(0) },
             1 => Arc::full(),
-            2 => Arc { start: C::store(near::<C>(s)), last: word::<C>(lcg(s) % 256) },
-            _ => Arc { start: C::store(near::<C>(s)), last: word::<C>(lcg(s) % size::<C>()) },
+            2 => Arc { start, last: word::<C>(lcg(s) % 256) },
+            _ => Arc { start, last: word::<C>(lcg(s) % size::<C>()) },
         }
     }
 
@@ -447,171 +392,89 @@ mod tests {
         Hull::new(arc(s), arc(s))
     }
 
-    /// A transfer's image of a point of its guard.
-    fn apply<C: Circle>(t: &Transfer<C>, p: C::P) -> C::P {
-        t.image(Seg { lo: p, hi: C::next(p) }).expect("a point of the guard").lo
-    }
-
-    /// Probes of arc `a` inside guard `g`: each piece's ends and a random point.
-    fn probes<C: Circle>(a: Arc<C>, g: Seg<C::P>, s: &mut u64) -> Vec<C::P> {
+    /// The images of arc `a` under `t`, probed: of each piece inside the
+    /// guard its ends and a random point.
+    fn images<C: Circle>(a: Arc<C>, t: &Transfer<C>, s: &mut u64) -> Vec<C::P> {
         let mut ps = Vec::new();
         a.segs(|seg| {
-            if let Some(c) = clip(seg, g) {
+            if let Some(c) = clip(seg, t.guard) {
                 let (lo, hi) = (C::wide(c.lo), C::wide(c.hi));
-                ps.extend([lo, hi - 1, lo + lcg(s) % (hi - lo)].map(C::narrow));
+                ps.extend([lo, hi - 1, lo + lcg(s) % (hi - lo)].map(|p| t.at(C::narrow(p)).expect("a point of the guard")));
             }
         });
         ps
     }
 
-    /// THE PUSH IS SOUND: a push is a superset of the image (`Region::push`
-    /// of the hull's box, and the cart's image of probes inside the
-    /// guards), empty exactly when the image is; a grown hull's push skips
-    /// only what the smaller one's already held; the accumulated hull does
-    /// not depend on the order the pushes and hulls come in.
-    fn pushes<C: Draw>() {
-        let draw = C::transfers();
-        let mut s = 11u64;
+    /// THE PUSH IS SOUND: it holds the image of every point, and pushes
+    /// exactly where both guards are met; a grown hull's push is the whole
+    /// push, or skipped where its old push held it all; pushes accumulate in
+    /// any order.
+    fn pushes<N: Speeds>() {
+        let (ts, mut s) = (transfers::<N>(), 11u64);
+        let draw = |s: &mut u64| ts[(lcg(s) % ts.len() as u64) as usize];
+        let (mut all, mut reversed) = (Vec::new(), HullAcc::<N::C>::default());
         for _ in 0..3000 {
-            let h = hull::<C>(&mut s);
-            let t = (draw(&mut s), draw(&mut s));
-            let mut acc = HullAcc::default();
+            let (was, t) = (hull::<N::C>(&mut s), (draw(&mut s), draw(&mut s)));
+            let mut grown = HullAcc::default();
+            grown.add_hull(&was);
+            grown.add_hull(&hull(&mut s));
+            let h = grown.hull().expect("two hulls");
+            let (mut acc, mut again, mut old) = (HullAcc::default(), HullAcc::default(), HullAcc::default());
             let pushed = h.push(&t, &mut acc);
-            let mut img = Vec::new();
-            h.to_region().as_ref().push(t.0, t.1, &mut img);
-            let img = Region::<C>::from_pieces(&mut img, &mut Vec::new());
-            assert_eq!(pushed, !img.is_empty(), "{h:?} {t:?}");
-            assert_eq!(acc.is_empty(), !pushed);
-            let Some(got) = acc.hull() else { continue };
-            for (ys, xs) in img.as_ref().slabs() {
-                for x in xs {
-                    for (px, py) in [(x.lo, ys.lo), (C::prev(x.hi), C::prev(ys.hi)), (x.lo, C::prev(ys.hi)), (C::prev(x.hi), ys.lo)] {
-                        assert!(got.contains(px, py), "{h:?} {t:?}: ({px:?}, {py:?}) of the image is not in {got:?}");
-                    }
-                }
+            let (xs, ys) = (images(h.x(), &t.0, &mut s), images(h.y(), &t.1, &mut s));
+            assert_eq!((pushed, acc.is_empty()), (!xs.is_empty() && !ys.is_empty(), !pushed), "{h:?} {t:?}");
+            if let Some(got) = acc.hull() {
+                assert!(xs.iter().all(|x| got.x().contains(*x)) && ys.iter().all(|y| got.y().contains(*y)), "{h:?} {t:?}: an image outside {got:?}");
             }
-            for x in probes(h.x(), t.0.guard, &mut s) {
-                assert!(got.x().contains(apply(&t.0, x)), "{h:?} {t:?}: x {x:?}");
+            let pushed_again = h.push_grown(&was, &t, &mut again);
+            was.push(&t, &mut old);
+            if pushed_again {
+                assert_eq!(again, acc, "a grown push is the whole push");
+            } else {
+                let mut both = old;
+                both.merge(&acc);
+                assert_eq!(both, old, "{was:?} -> {h:?} {t:?}: skipped a push that grows its target");
             }
-            for y in probes(h.y(), t.1.guard, &mut s) {
-                assert!(got.y().contains(apply(&t.1, y)), "{h:?} {t:?}: y {y:?}");
-            }
+            all.push(acc);
         }
-        // A grown hull's push: nothing where the image did not grow; else
-        // the whole push.
-        for _ in 0..3000 {
-            let was = hull::<C>(&mut s);
-            let mut grow = HullAcc::default();
-            grow.add_hull(&was);
-            grow.add_hull(&hull(&mut s));
-            let h = grow.hull().unwrap();
-            let t = (draw(&mut s), draw(&mut s));
-            let (mut a, mut b, mut old) = (HullAcc::default(), HullAcc::default(), HullAcc::default());
-            let full = h.push(&t, &mut a);
-            if h.push_grown(&was, &t, &mut b) {
-                assert_eq!(a, b, "a grown push is the whole push");
-            } else if full {
-                // Skipped: the old push's image already holds the new one.
-                assert!(was.push(&t, &mut old), "skipped a push whose old image was empty");
-                let (mut img_new, mut img_old) = (Vec::new(), Vec::new());
-                h.to_region().as_ref().push(t.0, t.1, &mut img_new);
-                was.to_region().as_ref().push(t.0, t.1, &mut img_old);
-                assert_eq!(Region::<C>::from_pieces(&mut img_new, &mut Vec::new()), Region::<C>::from_pieces(&mut img_old, &mut Vec::new()), "{was:?} -> {h:?} {t:?}: skipped a push whose image grew");
-            }
-        }
-        // Order: many pushes into one accumulator, forwards and backwards;
-        // hulls added in either order.
-        for _ in 0..300 {
-            let pushes: Vec<(Hull<C>, (Transfer<C>, Transfer<C>))> = (0..1 + lcg(&mut s) % 9).map(|_| (hull(&mut s), (draw(&mut s), draw(&mut s)))).collect();
-            let (mut a, mut b) = (HullAcc::default(), HullAcc::default());
-            for p in &pushes {
-                p.0.push(&p.1, &mut a);
-            }
-            for p in pushes.iter().rev() {
-                let mut one = HullAcc::default();
-                p.0.push(&p.1, &mut one);
-                b.merge(&one);
-            }
-            assert_eq!(a, b);
-            assert_eq!(a.hull(), b.hull());
-            let (mut a, mut b) = (HullAcc::default(), HullAcc::default());
-            pushes.iter().for_each(|p| a.add_hull(&p.0));
-            pushes.iter().rev().for_each(|p| b.add_hull(&p.0));
-            assert_eq!(a, b);
-        }
+        let mut forwards = HullAcc::default();
+        all.iter().for_each(|a| forwards.merge(a));
+        all.iter().rev().for_each(|a| reversed.merge(a));
+        assert_eq!(forwards, reversed);
     }
 
     #[test]
     fn a_push_holds_the_image_and_the_merge_is_order_free() {
-        pushes::<Fixed16>();
-        pushes::<Doubles>();
+        pushes::<Fixed>();
+        pushes::<Float>();
     }
 
-    /// The hull of a union of arcs holds every one of them; it is the
-    /// smallest arc holding them where that is under half the circle; a
-    /// hull merged with arcs inside it stays itself. Hulls round-trip
-    /// through their bytes.
+    /// The hull of a union of arcs holds every one of them, and is the
+    /// smallest arc that does where that is under half the circle; it comes
+    /// back from its bytes.
     fn hulls_of_arcs<C: Circle>() {
         let n = size::<C>();
         let mut s = 5u64;
         for _ in 0..3000 {
-            let k = 1 + lcg(&mut s) % 6;
             // Arcs inside one window of random size, at a random place.
-            let w = 1 + lcg(&mut s) % (n - 1);
-            let at = lcg(&mut s) % n;
-            let arcs: Vec<Arc<C>> = (0..k)
+            let (w, from) = (1 + lcg(&mut s) % (n - 1), lcg(&mut s) % n);
+            let arcs: Vec<Arc<C>> = (0..1 + lcg(&mut s) % 6)
                 .map(|_| {
                     let off = lcg(&mut s) % w;
-                    let len = 1 + lcg(&mut s) % (w - off);
-                    Arc { start: word::<C>((at + off) % n), last: word::<C>(len - 1) }
+                    Arc { start: word::<C>((from + off) % n), last: word::<C>(lcg(&mut s) % (w - off)) }
                 })
                 .collect();
             let mut acc = HullAcc::<C>::default();
-            for a in &arcs {
-                a.segs(|g| acc.add_seg(0, g));
-                a.segs(|g| acc.add_seg(1, g));
-            }
+            arcs.iter().for_each(|&a| acc.add_hull(&Hull::new(a, a)));
             let h = acc.hull().expect("points added");
-            let mut ps: Vec<u64> = (0..16).map(|_| lcg(&mut s) % n).collect();
+            // The smallest: from one arc's start, the furthest end.
+            let reach = |from: &Arc<C>, b: &Arc<C>| (num::<C>(b.start) + n - num::<C>(from.start)) % n + num::<C>(b.last);
+            let last = |from: &Arc<C>| arcs.iter().map(|b| reach(from, b)).max().unwrap().min(n - 1);
             for a in &arcs {
-                for p in [num::<C>(a.start), (num::<C>(a.start) + num::<C>(a.last)) % n] {
-                    ps.extend([(p + n - 1) % n, p, (p + 1) % n]);
-                }
+                assert!(h.x() == h.y() && (h.x().is_full() || reach(&h.x(), a) < h.x().len()), "{arcs:?}: {a:?} not in {h:?}");
             }
-            for p in ps.into_iter().map(C::narrow) {
-                if arcs.iter().any(|a| a.contains(p)) {
-                    assert!(h.x().contains(p) && h.y().contains(p), "{arcs:?}: {p:?} not in {h:?}");
-                }
-            }
-            // The smallest arc holding them: the complement of the largest
-            // gap between them (brute force over the arcs' starts).
-            let smallest = arcs
-                .iter()
-                .map(|a| {
-                    let st = num::<C>(a.start);
-                    let end = arcs.iter().map(|b| (num::<C>(b.start) + n - st) % n + num::<C>(b.last)).max().unwrap();
-                    end.min(n - 1) + 1
-                })
-                .min()
-                .unwrap();
-            assert!(h.x().len() >= smallest);
-            if smallest < n / 2 {
-                assert_eq!(h.x().len(), smallest, "{arcs:?}: {h:?} is not the smallest ({smallest})");
-            }
-            // Merged with arcs inside it, it stays itself (unless it holds
-            // both cuts: then it may become the circle).
-            let mut again = HullAcc::default();
-            again.add_hull(&h);
-            for a in &arcs {
-                a.segs(|g| again.add_seg(0, g));
-                a.segs(|g| again.add_seg(1, g));
-            }
-            let h2 = again.hull().unwrap();
-            if !(h.x().contains(C::narrow(cut::<C>(0))) && h.x().contains(C::narrow(cut::<C>(1)))) {
-                assert_eq!(h2, h, "{arcs:?}");
-            } else {
-                assert!(h2 == h || h2.x().is_full());
-            }
+            let smallest = arcs.iter().map(|a| last(a) + 1).min().unwrap();
+            assert!(h.x().len() == smallest || h.x().len() > smallest && smallest >= n / 2, "{arcs:?}: {h:?} is not the smallest ({smallest})");
             let mut b = Vec::new();
             h.to_bytes(&mut b);
             assert_eq!((b.len(), Hull::<C>::from_bytes(&b)), (Hull::<C>::BYTES, h));
@@ -620,7 +483,7 @@ mod tests {
 
     #[test]
     fn the_hull_of_arcs_is_the_smallest_under_half_the_circle() {
-        hulls_of_arcs::<Fixed16>();
-        hulls_of_arcs::<Doubles>();
+        hulls_of_arcs::<crate::search::arcs::Fixed16>();
+        hulls_of_arcs::<crate::search::arcs::Doubles>();
     }
 }

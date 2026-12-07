@@ -1,22 +1,13 @@
 //! THE HULL FORWARD REPLAYED over a tree's recorded graph (`rewrite check
 //! replay`): the start's hull pushed through the recorded transfers,
-//! re-pushed where it grows - the forward without the engine (a node is
-//! expanded with its remainder widened, so its hull only decides which
-//! pushes land), a flow of `reach::forward` - under EVERY PRUNE the forward
-//! applied:
-//! - level -1 (`prune::TreeL1`, the tree's table) at every push but the
-//!   start, by the target's step, as the forward's re-push drops (at an
-//!   emission the forward never recorded the edge, so the replay never sees
-//!   it);
-//! - the cuts and the wins expand nothing, so their states have no recorded
-//!   out-edges: the replay pushes nothing from them, as the forward;
-//! - the objects ladder's filter is REFUSED: its marks are the coarser
-//!   level's arc phase, which a tree alone does not hold.
+//! re-pushed where it grows (a flow of `reach::forward`). Per frame its new
+//! states must be the tree's, and its FRONTIER (the states whose hull grew,
+//! each with its layer and hull) the frame file's, by count and content.
 //!
-//! Per frame the replay's FRONTIER (the states whose hull grew: new and
-//! grown, each with its layer and hull) must equal the tree's frame file's,
-//! by count and by content (`hulls::fingerprint`, ckhash's `h` line), and
-//! its new states must be the tree's (`verdict`).
+//! Of the forward's prunes: level -1 drops a push by the target's step, as
+//! the forward's re-push does; a cut or won state has no recorded out-edges;
+//! a tree the objects ladder filtered is REFUSED (its marks are the coarser
+//! level's arc phase, which the tree does not hold).
 
 use crate::search::hull::{AccOf, HullOf};
 use anyhow::{ensure, Result};
@@ -25,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::prune::TreeL1;
 use crate::search::reach::Flow;
-use crate::search::rem::{Rem, Xfer};
+use crate::search::rem::Rem;
 use crate::storage::edges::EdgeStore;
 use crate::storage::hulls::Grown;
 use crate::storage::layer::Tree;
@@ -51,7 +42,6 @@ pub struct Frame {
 struct Replay<'a, N: Rem> {
     store: &'a EdgeStore<N>,
     tree: &'a Tree<N>,
-    xfers: Vec<Xfer<N>>,
     l1: Option<TreeL1>,
     threads: usize,
     hulls: FxHashMap<Sk, (HullOf<N>, u32)>,
@@ -61,8 +51,6 @@ struct Replay<'a, N: Rem> {
     edges: Vec<u64>,
     dropped: Vec<AtomicU64>,
     frontier: Vec<(u64, u64)>,
-    /// The first fingerprint error (a state of no shape).
-    error: Option<anyhow::Error>,
 }
 
 impl<N: Rem> Flow for Replay<'_, N> {
@@ -73,12 +61,8 @@ impl<N: Rem> Flow for Replay<'_, N> {
 
     /// A state first reached at `t` (its layer): its edges recorded at `t + 1`.
     fn load(&mut self, t: u32, nodes: &[Sk]) -> Result<()> {
-        let new: Vec<Sk> = nodes.iter().copied().filter(|s| !self.out.contains_key(s)).collect();
-        let mut lists: Vec<Vec<(Sk, u32)>> = vec![Vec::new(); new.len()];
-        for (k, dst, x) in self.store.out_of(t + 1, &new, self.threads)? {
-            lists[k].push((dst, x));
-        }
-        for (s, l) in new.into_iter().zip(lists) {
+        let new = nodes.iter().filter(|s| !self.out.contains_key(s)).map(|&s| (t + 1, s)).collect();
+        for ((_, s), l) in crate::search::reach::out_edges(self.store, new, self.threads)? {
             self.edges[t as usize + 1] += l.len() as u64;
             self.out.insert(s, l.into_boxed_slice());
         }
@@ -96,7 +80,7 @@ impl<N: Rem> Flow for Replay<'_, N> {
             return;
         }
         let mut acc = AccOf::<N>::default();
-        if hull.push(&self.xfers[x as usize], &mut acc) {
+        if hull.push(&self.store.pairs()[x as usize], &mut acc) {
             out.push(acc);
         }
     }
@@ -119,18 +103,14 @@ impl<N: Rem> Flow for Replay<'_, N> {
     }
 
     /// Frame `t`'s frontier, fingerprinted as the frame file's is.
-    fn made(&mut self, t: u32, sets: &[(Sk, HullOf<N>)]) {
+    fn made(&mut self, t: u32, sets: &[(Sk, HullOf<N>)]) -> Result<()> {
         let hulls = &self.hulls;
         let states = sets.iter().map(|&(sk, hull)| Grown { sk, layer: hulls.get(&sk).map_or(t, |x| x.1) as u16, hull });
-        match crate::storage::hulls::fingerprint(states, &self.tree.space, &self.tree.shapes) {
-            Ok(fp) => self.frontier[t as usize] = fp,
-            Err(e) => {
-                self.error.get_or_insert(e);
-            }
-        }
+        self.frontier[t as usize] = crate::storage::hulls::fingerprint(states, &self.tree.space, &self.tree.shapes)?;
         for &(s, h) in sets {
             self.hulls.entry(s).or_insert((h, t)).0 = h;
         }
+        Ok(())
     }
 }
 
@@ -148,12 +128,10 @@ pub fn replay<N: Rem>(dir: &std::path::Path, to: u32, threads: usize) -> Result<
     for f in 1..=to {
         ensure!(store.has_frame(f), "{}: no recorded edges at frame {f}", dir.display());
     }
-    let xfers: Vec<Xfer<N>> = store.pairs().iter().map(N::xfer).collect();
     let n = to as usize + 2;
     let mut flow = Replay {
         store: &store,
         tree: &tree,
-        xfers,
         l1: TreeL1::read(dir)?,
         threads,
         hulls: FxHashMap::default(),
@@ -161,20 +139,16 @@ pub fn replay<N: Rem>(dir: &std::path::Path, to: u32, threads: usize) -> Result<
         edges: vec![0; n],
         dropped: (0..n).map(|_| AtomicU64::new(0)).collect(),
         frontier: vec![(0, 0); n],
-        error: None,
     };
-    let starts: Vec<(Sk, HullOf<N>)> = tree.layer(0, None, threads)?.0.states_iter().map(|s| (s, start)).collect();
-    flow.made(0, &starts);
-    crate::search::reach::forward(&mut flow, starts, to, threads, |_, _, _| Ok(()))?;
-    if let Some(e) = flow.error.take() {
-        return Err(e);
-    }
+    let starts: Vec<(Sk, HullOf<N>)> = tree.layer(0, None, threads)?.states_iter().map(|s| (s, start)).collect();
+    flow.made(0, &starts)?;
+    crate::search::reach::forward(&mut flow, starts, to, threads, |_, _| Ok(()))?;
     let mut out: Vec<Frame> = (0..=to as usize).map(|f| Frame { edges: flow.edges[f], dropped: flow.dropped[f].load(Relaxed), frontier: flow.frontier[f], ..Frame::default() }).collect();
     for &(_, f) in flow.hulls.values() {
         out[f as usize].states += 1;
     }
     for (f, o) in out.iter_mut().enumerate() {
-        let (layer, _) = tree.layer(f as u32, None, threads)?;
+        let layer = tree.layer(f as u32, None, threads)?;
         o.held = layer.states();
         if let Some(file) = tree.file(f as u32) {
             o.tree_frontier = crate::storage::hulls::fingerprint(file.frontier_states(&layer, threads)?.into_iter(), &tree.space, &tree.shapes)?;

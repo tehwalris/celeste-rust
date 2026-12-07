@@ -82,7 +82,6 @@ pub struct AxisRoots {
 impl AxisRoots {
     /// An axis's roots, in `nodes`' order.
     pub const N: usize = 5;
-    pub const NAMES: [&str; Self::N] = ["took", "pre", "frag", "ox", "fin"];
     /// `fin`'s place among them.
     pub const FIN: usize = 4;
 

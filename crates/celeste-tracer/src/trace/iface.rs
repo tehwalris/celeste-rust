@@ -8,7 +8,6 @@ use std::collections::BTreeSet;
 
 use anyhow::{anyhow, bail, Result};
 
-
 use crate::transpile::garith::GraphArith;
 use crate::transpile::graph::{Op, Ty};
 
@@ -113,13 +112,7 @@ pub fn scalars<D: Domain>(st: &State<D>, root: &[Step]) -> Result<Vec<Path>> {
     Ok(out)
 }
 
-fn collect<D: Domain>(
-    st: &State<D>,
-    p: Path,
-    v: &Value<D>,
-    seen: &mut BTreeSet<u32>,
-    out: &mut Vec<Path>,
-) {
+fn collect<D: Domain>(st: &State<D>, p: Path, v: &Value<D>, seen: &mut BTreeSet<u32>, out: &mut Vec<Path>) {
     match v {
         Value::Num(_) | Value::Bool(_) => out.push(p),
         Value::Table(t) => {
@@ -128,20 +121,11 @@ fn collect<D: Domain>(
                 return;
             }
             let tab = &st.heap.tables[t];
-            for (k, sub) in &tab.hash {
-                let mut q = p.clone();
-                q.push(Step::Key(*k));
-                collect(st, q, sub, seen, out);
-            }
-            for (i, sub) in tab.arr.iter().enumerate() {
-                let mut q = p.clone();
-                q.push(Step::Idx(i));
-                collect(st, q, sub, seen, out);
-            }
-            for (i, sub) in &tab.ints {
-                let mut q = p.clone();
-                q.push(Step::Int(*i));
-                collect(st, q, sub, seen, out);
+            let hash = tab.hash.iter().map(|(k, v)| (Step::Key(*k), v));
+            let arr = tab.arr.iter().enumerate().map(|(i, v)| (Step::Idx(i), v));
+            let ints = tab.ints.iter().map(|(i, v)| (Step::Int(*i), v));
+            for (step, sub) in hash.chain(arr).chain(ints) {
+                collect(st, [&p[..], &[step]].concat(), sub, seen, out);
             }
         }
         _ => {}
@@ -166,13 +150,7 @@ pub struct Iface<A: GraphArith> {
 /// constant; the cell is read only by its `Op::Pin` check. Each cell's type
 /// is recorded in the graph (`Graph::cell_kind`): an `ival` number slot an
 /// interval, an `ival` boolean slot one a lane may hold unknown.
-pub fn symbolize<A: GraphArith>(
-    d: &mut Symbolic<A>,
-    st: &mut State<Symbolic<A>>,
-    roots: &[Path],
-    pin: &[(Path, Conc<A>)],
-    ival: &[Path],
-) -> Result<Iface<A>> {
+pub fn symbolize<A: GraphArith>(d: &mut Symbolic<A>, st: &mut State<Symbolic<A>>, roots: &[Path], pin: &[(Path, Conc<A>)], ival: &[Path]) -> Result<Iface<A>> {
     let mut slots: Vec<Path> = Vec::new();
     for r in roots {
         for p in scalars(st, r)? {
@@ -192,19 +170,11 @@ pub fn symbolize<A: GraphArith>(
         }
         pins.push((i, *c));
     }
-    // What each slot holds, and so its cell's type: an `ival` number slot an
-    // interval, an `ival` boolean slot one a lane may hold unknown.
     let mut held: Vec<Conc<A>> = Vec::with_capacity(slots.len());
     for p in &slots {
         held.push(match get(st, p).unwrap() {
-            Value::Num(n) => Conc::Num(
-                d.as_const(&n)
-                    .ok_or_else(|| anyhow!("{} was already symbolic", show(p)))?,
-            ),
-            Value::Bool(b) => Conc::Bool(
-                d.decide(&b)
-                    .ok_or_else(|| anyhow!("{} was already symbolic", show(p)))?,
-            ),
+            Value::Num(n) => Conc::Num(d.as_const(&n).ok_or_else(|| anyhow!("{} was already symbolic", show(p)))?),
+            Value::Bool(b) => Conc::Bool(d.decide(&b).ok_or_else(|| anyhow!("{} was already symbolic", show(p)))?),
             other => bail!("{} is {:?}, not a scalar", show(p), other),
         });
     }
@@ -231,14 +201,8 @@ pub fn symbolize<A: GraphArith>(
         }
         let cell = d.graph.leaf(Op::Cell(i as u32));
         let (c, new) = match (pinned, held) {
-            (Some(Conc::Num(v)), Conc::Num(_)) => {
-                let n = d.num(v);
-                (Conc::Num(v), Value::Num(n))
-            }
-            (Some(Conc::Bool(v)), Conc::Bool(_)) => {
-                let b = d.boolean(v);
-                (Conc::Bool(v), Value::Bool(b))
-            }
+            (Some(Conc::Num(v)), Conc::Num(_)) => (Conc::Num(v), Value::Num(d.num(v))),
+            (Some(Conc::Bool(v)), Conc::Bool(_)) => (Conc::Bool(v), Value::Bool(d.boolean(v))),
             (Some(v), h) => bail!("{}: pinned {:?} but the slot holds {:?}", show(p), v, h),
             (None, Conc::Num(v)) => (Conc::Num(v), Value::Num(cell)),
             (None, Conc::Bool(v)) => (Conc::Bool(v), Value::Bool(cell)),

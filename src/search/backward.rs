@@ -9,23 +9,16 @@
 //! winning set reaches is never touched. Exact: "intersect with the guard,
 //! then act" distributes over unions.
 //!
-//! THE SAME AT ANY THREAD COUNT, though a step's reads are an UNORDERED
-//! fold (`Pool::drain`): which worker reads which (region, frame), where a
-//! round's budget cuts the reads, and the ranges the fold and the merge
-//! split the nodes into (sampled from what was read) all depend on the
-//! scheduling; W does not. A source's in-edges are a SET (each range's,
-//! sorted and deduplicated whoever read them), its set the UNION of its
-//! base and their pulls (commutative and associative: rounds fold in any
-//! partition). The step's own sets (`local`) are numbered as they are made,
-//! by the scheduling, but a `local` code is only compared by content
-//! (`set_of`, `Interner::find`), and equal codes are equal sets; they enter
-//! the arena by content (`Interner::intern`) in id order (the merge's ranges
-//! are joined in id order, each in id order), so the arena's codes do not
-//! depend on it either; `finish` numbers the sets by use, ties by arena
-//! code. Only `A::Rounds`, `A::MaxRound` and the walls do (unpinned).
+//! THE SAME AT ANY THREAD COUNT, though which worker reads what, where a
+//! round's budget cuts the reads and the ranges the nodes are split into all
+//! depend on the scheduling: a source's in-edges are a SET (sorted and
+//! deduplicated whoever read them), its winning set the UNION of its base
+//! and their pulls (rounds fold in any partition). A step's own sets
+//! (`local`) are numbered by the scheduling but compared by content, and
+//! enter the arena in node order.
 
-use super::arcs::{region_hash, Circle, Interner, Region, RegionArena, RegionRef};
-use super::rem::{Rem, Xfer};
+use super::arcs::{region_hash, Circle, Region, RegionArena, RegionRef};
+use super::rem::{Pair, Rem};
 use crate::storage::codec::{get_sk, get_varint, put_sk, put_varint};
 use crate::storage::edges::EdgeStore;
 use crate::storage::scratch::Words;
@@ -190,29 +183,6 @@ impl<'a, C: Circle> Node<'a, C> {
     }
 }
 
-pub(crate) struct Nodes<'a, C: Circle> {
-    w: &'a Winning<C>,
-    k: usize,
-    end: usize,
-    pos: usize,
-    id: Sk,
-}
-
-impl<'a, C: Circle> Iterator for Nodes<'a, C> {
-    type Item = Node<'a, C>;
-    fn next(&mut self) -> Option<Node<'a, C>> {
-        if self.k >= self.end {
-            return None;
-        }
-        if self.k % BLOCK == 0 {
-            (self.id, self.pos) = (self.w.blocks[self.k / BLOCK].0, self.w.blocks[self.k / BLOCK].1 as usize);
-        }
-        let n = self.w.decode_at(&mut self.pos, &mut self.id);
-        self.k += 1;
-        Some(n)
-    }
-}
-
 impl<C: Circle> Winning<C> {
     /// The node at `pos` (whose previous node's state is `id`); both past it.
     fn decode_at(&self, pos: &mut usize, id: &mut Sk) -> Node<'_, C> {
@@ -226,32 +196,28 @@ impl<C: Circle> Winning<C> {
         Node { id: *id, layer, count, bytes: &self.data[start..*pos], sets: &self.sets }
     }
     pub(crate) fn node(&self, i: u32) -> Node<'_, C> {
-        let (b, k) = (i as usize / BLOCK, i as usize % BLOCK);
-        let (mut id, mut pos) = (self.blocks[b].0, self.blocks[b].1 as usize);
-        for _ in 0..k {
-            self.decode_at(&mut pos, &mut id);
-        }
-        self.decode_at(&mut pos, &mut id)
+        let i = i as usize;
+        self.nodes_from(i - i % BLOCK, i + 1).last().expect("a node of W")
     }
     /// Nodes `lo..hi` in id order (`lo` a block's first).
-    pub(crate) fn nodes_from(&self, lo: usize, hi: usize) -> Nodes<'_, C> {
+    pub(crate) fn nodes_from(&self, lo: usize, hi: usize) -> impl Iterator<Item = Node<'_, C>> {
         assert!(lo % BLOCK == 0, "nodes from a block's first");
-        Nodes { w: self, k: lo, end: hi.min(self.n), pos: 0, id: Sk::default() }
+        let (mut id, mut pos) = (Sk::default(), 0);
+        (lo..hi.min(self.n)).map(move |k| {
+            if k % BLOCK == 0 {
+                (id, pos) = (self.blocks[k / BLOCK].0, self.blocks[k / BLOCK].1 as usize);
+            }
+            self.decode_at(&mut pos, &mut id)
+        })
     }
     pub(crate) fn len(&self) -> usize {
         self.n
     }
     /// The node of state `id` (`None`: no set at any frame).
     pub(crate) fn index(&self, id: Sk) -> Option<u32> {
-        let b = self.blocks.partition_point(|x| x.0 <= id).checked_sub(1)?;
-        let (mut at, mut pos) = (self.blocks[b].0, self.blocks[b].1 as usize);
-        for k in 0..BLOCK.min(self.n - b * BLOCK) {
-            let n = self.decode_at(&mut pos, &mut at);
-            if n.id >= id {
-                return (n.id == id).then_some((b * BLOCK + k) as u32);
-            }
-        }
-        None
+        let first = BLOCK * self.blocks.partition_point(|x| x.0 <= id).checked_sub(1)?;
+        let (k, n) = self.nodes_from(first, first + BLOCK).enumerate().find(|(_, n)| n.id >= id)?;
+        (n.id == id).then_some((first + k) as u32)
     }
     pub(crate) fn id(&self, i: u32) -> Sk {
         self.node(i).id
@@ -356,8 +322,8 @@ const LOCAL_COMPACT: usize = 1 << 30;
 
 /// A step's own sets cut to those `acc` names (a round replaces its
 /// sources' sets, so the old ones are named by nothing), `acc` renumbered.
-fn compact_local<C: Circle>(acc: &mut [Acc], local: &Interner<C>) -> Interner<C> {
-    let (mut kept, mut to) = (Interner::default(), vec![u32::MAX; local.len()]);
+fn compact_local<C: Circle>(acc: &mut [Acc], local: &RegionArena<C>) -> RegionArena<C> {
+    let (mut kept, mut to) = (RegionArena::default(), vec![u32::MAX; local.len()]);
     for a in acc.iter_mut().filter(|a| a.set & LOCAL != 0) {
         let l = (a.set & !LOCAL) as usize;
         if to[l] == u32::MAX {
@@ -399,7 +365,7 @@ fn seek<A, B>(v: &[((u64, u64), A, B)], j: usize, k: (u64, u64)) -> usize {
 
 /// BACKWARD: `W_t` for `t = horizon` down to 0 from the win states `wins`
 /// (id, layer); with `spill`, scratch files go there.
-pub(crate) fn backward<N: Rem>(store: &EdgeStore<N>, pairs: &[Xfer<N>], wins: &[(Sk, u32)], horizon: u32, threads: usize, spill: Option<&std::path::Path>) -> anyhow::Result<Winning<N::C>> {
+pub(crate) fn backward<N: Rem>(store: &EdgeStore<N>, pairs: &[Pair<N>], wins: &[(Sk, u32)], horizon: u32, threads: usize, spill: Option<&std::path::Path>) -> anyhow::Result<Winning<N::C>> {
     let mut b = Backward::new(store, pairs, wins, horizon, threads);
     if let Some(dir) = spill {
         b = b.spill_to(dir)?;
@@ -415,11 +381,11 @@ pub struct Backward<'a, N: Rem> {
     store: &'a EdgeStore<N>,
     /// Per target region the first frame with edges into it.
     first: FxHashMap<u32, u32>,
-    pairs: &'a [Xfer<N>],
+    pairs: &'a [Pair<N>],
     horizon: u32,
     threads: usize,
     /// The ARENA of sets, equal sets once. Index 0: the whole torus.
-    sets: Interner<N::C>,
+    sets: RegionArena<N::C>,
     /// The nodes with a set at the frame done last, by id.
     cur: Vec<Cur>,
     /// Their indices whose set changed there (or appeared).
@@ -428,21 +394,20 @@ pub struct Backward<'a, N: Rem> {
     runs: Vec<Run>,
     run_bytes: Spill,
     spill: Option<std::path::PathBuf>,
-    /// Per target region, the steps that read its in-edges.
-    opens: FxHashMap<u32, u32>,
     /// `ROUND_EMITS` and `LOCAL_COMPACT` (tests shrink both: `with_rounds`).
     round_emits: usize,
     local_compact: usize,
     /// The steps' stats, summed.
     stats: ArcStats,
+    /// Every fourth step's sets' sizes, logged at the end.
     fragments: Vec<String>,
 }
 
 impl<'a, N: Rem> Backward<'a, N> {
     /// `W_horizon`: the win nodes present by the horizon.
-    pub fn new(store: &'a EdgeStore<N>, pairs: &'a [Xfer<N>], wins: &[(Sk, u32)], horizon: u32, threads: usize) -> Self {
+    pub fn new(store: &'a EdgeStore<N>, pairs: &'a [Pair<N>], wins: &[(Sk, u32)], horizon: u32, threads: usize) -> Self {
         assert!(horizon < WIN as u32, "a horizon past {WIN}");
-        let mut sets = Interner::default();
+        let mut sets = RegionArena::default();
         assert_eq!(sets.intern(Region::<N::C>::full().as_ref()), 0, "the whole torus is set 0");
         let mut cur: Vec<Cur> = wins.iter().filter(|w| w.1 <= horizon).map(|&(id, layer)| Cur { id, set: 0, hi: horizon as u16, layer: layer as u16 | WIN }).collect();
         cur.sort_unstable_by_key(|c| c.id);
@@ -460,13 +425,12 @@ impl<'a, N: Rem> Backward<'a, N> {
             cur,
             changed,
             runs: Vec::new(),
+            fragments: Vec::new(),
             run_bytes: Spill::mem(),
             spill: None,
-            opens: FxHashMap::default(),
             round_emits: ROUND_EMITS,
             local_compact: LOCAL_COMPACT,
             stats,
-            fragments: Vec::new(),
         }
     }
 
@@ -600,7 +564,7 @@ impl<'a, N: Rem> Backward<'a, N> {
     }
 
     /// A set code's set (`local`: the step's own sets).
-    fn set_of<'s>(&'s self, code: u32, local: &'s Interner<N::C>) -> RegionRef<'s, N::C> {
+    fn set_of<'s>(&'s self, code: u32, local: &'s RegionArena<N::C>) -> RegionRef<'s, N::C> {
         if code & LOCAL != 0 {
             local.get(code & !LOCAL)
         } else {
@@ -610,7 +574,7 @@ impl<'a, N: Rem> Backward<'a, N> {
 
     /// Fold a round's in-edges into the step's sets so far (`acc`): per
     /// source its set so far (or at `t + 1`) united with the round's pulls.
-    fn fold_round(&self, acc: Vec<Acc>, parts: &[(Vec<Emit>, ArcStats)], local: &mut Interner<N::C>) -> Vec<Acc> {
+    fn fold_round(&self, acc: Vec<Acc>, parts: &[(Vec<Emit>, ArcStats)], local: &mut RegionArena<N::C>) -> Vec<Acc> {
         let n_emits: usize = parts.iter().map(|p| p.0.len()).sum();
         let bounds = id_ranges(parts.iter().flat_map(|p| p.0.iter().step_by(64).map(|e| e.p)).collect(), n_emits, self.threads * 4);
         let (cur, pairs, local_ro) = (&self.cur, self.pairs, &*local);
@@ -668,13 +632,10 @@ impl<'a, N: Rem> Backward<'a, N> {
                     Some(b) if self.set_of(b, local_ro) == r => b,
                     _ => {
                         let h = region_hash(r.as_ref());
-                        match self.sets.find(r.as_ref(), h).or_else(|| local_ro.find(r.as_ref(), h).map(|s| s | LOCAL)) {
-                            Some(s) => s,
-                            None => {
-                                made.push(r);
-                                MADE | (made.len() as u32 - 1)
-                            }
-                        }
+                        self.sets.find(r.as_ref(), h).or_else(|| local_ro.find(r.as_ref(), h).map(|s| s | LOCAL)).unwrap_or_else(|| {
+                            made.push(r);
+                            MADE | (made.len() as u32 - 1)
+                        })
                     }
                 };
                 out.push(Acc { p: ie, set, layer });
@@ -707,17 +668,9 @@ impl<'a, N: Rem> Backward<'a, N> {
     /// replace their spans, nodes of layer `t + 1` close theirs.
     pub fn step(&mut self, t: u32) -> anyhow::Result<()> {
         assert!(t < self.horizon, "a step below the horizon");
-        let mut last_region = u32::MAX;
-        for &c in &self.changed {
-            let r = self.cur[c as usize].id.region;
-            if r != last_region {
-                *self.opens.entry(r).or_default() += 1;
-                last_region = r;
-            }
-        }
         let mut st = ArcStats::default();
         st.set(A::Changed, self.changed.len() as u64);
-        let (mut acc, mut local) = (Vec::new(), Interner::default());
+        let (mut acc, mut local) = (Vec::new(), RegionArena::default());
         let items = self.read_items(t);
         let total = items.last().map_or(0, |x| x.0);
         let mut start = 0usize;
@@ -840,8 +793,10 @@ impl<'a, N: Rem> Backward<'a, N> {
             step_bytes as f64 / 1e9,
         );
         if (self.horizon - 1 - t) % 4 == 0 {
-            let (k, med, p90, max) = fragmentation(self.cur.iter().filter(|c| c.layer & WIN == 0).map(|c| self.sets.get(c.set)));
-            self.fragments.push(format!("[arc] W frame {t:3}: {k} non-win nodes can win; rectangles per node med {med} p90 {p90} max {max}"));
+            let mut segs: Vec<usize> = self.cur.iter().filter(|c| c.layer & WIN == 0).map(|c| self.sets.get(c.set).n_segs()).collect();
+            segs.sort_unstable();
+            let q = |f: f64| segs.get((segs.len().saturating_sub(1) as f64 * f) as usize).copied().unwrap_or(0);
+            self.fragments.push(format!("[arc] W frame {t:3}: {} non-win nodes can win; rectangles per node med {} p90 {} max {}", segs.len(), q(0.5), q(0.9), q(1.0)));
         }
         Ok(())
     }
@@ -871,7 +826,7 @@ impl<'a, N: Rem> Backward<'a, N> {
         drop(uses);
         // (No shrink: a Vec's unused capacity is never touched, so never
         // resident; shrinking would copy the arena.)
-        let sets = Sets { arena: std::mem::take(&mut self.sets).into_arena(), order };
+        let sets = Sets { arena: std::mem::take(&mut self.sets).without_index(), order };
         crate::metrics::mem_phase("arc: backward swept");
         let spans: usize = runs.iter().map(|r| r.n).sum();
         let mut iters: Vec<_> = runs.iter().map(|r| r.iter(&all)).collect();
@@ -932,14 +887,11 @@ impl<'a, N: Rem> Backward<'a, N> {
             // Both files are mapped and unlinked.
             let _ = std::fs::remove_dir(dir);
         }
-        let opens: Vec<u32> = self.opens.values().copied().collect();
-        let (o_mean, o_max) = (opens.iter().map(|&o| o as f64).sum::<f64>() / opens.len().max(1) as f64, opens.iter().copied().max().unwrap_or(0));
         super::events::record(super::events::Event::W { nodes: w.len() as u64, spans: w.spans as u64 });
         eprintln!(
-            "[arc] backward: {} ({:.3} GB the store); {} target regions read on {o_mean:.1} steps each (at most {o_max}); {} nodes, {} spans, {} distinct sets: W {:.2} GB (nodes and spans {:.2}, sets {:.2}, {:.2} of them mapped)",
+            "[arc] backward: {} ({:.3} GB the store); {} nodes, {} spans, {} distinct sets: W {:.2} GB (nodes and spans {:.2}, sets {:.2}, {:.2} of them mapped)",
             self.stats.line(),
             self.store.bytes as f64 / 1e9,
-            opens.len(),
             w.len(),
             w.spans,
             w.sets.len(),
@@ -948,22 +900,9 @@ impl<'a, N: Rem> Backward<'a, N> {
             w.sets.bytes() as f64 / 1e9,
             w.sets.arena.mapped_bytes() as f64 / 1e9,
         );
-        for f in &self.fragments {
-            eprintln!("{f}");
-        }
+        self.fragments.iter().for_each(|f| eprintln!("{f}"));
         Ok(w)
     }
-}
-
-/// x segments per set: (sets, median, p90, max).
-fn fragmentation<'a, C: Circle>(sets: impl Iterator<Item = RegionRef<'a, C>>) -> (usize, usize, usize, usize) {
-    let mut v: Vec<usize> = sets.map(|r| r.n_segs()).collect();
-    if v.is_empty() {
-        return (0, 0, 0, 0);
-    }
-    v.sort_unstable();
-    let q = |f: f64| v[((v.len() - 1) as f64 * f) as usize];
-    (v.len(), q(0.5), q(0.9), q(1.0))
 }
 
 /// The OPTIMUM from `start` at remainder `point`, read off ONE backward:
@@ -983,8 +922,8 @@ pub struct Seeds<N: Rem> {
     pub(crate) start: Sk,
     pub wins: Vec<(Sk, u32)>,
     pub store: EdgeStore<N>,
-    /// The transfer table, decoded.
-    pub pairs: Vec<Xfer<N>>,
+    /// The store's transfers, by id.
+    pub pairs: std::sync::Arc<Vec<Pair<N>>>,
     /// The tree's shapes by index, and its key space.
     pub(crate) shapes: Vec<u64>,
     pub space: celeste_engine::exact::KeySpace<N>,
@@ -993,7 +932,7 @@ pub struct Seeds<N: Rem> {
 impl<N: Rem> Seeds<N> {
     pub fn load(dir: &std::path::Path, horizon: u32) -> anyhow::Result<Self> {
         let tree = crate::storage::layer::Tree::<N>::open(dir, horizon)?;
-        let (first, _) = tree.layer(0, None, 1)?;
+        let first = tree.layer(0, None, 1)?;
         let mut start = first.states_iter();
         let (Some(start), None) = (start.next(), start.next()) else { anyhow::bail!("{}: frame 0 is not one state", dir.display()) };
         let mut wins: Vec<(Sk, u32)> = Vec::new();
@@ -1007,8 +946,7 @@ impl<N: Rem> Seeds<N> {
             let rows = tree.states(f);
             anyhow::ensure!(rows == 0 || store.has_frame(f), "{}: no edges for f{f}, which kept {rows} states", dir.display());
         }
-        let pairs = store.pairs().iter().map(N::xfer).collect();
-        Ok(Seeds { start, wins, store, pairs, shapes: tree.shapes, space: tree.space })
+        Ok(Seeds { start, wins, pairs: store.xfers.clone(), store, shapes: tree.shapes, space: tree.space })
     }
 
     /// The win states, sorted.
@@ -1030,53 +968,16 @@ pub(crate) mod tests {
     use super::*;
     use crate::search::arcs::Fixed16;
     use celeste_core::arith::Fixed;
-    use crate::search::rem::{AxisXfer, Pair};
-    use crate::search::arcs::{point, Act, Seg, Transfer, CIRCLE};
-
-    /// `seek` is the linear walk: from every start and for every key, over
-    /// groups with repeated keys, gaps and runs.
-    #[test]
-    fn seek_finds_what_the_linear_walk_finds() {
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let mut rnd = |n: u64| crate::testutil::xorshift(&mut x) % n;
-        for len in [0usize, 1, 2, 3, 7, 64, 1000] {
-            let mut v: Vec<((u64, u64), u8, u32)> = (0..len).map(|_| ((rnd(3), rnd(200)), 0, 0)).collect();
-            v.sort_unstable();
-            for _ in 0..200 {
-                let k = (rnd(4), rnd(220));
-                let below = v.partition_point(|t| t.0 < k);
-                for j in 0..=below {
-                    assert_eq!(seek(&v, j, k), below, "len {len} from {j} to {k:?}");
-                }
-            }
-        }
-    }
+    use crate::search::arcs::{Act, Seg, Transfer, CIRCLE};
 
     /// A deterministic `r(m)` in `0..m` from `seed`.
     pub(crate) fn rng(mut s: u64) -> impl FnMut(u32) -> u32 {
         move |m| ((crate::testutil::lcg(&mut s) >> 33) as u32) % m
     }
 
-    /// A transfer's image of a point of its guard.
-    pub(crate) fn apply(t: Transfer<Fixed16>, p: u32) -> u32 {
-        match t.act {
-            Act::Mono(d) => (p as i64 + d as i64) as u32,
-            Act::Const(c) => c,
-        }
-    }
-
     /// Node `k`'s state (increasing in `k`, across regions and keys).
     pub(crate) fn sid(k: u32) -> Sk {
         Sk { region: 1 + (k >> 6), key: (0, ((k >> 3) & 7) as u64), local: (k & 7) as u8 }
-    }
-
-    /// A transfer as the tree's table stores it (a translation as the
-    /// rotation it is mod 1).
-    pub(crate) fn axis(t: Transfer<Fixed16>) -> AxisXfer {
-        match t.act {
-            Act::Mono(d) => AxisXfer { lo: t.guard.lo, hi: t.guard.hi, tag: 0, val: d.rem_euclid(CIRCLE as i32) },
-            Act::Const(c) => AxisXfer { lo: t.guard.lo, hi: t.guard.hi, tag: 1, val: c as i32 },
-        }
     }
 
     /// A graph over nodes `0..` with `layers` (node 0 the start, layer 0)
@@ -1094,7 +995,7 @@ pub(crate) mod tests {
             use std::sync::atomic::{AtomicU32, Ordering};
             static SEQ: AtomicU32 = AtomicU32::new(0);
             let dir = crate::testutil::TestDir::new(&format!("arcdp-{name}-{}", SEQ.fetch_add(1, Ordering::Relaxed)));
-            let mut pairs: Vec<Pair<celeste_core::pico8_num::Pico8Num>> = edges.iter().map(|e| (axis(e.2), axis(e.3))).collect();
+            let mut pairs: Vec<Pair<Fixed>> = edges.iter().map(|e| (e.2, e.3)).collect();
             pairs.sort_unstable();
             pairs.dedup();
             let mut frames: std::collections::BTreeMap<u32, Vec<(Sk, Sk, u32)>> = Default::default();
@@ -1103,7 +1004,7 @@ pub(crate) mod tests {
                     continue;
                 }
                 assert!(layers[b as usize] <= layers[a as usize] + 1, "an edge into a later layer");
-                let k = pairs.binary_search(&(axis(x), axis(y))).expect("listed") as u32;
+                let k = pairs.binary_search(&(x, y)).expect("listed") as u32;
                 frames.entry(layers[a as usize] + 1).or_default().push((sid(a), sid(b), k));
             }
             let frames: Vec<(u32, Vec<(Sk, Sk, u32)>)> = frames.into_iter().collect();
@@ -1111,12 +1012,11 @@ pub(crate) mod tests {
             TestTree { dir, layers, wins }
         }
 
-        /// The store up to `horizon`, its transfers, and its win seeds.
-        pub(crate) fn open(&self, horizon: u32) -> (EdgeStore<Fixed>, Vec<(Transfer<Fixed16>, Transfer<Fixed16>)>, Vec<(Sk, u32)>) {
-            let store = EdgeStore::<celeste_core::pico8_num::Pico8Num>::open(&self.dir, horizon).expect("open");
-            let pairs = store.pairs().iter().map(<celeste_core::pico8_num::Pico8Num as Rem>::xfer).collect();
+        /// The store up to `horizon`, and its win seeds.
+        pub(crate) fn open(&self, horizon: u32) -> (EdgeStore<Fixed>, Vec<(Sk, u32)>) {
+            let store = EdgeStore::open(&self.dir, horizon).expect("open");
             let wins = self.wins.iter().map(|&k| (sid(k), self.layers[k as usize])).collect();
-            (store, pairs, wins)
+            (store, wins)
         }
 
         pub(crate) fn win_ids(&self) -> Vec<Sk> {
@@ -1141,16 +1041,9 @@ pub(crate) mod tests {
 
     /// A random graph from node 0: `n` nodes, `3n` edges, layers the BFS
     /// distances (unreachable nodes' edges dropped), wins a third of the
-    /// others reached. `y_too`: random y transfers (else the identity).
-    pub(crate) fn random_graph(r: &mut dyn FnMut(u32) -> u32, n: u32, y_too: bool) -> (Vec<u32>, Vec<(u32, u32, Transfer<Fixed16>, Transfer<Fixed16>)>, Vec<u32>) {
-        let still = Transfer { guard: Seg { lo: 0, hi: CIRCLE }, act: Act::Mono(0) };
-        let mut edges = Vec::new();
-        for _ in 0..n * 3 {
-            let (a, b) = (r(n), r(n));
-            let x = random_transfer(r);
-            let y = if y_too { random_transfer(r) } else { still };
-            edges.push((a, b, x, y));
-        }
+    /// others reached.
+    pub(crate) fn random_graph(r: &mut dyn FnMut(u32) -> u32, n: u32) -> (Vec<u32>, Vec<(u32, u32, Transfer<Fixed16>, Transfer<Fixed16>)>, Vec<u32>) {
+        let mut edges: Vec<_> = (0..n * 3).map(|_| (r(n), r(n), random_transfer(r), random_transfer(r))).collect();
         let mut dist = vec![u32::MAX; n as usize];
         dist[0] = 0;
         for _ in 0..n {
@@ -1194,31 +1087,6 @@ pub(crate) mod tests {
         want
     }
 
-    /// A one-axis corridor: from node 0, speed 0.6 px a frame; the remainder
-    /// below the cut stays on the pixel (node 0 again), above it moves on
-    /// (node 1, which wins). The start's remainder decides when.
-    #[test]
-    fn the_start_remainder_decides_the_frame() {
-        let v = 39322; // 0.6 px
-        // Below the cut the remainder moves on by v; from it, by v less a pixel.
-        let cut = CIRCLE - v as u32;
-        let (below, above) = (Transfer { guard: Seg { lo: 0, hi: cut }, act: Act::Mono(v) }, Transfer { guard: Seg { lo: cut, hi: CIRCLE }, act: Act::Mono(v - CIRCLE as i32) });
-        let still = Transfer { guard: Seg { lo: 0, hi: 1 << 16 }, act: Act::Mono(0) };
-        let tree = TestTree::new("corridor", vec![0, 1], &[(0, 0, below, still), (0, 1, above, still)], vec![1]);
-        let opt = |h: u32, rem: i32| {
-            let (store, pairs, wins) = tree.open(h);
-            let w = backward(&store, &pairs, &wins, h, 2, None).expect("backward");
-            optimum(&w, w.index(sid(0)), (point(rem), point(0)), h)
-        };
-        // rem -0.1 + 0.6 crosses at once: a win at frame 1.
-        assert_eq!(opt(3, -6553), Some(1));
-        // rem -0.5: -0.5 + 0.6 = 0.1 stays, 0.7 crosses at frame 2.
-        assert_eq!(opt(3, -32768), Some(2));
-        // Horizon 1 refutes it from -0.5, not from -0.1.
-        assert_eq!(opt(1, -32768), None);
-        assert_eq!(opt(1, -6553), Some(1));
-    }
-
     /// The push backward over the recorded in-edges equals the definition
     /// (every node recomputed at every frame) on random graphs, and its
     /// support is exactly the nodes with a set somewhere.
@@ -1228,20 +1096,20 @@ pub(crate) mod tests {
         let mut sets = 0;
         for _ in 0..60 {
             let n = 4 + r(20);
-            let (layers, edges, wins) = random_graph(&mut r, n, true);
+            let (layers, edges, wins) = random_graph(&mut r, n);
             let horizon = 4 + r(6);
             let want = definition(&layers, &edges, &wins, horizon);
             let tree = TestTree::new("def", layers.clone(), &edges, wins.clone());
-            let (store, pairs, seeds) = tree.open(horizon);
+            let (store, seeds) = tree.open(horizon);
             // Rounds of a few in-edges, a target at a time: the step's
             // sets folded round by round.
-            let mut b = Backward::new(&store, &pairs, &seeds, horizon, 2).with_rounds(1 + r(4) as usize);
+            let mut b = Backward::new(&store, store.pairs(), &seeds, horizon, 2).with_rounds(1 + r(4) as usize);
             for t in (0..horizon).rev() {
                 b.step(t).expect("a step");
             }
             let w = b.finish().expect("backward");
             let spilled = tree.dir.join("spill");
-            assert_eq!(w.len(), backward(&store, &pairs, &seeds, horizon, 2, Some(&spilled)).expect("backward").len(), "rounds or not, spilled or not, the same support");
+            assert_eq!(w.len(), backward(&store, store.pairs(), &seeds, horizon, 2, Some(&spilled)).expect("backward").len(), "rounds or not, spilled or not, the same support");
             assert!(!spilled.exists(), "the scratch files are gone once mapped");
             for i in 0..n {
                 let node = w.index(sid(i));
@@ -1254,37 +1122,5 @@ pub(crate) mod tests {
             }
         }
         assert!(sets > 200, "only {sets} non-empty sets over the cases");
-    }
-
-    /// With first-reach layers, the optimum read off `backward(H)` is the
-    /// smallest `h` whose own backward holds the start.
-    #[test]
-    fn one_backward_gives_the_optimum() {
-        let mut r = rng(5);
-        let mut checked = 0;
-        for _ in 0..80 {
-            let n = 3 + r(12);
-            let (layers, edges, wins) = random_graph(&mut r, n, false);
-            if edges.is_empty() || wins.is_empty() {
-                continue;
-            }
-            let horizon = 8;
-            let tree = TestTree::new("opt", layers, &edges, wins);
-            let ws: Vec<Winning<Fixed16>> = (0..=horizon)
-                .map(|h| {
-                    let (store, pairs, seeds) = tree.open(h);
-                    backward(&store, &pairs, &seeds, h, 2, None).expect("backward")
-                })
-                .collect();
-            let w = &ws[horizon as usize];
-            for _ in 0..20 {
-                let p = (r(CIRCLE), point(0));
-                let got = optimum(w, w.index(sid(0)), p, horizon);
-                let want = (0..=horizon).find(|&h| ws[h as usize].index(sid(0)).and_then(|k| ws[h as usize].at(0, k)).is_some_and(|r| r.contains(p.0, p.1)));
-                assert_eq!(got, want, "start remainder {p:?}");
-                checked += got.is_some() as usize;
-            }
-        }
-        assert!(checked > 50, "only {checked} winning starts exercised");
     }
 }

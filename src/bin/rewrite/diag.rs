@@ -194,7 +194,7 @@ pub fn census(run: &Settings, a: CensusArgs) -> Result<()> {
         let n_frames = frame as usize + 1;
         let mut per: rustc_hash::FxHashMap<u32, Vec<u64>> = Default::default();
         for f in 0..=frame {
-            for s in tree.layer(f, None, cfg.threads())?.0.states_iter() {
+            for s in tree.layer(f, None, cfg.threads())?.states_iter() {
                 per.entry(s.cell()).or_insert_with(|| vec![0; n_frames])[f as usize] += 1;
             }
         }

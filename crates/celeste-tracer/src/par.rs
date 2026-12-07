@@ -263,138 +263,57 @@ fn pull<S, T>(next: &AtomicUsize, n: usize, slots: &[Mutex<Option<T>>], state: &
 
 #[cfg(test)]
 mod tests {
-    use super::Pool;
+    use super::*;
 
-    /// Results come back in index order whatever the workers' interleaving,
-    /// each worker's state is its own, and an error is returned.
+    /// At 1, 3 and 32 workers: each item runs once, its result at its index; a
+    /// drain stops where `more` says, every item before that taken; an error
+    /// stops the pulling and is returned; a panic is resumed with its message.
     #[test]
-    fn a_pool_maps_in_order_with_per_worker_state() {
-        let out = Pool::new(4).map(1000, |i| Ok(i * 2)).unwrap();
-        assert_eq!(out, (0..1000).map(|i| i * 2).collect::<Vec<_>>());
-        // Each worker counts its own items.
-        let seen = Pool::new(3)
-            .map_with(
-                100,
-                || Ok(0usize),
-                |k, _| {
-                    *k += 1;
-                    Ok(*k)
-                },
-            )
-            .unwrap();
-        assert_eq!(seen.len(), 100);
-        assert!(seen.iter().all(|&k| (1..=100).contains(&k)));
-        let err = Pool::new(2).map(50, |i| if i == 7 { anyhow::bail!("item {i}") } else { Ok(i) });
-        assert_eq!(err.unwrap_err().to_string(), "item 7");
-        assert!(Pool::new(8).map(0, Ok).unwrap().is_empty());
-    }
-
-    /// The panic's message, from a payload.
-    fn message(p: Box<dyn std::any::Any + Send>) -> String {
-        p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
-    }
-
-    /// `map_on`: results by index at 1, 3 and 32 states; each item once,
-    /// on one worker that holds its state throughout (a state is never on
-    /// two threads); an error stops the others early and is returned; a
-    /// panic is resumed with its message.
-    #[test]
-    fn a_map_on_states_runs_each_item_once_on_its_workers_state() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn a_pool_runs_each_item_once_and_passes_on_errors_and_panics() {
         for k in [1, 3, 32] {
-            let mut states: Vec<(Option<std::thread::ThreadId>, Vec<usize>)> = vec![(None, Vec::new()); k];
-            let out = Pool::new(k)
-                .map_on(&mut states, 1000, |st, i| {
-                    let me = std::thread::current().id();
-                    assert_eq!(*st.0.get_or_insert(me), me, "a state on two workers");
-                    st.1.push(i);
-                    Ok(i * 3)
-                })
-                .unwrap();
-            assert_eq!(out, (0..1000).map(|i| i * 3).collect::<Vec<_>>(), "{k} states");
-            let mut all: Vec<usize> = states.iter().flat_map(|s| s.1.iter().copied()).collect();
-            all.sort_unstable();
-            assert_eq!(all, (0..1000).collect::<Vec<_>>(), "{k} states: each item once");
+            let pool = Pool::new(k);
+            let doubled: Vec<usize> = (0..1000).map(|i| i * 2).collect();
+            let sorted = |parts: Vec<Vec<usize>>| {
+                let mut all = parts.concat();
+                all.sort_unstable();
+                all
+            };
+            assert_eq!(pool.map(1000, |i| Ok(i * 2)).unwrap(), doubled);
+            let mut states = vec![Vec::new(); k];
+            let on = pool.map_on(&mut states, 1000, |taken, i| {
+                taken.push(i);
+                Ok(i * 2)
+            });
+            assert_eq!(on.unwrap(), doubled);
+            assert_eq!(sorted(states), (0..1000).collect::<Vec<_>>());
+            let mut items = vec![0; 1000];
+            let mutated = pool.map_mut(&mut items, |x| *x, |i, x| {
+                *x += 1;
+                Ok(i * 2)
+            });
+            assert_eq!((mutated.unwrap(), items), (doubled, vec![1; 1000]));
+            let taken = AtomicUsize::new(0);
+            let take = |a: &mut Vec<usize>, i| {
+                taken.fetch_add(1, Ordering::Relaxed);
+                Ok(a.push(i))
+            };
+            let (accs, end) = pool.drain(5, 1000, Vec::new, take, || taken.load(Ordering::Relaxed) < 10, |a| a).unwrap();
+            assert_eq!(sorted(accs), (5..end).collect::<Vec<_>>());
+            assert!((15..15 + k).contains(&end), "{k} workers: stopped at {end}");
             let ran = AtomicUsize::new(0);
-            let err = Pool::new(k).map_on(&mut states, 100_000, |_, i| {
+            let err = pool.map(10_000, |i| {
                 ran.fetch_add(1, Ordering::Relaxed);
-                if i == 0 { anyhow::bail!("item {i}") } else { Ok(i) }
+                anyhow::ensure!(i != 0, "item {i}");
+                Ok(std::thread::sleep(std::time::Duration::from_millis(1)))
             });
             assert_eq!(err.unwrap_err().to_string(), "item 0");
-            assert!(ran.load(Ordering::Relaxed) < 100_000, "{k} states: the error stopped the others");
-            let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Pool::new(k).map_on(&mut states, 100, |_, i| if i == 5 { panic!("boom {i}") } else { Ok(i) })));
-            assert_eq!(message(p.expect_err("a panic")), "boom 5");
+            assert!(ran.into_inner() < 10_000, "{k} workers: the error stopped the others");
+            let p = std::panic::catch_unwind(|| pool.map(100, |i| if i == 5 { panic!("boom {i}") } else { Ok(i) })).expect_err("a panic");
+            assert_eq!(p.downcast_ref::<String>().map(|m| &m[..]), Some("boom 5"));
         }
-        assert!(Pool::new(4).map_on(&mut Vec::<()>::new(), 0, |_, i| Ok(i)).unwrap().is_empty());
-    }
-
-    /// `map_mut`: results by index at 1, 3 and 32 workers, each item
-    /// mutated exactly once; the items pulled heaviest first, ties by
-    /// index; an error stops the others early and is returned; a panic is
-    /// resumed with its message.
-    #[test]
-    fn a_map_mut_pulls_the_heaviest_first_and_returns_by_index() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        for k in [1, 3, 32] {
-            let mut items: Vec<(u64, u32)> = (0..1000u64).map(|i| (i * 7919 % 13, 0)).collect();
-            let out = Pool::new(k)
-                .map_mut(&mut items, |x| x.0, |i, x| {
-                    x.1 += 1;
-                    Ok(i * 2)
-                })
-                .unwrap();
-            assert_eq!(out, (0..1000).map(|i| i * 2).collect::<Vec<_>>(), "{k} workers");
-            assert!(items.iter().all(|x| x.1 == 1), "{k} workers: each item once");
-            let ran = AtomicUsize::new(0);
-            let mut many = vec![0u8; 100_000];
-            let err = Pool::new(k).map_mut(&mut many, |_| 0, |i, _| {
-                ran.fetch_add(1, Ordering::Relaxed);
-                if i == 0 { anyhow::bail!("item {i}") } else { Ok(i) }
-            });
-            assert_eq!(err.unwrap_err().to_string(), "item 0");
-            assert!(ran.load(Ordering::Relaxed) < 100_000, "{k} workers: the error stopped the others");
-            let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Pool::new(k).map_mut(&mut many, |_| 0, |i, _| if i == 5 { panic!("boom {i}") } else { Ok(i) })));
-            assert_eq!(message(p.expect_err("a panic")), "boom 5");
-        }
-        // One worker shows the schedule: heaviest first, ties by index.
-        let seen = std::sync::Mutex::new(Vec::new());
+        // One worker shows `map_mut`'s schedule: heaviest first, ties by index.
+        let seen = Mutex::new(Vec::new());
         Pool::new(1).map_mut(&mut [3u64, 9, 3, 1, 9], |x| *x, |i, _| Ok(seen.lock().unwrap().push(i))).unwrap();
         assert_eq!(seen.into_inner().unwrap(), vec![1, 4, 0, 2, 3]);
-        assert!(Pool::new(4).map_mut(&mut Vec::<u8>::new(), |_| 0, |i, _| Ok(i)).unwrap().is_empty());
-    }
-
-    /// A drain takes each item of `from..n` exactly once into some
-    /// accumulator, at 1, 3 and 32 workers; with `more()` false it stops,
-    /// every item before the one it returns taken; an item's error is
-    /// returned; a worker's panic is resumed with its message.
-    #[test]
-    fn a_drain_takes_each_item_once_and_stops() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        for workers in [1, 3, 32] {
-            let pool = Pool::new(workers);
-            let (accs, end) = pool.drain(5, 1000, Vec::new, |a: &mut Vec<usize>, i| Ok(a.push(i)), || true, |a| a).unwrap();
-            assert_eq!(end, 1000);
-            assert!(accs.len() <= workers);
-            let mut all: Vec<usize> = accs.concat();
-            all.sort_unstable();
-            assert_eq!(all, (5..1000).collect::<Vec<_>>(), "{workers} workers");
-            // Early stop: past 10 items taken, no worker takes another.
-            let taken = AtomicUsize::new(0);
-            let (accs, end) = pool
-                .drain(5, 1000, Vec::new, |a: &mut Vec<usize>, i| {
-                    taken.fetch_add(1, Ordering::Relaxed);
-                    Ok(a.push(i))
-                }, || taken.load(Ordering::Relaxed) < 10, |a| a)
-                .unwrap();
-            let mut all: Vec<usize> = accs.concat();
-            all.sort_unstable();
-            assert_eq!(all, (5..end).collect::<Vec<_>>(), "{workers} workers: what was taken is what came before the end");
-            assert!((15..15 + workers).contains(&end), "{workers} workers: stopped at {end}");
-            let err = pool.drain(0, 100, || (), |_, i| if i == 7 { anyhow::bail!("item {i}") } else { Ok(()) }, || true, |a| a);
-            assert_eq!(err.unwrap_err().to_string(), "item 7");
-            let p = std::panic::catch_unwind(|| pool.drain(0, 100, || (), |_, i| if i == 5 { panic!("boom {i}") } else { Ok(()) }, || true, |a| a));
-            assert_eq!(message(p.expect_err("a panic")), "boom 5");
-        }
-        assert_eq!(Pool::new(4).drain(9, 9, || 0, |_, _| Ok(()), || true, |a| a).unwrap().1, 9);
     }
 }

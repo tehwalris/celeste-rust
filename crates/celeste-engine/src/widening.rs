@@ -886,7 +886,7 @@ impl<N: Arithmetic> Widener for Rt2<N> {
         Ok(match &self.cols[*c as usize] {
             Col::U(v) => Col::U(at_least(*v)?),
             Col::N(vs) => Col::N(vs.iter().map(|n| max(*n)).collect()),
-            col => collapse_uniform(crate::runtime2::compress_num_v((0..self.width).map(|l| at_least(col.at(l))).collect::<anyhow::Result<_>>()?)),
+            col => collapse_uniform(crate::runtime2::col_of((0..self.width).map(|l| at_least(col.at(l))).collect::<anyhow::Result<_>>()?)),
         })
     }
     fn owe_inside(&mut self, ei: usize, c: &u32, lo: N, hi: N) -> anyhow::Result<()> {

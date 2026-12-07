@@ -311,7 +311,7 @@ where
     for rep in 0..reps {
         // Each rep pushes W down to F+1 afresh, then times the step to W_F.
         let t = std::time::Instant::now();
-        let mut c = celeste_rust::search::backward::Backward::new(&seeds.store, &seeds.pairs, &seeds.wins, horizon, cfg.threads());
+        let mut c = celeste_rust::search::backward::Backward::new(&seeds.store, seeds.store.pairs(), &seeds.wins, horizon, cfg.threads());
         for f in (frame + 1..horizon).rev() {
             c.step(f)?;
         }

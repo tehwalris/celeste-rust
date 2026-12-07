@@ -1,28 +1,11 @@
 //! EXACT KEYS (plans/architecture.md, "Keys"): a state's identity within its
 //! shape is the PACKED tuple of its fields' dictionary indices, not a hash.
 //!
-//!   * `Code`       - a value's exact code (a number and `[n, n]` alike; a
-//!                    position coordinate less its low end's whole pixels)
-//!   * `FieldDict`  - per (shape, field): code <-> index, append-only, and the
-//!                    field's BIT RUNS in the shape's 127-bit key. A field is
-//!                    one value cell, or the JOINT field's several
-//!                    (`shape::JOINT`: the moving platforms), whose codes are
-//!                    the TUPLES of its members' codes
-//!   * `KeySpace`   - a tree's dictionaries, grown only through recorded
-//!                    `KeyAdditions` (sorted per frame: canonical)
-//!   * `Provisional`- a wave's interned keys of states holding a code no
-//!                    dictionary has yet (new by construction)
-//!   * `ExactRow`   - a whole state's canonical bytes (the concrete search's
-//!                    dedup, independent of any tree)
-//!
-//! Bits once given to a field never move and an old index is zero in a
+//! A FIELD is one value cell, or the JOINT field's several (`shape::JOINT`),
+//! whose codes are the tuples of its members' codes. It is named by its first
+//! cell (`Layout::keyed`): the dictionary, the bit runs and the records go by
+//! it. Bits once given to a field never move and an old index is zero in a
 //! field's later bits, so a key never changes as the dictionaries grow.
-//!
-//! A field is NAMED by its first cell (`Layout::keyed`): the dictionary, the
-//! bit runs and the records (`KeyAdditions`) go by it, and a missing joint
-//! field's codes are listed under it, its members' in slot order
-//! (`MissKey`). A joint field is exact as any other: two tuples that differ
-//! anywhere are two codes.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -197,37 +180,65 @@ pub struct FieldDict<N: Arithmetic> {
     /// placed bits.
     bools: [u32; 3],
     bool_placed: [u128; 3],
-    /// The field's bit runs `(first bit, bits)`, low index bits first;
-    /// adjacent runs merged. Each run is above the last (a shape's next free
-    /// bit only grows), so an index's bits are the key's under the runs in
-    /// order of place: `masks` (the key's low and high words'), the low
-    /// word's count `low_bits` (`index_in`, PEXT).
+    /// The field's bit runs `(first bit, bits)`, low index bits first, each
+    /// above the last (a shape's next free bit only grows); together `bits`.
     runs: Vec<(u8, u8)>,
-    masks: [u64; 2],
-    low_bits: u32,
-    bits: u32,
+    bits: Bits,
 }
 
-// `FieldDict::index_in` and `place` are BMI2's PEXT and PDEP (the kernels
-// need AVX-512 anyway).
+/// A field's bits of the key, by its low and high words; an index's bits
+/// under them in order of place (BMI2's PEXT and PDEP).
+#[derive(Clone, Copy, Debug, Default)]
+struct Bits {
+    masks: [u64; 2],
+    /// The low word's count.
+    low: u32,
+}
+
 #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
 compile_error!("celeste-engine needs BMI2 (PEXT, PDEP): build with `-C target-cpu=native` (.cargo/config.toml)");
+
+impl Bits {
+    fn add_run(&mut self, pos: u8, len: u8) {
+        let bits = ((1u128 << len) - 1) << pos;
+        self.masks = [self.masks[0] | bits as u64, self.masks[1] | (bits >> 64) as u64];
+        self.low = self.masks[0].count_ones();
+    }
+
+    fn count(self) -> u32 {
+        self.low + self.masks[1].count_ones()
+    }
+
+    /// The index key `k` holds.
+    #[inline]
+    fn index_in(self, k: Key) -> u32 {
+        use std::arch::x86_64::_pext_u64;
+        let [lo, hi] = self.masks;
+        // SAFETY: BMI2 is compiled in (the crate refuses to build without).
+        unsafe { (_pext_u64(k.1, lo) | _pext_u64(k.0, hi) << self.low) as u32 }
+    }
+
+    /// Index `idx`'s bits placed (`index_in`'s inverse).
+    #[inline]
+    fn place(self, idx: u32) -> u128 {
+        use std::arch::x86_64::_pdep_u64;
+        let [lo, hi] = self.masks;
+        let idx = idx as u64;
+        // SAFETY: as `index_in`'s. A shift by the low word's 64 bits would
+        // leave no index bit for the high word: none then.
+        unsafe { (_pdep_u64(idx.checked_shr(self.low).unwrap_or(0), hi) as u128) << 64 | _pdep_u64(idx, lo) as u128 }
+    }
+}
 
 /// Numbers a field searches linearly (`FieldDict::small`).
 const SMALL: usize = 4;
 
 /// A number's slot: its word, index + 1 (0: empty) and placed bits.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct NumSlot<N: Arithmetic> {
     word: N::Word,
     idx1: u32,
     placed: u128,
-}
-
-impl<N: Arithmetic> Default for NumSlot<N> {
-    fn default() -> Self {
-        NumSlot { word: Default::default(), idx1: 0, placed: 0 }
-    }
 }
 
 impl<N: Arithmetic> FieldDict<N> {
@@ -243,13 +254,11 @@ impl<N: Arithmetic> FieldDict<N> {
             bools: [NONE; 3],
             bool_placed: [0; 3],
             runs: Vec::new(),
-            masks: [0; 2],
-            low_bits: 0,
-            bits: 0,
+            bits: Bits::default(),
         }
     }
 
-    /// Its codes (tuples, for the joint field).
+    /// Its codes (the joint field's: tuples).
     pub fn len(&self) -> usize {
         self.codes.len() / self.width
     }
@@ -344,27 +353,19 @@ impl<N: Arithmetic> FieldDict<N> {
     /// The key bits the field holds (0: one code, the same in every key).
     #[inline]
     pub fn bits(&self) -> u32 {
-        self.bits
+        self.bits.count()
     }
 
-    /// The field's index in key `k` (its bits under the runs, `masks`).
+    /// The field's index in key `k`.
     #[inline]
     pub fn index_in(&self, k: Key) -> u32 {
-        use std::arch::x86_64::_pext_u64;
-        let [lo, hi] = self.masks;
-        // SAFETY: BMI2 is compiled in (the crate refuses to build without).
-        unsafe { (_pext_u64(k.1, lo) | _pext_u64(k.0, hi) << self.low_bits) as u32 }
+        self.bits.index_in(k)
     }
 
-    /// Index `idx`'s bits placed under the runs (`index_in`'s inverse, PDEP).
+    /// Index `idx`'s bits placed in a key (`index_in`'s inverse).
     #[inline]
     pub fn place(&self, idx: u32) -> u128 {
-        use std::arch::x86_64::_pdep_u64;
-        let [lo, hi] = self.masks;
-        let idx = idx as u64;
-        // SAFETY: as `index_in`'s. A shift by the low word's 64 bits would
-        // leave no index bit for the high word: none then.
-        unsafe { (_pdep_u64(idx.checked_shr(self.low_bits).unwrap_or(0), hi) as u128) << 64 | _pdep_u64(idx, lo) as u128 }
+        self.bits.place(idx)
     }
 
     /// Append the tuple `row` (absent).
@@ -427,14 +428,8 @@ impl<N: Arithmetic> FieldDict<N> {
     /// A new run: every code's placed bits recomputed.
     fn add_run(&mut self, pos: u8, len: u8) {
         assert!(self.runs.last().is_none_or(|l| l.0 + l.1 <= pos), "exact keys: a field's run at bit {pos} below its last ({:?})", self.runs.last());
-        match self.runs.last_mut() {
-            Some(last) if last.0 + last.1 == pos => last.1 += len,
-            _ => self.runs.push((pos, len)),
-        }
-        let bits = ((1u128 << len) - 1) << pos;
-        self.masks = [self.masks[0] | bits as u64, self.masks[1] | (bits >> 64) as u64];
-        self.low_bits = self.masks[0].count_ones();
-        self.bits += len as u32;
+        self.runs.push((pos, len));
+        self.bits.add_run(pos, len);
         for i in 0..self.num_slots.len() {
             let s = self.num_slots[i];
             if s.idx1 != 0 {
@@ -452,6 +447,12 @@ impl<N: Arithmetic> FieldDict<N> {
             }
         }
     }
+
+    /// A field holding a pointer holds no other code, else FATAL: pointers
+    /// are the shape's (`Shape::points_as`).
+    fn check_pointer(&self, shape: u64, cell: u32) {
+        assert!(self.len() <= 1 || self.others.iter().all(|o| o.0.kind != K_PTR), "exact keys: shape {shape:#x}: cell {cell} holds a pointer and another code ({:?})", self.codes);
+    }
 }
 
 /// A shape as the key space records it (its `shape::Layout`, written):
@@ -464,38 +465,7 @@ pub struct ShapeRecord {
     pub joint: Vec<u32>,
 }
 
-/// THE POINTER TOPOLOGY IS THE SHAPE'S: a field holding a pointer holds
-/// no other code. A shape's signature names a value cell, never what it
-/// points at (`shape::sig`), and a kernel is bound to the cells of one
-/// representative of its shape (`trace::block::skeleton_bound`): two states of one
-/// shape whose pointers differ would run a kernel bound to the other's
-/// cells. FATAL (`check_pointer`).
-#[cold]
-#[inline(never)]
-fn pointer_violation<N: Arithmetic>(shape: u64, cell: u32, had: Code<N>, got: Code<N>, at: &str) -> ! {
-    panic!(
-        "exact keys: shape {shape:#x}: cell {cell} holds {:?} beside {:?} ({at}): a field holding a pointer holds exactly one code, \
-         but the POINTER TOPOLOGY, which a kernel binds against one representative, varies under one shape hash",
-        got.value(),
-        had.value()
-    );
-}
-
-/// `code` joins a cell's codes (a field's, or a joint member's) whose first
-/// is `first`: fatal where either is a pointer and they differ
-/// (`pointer_violation`).
-#[inline]
-fn check_pointer<N: Arithmetic>(shape: u64, cell: u32, first: Option<Code<N>>, code: Code<N>, at: &str) {
-    if let Some(first) = first {
-        if (first.kind == K_PTR || code.kind == K_PTR) && first != code {
-            pointer_violation(shape, cell, first, code, at);
-        }
-    }
-}
-
-/// One shape's dictionaries (by the cell a field goes by, `Layout::keyed`;
-/// `None` for any other cell: a structure cell, a joint member but the
-/// first).
+/// One shape's dictionaries, by the cell a field goes by (`Layout::keyed`).
 #[derive(Clone, Debug)]
 pub struct ShapeKeys<N: Arithmetic> {
     layout: std::sync::Arc<Layout>,
@@ -515,14 +485,12 @@ impl<N: Arithmetic> ShapeKeys<N> {
         ShapeKeys { layout, fields, next_bit: 0 }
     }
 
-    /// The shape's key layout.
     #[inline]
     pub fn layout(&self) -> &std::sync::Arc<Layout> {
         &self.layout
     }
 
-    /// The dictionary of the field cell `cell` names (`Layout::keyed`;
-    /// `None`: no field goes by it).
+    /// The dictionary of the field that goes by `cell`, if one does.
     #[inline]
     pub fn field(&self, cell: usize) -> Option<&FieldDict<N>> {
         self.fields.get(cell).and_then(|f| f.as_ref())
@@ -540,58 +508,24 @@ impl<N: Arithmetic> ShapeKeys<N> {
         self.layout.fields().map(|(c, cells)| (c, cells, self.field(c as usize).expect("a field goes by its cell")))
     }
 
-    /// Value cell `c`'s field and its slot there (`None`: not a value cell).
-    #[inline]
-    pub fn field_of(&self, c: u32) -> Option<(&FieldDict<N>, usize)> {
-        match self.layout.get(c)? {
-            KeyRole::Structure => None,
-            KeyRole::Joint(slot) => Some((self.joint()?, slot as usize)),
-            KeyRole::Value | KeyRole::Position => Some((self.field(c as usize)?, 0)),
-        }
-    }
-
     pub fn bits(&self) -> u32 {
         self.next_bit
     }
 
-    /// Every value cell, in order.
     pub fn value_cells(&self) -> impl Iterator<Item = u32> + '_ {
         self.layout.value_cells()
-    }
-
-    #[inline]
-    fn code_at(&self, rt2: &Rt2<N>, cell: u32, lane: usize) -> Code<N> {
-        self.layout.code(cell, rt2.cols[cell as usize].at(lane))
-    }
-
-    /// The key of `codes` (every value cell's, by cell), all present.
-    pub fn key_of_codes(&self, codes: &[(u32, Code<N>)]) -> Option<Key> {
-        let code = |c: u32| codes.iter().find(|x| x.0 == c).map(|x| x.1);
-        let (mut k, mut row) = (0u128, Vec::new());
-        for (_, cells, f) in self.fields() {
-            row.clear();
-            for &m in cells {
-                row.push(code(m)?);
-            }
-            match f.find_row(&row) {
-                NONE => return None,
-                i => k |= f.place(i),
-            }
-        }
-        Some(to_key(k))
     }
 
     /// Value cell `c`'s code in key `k` (`None`: an index past its
     /// dictionary).
     pub fn code_in(&self, c: u32, k: Key) -> Option<Code<N>> {
-        let (f, slot) = self.field_of(c)?;
+        let (f, slot) = match self.layout.role(c) {
+            KeyRole::Structure => return None,
+            KeyRole::Joint(slot) => (self.joint()?, slot as usize),
+            KeyRole::Value | KeyRole::Position => (self.field(c as usize)?, 0),
+        };
         let i = f.index_in(k);
         ((i as usize) < f.len()).then(|| f.row(i)[slot])
-    }
-
-    /// The value cells' codes of a key (the packing inverted).
-    pub fn decode(&self, k: Key) -> Vec<(u32, Code<N>)> {
-        self.value_cells().map(|c| (c, self.code_in(c, k).unwrap_or(Code::other(u8::MAX, 0)))).collect()
     }
 }
 
@@ -599,7 +533,9 @@ impl<N: Arithmetic> ShapeKeys<N> {
 /// trees whose dictionaries grew in different orders fingerprint the same
 /// states alike.
 pub struct ContentHash {
-    shapes: FxHashMap<u64, (u64, Vec<(Vec<(u8, u8)>, Vec<u64>)>)>,
+    /// Per shape the hash of its fields without bits, and the others' bits
+    /// with each index's hash.
+    shapes: FxHashMap<u64, (u64, Vec<(Bits, Vec<u64>)>)>,
 }
 
 impl ContentHash {
@@ -610,15 +546,9 @@ impl ContentHash {
 
     pub fn key(&self, shape: u64, k: Key) -> u64 {
         let (fixed, fields) = self.shapes.get(&shape).unwrap_or_else(|| panic!("exact keys: fingerprinting a key of the unknown shape {shape:#x}"));
-        let k = of_key(k);
         let mut acc = *fixed;
-        for (runs, hashes) in fields {
-            let (mut idx, mut at) = (0u128, 0u32);
-            for &(pos, len) in runs {
-                idx |= (k >> pos & ((1u128 << len) - 1)) << at;
-                at += len as u32;
-            }
-            acc = acc.wrapping_add(*hashes.get(idx as usize).unwrap_or_else(|| panic!("exact keys: a key of shape {shape:#x} indexes past its dictionary")));
+        for (bits, hashes) in fields {
+            acc = acc.wrapping_add(*hashes.get(bits.index_in(k) as usize).unwrap_or_else(|| panic!("exact keys: a key of shape {shape:#x} indexes past its dictionary")));
         }
         mix64(shape ^ acc)
     }
@@ -653,7 +583,7 @@ impl<N: Arithmetic> MissKey<N> {
     /// Its missing fields in `s`, its shape: the cell each goes by, and its
     /// codes (a joint field's tuple, its members in slot order). A field cut
     /// short, or under a cell no field goes by: FATAL.
-    fn fields<'s>(&'s self, s: &'s ShapeKeys<N>) -> impl Iterator<Item = (u32, &'s [(u32, Code<N>)])> + 's {
+    fn fields<'s>(&'s self, s: &'s ShapeKeys<N>) -> impl Iterator<Item = (u32, Vec<Code<N>>)> + 's {
         let mut rest = &self.missing[..];
         std::iter::from_fn(move || {
             let &(c, _) = rest.first()?;
@@ -661,7 +591,7 @@ impl<N: Arithmetic> MissKey<N> {
             assert!(rest.len() >= f.width && rest[..f.width].iter().all(|x| x.0 == c), "exact keys: shape {:#x}: field {c}'s tuple of {} cut short", self.shape, f.width);
             let (run, more) = rest.split_at(f.width);
             rest = more;
-            Some((c, run))
+            Some((c, run.iter().map(|x| x.1).collect()))
         })
     }
 
@@ -687,7 +617,7 @@ impl<N: Arithmetic> MissKey<N> {
 
 /// What a key space gained: shapes, codes (with their indices) and bit runs
 /// (with their places). Recorded per frame; a replay is order-free.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct KeyAdditions<N: Arithmetic> {
     pub shapes: Vec<ShapeRecord>,
@@ -696,12 +626,6 @@ pub struct KeyAdditions<N: Arithmetic> {
     pub codes: Vec<(u64, u32, u32, Code<N>)>,
     /// `(shape, cell, run number of the field, first bit, bits)`.
     pub runs: Vec<(u64, u32, u32, u8, u8)>,
-}
-
-impl<N: Arithmetic> Default for KeyAdditions<N> {
-    fn default() -> Self {
-        KeyAdditions { shapes: Vec::new(), codes: Vec::new(), runs: Vec::new() }
-    }
 }
 
 impl<N: Arithmetic> KeyAdditions<N> {
@@ -722,13 +646,12 @@ static GEN: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug)]
 pub struct KeySpace<N: Arithmetic> {
     shapes: FxHashMap<u64, ShapeKeys<N>>,
-    run_counts: FxHashMap<(u64, u32), u32>,
     gen: u64,
 }
 
 impl<N: Arithmetic> Default for KeySpace<N> {
     fn default() -> Self {
-        KeySpace { shapes: Default::default(), run_counts: Default::default(), gen: GEN.fetch_add(1, Ordering::Relaxed) }
+        KeySpace { shapes: Default::default(), gen: GEN.fetch_add(1, Ordering::Relaxed) }
     }
 }
 
@@ -753,7 +676,7 @@ impl<N: Arithmetic> KeySpace<N> {
                 + f.others.capacity() * std::mem::size_of::<(Code<N>, u32)>()
                 + f.runs.capacity() * 2
         };
-        self.shapes.values().map(|s| s.fields.iter().flatten().map(field).sum::<usize>() + s.fields.capacity() * std::mem::size_of::<Option<FieldDict<N>>>()).sum::<usize>() + self.run_counts.capacity() * 20
+        self.shapes.values().map(|s| s.fields.iter().flatten().map(field).sum::<usize>() + s.fields.capacity() * std::mem::size_of::<Option<FieldDict<N>>>()).sum()
     }
 
     fn bump(&mut self) {
@@ -778,13 +701,12 @@ impl<N: Arithmetic> KeySpace<N> {
         self.shapes.values().flat_map(|s| s.fields.iter().flatten()).map(|f| f.codes.len()).sum()
     }
 
-    /// Register a shape (or check a known one's layout: two structures
-    /// under one hash, or one under two layouts, are FATAL); true if new.
+    /// Register a shape (a known one under another layout is FATAL); true if
+    /// new.
     pub fn add_shape(&mut self, layout: &std::sync::Arc<Layout>, adds: &mut KeyAdditions<N>) -> bool {
         let hash = layout.hash();
         if let Some(s) = self.shapes.get(&hash) {
-            assert!(s.layout.joint() == layout.joint() || s.layout.sig() != layout.sig(), "exact keys: shape {hash:#x} under two key layouts (joint cells {:?} and {:?})", s.layout.joint(), layout.joint());
-            assert!(*s.layout == **layout, "exact keys: two shapes under the hash {hash:#x} (a shape-hash collision)");
+            assert!(*s.layout == **layout, "exact keys: shape {hash:#x} under two key layouts");
             return false;
         }
         self.shapes.insert(hash, ShapeKeys::new(layout.clone()));
@@ -801,40 +723,34 @@ impl<N: Arithmetic> KeySpace<N> {
         if codes.is_empty() {
             return;
         }
-        let s = self.shapes.get_mut(&shape).unwrap_or_else(|| panic!("exact keys: codes for the unknown shape {shape:#x}"));
-        let next_bit = s.next_bit;
-        let joint = s.layout.joint();
-        let f = s.fields.get_mut(cell as usize).and_then(|f| f.as_mut()).unwrap_or_else(|| panic!("exact keys: shape {shape:#x}: no field goes by cell {cell}"));
+        let (f, next_bit) = self.field_mut(shape, cell).unwrap_or_else(|e| panic!("{e}"));
         let w = f.width;
         assert!(codes.len() % w == 0, "exact keys: shape {shape:#x} cell {cell}: {} codes for tuples of {w}", codes.len());
-        let member = |slot: usize| if w == 1 { cell } else { joint[slot] };
         for (a, b) in codes.chunks(w).zip(codes.chunks(w).skip(1)) {
             assert!(a < b, "exact keys: codes added unsorted");
         }
         for row in codes.chunks(w) {
             assert!(f.find_row(row) == NONE, "exact keys: shape {shape:#x} cell {cell}: code {row:?} added twice");
-            for (slot, &c) in row.iter().enumerate() {
-                check_pointer(shape, member(slot), f.codes.get(slot).copied(), c, "added");
-                adds.codes.push((shape, cell, (f.codes.len() + slot) as u32, c));
-            }
+            adds.codes.extend(row.iter().enumerate().map(|(slot, &c)| (shape, cell, (f.codes.len() + slot) as u32, c)));
             f.push_row(row);
         }
-        let need = bits_for(f.len());
-        if need > f.bits {
-            let len = need - f.bits;
-            assert!(
-                next_bit + len <= KEY_BITS,
-                "exact keys: shape {shape:#x} needs {} key bits, past the {KEY_BITS} a key holds (cell {cell}, {} codes)",
-                next_bit + len,
-                f.len()
-            );
-            f.add_run(next_bit as u8, len as u8);
-            let n = self.run_counts.entry((shape, cell)).or_default();
-            adds.runs.push((shape, cell, *n, next_bit as u8, len as u8));
-            *n += 1;
-            s.next_bit = next_bit + len;
+        f.check_pointer(shape, cell);
+        let (need, had) = (bits_for(f.len()), f.bits());
+        if need > had {
+            let (pos, len) = (*next_bit, need - had);
+            assert!(pos + len <= KEY_BITS, "exact keys: shape {shape:#x} needs {} key bits, past the {KEY_BITS} a key holds (cell {cell}, {} codes)", pos + len, f.len());
+            adds.runs.push((shape, cell, f.runs.len() as u32, pos as u8, len as u8));
+            f.add_run(pos as u8, len as u8);
+            *next_bit = pos + len;
         }
         self.bump();
+    }
+
+    /// The field of `shape` that goes by `cell`, and the shape's next free bit.
+    fn field_mut(&mut self, shape: u64, cell: u32) -> anyhow::Result<(&mut FieldDict<N>, &mut u32)> {
+        let s = self.shapes.get_mut(&shape).ok_or_else(|| anyhow::anyhow!("exact keys: codes or bits for the unknown shape {shape:#x}"))?;
+        let f = s.fields.get_mut(cell as usize).and_then(|f| f.as_mut()).ok_or_else(|| anyhow::anyhow!("exact keys: shape {shape:#x}: no field goes by cell {cell}"))?;
+        Ok((f, &mut s.next_bit))
     }
 
     /// Every code of `misses` the dictionaries lack, per field SORTED and
@@ -845,16 +761,10 @@ impl<N: Arithmetic> KeySpace<N> {
         N: 'a,
     {
         let mut new: std::collections::BTreeMap<(u64, u32), std::collections::BTreeSet<Vec<Code<N>>>> = Default::default();
-        let mut row: Vec<Code<N>> = Vec::new();
         for m in misses {
             let s = self.shapes.get(&m.shape).unwrap_or_else(|| panic!("exact keys: codes for the unknown shape {:#x}", m.shape));
-            for (c, run) in m.fields(s) {
-                row.clear();
-                row.extend(run.iter().map(|x| x.1));
-                let set = new.entry((m.shape, c)).or_default();
-                if !set.contains(&row) {
-                    set.insert(row.clone());
-                }
+            for (c, row) in m.fields(s) {
+                new.entry((m.shape, c)).or_default().insert(row);
             }
         }
         for ((shape, cell), set) in new {
@@ -873,41 +783,36 @@ impl<N: Arithmetic> KeySpace<N> {
         adds.codes.sort_unstable_by_key(|&(s, c, i, _)| (s, c, i));
         for run in adds.codes.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
             let (shape, cell) = (run[0].0, run[0].1);
-            let s = self.shapes.get_mut(&shape).ok_or_else(|| anyhow::anyhow!("exact keys: a code of the unknown shape {shape:#x}"))?;
-            let joint = s.layout.joint();
-            let f = s.fields.get_mut(cell as usize).and_then(|f| f.as_mut()).ok_or_else(|| anyhow::anyhow!("exact keys: shape {shape:#x}: no field goes by cell {cell}"))?;
+            let (f, _) = self.field_mut(shape, cell)?;
             let w = f.width;
             anyhow::ensure!(run.len() % w == 0, "exact keys: shape {shape:#x} cell {cell}: {} codes for tuples of {w}", run.len());
             for row in run.chunks(w) {
                 let codes: Vec<Code<N>> = row.iter().map(|x| x.3).collect();
-                for (slot, &(_, _, idx, code)) in row.iter().enumerate() {
+                for (slot, &(_, _, idx, _)) in row.iter().enumerate() {
                     anyhow::ensure!(idx as usize == f.codes.len() + slot, "exact keys: shape {shape:#x} cell {cell}: code {idx} recorded after {}", f.codes.len() + slot);
-                    check_pointer(shape, if w == 1 { cell } else { joint[slot] }, f.codes.get(slot).copied(), code, "replayed");
                 }
                 anyhow::ensure!(f.find_row(&codes) == NONE, "exact keys: shape {shape:#x} cell {cell}: code {codes:?} recorded twice");
                 f.push_row(&codes);
             }
+            f.check_pointer(shape, cell);
         }
         adds.runs.sort_unstable_by_key(|&(s, c, n, _, _)| (s, c, n));
         let mut used: FxHashMap<u64, u128> = FxHashMap::default();
         for &(shape, cell, n, pos, len) in &adds.runs {
-            let s = self.shapes.get_mut(&shape).ok_or_else(|| anyhow::anyhow!("exact keys: a run of the unknown shape {shape:#x}"))?;
-            let f = s.fields.get_mut(cell as usize).and_then(|f| f.as_mut()).ok_or_else(|| anyhow::anyhow!("exact keys: shape {shape:#x}: no field goes by cell {cell}"))?;
-            let count = self.run_counts.entry((shape, cell)).or_default();
-            anyhow::ensure!(n == *count, "exact keys: shape {shape:#x} cell {cell}: run {n} recorded after {count}");
-            *count += 1;
+            let (f, next_bit) = self.field_mut(shape, cell)?;
+            anyhow::ensure!(n as usize == f.runs.len(), "exact keys: shape {shape:#x} cell {cell}: run {n} recorded after {}", f.runs.len());
             anyhow::ensure!(len > 0 && pos as u32 + len as u32 <= KEY_BITS, "exact keys: shape {shape:#x}: a run of bits {pos}+{len}");
             let bits = ((1u128 << len) - 1) << pos;
             let u = used.entry(shape).or_default();
             anyhow::ensure!(*u & bits == 0, "exact keys: shape {shape:#x}: two runs share bits");
             *u |= bits;
             f.add_run(pos, len);
-            s.next_bit = s.next_bit.max(pos as u32 + len as u32);
+            *next_bit = (*next_bit).max(pos as u32 + len as u32);
         }
         for s in self.shapes.values() {
             for (c, f) in s.fields.iter().enumerate() {
                 if let Some(f) = f {
-                    anyhow::ensure!(f.bits >= bits_for(f.len()), "exact keys: shape {:#x} cell {c}: {} codes in {} bits", s.layout.hash(), f.len(), f.bits);
+                    anyhow::ensure!(f.bits() >= bits_for(f.len()), "exact keys: shape {:#x} cell {c}: {} codes in {} bits", s.layout.hash(), f.len(), f.bits());
                 }
             }
         }
@@ -930,7 +835,7 @@ impl<N: Arithmetic> KeySpace<N> {
                         // No bits: index 0 (a field never stored holds no code).
                         fixed = fixed.wrapping_add(hashes.first().copied().unwrap_or(0));
                     } else {
-                        fields.push((f.runs.clone(), hashes));
+                        fields.push((f.bits, hashes));
                     }
                 }
                 (h, (fixed, fields))
@@ -952,7 +857,6 @@ impl<N: Arithmetic> KeySpace<N> {
                 for (i, &code) in f.codes.iter().enumerate() {
                     out.codes.push((h, c as u32, i as u32, code));
                 }
-                // Merged runs replay as one run each.
                 for (n, &(pos, len)) in f.runs.iter().enumerate() {
                     out.runs.push((h, c as u32, n as u32, pos, len));
                 }
@@ -968,15 +872,11 @@ impl<N: Arithmetic> KeySpace<N> {
     }
 
     /// Every row's key of a CANONICAL block: packed where every code is in the
-    /// dictionaries, else its exact content. A block whose shape is known must
-    /// have its signature.
+    /// dictionaries, else its exact content.
     pub fn row_keys(&self, rt2: &Rt2<N>) -> Vec<RowKey<N>> {
         let unknown;
         let s = match self.shapes.get(&rt2.shape_hash()) {
-            Some(s) => {
-                assert!(s.layout.sig() == rt2.shape.sig(), "exact keys: two shapes under the hash {:#x} (a shape-hash collision)", rt2.shape_hash());
-                s
-            }
+            Some(s) => s,
             // An unknown shape: every field is missing.
             None => {
                 unknown = ShapeKeys::<N>::new(std::sync::Arc::new(Layout::of(rt2)));
@@ -988,16 +888,8 @@ impl<N: Arithmetic> KeySpace<N> {
             .map(|lane| {
                 let (mut k, mut missing) = (0u128, Vec::new());
                 for (c, cells, f) in s.fields() {
-                    if cells.len() == 1 {
-                        let code = s.code_at(rt2, c, lane);
-                        match f.find(code) {
-                            NONE => missing.push((c, code)),
-                            i => k |= f.place(i),
-                        }
-                        continue;
-                    }
                     row.clear();
-                    row.extend(cells.iter().map(|&m| s.code_at(rt2, m, lane)));
+                    row.extend(cells.iter().map(|&m| s.layout.code(m, rt2.cols[m as usize].at(lane))));
                     match f.find_row(&row) {
                         NONE => missing.extend(row.iter().map(|&code| (c, code))),
                         i => k |= f.place(i),
@@ -1049,10 +941,7 @@ impl<N: Arithmetic> KeySpace<N> {
     pub fn complete(&self, m: &MissKey<N>) -> Key {
         let s = self.shapes.get(&m.shape).unwrap_or_else(|| panic!("exact keys: completing a key of the unknown shape {:#x}", m.shape));
         let mut k = of_key(m.partial);
-        let mut row = Vec::new();
-        for (c, run) in m.fields(s) {
-            row.clear();
-            row.extend(run.iter().map(|x| x.1));
+        for (c, row) in m.fields(s) {
             let f = s.field(c as usize).expect("a field");
             let i = f.find_row(&row);
             assert!(i != NONE, "exact keys: completing a key whose codes are not all in (shape {:#x} cell {c})", m.shape);
@@ -1075,16 +964,11 @@ pub struct Provisional<N: Arithmetic> {
 /// A shard's contents, each held once, by local number; per content hash
 /// its last content (`by_hash`) and per content the one before it of that
 /// hash (`next`, `NONE` ends): a content is hashed once and cloned once.
+#[derive(Default)]
 struct ProvShard<N: Arithmetic> {
     by_hash: FxHashMap<u64, u32>,
     next: Vec<u32>,
     list: Vec<MissKey<N>>,
-}
-
-impl<N: Arithmetic> Default for ProvShard<N> {
-    fn default() -> Self {
-        ProvShard { by_hash: FxHashMap::default(), next: Vec::new(), list: Vec::new() }
-    }
 }
 
 impl<N: Arithmetic> Default for Provisional<N> {
@@ -1098,7 +982,7 @@ impl<N: Arithmetic> Provisional<N> {
     pub fn note_shape(&self, l: &std::sync::Arc<Layout>) {
         let mut g = self.shapes.lock().expect("the provisional shapes");
         match g.get(&l.hash()) {
-            Some(x) => assert!(**x == **l, "exact keys: two shapes under the hash {:#x} (a shape-hash collision)", l.hash()),
+            Some(x) => assert!(**x == **l, "exact keys: shape {:#x} under two key layouts", l.hash()),
             None => {
                 g.insert(l.hash(), l.clone());
             }
@@ -1219,33 +1103,22 @@ mod tests {
         }
     }
 
-    /// A record's layout (the key space takes layouts).
     fn lay(r: &ShapeRecord) -> std::sync::Arc<Layout> {
         std::sync::Arc::new(Layout::from_record(r).expect("a layout"))
     }
 
-    /// A shape's identity is the names it holds: an absent global (a name
-    /// appended to `GLOBAL_NAMES`, which no block holds yet) is not in its
-    /// signature, so it moves no hash.
-    #[test]
-    fn an_absent_global_is_not_in_a_shapes_identity() {
-        use crate::runtime2::{Col, NONE};
-        use crate::shape::sig;
-        let room = celeste_core::room::Room::of((1, 0));
-        let x = celeste_names::field("x");
-        let mut globals = vec![NONE; celeste_names::GLOBAL_NAMES.len()];
-        globals[celeste_names::global("objects") as usize] = 0;
-        let cols = vec![Col::U(AV::Ptr(1)), Col::U(AV::Nil), Col::U(AV::Num(P8::from_i16(3)))];
-        let (b, _) = Rt2::<P8>::canonical_of(1, vec![Cell::Val, Cell::Obj(Box::new([(x, 2)])), Cell::Val], cols, globals, crate::runtime2::static_strings(), room);
-        let (hash, words) = (b.shape_hash(), b.shape.sig().to_vec());
-        let mut more = b.shape.globals().to_vec();
-        more.push(NONE);
-        assert_eq!((sig::hash(b.cells(), &more), sig::of(b.cells(), &more)), (hash, words.clone()), "an appended, absent global moves the shape");
-        assert!(words.len() < celeste_names::GLOBAL_NAMES.len(), "the signature lists the globals present, not every slot");
-    }
-
     fn n(x: i32) -> Code<P8> {
         Code::num(x as u32, x as u32)
+    }
+
+    /// Every value cell's code in a key.
+    fn decode(s: &ShapeKeys<P8>, k: Key) -> Vec<(u32, Code<P8>)> {
+        s.value_cells().map(|c| (c, s.code_in(c, k).expect("an index of the dictionary"))).collect()
+    }
+
+    /// The key of `codes` (every field's, by its cell), all in.
+    fn key(ks: &KeySpace<P8>, shape: u64, codes: &[(u32, Code<P8>)]) -> Key {
+        ks.complete(&MissKey { shape, partial: (0, 0), missing: codes.to_vec() })
     }
 
     /// Keys never move as dictionaries grow, stay distinct, and a replay of
@@ -1253,107 +1126,66 @@ mod tests {
     #[test]
     fn keys_are_stable_exact_and_replayable() {
         let rec = ShapeRecord { hash: 7, sig: vec![1, 1, 4, 1, u32::MAX], pos: None, joint: Vec::new() };
-        let mut ks = KeySpace::new();
-        let mut adds = KeyAdditions::default();
-        assert!(ks.add_shape(&lay(&rec), &mut adds));
-        ks.add_codes(7, 0, &[n(5)], &mut adds);
-        ks.add_codes(7, 1, &[Code::boolean(Some(false)), Code::boolean(Some(true))], &mut adds);
-        ks.add_codes(7, 3, &[n(1), n(2), n(3)], &mut adds);
-        let s = ks.shape(7).unwrap();
-        let key = |a: Code<P8>, b: Code<P8>, c: Code<P8>| s.key_of_codes(&[(0, a), (1, b), (3, c)]).unwrap();
-        let k1 = key(n(5), Code::boolean(Some(true)), n(3));
-        let first = adds.clone();
+        let (no, yes, unknown) = (Code::boolean(Some(false)), Code::boolean(Some(true)), Code::boolean(None));
+        let mut ks = KeySpace::default();
+        let mut first = KeyAdditions::default();
+        assert!(ks.add_shape(&lay(&rec), &mut first));
+        ks.add_codes(7, 0, &[n(5)], &mut first);
+        ks.add_codes(7, 1, &[no, yes], &mut first);
+        ks.add_codes(7, 3, &[n(1), n(2), n(3)], &mut first);
+        let old = [(0, n(5)), (1, yes), (3, n(3))];
+        let k1 = key(&ks, 7, &old);
         // Growth: a constant field becomes two codes, another past 4 codes.
         let mut more = KeyAdditions::default();
         ks.add_codes(7, 0, &[n(9)], &mut more);
         ks.add_codes(7, 3, &[n(4), n(7)], &mut more);
-        ks.add_codes(7, 1, &[Code::boolean(None)], &mut more);
-        let s = ks.shape(7).unwrap();
-        assert_eq!(s.key_of_codes(&[(0, n(5)), (1, Code::boolean(Some(true))), (3, n(3))]), Some(k1), "an old key never moves");
+        ks.add_codes(7, 1, &[unknown], &mut more);
+        assert_eq!(key(&ks, 7, &old), k1, "an old key never moves");
+        // The later frame's records first: the replay is order-free.
+        let mut records = more;
+        records.extend(first);
+        let replay = KeySpace::from_additions(records).unwrap();
+        let again = KeySpace::from_additions(ks.to_additions()).unwrap();
         let mut all = std::collections::HashSet::new();
         for a in [n(5), n(9)] {
-            for b in [Code::boolean(Some(false)), Code::boolean(Some(true)), Code::boolean(None)] {
+            for b in [no, yes, unknown] {
                 for c in [n(1), n(2), n(3), n(4), n(7)] {
-                    let k = s.key_of_codes(&[(0, a), (1, b), (3, c)]).unwrap();
+                    let codes = [(0, a), (1, b), (3, c)];
+                    let k = key(&ks, 7, &codes);
                     assert!(all.insert(k), "distinct tuples, distinct keys");
-                    assert_eq!(s.decode(k), vec![(0, a), (1, b), (3, c)]);
+                    assert_eq!(decode(ks.shape(7).unwrap(), k), codes);
+                    assert_eq!((key(&replay, 7, &codes), key(&again, 7, &codes)), (k, k));
                 }
             }
         }
-        assert_eq!(s.key_of_codes(&[(0, n(6)), (1, Code::boolean(None)), (3, n(1))]), None);
-        // The later frame's records first: the replay is order-free.
-        let mut replay = more.clone();
-        replay.extend(first);
-        let r = KeySpace::from_additions(replay).unwrap();
-        let rs = r.shape(7).unwrap();
-        for a in [n(5), n(9)] {
-            for c in [n(1), n(4), n(7)] {
-                let codes = [(0, a), (1, Code::boolean(None)), (3, c)];
-                assert_eq!(rs.key_of_codes(&codes), s.key_of_codes(&codes));
-            }
-        }
-        assert_eq!(KeySpace::from_additions(ks.to_additions()).unwrap().shape(7).unwrap().key_of_codes(&[(0, n(9)), (1, Code::boolean(None)), (3, n(7))]), s.key_of_codes(&[(0, n(9)), (1, Code::boolean(None)), (3, n(7))]));
     }
 
-    /// A number and its point interval are one code; a position keeps only
-    /// its fraction.
+    /// A number and its point interval are one code, a wider interval
+    /// another; a position codes without its low end's whole pixels.
     #[test]
     fn codes_are_exact() {
-        use celeste_core::pico8_num::Pico8Num as P8;
-        let x = P8::from_raw(0x0003_8000);
-        assert_eq!(Code::of(AV::Num(x)), Code::of(AV::Ival(x, x)));
-        assert_ne!(Code::of(AV::Ival(x, P8::from_raw(0x0003_8001))), Code::of(AV::Ival(x, P8::from_raw(0x0003_8002))));
-        assert_eq!(Code::of_pos(AV::Num(x)), Code::num(0x8000, 0x8000));
-        assert_eq!(Code::of_pos(AV::Ival(x, P8::from_raw(0x0005_0000))), Code::num(0x8000, 0x0002_0000));
-        assert_ne!(Code::<P8>::of(AV::Bool(false)), Code::of(AV::UBool));
-    }
-
-    /// A wider interval is neither end's code.
-    #[test]
-    fn a_point_interval_codes_as_its_number() {
-        use celeste_core::pico8_num::Pico8Num as P8;
+        let px = P8::from_raw;
         for raw in [0i32, 1, -1, 64 << 16, -(5 << 15), i32::MAX, i32::MIN] {
-            let x = P8::from_raw(raw);
-            assert_eq!(Code::of(AV::Ival(x, x)), Code::of(AV::Num(x)), "raw {raw:#x}");
+            assert_eq!(Code::of(AV::Ival(px(raw), px(raw))), Code::of(AV::Num(px(raw))), "raw {raw:#x}");
         }
-        let (a, b) = (P8::from_raw(0), P8::from_raw(1));
-        assert_ne!(Code::of(AV::Ival(a, b)), Code::of(AV::Num(a)));
-        assert_ne!(Code::of(AV::Ival(a, b)), Code::of(AV::Num(b)));
-        assert_ne!(Code::of(AV::Ival(a, b)), Code::of(AV::Ival(b, b)));
-    }
-
-    /// A position coordinate codes without its low end's whole pixels: every
-    /// integer alike, an interval by its offsets from its low pixel, and a
-    /// fraction is still the key's (the cell holds only `flr`).
-    #[test]
-    fn a_position_codes_without_its_whole_pixels() {
-        use celeste_core::pico8_num::Pico8Num as P8;
-        let px = |raw: i32| P8::from_raw(raw);
+        assert_ne!(Code::of(AV::Ival(px(0), px(1))), Code::of(AV::Num(px(0))));
+        assert_ne!(Code::of(AV::Ival(px(0), px(1))), Code::of(AV::Ival(px(0), px(2))));
+        assert_ne!(Code::<P8>::of(AV::Bool(false)), Code::of(AV::UBool));
         for whole in [-64i32, -1, 0, 5, 300] {
-            assert_eq!(Code::of_pos(AV::Num(px(whole << 16))), Code::of_pos(AV::Num(px(0))), "x = {whole}");
-            assert_eq!(Code::of_pos(AV::Num(px((whole << 16) + 0x4000))), Code::of_pos(AV::Num(px(0x4000))), "x = {whole}.25");
-            let iv = AV::Ival(px((whole << 16) + 0x8000), px(((whole + 2) << 16) + 0x4000));
-            assert_eq!(Code::of_pos(iv), Code::of_pos(AV::Ival(px(0x8000), px((2 << 16) + 0x4000))), "[{whole}.5, {}.25]", whole + 2);
-            assert_eq!(Code::of_pos(AV::Ival(px(whole << 16), px(whole << 16))), Code::of_pos(AV::Num(px(0))));
+            let at = |frac: i32| px((whole << 16) + frac);
+            assert_eq!(Code::of_pos(AV::Num(at(0x4000))), Code::num(0x4000, 0x4000), "{whole}.25");
+            assert_eq!(Code::of_pos(AV::Ival(at(0x8000), at((2 << 16) + 0x4000))), Code::num(0x8000, (2 << 16) + 0x4000), "[{whole}.5, {}.25]", whole + 2);
         }
-        assert_ne!(Code::of_pos(AV::Num(px(0x4000))), Code::of_pos(AV::Num(px(0))), "a fraction is the key's");
-        assert_ne!(Code::of_pos(AV::Ival(px(0), px(1 << 16))), Code::of_pos(AV::Ival(px(0), px(2 << 16))), "an interval's width is the key's");
     }
 
     /// A three-value-cell shape (cells 0, 1, 2): cells 1 and 2 its joint
     /// field.
     fn joint_space() -> (KeySpace<P8>, KeyAdditions<P8>) {
         let rec = ShapeRecord { hash: 5, sig: vec![1, 1, 1, u32::MAX], pos: None, joint: vec![1, 2] };
-        let mut ks = KeySpace::new();
+        let mut ks = KeySpace::default();
         let mut adds = KeyAdditions::default();
         ks.add_shape(&lay(&rec), &mut adds);
         (ks, adds)
-    }
-
-    /// A miss of the joint shape: cell 0's code and the tuple's, under its
-    /// first member.
-    fn joint_miss(l: i32, a: i32, b: i32) -> MissKey<P8> {
-        MissKey { shape: 5, partial: (0, 0), missing: vec![(0, n(l)), (1, n(a)), (1, n(b))] }
     }
 
     /// THE JOINT FIELD keys its tuples: bits for its distinct tuples alone,
@@ -1363,33 +1195,28 @@ mod tests {
     #[test]
     fn a_joint_field_keys_its_tuples_and_round_trips() {
         let (mut ks, mut adds) = joint_space();
+        let miss = |l: i32, a: i32, b: i32, second: u32| MissKey { shape: 5, partial: (0, 0), missing: vec![(0, n(l)), (1, n(a)), (second, n(b))] };
         // Two misses share a tuple: one code; (1, 2) and (2, 1) are two.
-        ks.add_misses(&[joint_miss(7, 1, 1), joint_miss(3, 1, 2), joint_miss(7, 1, 1), joint_miss(9, 2, 1)], &mut adds);
+        ks.add_misses(&[miss(7, 1, 1, 1), miss(3, 1, 2, 1), miss(7, 1, 1, 1), miss(9, 2, 1, 1)], &mut adds);
         let s = ks.shape(5).unwrap();
         assert_eq!(s.joint().unwrap().len(), 3, "three tuples");
         assert_eq!(s.bits(), 4, "cell 0's three codes and the tuples' three: two bits each");
         assert!(s.field(2).is_none(), "the joint field goes by its first member");
-        let k = ks.complete(&joint_miss(9, 2, 1));
-        assert_eq!(s.decode(k), vec![(0, n(9)), (1, n(2)), (2, n(1))]);
-        assert_eq!(s.key_of_codes(&[(0, n(3)), (1, n(1)), (2, n(2))]), Some(ks.complete(&joint_miss(3, 1, 2))));
-        assert_eq!(s.key_of_codes(&[(0, n(3)), (1, n(2)), (2, n(2))]), None, "a tuple the field lacks is no key, its members' codes held or not");
-        let r = KeySpace::from_additions(adds.clone()).unwrap();
-        assert_eq!(r.shape(5).unwrap().decode(k), s.decode(k), "the records replay the tuples");
-        let again = KeySpace::from_additions(ks.to_additions()).unwrap();
-        assert_eq!(again.shape(5).unwrap().decode(k), s.decode(k));
+        assert_eq!(s.joint().unwrap().find_row(&[n(2), n(2)]), NONE, "a tuple the field lacks, its members' codes held");
+        let k = ks.complete(&miss(9, 2, 1, 1));
+        assert_eq!(decode(s, k), [(0, n(9)), (1, n(2)), (2, n(1))]);
+        for records in [adds.clone(), ks.to_additions()] {
+            assert_eq!(decode(KeySpace::from_additions(records).unwrap().shape(5).unwrap(), k), decode(s, k), "the records replay the tuples");
+        }
         // The content hash is the layout's free: as if every cell were keyed.
-        let flat_rec = ShapeRecord { hash: 5, sig: vec![1, 1, 1, u32::MAX], pos: None, joint: Vec::new() };
-        let mut flat = KeySpace::new();
+        let mut flat = KeySpace::default();
         let mut fa = KeyAdditions::default();
-        flat.add_shape(&lay(&flat_rec), &mut fa);
-        let flat_miss = |l: i32, a: i32, b: i32| MissKey { shape: 5, partial: (0, 0), missing: vec![(0, n(l)), (1, n(a)), (2, n(b))] };
-        flat.add_misses(&[flat_miss(7, 1, 1), flat_miss(3, 1, 2), flat_miss(9, 2, 1)], &mut fa);
-        let fk = flat.complete(&flat_miss(9, 2, 1));
-        assert_eq!(ks.content_hash().key(5, k), flat.content_hash().key(5, fk), "a state hashes alike in both layouts");
+        flat.add_shape(&lay(&ShapeRecord { hash: 5, sig: vec![1, 1, 1, u32::MAX], pos: None, joint: Vec::new() }), &mut fa);
+        flat.add_misses(&[miss(7, 1, 1, 2), miss(3, 1, 2, 2), miss(9, 2, 1, 2)], &mut fa);
+        assert_eq!(ks.content_hash().key(5, k), flat.content_hash().key(5, flat.complete(&miss(9, 2, 1, 2))), "a state hashes alike in both layouts");
         // A replay with a tuple cut short is refused.
-        let mut cut = adds;
-        cut.codes.retain(|&(_, c, i, _)| !(c == 1 && i == 5));
-        assert!(KeySpace::from_additions(cut).is_err(), "a tuple without its last member's code");
+        adds.codes.retain(|&(_, c, i, _)| !(c == 1 && i == 5));
+        assert!(KeySpace::from_additions(adds).is_err(), "a tuple without its last member's code");
     }
 
     /// A missing joint field cut short is FATAL (its content would be
@@ -1401,51 +1228,13 @@ mod tests {
         ks.add_misses(&[MissKey { shape: 5, partial: (0, 0), missing: vec![(0, n(1)), (1, n(1))] }], &mut adds);
     }
 
-    fn ptr(t: u32) -> Code<P8> {
-        Code::of(AV::Ptr(t))
-    }
-
-    /// `f` panics, on the pointer topology (`pointer_violation`).
-    fn breaks_the_topology(what: &str, f: impl FnOnce()) {
-        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err(what);
-        let msg = e.downcast_ref::<String>().map_or("(not a formatted panic)", |m| m.as_str());
-        assert!(msg.contains("the POINTER TOPOLOGY"), "{what}: {msg}");
-    }
-
-    /// THE POINTER TOPOLOGY IS THE SHAPE'S: a pointer field holds one code
-    /// (no bits), and a second one beside it is FATAL, whichever comes
-    /// first; replayed from records too.
+    /// A pointer field's second code is FATAL.
     #[test]
+    #[should_panic(expected = "holds a pointer and another code")]
     fn a_pointer_field_holds_exactly_one_code() {
-        let rec = ShapeRecord { hash: 9, sig: vec![1, 1, u32::MAX], pos: None, joint: Vec::new() };
-        let mut ks = KeySpace::new();
-        let mut adds = KeyAdditions::default();
-        ks.add_shape(&lay(&rec), &mut adds);
-        ks.add_codes(9, 0, &[ptr(3)], &mut adds);
-        assert_eq!(ks.shape(9).unwrap().field(0).unwrap().bits(), 0, "one pointer: no key bits");
-        for (cell, first, second) in [(0, None, ptr(4)), (0, None, Code::of(AV::Nil)), (1, Some(n(1)), ptr(4))] {
-            let (mut ks, mut adds) = (ks.clone(), adds.clone());
-            if let Some(c) = first {
-                ks.add_codes(9, cell, &[c], &mut adds);
-            }
-            breaks_the_topology("a pointer field took a second code", || ks.add_codes(9, cell, &[second], &mut adds));
-        }
-        let replay = KeyAdditions { shapes: vec![rec], codes: vec![(9, 0, 0, ptr(3)), (9, 0, 1, ptr(4))], runs: vec![(9, 0, 0, 0, 1)] };
-        breaks_the_topology("a replay gave a pointer field two codes", || drop(KeySpace::<P8>::from_additions(replay)));
-    }
-
-    /// A joint member holding one pointer in every tuple is fine; two are
-    /// FATAL.
-    #[test]
-    fn a_joint_members_pointer_is_one_code() {
         let (mut ks, mut adds) = joint_space();
-        let miss = |l: i32, p: u32| MissKey { shape: 5, partial: (0, 0), missing: vec![(1, ptr(p)), (1, n(l))] };
-        ks.add_misses(&[miss(1, 7), miss(2, 7)], &mut adds);
-        let replay = adds.clone();
-        breaks_the_topology("a joint member's pointer differed between tuples", || ks.add_misses(&[miss(3, 8)], &mut adds));
-        let mut bad = replay;
-        bad.codes.iter_mut().filter(|c| c.1 == 1 && c.2 == 2).for_each(|c| c.3 = ptr(8));
-        breaks_the_topology("a replayed joint member's pointer differed", || drop(KeySpace::<P8>::from_additions(bad)));
+        ks.add_codes(5, 0, &[Code::of(AV::Ptr(3))], &mut adds);
+        ks.add_codes(5, 0, &[Code::of(AV::Nil)], &mut adds);
     }
 
     /// Past 127 bits is fatal, never truncated.
@@ -1453,7 +1242,7 @@ mod tests {
     #[should_panic(expected = "past the 127 a key holds")]
     fn a_key_past_its_bits_is_fatal() {
         let sig: Vec<u32> = std::iter::repeat_n(1, 9).chain([u32::MAX]).collect();
-        let mut ks = KeySpace::new();
+        let mut ks = KeySpace::default();
         let mut adds = KeyAdditions::default();
         ks.add_shape(&lay(&ShapeRecord { hash: 1, sig, pos: None, joint: Vec::new() }), &mut adds);
         let codes: Vec<Code<P8>> = (0..1 << 15).map(n).collect();

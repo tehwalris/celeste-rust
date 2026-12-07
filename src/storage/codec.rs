@@ -1,6 +1,6 @@
 //! The byte codes the tree's formats share: LEB128 varints (7 bits a byte,
 //! the low ones first), an exact key as one `u128` (its first word high, so
-//! the order is the key's), and a sorted stream of states (`put_sk`).
+//! the order is the key's), sorted keys and states.
 
 use super::visited::Key;
 use super::Sk;
@@ -45,6 +45,40 @@ pub(crate) fn wide(k: Key) -> u128 {
 #[inline]
 pub(crate) fn narrow(w: u128) -> Key {
     ((w >> 64) as u64, w as u64)
+}
+
+/// Ascending keys (`wide`), as deltas.
+#[inline]
+pub(crate) fn put_keys(out: &mut Vec<u8>, keys: impl Iterator<Item = u128>) {
+    let mut prev = 0;
+    for k in keys {
+        put_varint128(out, k - prev);
+        prev = k;
+    }
+}
+
+/// The `n` keys `put_keys` wrote at `b[*pos..]`.
+#[inline]
+pub(crate) fn get_keys<'a>(b: &'a [u8], pos: &'a mut usize, n: usize) -> impl Iterator<Item = u128> + 'a {
+    let mut prev = 0;
+    (0..n).map(move |_| {
+        prev += get_varint128(b, pos);
+        prev
+    })
+}
+
+#[inline]
+pub(crate) fn put_u64s(out: &mut Vec<u8>, v: impl Iterator<Item = u64>) {
+    v.for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+}
+
+/// The `n` values `put_u64s` wrote at `b[*pos..]`, `pos` moved past them.
+#[inline]
+pub(crate) fn get_u64s<'a>(b: &'a [u8], pos: &mut usize, n: usize) -> anyhow::Result<impl Iterator<Item = u64> + 'a> {
+    anyhow::ensure!(8 * n <= b.len() - *pos, "a block cut short");
+    let v = &b[*pos..*pos + 8 * n];
+    *pos += 8 * n;
+    Ok(v.chunks_exact(8).map(|x| u64::from_le_bytes(x.try_into().expect("8 bytes"))))
 }
 
 /// State `s` after `prev` in a sorted stream (`prev <= s`; the stream's
