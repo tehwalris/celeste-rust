@@ -1,38 +1,13 @@
-//! A SHAPE: the canonical structure a block's shape hash names, and what a
-//! key is made of. One home each:
-//!
-//!   * `Shape`   - the structure, its `Cell`s and globals, interned: every
-//!                 block of a shape shares one (`Rt2::shape`); a second
-//!                 structure under a hash is FATAL
-//!   * `sig`     - the signature's codec: the words a shape hash hashes and a
-//!                 key space records, their one reader, and the process's
-//!                 one registry of them (two signatures under a hash: FATAL)
-//!   * `Anchors` - the cells a row's cell is computed from: the POSITION
-//!                 object's `x`/`y`, the `room`'s, the first player's
-//!   * `JOINT`   - the cells a shape keys as ONE field: the moving
-//!                 platforms' (`Layout::joint`)
-//!   * `Layout`  - a shape's key as a key space lays it out: per cell its
-//!                 `KeyRole` (structure, value, position, a member of the
-//!                 joint field), the record it is written as
+//! A SHAPE (`Shape`): the canonical structure a block's shape hash names; and
+//! its key's `Layout`.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
 use celeste_core::arith::Arithmetic;
 use serde::{Deserialize, Serialize};
 
 use crate::exact::{Code, ShapeRecord};
 use crate::runtime2::{names, Rt2, AV};
-
-/// A cell's kind, as the signature names it (`Cell::kind`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Val,
-    Obj,
-    Arr,
-    Unk,
-    Clo,
-    Bi,
-}
 
 /// THE SIGNATURE, word by word: every cell in canonical order, each its
 /// kind's tag and what the kind names - an object `OBJ, n, (field, cell)*n`,
@@ -43,9 +18,9 @@ pub enum Kind {
 /// appending a name to a table moves no shape (an absent global is not in
 /// it).
 pub mod sig {
-    use std::sync::{Arc, RwLock};
+    use std::sync::{Arc, LazyLock, Mutex};
 
-    use super::{Cell, Kind};
+    use super::Cell;
     use crate::runtime2::NONE;
 
     pub const VAL: u32 = 1;
@@ -141,28 +116,28 @@ pub mod sig {
         h.finish()
     }
 
-    /// The cells' kinds of a signature: its ONE reader. A signature that is
-    /// not one (an unknown tag, a cell past its end, no `END`, an odd
+    /// Per cell of a signature, is it a value: its ONE reader. A signature
+    /// that is not one (an unknown tag, a cell past its end, no `END`, an odd
     /// globals part) is refused.
-    pub fn kinds(sig: &[u32]) -> Result<Vec<Kind>, String> {
+    pub fn values(sig: &[u32]) -> Result<Vec<bool>, String> {
         let mut out = Vec::new();
         let mut i = 0;
         let at = |i: usize| sig.get(i).copied().ok_or_else(|| format!("a signature of {} words ends inside a cell, before its END", sig.len()));
         loop {
-            let (kind, words) = match at(i)? {
+            let tag = at(i)?;
+            let words = match tag {
                 END => break,
-                VAL => (Kind::Val, 1),
-                OBJ => (Kind::Obj, 2 + 2 * at(i + 1)? as usize),
-                ARR => (Kind::Arr, 2 + at(i + 1)? as usize),
-                UNK => (Kind::Unk, 1),
-                CLO => (Kind::Clo, 3),
-                BI => (Kind::Bi, 2),
-                tag => return Err(format!("a signature's cell {} has the unknown tag {tag}", out.len())),
+                VAL | UNK => 1,
+                OBJ => 2 + 2 * at(i + 1)? as usize,
+                ARR => 2 + at(i + 1)? as usize,
+                CLO => 3,
+                BI => 2,
+                _ => return Err(format!("a signature's cell {} has the unknown tag {tag}", out.len())),
             };
             if i + words > sig.len() {
                 return Err(format!("a signature of {} words ends inside cell {}", sig.len(), out.len()));
             }
-            out.push(kind);
+            out.push(tag == VAL);
             i += words;
         }
         if (sig.len() - i - 1) % 2 != 0 {
@@ -171,52 +146,13 @@ pub mod sig {
         Ok(out)
     }
 
-    /// The process's signatures by shape hash.
-    type Registry = RwLock<rustc_hash::FxHashMap<u64, Arc<[u32]>>>;
-
-    fn registry() -> &'static Registry {
-        static R: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
-        R.get_or_init(Default::default)
-    }
-
-    thread_local! {
-        /// The last signature this thread found, by hash (a worker meets one
-        /// shape many times running).
-        static LAST: std::cell::RefCell<Option<(u64, Arc<[u32]>)>> = const { std::cell::RefCell::new(None) };
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn collision(hash: u64) -> ! {
-        panic!("exact keys: two shapes under the hash {hash:#x} (a shape-hash collision)");
-    }
-
-    /// The registered signature under `hash` that `same` accepts, else
-    /// `words()` registered: THE two-shapes-under-a-hash check, process-wide
-    /// (another signature under a registered hash is FATAL).
-    fn intern_by(hash: u64, same: impl Fn(&[u32]) -> bool, words: impl FnOnce() -> Vec<u32>) -> Arc<[u32]> {
-        let hit = LAST.with(|l| l.borrow().as_ref().filter(|(h, _)| *h == hash).map(|(_, s)| s.clone()));
-        let s = match hit {
-            Some(s) => s,
-            None => {
-                let known = registry().read().expect("the signatures").get(&hash).cloned();
-                let s = match known {
-                    Some(s) => s,
-                    None => registry().write().expect("the signatures").entry(hash).or_insert_with(|| words().into()).clone(),
-                };
-                LAST.with(|l| *l.borrow_mut() = Some((hash, s.clone())));
-                s
-            }
-        };
-        if !same(&s) {
-            collision(hash);
-        }
-        s
-    }
-
-    /// `words` as the signature under `hash` (`intern_by`).
+    /// `words` as THE signature under `hash`, process-wide: another one is
+    /// FATAL.
     pub fn intern(hash: u64, words: Vec<u32>) -> Arc<[u32]> {
-        intern_by(hash, |s| *s == words[..], || words.clone())
+        static SIGNATURES: LazyLock<Mutex<rustc_hash::FxHashMap<u64, Arc<[u32]>>>> = LazyLock::new(Default::default);
+        let s = SIGNATURES.lock().expect("the signatures").entry(hash).or_insert_with(|| words[..].into()).clone();
+        assert!(*s == words[..], "exact keys: two shapes under the hash {hash:#x} (a shape-hash collision)");
+        s
     }
 }
 
@@ -235,51 +171,23 @@ pub enum Cell {
     Bi(u32),
 }
 
-impl Cell {
-    /// The cell's kind, as its shape's signature names it.
-    pub fn kind(&self) -> Kind {
-        match self {
-            Cell::Val => Kind::Val,
-            Cell::Obj(_) => Kind::Obj,
-            Cell::Arr(_) => Kind::Arr,
-            Cell::Unk => Kind::Unk,
-            Cell::Clo { .. } => Kind::Clo,
-            Cell::Bi(_) => Kind::Bi,
-        }
-    }
-
-    /// What the cell is, for messages.
-    pub fn kind_name(&self) -> &'static str {
-        match self.kind() {
-            Kind::Val => "value",
-            Kind::Obj => "object",
-            Kind::Arr => "array",
-            Kind::Unk => "unknown table",
-            Kind::Clo => "closure",
-            Kind::Bi => "builtin",
-        }
-    }
-}
-
 /// A SHAPE: a block's structure - its cells and the cells its globals are
 /// at (`NONE`: absent) - its signature (`sig`) and its hash, the shape's
 /// name. Interned: every block of a shape shares the one `Arc<Shape>`, and
 /// a second structure under a hash is FATAL (`Shape::intern`).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Shape {
     hash: u64,
     sig: Arc<[u32]>,
     cells: Box<[Cell]>,
     globals: Box<[u32]>,
+    /// Per cell what its value points at (`NONE`: no pointer), the same in
+    /// every block (`points_as`).
+    targets: OnceLock<Box<[u32]>>,
 }
 
 /// The process's shapes by hash.
-type Shapes = std::sync::RwLock<rustc_hash::FxHashMap<u64, Arc<Shape>>>;
-
-fn shapes() -> &'static Shapes {
-    static S: std::sync::OnceLock<Shapes> = std::sync::OnceLock::new();
-    S.get_or_init(Default::default)
-}
+static SHAPES: LazyLock<RwLock<rustc_hash::FxHashMap<u64, Arc<Shape>>>> = LazyLock::new(Default::default);
 
 thread_local! {
     /// The last shape this thread interned (a worker meets one shape many
@@ -287,11 +195,17 @@ thread_local! {
     static LAST_SHAPE: std::cell::RefCell<Option<Arc<Shape>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Interned: one shape, one address.
+impl PartialEq for Shape {
+    fn eq(&self, other: &Shape) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
 impl Shape {
-    /// THE shape of `cells` and `globals`: the registered one if they are
-    /// its structure, else them registered (their signature interned:
-    /// `sig::intern`). Another structure under a registered hash - another
-    /// signature, or capture targets the signature does not name - is FATAL.
+    /// THE shape of `cells` and `globals`. Another structure under its hash -
+    /// another signature, or capture targets the signature does not name - is
+    /// FATAL.
     pub fn intern(cells: Vec<Cell>, globals: Vec<u32>) -> Arc<Shape> {
         use crate::stages::{current, time, St};
         match current() {
@@ -302,28 +216,28 @@ impl Shape {
 
     fn intern_inner(cells: Vec<Cell>, globals: Vec<u32>) -> Arc<Shape> {
         let hash = sig::hash(&cells, &globals);
-        let collision = || -> ! { panic!("shape: two structures under the hash {hash:#x} (a shape-hash collision, or capture targets its signature does not name)") };
         let last = LAST_SHAPE.with(|l| l.borrow().as_ref().filter(|s| s.hash == hash).cloned());
-        let known = last.or_else(|| shapes().read().expect("the shapes").get(&hash).cloned());
-        let s = match known {
-            Some(s) => {
-                if s.cells[..] != cells[..] || s.globals[..] != globals[..] {
-                    collision();
-                }
-                s
-            }
-            None => {
-                let sig = sig::intern(hash, sig::of(&cells, &globals));
-                let new = Arc::new(Shape { hash, sig, cells: cells.into_boxed_slice(), globals: globals.into_boxed_slice() });
-                let s = shapes().write().expect("the shapes").entry(hash).or_insert_with(|| new.clone()).clone();
-                if !Arc::ptr_eq(&s, &new) && *s != *new {
-                    collision();
-                }
-                s
-            }
-        };
+        let known = last.or_else(|| SHAPES.read().expect("the shapes").get(&hash).cloned());
+        let s = known.unwrap_or_else(|| {
+            let sig = sig::intern(hash, sig::of(&cells, &globals));
+            let new = || Arc::new(Shape { hash, sig, cells: cells[..].into(), globals: globals[..].into(), targets: OnceLock::new() });
+            SHAPES.write().expect("the shapes").entry(hash).or_insert_with(new).clone()
+        });
+        assert!(s.cells[..] == cells[..] && s.globals[..] == globals[..], "shape: two structures under the hash {hash:#x} (a shape-hash collision, or capture targets its signature does not name)");
         LAST_SHAPE.with(|l| *l.borrow_mut() = Some(s.clone()));
         s
+    }
+
+    /// THE POINTER TOPOLOGY IS THE SHAPE'S: `targets`, a block's values' (per
+    /// cell; `NONE`: no pointer), are those of every block of the shape, else
+    /// FATAL. The signature names no value cell's target, yet a kernel is
+    /// bound to the cells of one block of its shape: a block whose pointers
+    /// differ would run a kernel bound to the other's cells.
+    pub fn points_as(&self, targets: impl Iterator<Item = u32> + Clone) {
+        let had = self.targets.get_or_init(|| targets.clone().collect());
+        if let Some((c, (a, b))) = had.iter().zip(targets).enumerate().find(|(_, (a, b))| *a != b) {
+            panic!("shape {:#x}: cell {c} points at {b} where an earlier block's points at {a} (u32::MAX: no pointer): the POINTER TOPOLOGY, which a kernel binds against one block, varies under one shape hash", self.hash);
+        }
     }
 
     /// The shape's name: its signature's hash.
@@ -506,8 +420,8 @@ impl Layout {
     /// The layout, if it is one: the position cells value cells, the joint
     /// cells sorted, distinct value cells, none a position.
     fn new(hash: u64, sig: Arc<[u32]>, pos: Option<(u32, u32)>, joint: Vec<u32>) -> Result<Layout, String> {
-        let kinds = sig::kinds(&sig).map_err(|e| format!("exact keys: shape {hash:#x}: {e}"))?;
-        let mut roles: Vec<KeyRole> = kinds.iter().map(|&k| if k == Kind::Val { KeyRole::Value } else { KeyRole::Structure }).collect();
+        let values = sig::values(&sig).map_err(|e| format!("exact keys: shape {hash:#x}: {e}"))?;
+        let mut roles: Vec<KeyRole> = values.iter().map(|&v| if v { KeyRole::Value } else { KeyRole::Structure }).collect();
         let mut set = |c: u32, role: KeyRole, what: &str| -> Result<(), String> {
             match roles.get_mut(c as usize) {
                 Some(r) if *r == KeyRole::Value => {
@@ -601,24 +515,22 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
-    use super::sig::{self, kinds};
-    use super::{Cell, KeyRole, Kind, Layout, Shape};
+    use super::sig::{self, values};
+    use super::{Cell, KeyRole, Layout, Shape};
     use crate::exact::ShapeRecord;
     use crate::runtime2::{AV, NONE};
     use celeste_core::pico8_num::Pico8Num as P8;
 
-    /// Every kind, as `sig::write` writes it, reads back as its cell's; a
-    /// shape's signature and hash are its cells' and globals'.
+    /// A signature of every kind of cell reads back its value cells; one
+    /// structure is one shape.
     #[test]
-    fn the_signature_reads_back_its_cells_kinds() {
+    fn the_signature_reads_back_its_value_cells() {
         let x = celeste_names::field("x");
         let cells = vec![Cell::Val, Cell::Obj(Box::new([(x, 2)])), Cell::Val, Cell::Arr(Box::new([0, 2])), Cell::Arr(Box::new([])), Cell::Unk, Cell::Clo { f: 0, caps: Box::new([1]) }, Cell::Clo { f: 1, caps: Box::new([]) }, Cell::Bi(0)];
         let mut globals = vec![NONE; celeste_names::GLOBAL_NAMES.len()];
         globals[celeste_names::global("objects") as usize] = 3;
         let shape = Shape::intern(cells.clone(), globals.clone());
-        assert_eq!((shape.hash(), &shape.sig()[..]), (sig::hash(&cells, &globals), &sig::of(&cells, &globals)[..]));
-        let want: Vec<Kind> = cells.iter().map(Cell::kind).collect();
-        assert_eq!(kinds(shape.sig()), Ok(want));
+        assert_eq!(values(shape.sig()), Ok(cells.iter().map(|c| *c == Cell::Val).collect()));
         assert!(std::sync::Arc::ptr_eq(&shape, &Shape::intern(cells, globals)), "one shape, interned");
     }
 
@@ -642,10 +554,9 @@ mod tests {
             (vec![sig::ARR], "an array without its length"),
             (vec![sig::VAL, sig::END, 7], "a lone globals word"),
         ] {
-            assert!(kinds(&bad).is_err(), "{why}: {bad:?} read as {:?}", kinds(&bad));
+            assert!(values(&bad).is_err(), "{why}: {bad:?} read as {:?}", values(&bad));
         }
-        assert_eq!(kinds(&[sig::END]), Ok(vec![]));
-        assert_eq!(kinds(&[sig::UNK, sig::END, 3, 0]), Ok(vec![Kind::Unk]));
+        assert_eq!(values(&[sig::UNK, sig::END, 3, 0]), Ok(vec![false]));
     }
 
     /// A second signature under an interned hash is FATAL; the same one is

@@ -3,6 +3,7 @@
 
 mod block {
     use celeste_core::arith::Fixed;
+
     /// THE POINTER TOPOLOGY IS THE SHAPE'S: room (1,0)'s start with its
     /// `player_spawn`'s `type` pointed at the `player` type table has the
     /// start's signature and hash (the signature names a value cell, not
