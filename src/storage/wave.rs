@@ -488,10 +488,8 @@ fn next_layer<N: Rem>(new: Vec<super::route::Sealed<N>>, frame: u32, threads: us
     Ok(Frontier { new: next, hulls, old: by })
 }
 
-/// ONE FORWARD FRAME: frame `cx.frame` from `front` (grown the frame before):
-/// the pipeline (`pipeline`), then the frame's end - keys made final, new
-/// shapes numbered, the routes sealed, the edge file written beside, the
-/// ladder's filter, the visited set absorbing, the next layer and its wins.
+/// ONE FORWARD FRAME: frame `cx.frame` from `front` (grown the frame before),
+/// through the `pipeline`, then the `frame_end`.
 pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx: WaveCtx<N>) -> Result<Wave<N>> {
     use std::time::Instant;
     let frame = cx.frame;
@@ -528,8 +526,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     let prov = Provisional::default();
     mem_phase(s, frame, "start");
     let t_pipeline = Instant::now();
-    let (mut states, fresh, stats) = pipeline(engine, &cx, &front, olds.as_ref(), &plan, &prov, spool.as_ref())?;
-    let WaveCtx { visited, xfers, prunes, edges_dir, skeletons, check, .. } = cx;
+    let (routes, fresh, stats) = pipeline(engine, &cx, &front, olds.as_ref(), &plan, &prov, spool.as_ref())?;
     st.add_time(S::Wave, t_pipeline.elapsed());
     st.merge(&stats);
     st.set_idle(workers);
@@ -539,25 +536,42 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     drop((plan, olds));
     drop(front);
     st.set_gb(S::RssWave, crate::metrics::current_rss_gb());
-    xfers.extend(fresh.pairs);
+    cx.xfers.extend(fresh.pairs);
     // The exited workers' buffers back before the frame's end allocates.
     collect();
-
     let t = Instant::now();
     let tl = st.tick_start();
-    let mut adds = KeyAdditions::default();
+    let end = frame_end(cx, routes, prov, spool, s, &mut st)?;
+    st.tick(S::PhEnd, tl);
+    collect();
+    mem_phase(s, frame, "the frame's end");
+    st.add_time(S::Layer, t.elapsed());
+    st.set_gb(S::RssEnd, crate::metrics::current_rss_gb());
+    st.set_gb(S::RssFile, crate::metrics::current_file_rss_gb());
+    st.set(S::EntriesOut, end.frontier.new.entries() as u64);
+    st.set(S::LanesOut, end.frontier.new.states());
+    Ok(Wave { stats: st, ..end })
+}
+
+/// THE FRAME'S END (the wave's outcome but its stats, `st`): keys made final
+/// (`prov`'s), new shapes numbered, the `routes` sealed, the edge file written
+/// beside (its segments in the `spool`), the ladder's filter, the visited set
+/// absorbing, the next layer and its wins.
+fn frame_end<N: Rem>(cx: WaveCtx<N>, mut routes: Vec<RouteState<N>>, prov: Provisional<N>, spool: Option<super::scratch::Scratch>, s: &crate::settings::Settings, st: &mut Stats) -> Result<Wave<N>> {
+    let WaveCtx { visited, xfers, prunes, frame, edges_dir, skeletons, check, .. } = cx;
+    let mut keys = KeyAdditions::default();
     let mut lap = Lap::start();
-    let finals = finalize_keys(visited, &states, &prov, &mut adds);
+    let finals = finalize_keys(visited, &routes, &prov, &mut keys);
     st.lap(S::EndKeys, &mut lap);
     drop(prov);
     st.set(S::KeyBits, visited.keys.max_bits() as u64);
     st.set(S::KeyCodes, visited.keys.codes() as u64);
-    st.set(S::NewCodes, adds.codes.len() as u64);
-    let shapes_numbered = number_new_shapes(visited, &states);
-    let regions: Vec<Option<u32>> = states.iter().map(|r| visited.region(r.shape, r.slot)).collect();
-    st.set(S::Pushes, states.iter().map(|r| r.pushes).sum());
-    st.set(S::Touched, states.iter().map(|r| r.touched.len() as u64).sum());
-    let mut new = seal(&mut states, &regions, &finals, visited, frame, workers)?;
+    st.set(S::NewCodes, keys.codes.len() as u64);
+    let shapes = number_new_shapes(visited, &routes);
+    let regions: Vec<Option<u32>> = routes.iter().map(|r| visited.region(r.shape, r.slot)).collect();
+    st.set(S::Pushes, routes.iter().map(|r| r.pushes).sum());
+    st.set(S::Touched, routes.iter().map(|r| r.touched.len() as u64).sum());
+    let mut new = seal(&mut routes, &regions, &finals, visited, frame, s.threads())?;
     // The routes' touched tables, freed off their (exited) threads: back now.
     collect();
     mem_phase(s, frame, "the routes sealed (keys final, new and grown states)");
@@ -573,7 +587,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     // waited (the file's order by region is stable).
     let (mut segs, mut waited) = (Vec::new(), Vec::new());
     let mut src_index: Vec<(u32, Vec<u32>)> = Vec::new();
-    for (mut r, region) in states.into_iter().zip(&regions) {
+    for (mut r, region) in routes.into_iter().zip(&regions) {
         let Some(region) = *region else { continue };
         for (_, seg) in r.segs.iter().chain(&r.prov) {
             st.add(S::Bundles, seg.bundles as u64);
@@ -622,20 +636,12 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     mem_phase(s, frame, "the next layer's wins decoded");
     st.set(S::Kept, next.new.states());
     st.set(S::Grown, next.old_states() as u64);
-    // The writers joined: the files are whole when the wave returns.
+    // Its writer joined: the file is whole when the wave returns.
     if let Some(h) = edge_file {
         st.set(S::EdgeBytes, h.join().map_err(|_| anyhow!("frame {frame}: the edge file's writer panicked"))??);
         st.lap(S::EndEdgeFile, &mut lap);
     }
-    st.tick(S::PhEnd, tl);
-    collect();
-    mem_phase(s, frame, "the frame's end");
-    st.add_time(S::Layer, t.elapsed());
-    st.set_gb(S::RssEnd, crate::metrics::current_rss_gb());
-    st.set_gb(S::RssFile, crate::metrics::current_file_rss_gb());
-    st.set(S::EntriesOut, next.new.entries() as u64);
-    st.set(S::LanesOut, next.new.states());
-    Ok(Wave { frontier: next, wins, stats: st, shapes: shapes_numbered, keys: adds })
+    Ok(Wave { frontier: next, wins, stats: Stats::default(), shapes, keys })
 }
 
 /// THE OBJECTS LADDER's filter (`prune::MarkFilter`) on the new and grown
