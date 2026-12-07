@@ -164,9 +164,9 @@ impl Sample {
                 }
                 out.frames.push(frame);
                 out.wall_s += timed.wall_s;
-                out.instructions = out.instructions.zip(timed.rep.counts).map(|(n, c)| n + c[0]);
-                out.peak_gb = out.peak_gb.max(timed.peak_gb.0);
-                out.stats.merge(&timed.rep.stats);
+                out.instructions = out.instructions.zip(timed.counts).map(|(n, c)| n + c[0]);
+                out.peak_gb = out.peak_gb.max(timed.peak_gb);
+                out.stats.merge(&timed.stats);
             }
         }
         Ok(out)

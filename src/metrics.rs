@@ -129,12 +129,12 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> 
 
 /// The LIVE heap (`Counting`), in GB: the bytes the process's allocations
 /// hold now (0 in a binary without the counting allocator).
-pub fn live_heap_gb() -> f64 {
+fn live_heap_gb() -> f64 {
     LIVE.iter().map(|s| s.0.load(std::sync::atomic::Ordering::Relaxed)).sum::<i64>() as f64 / 1e9
 }
 
 /// The sampler's period: a span shorter than it is sampled at its ends only.
-pub const SAMPLE_PERIOD: Duration = Duration::from_millis(50);
+const SAMPLE_PERIOD: Duration = Duration::from_millis(50);
 
 /// The sampler thread: every `SAMPLE_PERIOD` the anonymous resident set and
 /// the live heap into the phase's and the span's peaks (started once).
@@ -157,16 +157,15 @@ pub fn span_start() {
     SPAN.reset(current_rss_gb(), live_heap_gb());
 }
 
-/// The span's highest anonymous resident set and live heap so far (GB;
-/// sampled every `SAMPLE_PERIOD`, and now); the span starts again here.
-pub fn span_peak_gb() -> (f64, f64) {
-    SPAN.reset(current_rss_gb(), live_heap_gb())
+/// The span's highest anonymous resident set so far (GB; sampled every
+/// `SAMPLE_PERIOD`, and now); the span starts again here.
+pub fn span_peak_gb() -> f64 {
+    SPAN.reset(current_rss_gb(), live_heap_gb()).0
 }
 
 /// One line of memory at a phase boundary: the anonymous resident set now,
-/// its highest value since the previous call (a sampler thread reads it every
-/// 50 ms, started by the first call), the file-backed pages now, and
-/// `VmHWM`; and the live heap now and its highest sampled value
+/// its highest value since the previous call (sampled every `SAMPLE_PERIOD`
+/// from the first call on), the file-backed pages now, and `VmHWM`; and the live heap now and its highest sampled value
 /// (`Counting`). `[mem] TAG: anon A GB (phase peak P) live heap L GB (phase
 /// peak Q) file F GB, peak H GB`.
 pub fn mem_phase(tag: &str) {

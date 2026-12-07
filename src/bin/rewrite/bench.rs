@@ -214,7 +214,7 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
     let scratch_dir = celeste_rust::storage::bench::ScratchDir::new("bench-frame")?;
     let scratch = scratch_dir.path();
     let mut lines: Option<String> = None;
-    let mut costs: Vec<celeste_rust::storage::bench::Rep> = Vec::new();
+    let mut costs: Vec<celeste_rust::storage::bench::Timed> = Vec::new();
     let counters = celeste_rust::storage::bench::Counters::open().map(celeste_rust::storage::bench::count_steps);
     if counters.is_some() && a.phase_counts {
         celeste_rust::storage::bench::count_phases();
@@ -236,9 +236,9 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
         let timed = celeste_rust::storage::bench::timed_step(counters, cfg.threads(), || s.step(&engine, edges.then_some(edges_dir.as_path()), checkpoint.then_some(ckpt.as_path()), None))?;
         perf.as_mut().map(|p| p.send("disable")).transpose()?;
         // The step's own user instructions (every thread; the perf tier's).
-        let counted = timed.rep.counts.map_or(String::new(), |c| format!(" | {} instructions", c[0]));
-        eprintln!("[bench] rep {rep}: {} | rep {:.0} ms{counted}", timed.rep.stats.line(), timed.wall_s * 1e3);
-        costs.push(timed.rep);
+        let counted = timed.counts.map_or(String::new(), |c| format!(" | {} instructions", c[0]));
+        eprintln!("[bench] rep {rep}: {} | rep {:.0} ms{counted}", timed.stats.line(), timed.wall_s * 1e3);
+        costs.push(timed);
         let out = s.lines(edges.then_some(scratch), checkpoint.then_some(scratch), cfg.threads())?;
         match &lines {
             None => print!("{out}"),

@@ -64,17 +64,19 @@ impl EdgeHashes {
     }
 }
 
-/// A forward step TIMED, as `bench frame` and the estimate's samples time
-/// one: the load at its start, its hardware counts (`counters`: the step
-/// counters, `count_steps`), its wall and its memory peaks
-/// (`metrics::span_peak_gb`).
+/// A forward step TIMED (`bench frame`'s rep, a sample's frame): the load at
+/// its start, its hardware counts (every thread's; `counters`: the step
+/// counters, `count_steps`), its wall, its highest anonymous resident set.
 pub struct Timed {
-    pub rep: Rep,
+    pub stats: super::stats::Stats,
+    pub workers: usize,
+    pub load: f64,
+    pub counts: Option<[u64; 4]>,
     pub wall_s: f64,
-    pub peak_gb: (f64, f64),
+    pub peak_gb: f64,
 }
 
-pub fn timed_step(counters: Option<&Counters>, workers: usize, step: impl FnOnce() -> anyhow::Result<super::stats::Stats>) -> anyhow::Result<Timed> {
+pub fn timed_step(counters: Option<&Counters>, workers: usize, step: impl FnOnce() -> Result<super::stats::Stats>) -> Result<Timed> {
     let load = load_average();
     crate::metrics::span_start();
     let at = counters.map(|c| c.start());
@@ -82,17 +84,7 @@ pub fn timed_step(counters: Option<&Counters>, workers: usize, step: impl FnOnce
     let stats = step()?;
     let wall_s = t.elapsed().as_secs_f64();
     let counts = counters.zip(at).map(|(c, at)| c.stop(at));
-    Ok(Timed { rep: Rep { stats, workers, load, counts }, wall_s, peak_gb: crate::metrics::span_peak_gb() })
-}
-
-/// One `bench frame` rep for `print_cost` (`load`: at its start; `counts`:
-/// the rep's hardware counts, every thread's).
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct Rep {
-    pub stats: super::stats::Stats,
-    pub workers: usize,
-    pub load: f64,
-    pub counts: Option<[u64; 4]>,
+    Ok(Timed { stats, workers, load, counts, wall_s, peak_gb: crate::metrics::span_peak_gb() })
 }
 
 /// `perf_event_attr` (PERF_ATTR_SIZE_VER0, 64 bytes): type, size, config,
@@ -327,7 +319,7 @@ pub fn load_average() -> f64 {
 /// element it is per (`S::per`); a worker time's share of the wave's
 /// budget (workers x wall); a wall's hardware counts where counted. Quote
 /// the min, with the load.
-pub fn print_cost(frame: u32, reps: &[Rep]) {
+pub fn print_cost(frame: u32, reps: &[Timed]) {
     use super::stats::{Registry, Unit, ALL, S};
     let Some(r0) = reps.first() else { return };
     let col = |s: S| reps.iter().map(|r| r.stats.get(s) as f64).collect::<Vec<f64>>();
