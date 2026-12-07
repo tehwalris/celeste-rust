@@ -5,4 +5,5 @@ any_7_2 bounds 94 optimum 94 witness 95f74c88cc0dca11
 any_1_0 bounds 99 optimum 99 witness bb9af3697f909121
 any_7_0 bounds 80,84 optimum 84 witness 47aeeb93eca06327
 any_1_2 bounds 99,103 optimum 103 witness be8101d58d01a7b4
+any_6_2 bounds 75,75 optimum 75 witness f3e0f582928d4a89
 100_4_3 bounds 106,109 optimum 109 witness 6272b2991491cc96
