@@ -237,7 +237,7 @@ mod tests {
     /// run.
     #[test]
     fn a_record_reads_back() {
-        let dir = std::env::temp_dir().join(format!("celeste-settings-back-{}", std::process::id()));
+        let dir = crate::testutil::TestDir::new("settings-back");
         let lvl = crate::abstraction::Level::parse("r0sxf").expect("a level");
         let run = Settings { threads: Some(3), region: Some((8, 6)), phases: true, ..Settings::default() };
         let all = Settings { room: (6, 2), win_at: Some((8, 10, 64, 64)), split_frame: true, category: Category::GemskipNodiag, loading_jank: Some(2), balloon_seeds: Some("0,1".into()), ..run.clone() };
@@ -262,14 +262,13 @@ mod tests {
                 (got, want) => panic!("{record:?}: {:?}, wanted {want:?}", got.map(|t| t.settings.level_minus_one)),
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A process runs only under a memory cap: its cgroup's, or an
     /// ancestor's, finite `memory.max`.
     #[test]
     fn a_run_without_a_memory_cap_is_refused() {
-        let root = std::env::temp_dir().join(format!("celeste-cgroup-{}", std::process::id()));
+        let root = crate::testutil::TestDir::new("cgroup");
         let scope = root.join("user.slice/run.scope");
         std::fs::create_dir_all(&scope).expect("mkdir");
         let own = "0::/user.slice/run.scope\n";
@@ -279,15 +278,13 @@ mod tests {
             assert_eq!(capped(own, &root).is_ok(), ok, "slice {slice}, scope {run}");
         }
         assert!(capped("1:name=systemd:/x\n", &root).is_err(), "no cgroup v2 line");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The record round-trips; every differing setting is named; a tree
     /// without a record is refused; what never changes a tree is not in it.
     #[test]
     fn a_tree_is_refused_under_other_settings() {
-        let dir = std::env::temp_dir().join(format!("celeste-settings-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testutil::TestDir::new("settings");
         std::fs::create_dir_all(&dir).expect("mkdir");
         let lvl = |l: &str| crate::abstraction::Level::parse(l).expect("a level");
         let sample = Settings { room: (6, 2), category: Category::Hundred, loading_jank: Some(2), ..Settings::default() };
@@ -325,6 +322,5 @@ mod tests {
         crate::storage::record::update(&dir, "storage_region", "8").expect("write");
         let e = check(&Run::new(&sample, lvl("r0sxf")), &dir).expect_err("an unknown line").to_string();
         assert!(e.contains("storage_region: in the tree's record, not a setting"), "{e}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
