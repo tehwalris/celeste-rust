@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "build:v2": "tsc --noEmit -p v2 && vite build --config v2/vite.config.ts",
+    "build:v2": "tsc --noEmit -p v2 && vite build --config v2/vite.config.ts && cp v2/jost-OFL.txt v2/dist/assets/",
     "check:v2": "node v2/check.mjs",
     "typecheck": "tsc --noEmit",
     "serve": "node serve.mjs"

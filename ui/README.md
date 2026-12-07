@@ -10,9 +10,10 @@ The look is all paper: saturated stock, print dots, card cut by hand. The
 climb takes one night (`paper.ts`), dusk at 100 m, sunrise at the summit.
 
 **Fonts.** The display face, `Cut`, is made for the site, letter by letter, as
-cuts in a sheet of card (`font.ts`): this repository's own, from no other font,
-under the repository's terms. The text face is Jost 3.710 (`jost.woff2`, the Latin subset [Google
-Fonts serves](https://fonts.gstatic.com/s/jost/v20/92zatBhPNqw73oTd4g.woff2)):
+cuts in a sheet of card (`font.ts`): this repository's own, from no other font.
+The repository states no licence, so neither does it. The text face is Jost
+3.710 (`jost.woff2`, the Latin subset [Google Fonts
+serves](https://fonts.gstatic.com/s/jost/v20/92zatBhPNqw73oTd4g.woff2)):
 "Copyright 2020 The Jost Project Authors
 (https://github.com/indestructible-type/Jost)", SIL Open Font License 1.1. Its
 licence is `jost-OFL.txt`, as [Google Fonts has
