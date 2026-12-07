@@ -340,29 +340,23 @@ fn finish_outcome<A: GraphArith>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use celeste_core::arith::Fixed;
     use crate::trace::{ast, cart};
+    use celeste_core::arith::Fixed;
 
     /// The native `tile_flag_at` (the precomputed maps and the scan) answers what
     /// the CART'S OWN Lua `tile_flag_at` answers - its loop with a fractional
     /// limit - at every box near the room's edges, outside it included, in every
-    /// room (a box wholly left of or above the room scans nothing).
+    /// room (a box wholly left of or above the room scans nothing): positions
+    /// -24..8 and 120..152 on each axis, the mapped boxes (`room::MAPPED`) and
+    /// two the scan answers.
     #[test]
     #[ignore = "slow, ./check.sh t2 runs it: every room's map through the Lua, ~20 CPU-s"]
     fn native_tile_flag_at_answers_the_carts_lua_loop() {
-        let s = crate::settings::Settings::default();
-        let chunks = cart::Chunks::parse(&s).expect("chunks");
         let keep = ast::parse("lua_tile_flag_at = tile_flag_at").expect("parse");
-        // Positions -24..8 and 120..152 on each axis, five boxes: the
-        // mapped ones (`room::MAPPED`) and two the scan answers.
         let probe = ast::parse(
             "
+hits = 0
 boxes = { {1, 1, 0}, {6, 5, 0}, {8, 8, 0}, {3, 10, 0}, {6, 5, 4} }
-tfa_bad = 0
-tfa_hits = 0
-tfa_x = 0
-tfa_y = 0
-tfa_k = 0
 for xi=0,65 do
   local x = xi - 24
   if xi > 32 then x = xi + 87 end
@@ -372,67 +366,35 @@ for xi=0,65 do
     for k=1,5 do
       local b = boxes[k]
       local lua = lua_tile_flag_at(x, y, b[1], b[2], b[3])
-      local native = tile_flag_at(x, y, b[1], b[2], b[3])
-      if lua then tfa_hits = tfa_hits + 1 end
-      if (lua and not native) or (native and not lua) then
-        if tfa_bad == 0 then
-          tfa_x = x
-          tfa_y = y
-          tfa_k = k
-        end
-        tfa_bad = tfa_bad + 1
-      end
+      if lua then hits = hits + 1 end
+      if lua ~= tile_flag_at(x, y, b[1], b[2], b[3]) then bad = {x = x, y = y, box = k} end
     end
   end
 end
 ",
         )
         .expect("parse probe");
-        let mut it: Interp<Symbolic<Fixed>> = Interp::new(Symbolic::default());
-        it.room = Some(celeste_core::room::Room::of(s.room));
-        // `cart::boot`, with the Lua `tile_flag_at` kept under another name.
-        let st = cart::fresh_state::<Symbolic<Fixed>>(&mut it.d);
-        let st = cart::run_one(&mut it, chunks.top, st).expect("toplevel");
-        let mut st = cart::run_one(&mut it, keep, st).expect("keep the Lua tile_flag_at");
-        cart::inject_tile_flag_at(&mut st);
-        let st = cart::run_one(&mut it, chunks.start, st).expect("the start");
-        let rooms: Vec<(i16, i16)> = (0..8i16).flat_map(|rx| (0..4i16).map(move |ry| (rx, ry))).collect();
-        let base = std::sync::Mutex::new((it, st));
-        let hits: u64 = crate::par::Pool::new(16)
-            .stack(64 << 20)
-            .map_with(
-                rooms.len(),
-                || {
-                    let b = base.lock().expect("the base interpreter");
-                    Ok((b.0.clone(), b.1.clone()))
-                },
-                |(it, st), r| {
-                    let (rx, ry) = rooms[r];
-                    it.room = Some(celeste_core::room::Room::of((rx, ry)));
-                    let mut o = st.clone();
-                    for (k, v) in [("x", rx), ("y", ry)] {
-                        let n = it.d.num(crate::pico8_num::Pico8Num::from_i16(v));
-                        iface::set(&mut o, &[iface::key("room"), iface::key(k)], Value::Num(n))?;
-                    }
-                    let s = cart::run_one(it, probe, o)?;
-                    let num = |name: &str| -> i32 {
-                        let Some(Value::Num(n)) = iface::get(&s, &[iface::key(name)]) else { panic!("{name} is not a number") };
-                        it.d.as_const(&n).and_then(|v| v.as_i16()).unwrap_or_else(|| panic!("{name} is not a constant integer")) as i32
-                    };
-                    assert_eq!(
-                        num("tfa_bad"),
-                        0,
-                        "room ({rx},{ry}): the native tile_flag_at disagrees with the cart's loop, first at box {} at ({}, {})",
-                        num("tfa_k"),
-                        num("tfa_x"),
-                        num("tfa_y")
-                    );
-                    Ok(num("tfa_hits") as u64)
-                },
-            )
-            .expect("every room")
-            .into_iter()
-            .sum();
-        assert!(hits > 0, "some box finds a flagged tile");
+        let hits = crate::par::Pool::new(16).stack(64 << 20).map(32, |r| {
+            let s = crate::settings::Settings { room: (r as i16 % 8, r as i16 / 8), ..Default::default() };
+            let chunks = cart::Chunks::parse(&s)?;
+            let mut it: Interp<Symbolic<Fixed>> = Interp::new(Symbolic::default());
+            it.room = Some(celeste_core::room::Room::of(s.room));
+            // `cart::boot`, with the Lua `tile_flag_at` kept under another name.
+            let mut st = cart::fresh_state(&mut it.d);
+            for chunk in [chunks.top, keep] {
+                st = cart::run_one(&mut it, chunk, st)?;
+            }
+            cart::inject_tile_flag_at(&mut st);
+            for chunk in [chunks.start, probe] {
+                st = cart::run_one(&mut it, chunk, st)?;
+            }
+            let num = |p: &[&str]| match iface::get(&st, &super::super::widen::field(&Vec::new(), p)) {
+                Some(Value::Num(n)) => it.d.as_const(&n).and_then(|v| v.as_i16()),
+                _ => None,
+            };
+            assert!(st.global("bad").is_none(), "room {:?}: the native tile_flag_at disagrees with the cart's loop at box {:?} at ({:?}, {:?})", s.room, num(&["bad", "box"]), num(&["bad", "x"]), num(&["bad", "y"]));
+            Ok(num(&["hits"]).expect("a constant"))
+        });
+        assert!(hits.expect("every room").iter().any(|h| *h > 0), "some box finds a flagged tile");
     }
 }

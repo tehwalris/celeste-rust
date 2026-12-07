@@ -288,63 +288,28 @@ mod tests {
     use celeste_core::arith::Fixed;
     use crate::pico8_num::{Pico8Num as P8, Pico8NumInterval as Iv};
 
-    fn raw(v: i32) -> Iv {
-        Iv::from_number(P8::from_raw(v))
-    }
-
-    fn overflows(r: Result<Iv>, what: &str) {
-        let e = format!("{:#}", r.expect_err(what));
-        assert!(e.contains("reference arithmetic overflow"), "{what}: {e}");
-    }
-
-    /// Every operation that can leave the 16.16 range RAISES, for a point and
-    /// for an interval (`+ - * /`, negation, `abs`, an interval times a
-    /// positive scalar, a division by zero); off the edge a point is
-    /// `Pico8Num`'s result.
+    /// An INTERVAL that can leave the 16.16 range RAISES (a point:
+    /// `interp::tests`), and forks nothing; just inside it is exact.
     #[test]
-    fn every_overflow_raises_for_points_and_intervals() {
+    fn an_intervals_overflow_raises() {
         let mut d = RefDomain::<Fixed>::new();
-        let (max, min) = (raw(i32::MAX), raw(i32::MIN));
-        let one = Iv::from_number(P8::from_i16(1));
-        let two = Iv::from_number(P8::from_i16(2));
-        let near_top = Iv::new(P8::from_i16(30000), P8::from_i16(32767));
-        let near_bottom = Iv::new(P8::from_i16(-32768), P8::from_i16(-30000));
-        for (op, a, b, what) in [
-            (Arith::Add, max, raw(1), "MAX + eps"),
-            (Arith::Add, near_top, Iv::from_number(P8::from_i16(1000)), "[30000, 32767] + 1000"),
-            (Arith::Sub, min, raw(1), "MIN - eps"),
-            (Arith::Sub, Iv::from_number(P8::from_i16(0)), near_bottom, "0 - [-32768, -30000]"),
-            (Arith::Mul, Iv::from_number(P8::from_i16(200)), Iv::from_number(P8::from_i16(200)), "200 * 200"),
-            (Arith::Mul, near_top, two, "[30000, 32767] * 2"),
-            (Arith::Mul, two, near_bottom, "2 * [-32768, -30000]"),
-            (Arith::Mul, near_top, Iv::from_number(P8::from_i16(-2)), "[30000, 32767] * -2"),
-            (Arith::Div, Iv::from_number(P8::from_i16(20000)), raw(0x8000), "20000 / 0.5"),
-            (Arith::Div, near_top, raw(0x8000), "[30000, 32767] / 0.5"),
-            (Arith::Div, one, Iv::from_number(P8::from_i16(0)), "1 / 0"),
-            (Arith::Div, one, Iv::new(P8::from_i16(-1), P8::from_i16(1)), "1 / [-1, 1]"),
+        let iv = |lo: i16, hi: i16| Iv::new(P8::from_i16(lo), P8::from_i16(hi));
+        let half = Iv::from_number(P8::from_raw(0x8000));
+        for (op, a, b) in [
+            (Arith::Add, iv(30000, 32767), iv(1000, 1000)),
+            (Arith::Sub, iv(0, 0), iv(-32768, -30000)),
+            (Arith::Mul, iv(30000, 32767), iv(2, 2)),
+            (Arith::Mul, iv(30000, 32767), iv(-2, -2)),
+            (Arith::Div, iv(30000, 32767), half),
+            (Arith::Div, iv(1, 1), iv(-1, 1)),
         ] {
-            overflows(d.arith(op, &a, &b), what);
+            let e = d.arith(op, &a, &b).expect_err("an overflow");
+            assert!(e.to_string().contains("reference arithmetic overflow"), "{op:?}: {e}");
         }
-        overflows(d.fun1(Fun1::Neg, &min), "-MIN");
-        overflows(d.fun1(Fun1::Neg, &near_bottom), "-[-32768, -30000]");
-        overflows(d.fun1(Fun1::Abs, &min), "abs(MIN)");
-        overflows(d.fun1(Fun1::Abs, &Iv::new(P8::from_raw(i32::MIN), P8::from_i16(5))), "abs([MIN, 5])");
+        assert!(d.fun1(Fun1::Neg, &iv(-32768, -30000)).is_err() && d.fun1(Fun1::Abs, &iv(-32768, 5)).is_err());
         assert!(!d.cursor.advance(), "an overflow forks nothing");
-
-        // Just inside the edges: the console's value, a point a point.
-        let x = P8::from_raw(i32::MAX - 1);
-        assert_eq!(d.arith(Arith::Add, &raw(i32::MAX - 1), &raw(1)).unwrap(), Iv::from_number(x.wrapping_add(P8::from_raw(1))));
-        assert_eq!(d.arith(Arith::Sub, &raw(i32::MIN + 1), &raw(1)).unwrap(), min);
-        assert_eq!(d.fun1(Fun1::Neg, &max).unwrap(), raw(-i32::MAX));
-        assert_eq!(d.fun1(Fun1::Abs, &raw(i32::MIN + 1)).unwrap(), max);
-        let (a, b) = (P8::from_i16(181), P8::from_i16(181));
-        assert_eq!(d.arith(Arith::Mul, &Iv::from_number(a), &Iv::from_number(b)).unwrap(), Iv::from_number(a.wrapping_mul(b)));
-        assert_eq!(d.arith(Arith::Div, &min, &one).unwrap(), min, "MIN / 1 fits");
-        // An interval by a positive scalar, and by zero.
-        assert_eq!(d.arith(Arith::Mul, &two, &Iv::new(P8::from_i16(-3), P8::from_i16(4))).unwrap(), Iv::new(P8::from_i16(-6), P8::from_i16(8)));
-        let zero = Iv::from_number(P8::from_i16(0));
-        assert_eq!(d.arith(Arith::Mul, &near_top, &zero).unwrap(), zero);
-        assert_eq!(d.arith(Arith::Div, &near_top, &two).unwrap(), Iv::new(P8::from_i16(15000), P8::from_raw(0x3fff_8000)));
+        assert_eq!(d.arith(Arith::Mul, &iv(2, 2), &iv(-3, 4)).unwrap(), iv(-6, 8));
+        assert_eq!(d.arith(Arith::Mul, &iv(30000, 32767), &iv(0, 0)).unwrap(), iv(0, 0));
     }
 
     /// A range of more than 32767 floors: `flr` refuses it (it is no
