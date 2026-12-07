@@ -88,7 +88,7 @@ impl<N: Arithmetic> Prune<'_, N> {
                 cut
             }
             Prune::OutOfRoom => crate::frame::room_is(rows, s.room)?.into_iter().map(|here| !here).collect(),
-            Prune::BerryLost => berry_lost(rows, s)?,
+            Prune::BerryLost => berry_lost(rows, s),
             Prune::Orb(cut) => orb_deadline_skip(rows, step, cut.h, s.clock()),
         })
     }
@@ -179,13 +179,13 @@ impl<'a, N: Arithmetic> Prunes<'a, N> {
 /// taken (`got_fruit` false, not unknown) and nothing left that holds or
 /// drops it - the fruit, the fly fruit (gone once it flew off), the key and
 /// its chest, a fake wall. Exact: every state the row stands for is lost.
-fn berry_lost<N: Arithmetic>(rt2: &Rt2<N>, s: &Settings) -> Result<Vec<bool>> {
+fn berry_lost<N: Arithmetic>(rt2: &Rt2<N>, s: &Settings) -> Vec<bool> {
     let ids = crate::compiled::ids();
     let sources = [ids.g_fruit, ids.g_fly_fruit, ids.g_key, ids.g_chest, ids.g_fake_wall];
     if sources.iter().any(|&g| !rt2.objects_of_type(g).is_empty()) {
-        return Ok(vec![false; rt2.width]);
+        return vec![false; rt2.width];
     }
-    Ok(crate::frame::got_fruit(rt2, s.room)?.into_iter().map(|taken| !taken).collect())
+    crate::frame::got_fruit(rt2, s.room).into_iter().map(|taken| !taken).collect()
 }
 
 /// A SOUND LOWER BOUND on the frames from the big chest's opening to a win

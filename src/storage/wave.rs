@@ -1180,7 +1180,7 @@ fn layer_wins<N: Rem>(visited: &VisitedSet<N>, next: &Layer<N>, frame: u32, s: &
         if let std::collections::hash_map::Entry::Vacant(v) = reads.entry(shape) {
             let skel = next.skeletons.get(&shape).ok_or_else(|| anyhow!("no skeleton of shape {shape:016x}"))?;
             let first = (t.key(rg.start), crate::storage::cells::cell(region % crate::storage::cells::SLOTS, t.mask(rg.start).trailing_zeros()));
-            v.insert(crate::frame::win_cells(&super::decode::decode_rows(&visited.keys, skel, &[first])?, s));
+            v.insert(crate::frame::win_cells(&super::decode::decode_rows(&visited.keys, skel, &[first])?, s)?);
             firsts.insert(k);
         }
     }
