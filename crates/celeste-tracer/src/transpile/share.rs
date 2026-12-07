@@ -16,12 +16,17 @@ use super::graph::{Graph, NodeId, Op};
 use crate::par::Pool;
 use crate::trace::lower::LoweredFrame;
 
-/// How much larger than any one of its kernels a function may be.
+/// How much larger than any one of its kernels a function may be. Measured
+/// 2026-12-07, rooms (5,3) / (1,0) / (6,0) / (6,2): `llc`'s CPU-s with no
+/// sharing 44 / 7.6 / 32 / 19, at 0.1 37 / 2.5 / 12.3 / 8.2, at 0.25 27 / 1.5 /
+/// 10.4 / 5.9, at 0.4 24 / 1.2 / 9.4 / 5.3; the instructions a slice executes
+/// more than its own kernel's, at 0.1 1 / 9 / 2 / 4%, at 0.25 15 / 22 / 5 / 15%,
+/// at 0.4 29 / 27 / 12 / 29% (of the few percent of a frame that kernels are).
 const MORE: f64 = 0.25;
 
-/// A call-out's work, in nodes: sixteen lanes' look-ups, and every register
+/// A call-out's work, in nodes: sixteen lanes' look-ups, and the registers
 /// live across it spilled.
-const CALL: u32 = 32;
+const CALL: u32 = 12;
 
 /// The operand node `n` computes unchanged, if it does: a `Restrict`'s range
 /// (a region's own) is an assumption, checked elsewhere.
