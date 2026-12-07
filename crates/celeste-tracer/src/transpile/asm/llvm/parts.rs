@@ -69,10 +69,6 @@ struct Line<'a> {
     uses: Vec<&'a str>,
     /// A store or a call-out: what the kernel exists for.
     effect: bool,
-    /// A store to a call-out's argument buffer, a load of its result: a cut
-    /// never separates them from their call.
-    arg_store: bool,
-    res_load: bool,
 }
 
 /// The names a line references: `%` and `[A-Za-z0-9_.]`.
@@ -90,9 +86,9 @@ fn first_type(s: &str) -> Option<&str> {
     Some(&s[..end])
 }
 
-/// The parameters and the call-out buffers: names the body reads but never defines.
+/// The parameters and the call-outs' buffer: names the body reads but never defines.
 fn outside(n: &str) -> bool {
-    matches!(n, "%inp" | "%outp" | "%ctx" | "%res") || n.strip_prefix("%arg").is_some_and(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit())
+    matches!(n, "%inp" | "%outp" | "%ctx" | "%buf")
 }
 
 impl<'a> Line<'a> {
@@ -100,8 +96,7 @@ impl<'a> Line<'a> {
         let t = text.trim_start();
         let bad = || anyhow::anyhow!("a kernel instruction of no known form: `{t}`");
         if t.starts_with("store ") || t.starts_with("call void ") {
-            let arg_store = t.starts_with("store ") && t.contains(", ptr %arg");
-            return Ok(Line { text, def: None, uses: names(t).collect(), effect: true, arg_store, res_load: false });
+            return Ok(Line { text, def: None, uses: names(t).collect(), effect: true });
         }
         let (d, rhs) = t.split_once(" = ").filter(|(d, _)| d.starts_with('%')).ok_or_else(bad)?;
         let op = rhs.split(' ').next().ok_or_else(bad)?;
@@ -123,8 +118,7 @@ impl<'a> Line<'a> {
             "add" | "sub" | "mul" | "and" | "or" | "xor" | "shl" | "ashr" | "lshr" | "fadd" | "fsub" | "fmul" | "fdiv" | "fneg" => first_type(rest).ok_or_else(bad)?,
             _ => return Err(bad()),
         };
-        let res_load = op == "load" && rest.contains(", ptr %res,");
-        Ok(Line { text, def: Some((d, ty)), uses: names(rhs).collect(), effect: false, arg_store: false, res_load })
+        Ok(Line { text, def: Some((d, ty)), uses: names(rhs).collect(), effect: false })
     }
 }
 
@@ -182,10 +176,9 @@ impl PartSize {
 
 /// `body` (the emitted lines, the roots' stores among them) cut into parts
 /// when it is large (`size`), each a function
-/// `{sym}.p{i}(inp, outp, ctx)`, its crossing values from `out_bytes` (the
-/// roots' end, 64-aligned) on. `num` is the arithmetic's number type, for
-/// the call-out buffers. Refused past `BUDGET`.
-pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, num: &str, size: PartSize) -> Result<Body> {
+/// `{sym}.p{i}(inp, outp, ctx, buf)`, its crossing values from `out_bytes` (the
+/// roots' end, 64-aligned) on. Refused past `BUDGET`.
+pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, size: PartSize) -> Result<Body> {
     let lines: Vec<Line> = body.lines().map(Line::parse).collect::<Result<_>>()?;
     // Live: what a store or a call-out reaches.
     let mut need: std::collections::HashSet<&str> = Default::default();
@@ -213,8 +206,8 @@ pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, num: &str, size: PartSi
     let (mut p, mut n) = (0usize, 0usize);
     for i in 0..live.len() {
         if n >= size.part && i > 0 {
-            let prev = live[i - 1];
-            if !prev.arg_store && prev.def.is_none_or(|(_, t)| t != "ptr") && !live[i].res_load {
+            // (A pointer is read by the lines right after it.)
+            if live[i - 1].def.is_none_or(|(_, t)| t != "ptr") {
                 p += 1;
                 n = 0;
             }
@@ -261,23 +254,12 @@ pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, num: &str, size: PartSi
     // The parts: each value another part defined loaded just before its
     // first use here (loaded at the top, hundreds a part were spilled again),
     // each value a later part reads stored right after its definition.
-    let mut calls_in = vec![false; n_parts];
-    for (l, &p) in live.iter().zip(&part) {
-        calls_in[p] |= l.uses.iter().any(|u| *u == "%res" || u.starts_with("%arg"));
-    }
     let mut fns: Vec<String> = Vec::with_capacity(n_parts);
     let mut loaded: std::collections::HashSet<&str> = Default::default();
     for (i, l) in live.iter().enumerate() {
         let p = part[i];
         if fns.len() == p {
-            let mut f = format!("define internal void @{sym}.p{p}(ptr noalias readonly %inp, ptr noalias %outp, ptr readonly %ctx) #1 {{\nentry:\n");
-            if calls_in[p] {
-                for i in 0..4 {
-                    let _ = writeln!(f, "  %arg{i} = alloca {num}, align 64");
-                }
-                let _ = writeln!(f, "  %res = alloca {num}, align 64");
-            }
-            fns.push(f);
+            fns.push(format!("define internal void @{sym}.p{p}(ptr noalias readonly %inp, ptr noalias %outp, ptr readonly %ctx, ptr noalias %buf) #1 {{\nentry:\n"));
             loaded.clear();
         }
         let f = &mut fns[p];
@@ -314,7 +296,7 @@ pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, num: &str, size: PartSi
         parts.push_str(&f);
         parts.push_str("  ret void\n}\n\n");
     }
-    let calls = (0..n_parts).map(|p| format!("  call void @{sym}.p{p}(ptr %inp, ptr %outp, ptr %ctx)\n")).collect();
+    let calls = (0..n_parts).map(|p| format!("  call void @{sym}.p{p}(ptr %inp, ptr %outp, ptr %ctx, ptr %buf)\n")).collect();
     Ok(Body::Parts(Parts { parts, calls, out_bytes: off.div_ceil(64) * 64 }))
 }
 
@@ -335,9 +317,9 @@ mod tests {
     /// Past the budget a kernel is refused, before `llc` sees it, saying why.
     #[test]
     fn a_body_past_the_budget_is_refused() {
-        let e = cut("k", &chain(BUDGET + 1), 64, "<16 x i32>", PartSize::KERNELS).err().expect("refused");
+        let e = cut("k", &chain(BUDGET + 1), 64, PartSize::KERNELS).err().expect("refused");
         assert!(e.to_string().contains("past the kernels' budget"), "{e}");
-        assert!(matches!(cut("k", &chain(BUDGET - 1), 64, "<16 x i32>", PartSize::KERNELS), Ok(Body::Parts(_))));
+        assert!(matches!(cut("k", &chain(BUDGET - 1), 64, PartSize::KERNELS), Ok(Body::Parts(_))));
     }
 
     /// Below `CUT_ABOVE` a body is emitted whole; past it, in parts of about
@@ -347,9 +329,9 @@ mod tests {
     fn a_large_body_is_cut_into_parts() {
         // `chain(n)` is n + 1 live lines.
         let dead = "  %dead = add <16 x i32> %v0, %v0\n";
-        let Ok(Body::Whole(w)) = cut("k", &(chain(CUT_ABOVE - 1) + dead), 64, "<16 x i32>", PartSize::KERNELS) else { panic!("whole") };
+        let Ok(Body::Whole(w)) = cut("k", &(chain(CUT_ABOVE - 1) + dead), 64, PartSize::KERNELS) else { panic!("whole") };
         assert_eq!(w, chain(CUT_ABOVE - 1), "whole, but for its dead line");
-        let Ok(Body::Parts(p)) = cut("k", &(chain(CUT_ABOVE) + dead), 64, "<16 x i32>", PartSize::KERNELS) else { panic!("in parts") };
+        let Ok(Body::Parts(p)) = cut("k", &(chain(CUT_ABOVE) + dead), 64, PartSize::KERNELS) else { panic!("in parts") };
         assert_eq!(p.calls.lines().count(), (CUT_ABOVE + 1).div_ceil(PART), "parts");
         assert!(!p.parts.contains("%dead"), "a dead line is dropped");
         // A chain crosses each cut with its last value (and %v0, read by all).
@@ -359,7 +341,7 @@ mod tests {
     /// An instruction of a form the cut does not know is an error, not a guess.
     #[test]
     fn an_unknown_instruction_form_is_refused() {
-        let e = cut("k", "  %v0 = frobnicate <16 x i32> %inp\n", 64, "<16 x i32>", PartSize::KERNELS).err().expect("refused");
+        let e = cut("k", "  %v0 = frobnicate <16 x i32> %inp\n", 64, PartSize::KERNELS).err().expect("refused");
         assert!(e.to_string().contains("no known form"), "{e}");
     }
 }

@@ -226,7 +226,7 @@ impl Emit<'_, Float> {
 
     /// Both ends finite (one for a number).
     fn finite_value(&mut self, x: NodeId) -> Result<Mask> {
-        Ok(match self.vals[x as usize] {
+        Ok(match self.value(x) {
             Some(Value::Num(v)) => self.finite(v),
             Some(Value::Ival([lo, hi])) => {
                 let (fl, fh) = (self.finite(lo), self.finite(hi));
