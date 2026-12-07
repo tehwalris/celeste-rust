@@ -369,6 +369,15 @@ sounds like one of these. The full write-ups are in git history.
 - **Pins as `Restrict(c, c)`**: +0.15-1.25% dynamic instructions; pins
   stay their own kind.
 
+## The estimate
+
+- **A cost model of the forward** (18 stages as curves of their counts, 2,525
+  lines, until 2026-12-06): 4370.9 s for a night that took 3314, its profiles a
+  week old (+32%); fed the night's own, +1.6%, rooms' forwards off by -29% to
+  +79% (13% on average); the peak 28.3 GB against 40.3 either way. Last night's
+  searches scaled by a few samples replaced it (plans/devloop.md "The
+  estimate").
+
 ## Measurements behind design rules
 
 - **Where a decision is made is free; what is decided is not** (2a639ea7,

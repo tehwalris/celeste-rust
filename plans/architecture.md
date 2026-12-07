@@ -1,11 +1,10 @@
-# Architecture (2026-10-16)
+# Architecture
 
 The system as it is: what the search does, the invariants every change must
 keep, and where it is open. Elsewhere: the level flags in
 plans/abstractions.md, the cost-to-go filter in plans/level-minus-one.md,
 the float arithmetic in plans/float.md, results in plans/results.md,
 abandoned approaches in plans/lessons.md, the checks in plans/devloop.md.
-What the 2026-10-16 refactor left open: "Open issues" below.
 
 ## The search in one paragraph
 
@@ -59,38 +58,46 @@ celeste-rust (src/)
                         the filters (level -1's TreeL1, the ladder's
                         MarkFilter), the cuts (exit, out of the room, a
                         lost berry, the orb's deadline), `Prunes`
-  storage/              the player-position cells (cells), the visited set,
-                        the wave, the region phase, the frame/hull/edge
+  storage/              the player-position cells (cells), the state sets
+                        (set, visited, frontier), the wave (its kernel
+                        units' emissions: unit; its re-pushes: repush;
+                        the region phase: route), the frame/hull/edge
                         files (one container: file; their varints and
-                        keys: codec), decode, bench
+                        keys: codec), decode, stats, bench
   search/               driver (the search's levels, each level's arc
                         phase), backward (W, the optimum), reach (inside W;
                         exact), concrete (the concrete search; dual: over
-                        pairs), known, arcs (the sets; both circles),
+                        pairs), known (a route against every prune; replay:
+                        one stepped), arcs (the sets; both circles),
                         hull, rem (the decode, the transfer records),
-                        tree (a finished tree opened), result, ui_export,
-                        inspect, level_minus_one
-                        (the cost-to-go table, its one builder)
+                        tree (a finished tree opened), result and events
+                        (what a search records), runs, inspect,
+                        level_minus_one (the cost-to-go table; its builder)
   engines/              the reference engine (`reference`: the interpreter
                         over RefDomain as a frame step); the tracer's tests
                         that run an engine (oracle, probe)
-  compiled/             Kernels, the kernel registry, emission, the
+  compiled/             Kernels (the frame step), a kernel and its emission
+                        (asm_kernel), the set of them (its registry), the
                         kernel cache
   check/                the tools outside the core, which names none of
                         them (`conventions`): differential (the checks'
                         one harness and verdict), arcs (the transfers
-                        against the reference), replay (the tree from its
-                        recorded graph), keys (the keys against the
+                        against the reference), reference (its forward's
+                        tree against the kernels'), replay (the tree from
+                        its recorded graph), keys (the keys against the
                         boundary, through `frame::RowCheck`), gate (the arc
                         gate's fingerprints, the arc phase rerun), explain
                         (a kernel's decline, rebuilt)
+  estimate/, site/,     tools too: the estimate, the new UI's data, the old
+  ui_export.rs, tools/  UI's, the external programs (PICO-8, UCT, Celia, the
+                        tasdatabase)
   settings.rs           the tree's record of its run, a binary's startup
   starts.rs             the feasible loading-jank J's and their classes
   metrics.rs, concrete.rs
   bin/rewrite/          the search and its commands (main), the checks of a
-                        tree (check), benches (bench), diagnostics (diag),
-                        one concrete run (run), level -1 (l1: table,
-                        check)
+                        tree (check), benches (bench), the estimate,
+                        diagnostics (diag), one concrete run (run), level -1
+                        (l1), PICO-8 and the tools (pico8, validate)
 ```
 
 The traced program is `lua/builtin_level_3.lua` + `lua/builtin_level_4.lua`
@@ -150,8 +157,8 @@ To the outer loop a state is opaque: `(shape, key, cell)`.
 float` (the TAS tools' Lua doubles: Celia's; `float-uct` for UCT's). It is a
 compile-time trait (`celeste_core::arith::Arithmetic`; `Rem` for the remainder
 model): the binary dispatches once, and a tree, kernel set and W of
-different arithmetics cannot mix. Fixed monomorphizes to the same code and
-bytes it had before. `rewrite dual` searches for a run valid in both.
+different arithmetics cannot mix. `rewrite dual` searches for a run valid in
+both.
 Details: plans/float.md.
 
 **The rule: match PICO-8 exactly, or raise** (Philippe, 2026-10-11). The
@@ -249,9 +256,7 @@ lane's evaluation (level -1, `explain`). A value covers what the CONSOLE
 computes on every lane (16.16 wraps and saturates), so a decision holds
 whatever the lane's errors; over the lanes a lane's own check (`FragOk`,
 `NoWrap`, `Known` of a set) is unknown unless the hull decides it for every
-lane. It replaced a piecewise range analysis, an interval evaluator with
-four modes, the interval fold and a local BDD (plans/lessons.md: each
-measured).
+lane. (What was tried beside it, measured: plans/lessons.md.)
 
 **The map folds by range**: the lowering's fold reads `mget` over interval
 coordinates as the set of tiles in the rectangle, so a region with no
@@ -270,7 +275,7 @@ text scanned for a fused multiply-add or an MXCSR write, then GNU `as` and
 map's look-ups are CALL-OUTS, which clobber every vector register, so a kernel
 makes them first, in rounds, their results in a buffer (`llvm::schedule`).
 Value numbering, instruction scheduling, register allocation and the peephole
-are `llc`'s. The hand-written backend it replaced: plans/lessons.md.
+are `llc`'s.
 
 **Shared code** (`transpile::share`): the regions of one shape compute mostly
 the same things (of the instructions of room (1,0)'s 102 kernels, 9% are
@@ -359,8 +364,7 @@ every per-row member are looked up once, by content (`FieldDict::find_row`),
 a tuple the field lacks kept for the slice and copied into its lanes'
 contents (`emit::Tuples`); an outcome whose members are all constant keys
 it in its uniform part (`emit::PartKey`). Decode reads a member's code from its tuple
-(`ShapeKeys::field_of`). It replaced key dependencies (leader and follower
-cells, checked on every row: plans/lessons.md).
+(`FieldDict::row`).
 
 ## The room's start
 
@@ -412,9 +416,8 @@ Sound by induction: a concrete path at state p with remainder r at frame t
 finds p in the tree with layer <= t and r in its hull, and its successor
 along the recorded edge holds r's image. The hull only decides which states
 the tree holds, how early, and which are expanded; the arcs (exact over the
-recorded edges) and the concrete search refute what it over-admits. With
-every hull widened to the whole circle (`hull::WIDEN`, test-only) it is the
-old remainder-free forward. A tree is NEVER raised: a push level -1 dropped
+recorded edges) and the concrete search refute what it over-admits. A tree is
+NEVER raised: a push level -1 dropped
 leaves a hull smaller and a state later or unreached, so a tree's frames
 depend on its horizon throughout.
 
@@ -678,8 +681,7 @@ forward's row observer (`frame::RowCheck`, `check keys`).
   kernel re-run iterations); parked by Philippe.
 - **Level -1**: a table in doubles is refused; see plans/level-minus-one.md.
 
-**Left by the 2026-10-16 refactor** (its working doc was
-plans/refactor.md: `git show c4dd3241:plans/refactor.md`).
+**Simplifications left open**:
 
 - Open candidates:
   - The cart patches are written twice, for the tracer (`trace::cart`) and
@@ -698,13 +700,9 @@ plans/refactor.md: `git show c4dd3241:plans/refactor.md`).
     (`eval::within` applies them to its own question alone).
   - `RefDomain` sharing `transpile::eval`'s rules (T10): they agree
     case by case, and that agreement is a check - with one shared rule a
-    wrong `Graph::compare` decision would pass both the lowering and the
-    oracle `check ref` runs the kernels against; ~30 lines.
-  - T8's classifier helper (deeper stack frames for ~15 lines); T21's
-    typed lowering errors (`name_cells` reparses `Cell(n)` out of an error
-    string; messages only).
-  - Thread pools left hand-rolled (not `par::Pool`): the wave's pipeline (a
-    scheduler: per-worker sinks, region jobs), the out and edge file
-    writers, the backward's budgeted read round, the big-stack builder
-    threads (a panic becomes a recorded refusal), the memory sampler,
-    level -1's `observe` pool and condvar queue.
+    wrong comparison would pass both the lowering and the oracle `check ref`
+    runs the kernels against; ~30 lines.
+  - Threads left hand-rolled (not `par::Pool`): the wave's pipeline (a
+    scheduler: per-worker sinks, region jobs), the edge file's writer, the
+    backward's budgeted read round, the big-stack builder threads (a panic
+    becomes a recorded refusal), the memory sampler.

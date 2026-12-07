@@ -56,7 +56,7 @@ checks that they agree. The table below is GENERATED
   undecided select survives folding (`split::split_undecided_selects`).
 - **The reference engine as a frame step** reads a row as the level's
   kernels do, through the same input side (`widen::read_inputs` over its
-  domain: `Domain::read_both_ways` ..., each case on the path's cursor):
+  domain: `Domain::read_known_else_both` ..., each case on the path's cursor):
   the buttons' memory, `f` and `n` forked per path. The concrete search's
   own steps read no level: the buttons and the jump buffer as the cart
   keeps them.

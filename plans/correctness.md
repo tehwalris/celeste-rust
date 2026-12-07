@@ -529,9 +529,8 @@ settled here. Evidence is file:line at develop 19869c5d.
   (`shape::JOINT`, plans/architecture.md "Keys"): exact by construction,
   whatever the platforms do (an update class, a restart: another tuple), so
   there is no declaration for real play to break and nothing to check per
-  row. `keys60-real-play` stays (real play's start against `check keys`);
-  `storage::wave::tests::the_platforms_are_one_joint_field` keys the J 2
-  start and four steps (three tuples) and decodes them. Measured: the J 2
+  row. `keys60-real-play` stays (real play's start against `check keys`), and
+  t1's `keycheck-r60s` (the IL load's). Measured: the J 2
   forward to step 116 has every frame's states, edges and hulls equal to
   the dependencies' (plans/lessons.md, "Platforms keyed by a leader").
 
