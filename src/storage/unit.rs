@@ -1,7 +1,7 @@
-//! THE UNIT SINK (`UnitSink`, one per worker, reset per unit): emissions
-//! ORed into BUNDLES in place (one table over the unit, `UnitBundles`); at
-//! the unit's end the chunks of their routes, each with its PUSHES
-//! (plans/architecture.md "The forward: hulls and storage").
+//! THE UNIT SINK (`UnitSink`, one per worker, reset per unit): emissions as
+//! BUNDLES by route (`UnitBundles`); at the unit's end the routes' chunks,
+//! each with its PUSHES (plans/architecture.md "The forward: hulls and
+//! storage").
 
 use crate::search::hull::{AccOf, HullOf};
 use anyhow::Result;

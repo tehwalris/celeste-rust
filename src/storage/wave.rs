@@ -851,42 +851,29 @@ fn mark_filter<N: Rem>(sealed: &mut [super::route::Sealed<N>], f: &crate::prune:
         .enumerate()
         .flat_map(|(i, r)| (0..r.len()).step_by(WIN_CHUNK as usize).map(move |a| (i, a..(a + WIN_CHUNK as usize).min(r.len()))))
         .collect();
-    let verdicts = crate::par::map(&pieces, threads, |(i, rg)| -> Result<Vec<bool>> {
+    let verdicts = crate::par::Pool::new(threads).map(pieces.len(), |k| {
+        let (i, rg) = &pieces[k];
         let skel = skeletons.get(visited.shape_hash(sealed[*i].region / crate::storage::cells::SLOTS))?;
         f.allowed(&super::decode::decode_rows(&visited.keys, &skel, &rows[*i][rg.clone()])?, frame)
-    });
+    })?;
     let mut ok: Vec<Vec<bool>> = rows.iter().map(|r| Vec::with_capacity(r.len())).collect();
     for ((i, _), v) in pieces.iter().zip(verdicts) {
-        ok[*i].extend(v?);
+        ok[*i].extend(v);
     }
-    for (sl, ok) in sealed.iter_mut().zip(ok) {
-        if ok.iter().all(|&x| x) {
-            continue;
-        }
-        let n_new = sl.table.states() as usize;
-        let (mut keys, mut masks, mut hulls) = (Vec::new(), Vec::new(), Vec::new());
-        let mut i = 0usize;
+    for (sl, ok) in sealed.iter_mut().zip(ok).filter(|x| x.1.contains(&false)) {
+        let (new, grown) = ok.split_at(sl.hulls.len());
+        let (mut keys, mut masks, mut kept) = (Vec::new(), Vec::new(), new.iter());
         for (key, mask) in sl.table.iter() {
-            let mut kept = 0u64;
-            for c in bits(mask) {
-                if ok[i] {
-                    kept |= 1u64 << c;
-                    hulls.push(sl.hulls[i]);
-                }
-                i += 1;
-            }
-            if kept != 0 {
+            let cells = bits(mask).filter(|_| *kept.next().expect("a verdict a state")).fold(0u64, |m, c| m | 1u64 << c);
+            if cells != 0 {
                 keys.push(key);
-                masks.push(kept);
+                masks.push(cells);
             }
         }
         sl.table = super::set::PlainTable::from_sorted(keys, masks)?;
-        sl.hulls = hulls;
-        let mut k = n_new;
-        sl.grown.retain(|_| {
-            k += 1;
-            ok[k - 1]
-        });
+        let (mut new, mut grown) = (new.iter(), grown.iter());
+        sl.hulls.retain(|_| *new.next().expect("a verdict a state"));
+        sl.grown.retain(|_| *grown.next().expect("a verdict a state"));
     }
     Ok(())
 }
@@ -1143,80 +1130,64 @@ fn source_slots(t_slot: u32, o: u32, mut f: impl FnMut(u32, u64, i32)) {
 /// States decoded at a time at the frame's end (a chunk of a region's).
 const WIN_CHUNK: u32 = 1 << 12;
 
-/// The new layer's WINS: per entry of `next` (ascending) its win cells;
-/// each decoded piece shown to `check` (`RowCheck::stored`).
+/// The new layer's WINS: per entry of `next` (ascending) its win cells. Of a
+/// state only the cells a win reads are decoded (a win that read another
+/// would panic: `decode_cells`); each piece, decoded whole, shown to `check`
+/// (`RowCheck::stored`).
 fn layer_wins<N: Rem>(visited: &VisitedSet<N>, next: &Layer<N>, frame: u32, s: &crate::settings::Settings, check: Option<&dyn crate::frame::RowCheck<N>>) -> Result<Vec<(u32, u64)>> {
+    use super::decode::{decode_cells, decode_rows};
+    use crate::storage::cells::{cell, SLOTS};
     let tables = next.set.tables();
     let starts = next.set.entry_starts();
-    // Chunks of a table's entries: (table, entries).
-    let mut chunks: Vec<(usize, std::ops::Range<u32>)> = Vec::new();
+    // Pieces of a table's entries: (table, entries).
+    let mut pieces: Vec<(usize, std::ops::Range<u32>)> = Vec::new();
     for (ti, (_, t)) in tables.iter().enumerate() {
         let (mut a, mut n) = (0u32, 0u32);
         for (e, m) in t.masks().iter().enumerate() {
             n += m.count_ones();
             if n >= WIN_CHUNK {
-                chunks.push((ti, a..e as u32 + 1));
+                pieces.push((ti, a..e as u32 + 1));
                 (a, n) = (e as u32 + 1, 0);
             }
         }
         if (a as usize) < t.len() {
-            chunks.push((ti, a..t.len() as u32));
+            pieces.push((ti, a..t.len() as u32));
         }
     }
-    // Per shape the cells a win reads (from its first row), and its first
-    // chunk (decoded whole and compared).
-    let mut reads: FxHashMap<u64, Vec<bool>> = FxHashMap::default();
-    let mut firsts: rustc_hash::FxHashSet<usize> = Default::default();
-    for (k, (ti, rg)) in chunks.iter().enumerate() {
-        let (region, t) = (tables[*ti].0, &tables[*ti].1);
-        let shape = visited.shape_hash(region / crate::storage::cells::SLOTS);
-        if let std::collections::hash_map::Entry::Vacant(v) = reads.entry(shape) {
-            let skel = next.skeletons.get(&shape).ok_or_else(|| anyhow!("no skeleton of shape {shape:016x}"))?;
-            let first = (t.key(rg.start), crate::storage::cells::cell(region % crate::storage::cells::SLOTS, t.mask(rg.start).trailing_zeros()));
-            v.insert(crate::frame::win_cells(&super::decode::decode_rows(&visited.keys, skel, &[first])?, s)?);
-            firsts.insert(k);
+    let skel = |region: u32| {
+        let shape = visited.shape_hash(region / SLOTS);
+        next.skeletons.get(&shape).ok_or_else(|| anyhow!("no skeleton of shape {shape:016x}"))
+    };
+    // Per shape the cells a win reads, found in its first row.
+    let mut reads: FxHashMap<u32, Vec<bool>> = FxHashMap::default();
+    for (region, t) in tables {
+        if let std::collections::hash_map::Entry::Vacant(v) = reads.entry(region / SLOTS) {
+            let first = (t.key(0), cell(region % SLOTS, t.mask(0).trailing_zeros()));
+            v.insert(crate::frame::win_cells(&decode_rows(&visited.keys, skel(*region)?, &[first])?, s)?);
         }
     }
-    let chunks: Vec<(usize, (usize, std::ops::Range<u32>))> = chunks.into_iter().enumerate().collect();
-    let parts = crate::par::map(&chunks, s.threads(), |(k, (ti, rg))| -> Result<Vec<(u32, u64)>> {
-        let (region, t) = (tables[*ti].0, &tables[*ti].1);
-        let shape = visited.shape_hash(region / crate::storage::cells::SLOTS);
-        let skel = next.skeletons.get(&shape).ok_or_else(|| anyhow!("no skeleton of shape {shape:016x}"))?;
-        let want = &reads[&shape];
-        let slot = region % crate::storage::cells::SLOTS;
-        let mut rows: Vec<(Key, u32)> = Vec::with_capacity(WIN_CHUNK as usize + 64);
-        let mut at: Vec<(u32, u32)> = Vec::with_capacity(WIN_CHUNK as usize + 64);
-        for e in rg.clone() {
-            let (key, mask) = (t.key(e), t.mask(e));
-            for local in bits(mask) {
-                rows.push((key, crate::storage::cells::cell(slot, local)));
-                at.push((starts[*ti] as u32 + e, local));
-            }
+    let parts = crate::par::Pool::new(s.threads()).map(pieces.len(), |k| {
+        let (ti, entries) = &pieces[k];
+        let (region, t) = &tables[*ti];
+        let (skel, want) = (skel(*region)?, &reads[&(region / SLOTS)]);
+        let states: Vec<(u32, u32)> = entries.clone().flat_map(|e| bits(t.mask(e)).map(move |c| (e, c))).collect();
+        let rows: Vec<(Key, u32)> = states.iter().map(|&(e, c)| (t.key(e), cell(region % SLOTS, c))).collect();
+        if let Some(check) = check {
+            let cells: Vec<u32> = rows.iter().map(|r| r.1).collect();
+            check.stored(&decode_rows(&visited.keys, skel, &rows)?, &cells, &visited.keys).with_context(|| format!("frame {frame}: a piece of r{region}"))?;
         }
-        let won = crate::frame::wins_of(&super::decode::decode_cells(&visited.keys, skel, &rows, |c| want[c])?, s)?;
-        // A shape's first piece, and every one a tool checks, decoded whole.
-        if firsts.contains(k) || check.is_some() {
-            let rt2 = super::decode::decode_rows(&visited.keys, skel, &rows)?;
-            ensure!(crate::frame::wins_of(&rt2, s)? == won, "frame {frame}: shape {shape:016x}: a win reads a cell `frame::win_cells` does not list");
-            if let Some(c) = check {
-                let cells: Vec<u32> = rows.iter().map(|r| r.1).collect();
-                c.stored(&rt2, &cells, &visited.keys).with_context(|| format!("frame {frame}: a piece of r{region}"))?;
-            }
-        }
+        let won = crate::frame::wins_of(&decode_cells(&visited.keys, skel, &rows, |c| want[c])?, s)?;
         let mut wins: Vec<(u32, u64)> = Vec::new();
-        for (_, &(e, local)) in won.into_iter().zip(&at).filter(|x| x.0) {
+        for (&(e, c), _) in states.iter().zip(won).filter(|x| x.1) {
+            let e = starts[*ti] as u32 + e;
             match wins.last_mut() {
-                Some(w) if w.0 == e => w.1 |= 1u64 << local,
-                _ => wins.push((e, 1u64 << local)),
+                Some(w) if w.0 == e => w.1 |= 1u64 << c,
+                _ => wins.push((e, 1u64 << c)),
             }
         }
         Ok(wins)
-    });
-    let mut out = Vec::new();
-    for p in parts {
-        out.extend(p?);
-    }
-    Ok(out)
+    })?;
+    Ok(parts.into_iter().flatten().collect())
 }
 
 /// A region job: one route's chunks of one slice (in unit order), its remaps.
