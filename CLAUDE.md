@@ -28,9 +28,8 @@ holds numbers names `Fixed` or `Float` (a conventions test).
 Every any% room has a confirmed optimum, and the categories nodiag, 100%
 and gemskip are mostly done (plans/results.md).
 
-State of the code (2026-10-16, after the refactor that shortened and
-simplified it): 60.6k lines of Rust (38.1k code, 9.8k tests, 9.1k
-comments, 3.5k blank), down from 64.8k (42.1k code) at `fa251711`; what it
+State of the code (2026-12-07): ~52k lines of Rust, down from 62.5k on
+2026-12-05 after a week of simplification alongside the speed work; what is
 left open is in plans/architecture.md "Open issues".
 
 ## Read these before doing anything substantial
