@@ -30,13 +30,64 @@ pub enum Gate<V> {
     Every,
 }
 
-/// WHERE A KERNEL DECLINES, as logic: its values are its leaves, then its
-/// gates, each of earlier ones; `declines` is one of them (`None`: nowhere).
+/// WHERE A KERNEL DECLINES, as logic over `slots` lane masks: the leaves in the
+/// first of them, each gate in turn of some into one (a slot is another value's
+/// once its own is read for the last time), then the answer in `declines`
+/// (`None`: nowhere).
 #[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Gates<L> {
     pub leaves: Vec<L>,
-    pub gates: Vec<Gate<u32>>,
+    pub gates: Vec<(Gate<u32>, u32)>,
+    pub slots: u32,
     pub declines: Option<u32>,
+}
+
+impl Gate<u32> {
+    fn reads(self) -> impl Iterator<Item = u32> {
+        let (x, y) = match self {
+            Gate::And(x, y) | Gate::Or(x, y) => (Some(x), Some(y)),
+            Gate::Not(x) => (Some(x), None),
+            Gate::Every => (None, None),
+        };
+        x.into_iter().chain(y)
+    }
+}
+
+impl<L> Gates<L> {
+    /// The gates `gates` over `leaves`, gate `k` the value `leaves.len() + k`, the
+    /// answer `declines`: each value given its slot.
+    fn new(leaves: Vec<L>, gates: Vec<Gate<u32>>, declines: Option<u32>) -> Gates<L> {
+        let n = leaves.len() as u32;
+        // The gate that reads each value last.
+        let mut last: HashMap<u32, u32> = HashMap::new();
+        for (k, g) in (0..).zip(&gates) {
+            last.extend(g.reads().map(|v| (v, k)));
+        }
+        last.extend(declines.map(|d| (d, u32::MAX)));
+        let mut slot: Vec<u32> = (0..n).collect();
+        let (mut slots, mut free) = (n, Vec::new());
+        let mut placed = Vec::with_capacity(gates.len());
+        for (k, g) in (0..).zip(&gates) {
+            let at = |v: u32| slot[v as usize];
+            let of = match *g {
+                Gate::And(x, y) => Gate::And(at(x), at(y)),
+                Gate::Or(x, y) => Gate::Or(at(x), at(y)),
+                Gate::Not(x) => Gate::Not(at(x)),
+                Gate::Every => Gate::Every,
+            };
+            // (An operand read twice is freed once.)
+            let mut done: Vec<u32> = g.reads().filter(|v| last[v] == k).map(at).collect();
+            done.dedup();
+            free.extend(done);
+            let to = free.pop().unwrap_or_else(|| {
+                slots += 1;
+                slots - 1
+            });
+            slot.push(to);
+            placed.push((of, to));
+        }
+        Gates { leaves, gates: placed, slots, declines: declines.map(|d| slot[d as usize]) }
+    }
 }
 
 /// A value while the gates are made.
@@ -159,7 +210,7 @@ impl Gates<(NodeId, Plane)> {
             }
             v => Some(place(v)),
         };
-        Gates { gates, declines, leaves: m.leaves }
+        Gates::new(m.leaves, gates, declines)
     }
 }
 
@@ -183,7 +234,7 @@ mod tests {
             seed ^= seed << 17;
             (seed >> 20) as usize % n
         };
-        let (mut declined, mut gates_made) = (0, 0);
+        let (mut declined, mut gates_made, mut slots) = (0, 0, 0);
         for _ in 0..300 {
             let mut g = Graph::<Fixed>::default();
             g.set_cell_kinds((0..8).map(|c| (c, if c < 5 { Ty::UBool } else { Ty::Bool })));
@@ -201,6 +252,7 @@ mod tests {
             let bodies: Vec<Body> = (0..2).map(|_| Body { outcome: 0, splits: Vec::new(), roots: Roots { fields: vec![pick()], live: pick(), error: pick(), arc: None } }).collect();
             let gates = Gates::of(&g, &bodies);
             gates_made += gates.gates.len();
+            slots += gates.slots as usize - gates.leaves.len();
             for _ in 0..40 {
                 let cells = (0..8).map(|c| (c, Val::Bool([Some(true), Some(false), None][below(if c < 5 { 3 } else { 2 })]))).collect();
                 let vals = eval(&g, &cells, Lanes::One, None);
@@ -209,19 +261,20 @@ mod tests {
                     _ => p == Plane::May,
                 };
                 let mut v: Vec<bool> = gates.leaves.iter().map(|l| plane(*l)).collect();
-                for gate in &gates.gates {
-                    v.push(match *gate {
+                v.resize(gates.slots as usize, false);
+                for (gate, to) in &gates.gates {
+                    v[*to as usize] = match *gate {
                         Gate::And(x, y) => v[x as usize] & v[y as usize],
                         Gate::Or(x, y) => v[x as usize] | v[y as usize],
                         Gate::Not(x) => !v[x as usize],
                         Gate::Every => true,
-                    });
+                    };
                 }
                 let want = bodies.iter().any(|b| plane((b.roots.live, Plane::May)) && plane((b.roots.error, Plane::May)));
                 assert_eq!(gates.declines.is_some_and(|d| v[d as usize]), want, "{cells:?}");
                 declined += want as usize;
             }
         }
-        assert!((3000..9000).contains(&declined) && gates_made > 1000, "{declined} lanes declined, {gates_made} gates");
+        assert!((3000..9000).contains(&declined) && gates_made > 1000 && slots < gates_made / 4, "{declined} lanes declined, {gates_made} gates in {slots} slots more than their leaves'");
     }
 }

@@ -237,7 +237,7 @@ fn emit_function<N: GraphArith>(frames: &[(usize, &LoweredFrame<N>)], cut: PartS
             fused_nodes: f.fused.len(),
             may_unknown: nodes.iter().map(|n| reads_unknown_output[*n as usize]).collect(),
             bodies,
-            error: Gates { leaves: leaves.collect(), gates: f.error.gates.clone(), declines: f.error.declines },
+            error: Gates { leaves: leaves.collect(), gates: f.error.gates.clone(), slots: f.error.slots, declines: f.error.declines },
             outcomes: f.outcomes.iter().map(|o| o.1.clone()).collect(),
         });
     }

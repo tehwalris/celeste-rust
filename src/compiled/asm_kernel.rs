@@ -57,6 +57,11 @@ const SLICES: usize = 32;
 #[repr(align(64))]
 struct Masks([u16; SLICES]);
 
+thread_local! {
+    /// The thread's slots for the error's logic, whatever the kernel.
+    static MASKS: std::cell::Cell<Vec<Masks>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 /// A kernel's DUP REFS (`dup_refs`), flat: per body its refs (`bodies`),
 /// each an earlier body it may repeat and its slot pairs (`pairs`, by their
 /// ids in `slots`): where both take a lane and every pair is equal, the
@@ -207,13 +212,15 @@ impl<N: KernelLanes> AsmKernel<N> {
         let (uniform, inputs): (Vec<_>, Vec<_>) = self.inputs(chunk).into_iter().partition(|i| matches!(i.2, Col::U(_)));
         pack_input(&uniform, lanes, &mut sc.inbuf, self.halves().0 .0);
         sink.stats.tick(S::PhSetup, t);
+        let mut masks = MASKS.take();
+        masks.resize(masks.len().max(self.error.slots as usize), Masks([0; SLICES]));
         // (A lane in error is emitted before it is found: the run ends there.)
         let ok = lanes.chunks(16 * SLICES).all(|batch| {
             for (s, part) in batch.chunks(16).enumerate() {
-                self.run_slice(chunk, &inputs, part, s, &mut sc, sink);
+                self.run_slice(chunk, &inputs, part, (s, &mut masks), &mut sc, sink);
             }
             let t = sink.stats.tick_start();
-            let declined = self.declined(&mut sc.masks);
+            let declined = self.declined(&mut masks);
             sink.stats.tick(S::PhKernel, t);
             // Only expanded lanes reach a slice: an unexpanded row's (an exit,
             // a lost berry) error would be no decline.
@@ -221,6 +228,7 @@ impl<N: KernelLanes> AsmKernel<N> {
             first.inspect(|(part, m)| self.report_decline(chunk, part, m & valid(part), sink)).is_none()
         });
         sc.put_back();
+        MASKS.set(masks);
         ok
     }
 
@@ -234,16 +242,15 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// WHERE A BATCH'S LANES ARE IN ERROR, on a body they are live on: the
     /// gates run over its slices' leaves (`keep_leaves`).
     fn declined(&self, masks: &mut [Masks]) -> Masks {
-        let n = self.error.leaves.len();
-        for (k, gate) in self.error.gates.iter().enumerate() {
-            let (values, rest) = masks.split_at_mut(n + k);
-            let (out, value) = (&mut rest[0].0, |i: u32| &values[i as usize].0);
-            match *gate {
-                Gate::And(x, y) => out.iter_mut().zip(value(x)).zip(value(y)).for_each(|((o, x), y)| *o = x & y),
-                Gate::Or(x, y) => out.iter_mut().zip(value(x)).zip(value(y)).for_each(|((o, x), y)| *o = x | y),
-                Gate::Not(x) => out.iter_mut().zip(value(x)).for_each(|(o, x)| *o = !x),
-                Gate::Every => *out = [u16::MAX; SLICES],
-            }
+        for &(gate, to) in &self.error.gates {
+            let at = |i: u32| &masks[i as usize].0;
+            let m = match gate {
+                Gate::And(x, y) => std::array::from_fn(|s| at(x)[s] & at(y)[s]),
+                Gate::Or(x, y) => std::array::from_fn(|s| at(x)[s] | at(y)[s]),
+                Gate::Not(x) => at(x).map(|m| !m),
+                Gate::Every => [u16::MAX; SLICES],
+            };
+            masks[to as usize] = Masks(m);
         }
         self.error.declines.map_or(Masks([0; SLICES]), |d| masks[d as usize])
     }
@@ -252,13 +259,13 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// the kernel, its error's leaves kept (`declined`), each body's lanes
     /// (`live`, less those an earlier body emits identically), then their
     /// EMISSION (`emit`).
-    fn run_slice(&self, chunk: &Rt2<N>, inputs: &[Input<N>], lanes: &[usize], s: usize, sc: &mut Scratch<N>, sink: &mut crate::storage::unit::UnitSink<N>) {
+    fn run_slice(&self, chunk: &Rt2<N>, inputs: &[Input<N>], lanes: &[usize], (s, masks): (usize, &mut [Masks]), sc: &mut Scratch<N>, sink: &mut crate::storage::unit::UnitSink<N>) {
         let t_setup = sink.stats.tick_start();
         let n = lanes.len();
         debug_assert!((1..=16).contains(&n));
         let env = CollisionEnv { room: chunk.room };
         let ctx = AsmCtx::<N>::new(&env as *const CollisionEnv as *const c_void);
-        let Scratch { inbuf, outbuf, masks, took, takes, parts, dups, tuples, .. } = sc;
+        let Scratch { inbuf, outbuf, took, takes, parts, dups, tuples, .. } = sc;
         // Utilization tallies, into the sink's stats at the end.
         let mut n_lanes = 0u64;
         let t_ph = sink.stats.tick(S::PhSetup, t_setup);
@@ -399,8 +406,6 @@ pub struct Scratch<N: KernelLanes> {
     kernel: usize,
     inbuf: Vec<u8>,
     outbuf: Vec<u8>,
-    /// The error's values (`AsmKernel::declined`).
-    masks: Vec<Masks>,
     /// Per body, the lanes it took this slice before `dup_refs` masking;
     /// the bodies taking any after it.
     took: Vec<u16>,
@@ -426,7 +431,6 @@ impl<N: KernelLanes> Scratch<N> {
                     kernel: id,
                     inbuf: vec![0u8; ib],
                     outbuf: vec![0u8; ob],
-                    masks: vec![Masks([0; SLICES]); k.error.leaves.len() + k.error.gates.len()],
                     took: vec![0u16; k.bodies.len()],
                     takes: Vec::new(),
                     dups: DupMemo::default(),
@@ -1215,7 +1219,7 @@ mod tests {
                         m | at(2 * b) & at(2 * b + 1)
                     });
                     let out = crate::compiled::asm_tests::call::<P8>(&k.compiled, &k.loaded, rows, Some(&env));
-                    let mut masks = vec![Masks([0x5555; SLICES]); k.error.leaves.len() + k.error.gates.len()];
+                    let mut masks = vec![Masks([0x5555; SLICES]); k.error.slots as usize];
                     k.keep_leaves(&out, 0, s, &mut masks);
                     let got = k.declined(&mut masks).0[s];
                     assert_eq!(got, want, "room {room:?} {key:x?}: the lanes declined");
