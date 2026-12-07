@@ -17,6 +17,7 @@ pub(crate) mod decode;
 pub mod edges;
 pub(crate) mod file;
 pub mod hulls;
+pub(crate) mod index;
 pub mod layer;
 pub(crate) mod record;
 pub(crate) mod route;

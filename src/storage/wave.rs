@@ -110,17 +110,11 @@ impl<N: Rem> OldLayer<N> {
 
 /// A FRONTIER: the states whose hull grew at a frame - the NEW ones (a
 /// layer, their hulls in its state order) and the OLD ones (expanded before).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Frontier<N: Rem> {
     pub new: Layer<N>,
     pub hulls: Vec<HullOf<N>>,
     pub old: ByLayer<N>,
-}
-
-impl<N: Rem> Default for Frontier<N> {
-    fn default() -> Self {
-        Frontier { new: Layer::default(), hulls: Vec::new(), old: Vec::new() }
-    }
 }
 
 impl<N: Rem> Frontier<N> {
@@ -221,7 +215,7 @@ fn repush_units_of<N: Rem>(by: &ByLayer<N>, files: &super::edges::EdgeFiles) -> 
         let frame = old.layer as u32 + 1;
         let mut sources: Vec<u32> = old.entries.iter().map(|e| e.region).collect();
         sources.dedup();
-        let mut targets: Vec<u32> = sources.iter().flat_map(|&r| files.targets_of(frame, r)).collect();
+        let mut targets: Vec<u32> = sources.iter().flat_map(|&r| files.targets_of(frame, r)).copied().collect();
         targets.sort_unstable();
         targets.dedup();
         let (mut segs, mut bundles) = (Vec::new(), 0usize);
@@ -778,7 +772,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     drop(plan);
     drop(front);
     st.set_gb(S::RssWave, crate::metrics::current_rss_gb());
-    xfers.append(fresh);
+    xfers.extend(fresh.pairs);
     // The exited workers' buffers back before the frame's end allocates.
     collect();
 
@@ -931,18 +925,13 @@ fn mark_filter<N: Rem>(sealed: &mut [super::route::Sealed<N>], f: &crate::prune:
 
 /// A re-push unit's pushes by target (route, key): its cells' merged hulls,
 /// a run of `slots` by cell (moved to the end, capacity doubled, when full).
+#[derive(Default)]
 struct CellAccs<N: Rem> {
     idx: rustc_hash2::FxHashMap<(u32, Key), u32>,
     /// Per target: (route, key, cells), (its run's start, its capacity).
     targets: Vec<(u32, Key, u64)>,
     runs: Vec<(u32, u32)>,
     slots: Vec<AccOf<N>>,
-}
-
-impl<N: Rem> Default for CellAccs<N> {
-    fn default() -> Self {
-        CellAccs { idx: Default::default(), targets: Vec::new(), runs: Vec::new(), slots: Vec::new() }
-    }
 }
 
 impl<N: Rem> CellAccs<N> {
@@ -991,6 +980,7 @@ impl<N: Rem> CellAccs<N> {
     }
 }
 
+#[derive(Default)]
 struct RepushScratch<N: Rem> {
     /// The segment decoder.
     dec: super::edges::Decoder,
@@ -1012,12 +1002,6 @@ struct RepushScratch<N: Rem> {
     /// Segments read, their raw bytes, their edge records, the records whose
     /// source (shape, key) is an old state's (`S::RepushSegments` on).
     read: [u64; 4],
-}
-
-impl<N: Rem> Default for RepushScratch<N> {
-    fn default() -> Self {
-        RepushScratch { dec: Default::default(), accs: CellAccs::default(), t_of: Vec::new(), full: Vec::new(), cache: Default::default(), shifts: Vec::new(), of_offset: Default::default(), leaves: Vec::new(), of_group: Vec::new(), joined: Vec::new(), read: [0; 4] }
-    }
 }
 
 /// ONE RE-PUSH UNIT: segments `segs` (target region, its segment) of the

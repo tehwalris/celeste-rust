@@ -338,7 +338,7 @@ fn hull_claim<N: Rem>(b: &Rt2<N>, s: u32, sk: Option<Sk>, from: Option<Held<N>>,
     }
     if let Some((ps, pr)) = from {
         let pl = h.tree.layer_of(ps, s - 1)?.expect("a held parent is in the tree");
-        let edges: Vec<u32> = h.edges.preds_at(sk, pl + 1)?.into_iter().filter(|(src, _)| *src == ps).map(|(_, x)| x).collect();
+        let edges: Vec<u32> = h.edges.out_of(pl + 1, &[ps], 1)?.into_iter().filter(|e| e.1 == sk).map(|e| e.2).collect();
         let pfrom = pr.unwrap_or((zero, zero));
         if !edges.iter().any(|&x| h.edges.pair(x).is_some_and(|t| crate::search::rem::maps::<N>(&t, pfrom, r))) {
             return miss(format!(

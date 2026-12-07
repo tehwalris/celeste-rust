@@ -23,17 +23,11 @@ use super::file::{self, At, Mapped, FORMAT_VERSION};
 use super::set::{PlainTable, RegionSet, Table};
 use super::Sk;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Layer<N: Arithmetic> {
     pub(crate) set: RegionSet,
     /// Per shape (hash) its skeleton, a template (`SkelRecord::template`).
     pub(crate) skeletons: FxHashMap<u64, Arc<Template<N>>>,
-}
-
-impl<N: Arithmetic> Default for Layer<N> {
-    fn default() -> Self {
-        Layer { set: RegionSet::default(), skeletons: FxHashMap::default() }
-    }
 }
 
 impl<N: Arithmetic> Layer<N> {

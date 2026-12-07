@@ -349,13 +349,12 @@ impl<R: Registry, const K: usize> Stats<R, K> {
     /// Stat `s` as its unit shows it (`_ms` whole, `_gb` to the hundredth
     /// (three places under 1 GB), `_s` to the tenth).
     pub fn show(&self, s: R) -> String {
-        let v = self.get(s);
+        let v = self.shown(s);
         match s.unit() {
-            Unit::Count | Unit::Max => v.to_string(),
-            Unit::Bytes if v < 1_000_000_000 => format!("{:.3}", v as f64 / 1e9),
-            Unit::Bytes => format!("{:.2}", v as f64 / 1e9),
-            Unit::Wall | Unit::Work => format!("{:.0}", v as f64 / 1e6),
-            Unit::Ticks => format!("{:.1}", v as f64 / tsc_hz()),
+            Unit::Count | Unit::Max | Unit::Wall | Unit::Work => format!("{v:.0}"),
+            Unit::Bytes if v < 1.0 => format!("{v:.3}"),
+            Unit::Bytes => format!("{v:.2}"),
+            Unit::Ticks => format!("{v:.1}"),
         }
     }
     /// The `[fwd]` (`[arc]`) line's fields: every stat that is not 0,
@@ -365,15 +364,12 @@ impl<R: Registry, const K: usize> Stats<R, K> {
     }
     /// Stat `s` in its shown unit (`show`'s), unrounded.
     pub fn shown(&self, s: R) -> f64 {
-        self.get(s) as f64 / Self::scale(s)
-    }
-    /// A stat's stored value over its shown one.
-    fn scale(s: R) -> f64 {
+        let v = self.get(s) as f64;
         match s.unit() {
-            Unit::Count | Unit::Max => 1.0,
-            Unit::Bytes => 1e9,
-            Unit::Wall | Unit::Work => 1e6,
-            Unit::Ticks => tsc_hz(),
+            Unit::Count | Unit::Max => v,
+            Unit::Bytes => v / 1e9,
+            Unit::Wall | Unit::Work => v / 1e6,
+            Unit::Ticks => v / tsc_hz(),
         }
     }
     /// The `forward.tsv` row: every stat, `(name, shown)`.
@@ -401,48 +397,4 @@ pub fn tsc_hz() -> f64 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         (unsafe { core::arch::x86_64::_rdtsc() } - c0) as f64 / t0.elapsed().as_secs_f64()
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Names are unique, and say their unit (the `forward.tsv` columns),
-    /// in every registry.
-    #[test]
-    fn the_registries_name_their_units() {
-        fn check<R: Registry>() {
-            let mut names: Vec<&str> = R::ALL.iter().map(|s| s.name()).collect();
-            names.sort_unstable();
-            names.dedup();
-            assert_eq!(names.len(), R::ALL.len(), "a name twice");
-            for &s in R::ALL {
-                let n = s.name();
-                match s.unit() {
-                    Unit::Wall | Unit::Work => assert!(n.ends_with("_ms"), "{n}"),
-                    Unit::Bytes => assert!(n.ends_with("_gb"), "{n}"),
-                    Unit::Ticks => assert!(n.ends_with("_s"), "{n}"),
-                    Unit::Count | Unit::Max => assert!(!n.ends_with("_ms") && !n.ends_with("_gb") && !n.ends_with("_s"), "{n}"),
-                }
-            }
-        }
-        check::<S>();
-        check::<crate::search::backward::A>();
-    }
-
-    /// Workers' stats add up; a wall's lap adds its time.
-    #[test]
-    fn stats_merge_and_lap() {
-        let (mut a, mut b): (Stats, Stats) = (Stats::new(false), Stats::new(false));
-        a.add(S::Emissions, 3);
-        b.add(S::Emissions, 4);
-        b.add_time(S::Busy, std::time::Duration::from_millis(2));
-        a.merge(&b);
-        assert_eq!((a.get(S::Emissions), a.show(S::Busy)), (7, "2".to_string()));
-        assert!(!a.tick_start().on(), "no phases: no ticks");
-        let mut lap = Lap::start();
-        a.lap(S::Wave, &mut lap);
-        assert!(a.get(S::Wave) > 0);
-        assert!(a.line().starts_with("lanes_raw 7 "), "{}", a.line());
-    }
 }

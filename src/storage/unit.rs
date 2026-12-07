@@ -159,6 +159,7 @@ type Target = (u32, Key, u8);
 /// and hull; the lanes by source: per source its first entry, per entry its
 /// next of the same source (`u32::MAX`: none), slot, cells and first lane -
 /// a bundle's source cell is a lane by its rank in its entry's cells.
+#[derive(Default)]
 struct Sources<N: Rem> {
     srcs: Vec<(u32, Key)>,
     src_local: Vec<u32>,
@@ -168,12 +169,6 @@ struct Sources<N: Rem> {
     src_idx: rustc_hash2::FxHashMap<(u32, Key), u32>,
     src_first: Vec<u32>,
     entry_next: Vec<(u32, u32, u64, u32)>,
-}
-
-impl<N: Rem> Default for Sources<N> {
-    fn default() -> Self {
-        Sources { srcs: Vec::new(), src_local: Vec::new(), lanes: Vec::new(), hulls: Vec::new(), unit_sources: Vec::new(), src_idx: Default::default(), src_first: Vec::new(), entry_next: Vec::new() }
-    }
 }
 
 impl<N: Rem> Sources<N> {
@@ -428,16 +423,11 @@ impl Drops {
 /// A route's PUSHES being merged (`pushes`): per target cell reached a slot
 /// (the targets' cells in order), each target's first slot; pushes by
 /// (hull, this worker's transfer id).
+#[derive(Default)]
 struct Pusher<N: Rem> {
     slots: Vec<AccOf<N>>,
     offs: Vec<u32>,
     cache: crate::search::hull::PushCache<N>,
-}
-
-impl<N: Rem> Default for Pusher<N> {
-    fn default() -> Self {
-        Pusher { slots: Vec::new(), offs: Vec::new(), cache: Default::default() }
-    }
 }
 
 impl<N: Rem> Pusher<N> {

@@ -91,18 +91,13 @@ impl Block {
 
 /// A packed block DECODED: per entry its key, cells, bare cells and its
 /// first info's place (`at`, one more at the end); the infos by entry, cell.
+#[derive(Default)]
 pub(crate) struct Rows<N: Rem> {
     keys: Vec<u128>,
     masks: Vec<u64>,
     bare: Vec<u64>,
     at: Vec<u32>,
     infos: Vec<StateInfo<N>>,
-}
-
-impl<N: Rem> Default for Rows<N> {
-    fn default() -> Self {
-        Rows { keys: Vec::new(), masks: Vec::new(), bare: Vec::new(), at: Vec::new(), infos: Vec::new() }
-    }
 }
 
 impl<N: Rem> Rows<N> {
@@ -435,16 +430,11 @@ pub(crate) fn upsert_blocks<N: Rem>(blocks: Vec<Block>, changes: &[Change<N>]) -
 }
 
 /// An upsert's output: the entries not yet in a block, the blocks made.
+#[derive(Default)]
 struct Writer<N: Rem> {
     rows: Rows<N>,
     out: Vec<Block>,
     raw: Vec<u8>,
-}
-
-impl<N: Rem> Default for Writer<N> {
-    fn default() -> Self {
-        Writer { rows: Rows::default(), out: Vec::new(), raw: Vec::new() }
-    }
 }
 
 impl<N: Rem> Writer<N> {
@@ -544,15 +534,9 @@ fn merge_rows<N: Rem>(rows: &Rows<N>, changes: &[Change<N>], w: &mut Writer<N>) 
 
 /// A SET OF STATES: per region (ascending) its table, plain (`PlainTable`)
 /// or packed (`PackedTable`).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct RegionSet<T: Table = PlainTable> {
     tables: Vec<(u32, T)>,
-}
-
-impl<T: Table> Default for RegionSet<T> {
-    fn default() -> Self {
-        RegionSet { tables: Vec::new() }
-    }
 }
 
 impl<T: Table> RegionSet<T> {
