@@ -28,7 +28,6 @@ pub(crate) mod unit;
 pub(crate) mod visited;
 pub mod wave;
 
-
 /// THE TREE'S FINGERPRINT (`rewrite ckhash`), over CONTENT
 /// (`exact::ContentHash`: any dictionary order): per frame its states'
 /// count and an order-free hash (`fNNN n hash`); with `edges` its edges by

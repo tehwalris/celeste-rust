@@ -1386,7 +1386,7 @@ fn finalize_keys<N: Rem>(visited: &mut VisitedSet<N>, states: &[RouteState<N>], 
 /// lossy, declined by the kernels' pins (the start's constants,
 /// `trace::walk`) - and nothing looks the start up by projection
 /// (`backward::Seeds::load`, `known::Pruning::start`). Each row must decode
-/// to itself (`check_piece`).
+/// to itself (`check_decodes`).
 pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start: HullOf<N>, s: &crate::settings::Settings) -> Result<Wave<N>> {
     let mut canon: Vec<celeste_engine::runtime2::Rt2<N>> = Vec::with_capacity(blocks.len());
     for b in blocks {
@@ -1410,8 +1410,9 @@ pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start
         let keys: Vec<Key> = visited.keys.lookup_keys(r).into_iter().map(|k| k.expect("seeded codes")).collect();
         let cells = crate::storage::cells::block_cells(r)?;
         r.row_keys = keys.clone();
-        super::decode::check_piece(&visited.keys, r, &cells).map_err(|e| e.context("frame 0"))?;
-        let rec = super::layer::SkelRecord::of(&celeste_engine::Template::of_block(r))?;
+        let skel = celeste_engine::Template::of_block(r);
+        super::decode::check_decodes(&visited.keys, &skel, r, &cells).context("frame 0")?;
+        let rec = super::layer::SkelRecord::of(&skel)?;
         ensure!(skels.get(&r.shape_hash()).is_none_or(|x| *x == rec), "two initial blocks of shape {:016x} with other skeletons", r.shape_hash());
         skels.insert(r.shape_hash(), rec);
         let si = visited.shape_index(r.shape_hash()).expect("numbered above");

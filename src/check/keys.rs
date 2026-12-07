@@ -40,7 +40,7 @@ impl<N: Rem> RowCheck<N> for KeyCheck {
             let mut r = block.clone_block();
             r.retain_lanes(&keep);
             let cells: Vec<u32> = keep.iter().map(|&k| rows.cells[k as usize]).collect();
-            skeletons.check_decodes(keys, &r, &cells)?;
+            crate::storage::decode::check_decodes(keys, &*skeletons.get(r.shape_hash())?, &r, &cells)?;
         }
         self.rows.fetch_add(block.width, Ordering::Relaxed);
         Ok(())

@@ -733,7 +733,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
             if let Some(i) = lanes_of(take).find(|&i| !is_provisional(key(i))) {
                 let mut b = RowBuf::new(template);
                 push(&mut b, i);
-                self.skeletons.check_decodes(self.keys, &b.to_rt2(), &[t.cells[i]])?;
+                super::decode::check_decodes(self.keys, &*self.skeletons.get(shape)?, &b.to_rt2(), &[t.cells[i]])?;
                 g.guarded.insert(shape);
                 g.last_shape = shape;
             }
