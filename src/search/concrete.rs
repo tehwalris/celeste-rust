@@ -41,7 +41,9 @@ pub(super) trait Concrete: Sync {
     #[allow(clippy::too_many_arguments)]
     fn successors(&self, eng: &mut Self::Engine, st: &Self::State, byte: u8, t: u32, known: &dyn Fn(&Self::Key) -> bool, steps: &mut u64) -> Result<(Vec<Next<Self>>, u8)>;
     /// The depth-first try's budget, in steps.
-    fn budget(&self) -> u64;
+    fn budget(&self) -> u64 {
+        dfs_budget()
+    }
     /// What a layer's log adds about its states.
     fn note(&self, _layer: &[Self::State]) -> String {
         String::new()
@@ -395,10 +397,6 @@ impl<N: Rem> Concrete for Single<'_, '_, N> {
         }
         Ok((out, read))
     }
-
-    fn budget(&self) -> u64 {
-        dfs_budget()
-    }
 }
 
 /// The inputs, and the player's cell at each frame (frame 0 the start).
@@ -514,6 +512,11 @@ pub(crate) fn rem_raw<N: Rem>(rt2: &Rt2<N>) -> Result<Option<(N, N)>> {
         other => Err(anyhow::anyhow!("a concrete remainder expected, got {other:?}")),
     };
     Ok(Some((num(cx)?, num(cy)?)))
+}
+
+/// `exact_state` of `b`.
+pub(super) fn identity<N: Arithmetic>(b: &Rt2<N>) -> Result<ExactRow> {
+    Ok(exact_state(b, crate::storage::cells::block_cells(b)?[0]))
 }
 
 /// A concrete state's remainder as a torus point (no player: the start's).

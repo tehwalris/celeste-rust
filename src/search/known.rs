@@ -180,7 +180,7 @@ pub(super) fn check_level<N: KernelLanes>(route: &Route<N>, arcs: &Arcs<N>, reac
                 clock.show(t as u32),
                 if t > last { ", the winning leaf" } else { "" },
                 miss(t).map_or("passes", |m| m.what.as_str()),
-                crate::search::inspect::player_summary(state(t), 0)
+                crate::search::inspect::brief(&crate::search::inspect::project_all(state(t))[0])
             );
         }
         if s > last || miss(s).is_some_and(|m| m.lost) {

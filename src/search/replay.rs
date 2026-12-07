@@ -10,7 +10,7 @@ use anyhow::Result;
 use celeste_engine::exact::ExactRow;
 use celeste_engine::runtime2::Rt2;
 
-use super::concrete::{exact_state, layers, Concrete, Next, Policy};
+use super::concrete::{identity, layers, Concrete, Next, Policy};
 use super::rem::Rem;
 use crate::engines::reference::ReferenceEngine;
 use crate::frame::wins_of;
@@ -52,18 +52,14 @@ impl<N: Rem> Concrete for Route<'_, N> {
         let mut out = Vec::new();
         for c in eng.step(st, byte)? {
             *steps += 1;
-            if wins_of(&c, self.0)?.iter().any(|&x| x) {
-                out.push(Next::Win(c, ()));
-                continue;
-            }
-            let key = exact_state(&c, crate::storage::cells::block_cells(&c)?[0]);
-            out.push(Next::State(c, key, ()));
+            out.push(if wins_of(&c, self.0)?.iter().any(|&x| x) {
+                Next::Win(c, ())
+            } else {
+                let key = identity(&c)?;
+                Next::State(c, key, ())
+            });
         }
         Ok((out, u8::MAX))
-    }
-
-    fn budget(&self) -> u64 {
-        0
     }
 }
 
