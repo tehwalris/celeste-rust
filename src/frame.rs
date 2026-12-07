@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use celeste_core::arith::Arithmetic;
 use celeste_engine::exact::KeySpace;
-use celeste_engine::runtime2::{Rt2, AV, NONE};
+use celeste_engine::runtime2::{Col, Rt2, AV, NONE};
 use celeste_engine::shape::Anchors;
 
 use crate::prune::{MarkFilter, MinusOne, OrbCut, Prunes, Recorded, TreeL1};
@@ -61,11 +61,19 @@ pub(crate) fn exits_of<N: Arithmetic>(rt2: &Rt2<N>, s: &Settings) -> Result<Vec<
 /// Per lane: is the `room` global (`room.x`, `room.y`) = `(wx, wy)`?
 pub(crate) fn room_is<N: Arithmetic>(rt2: &Rt2<N>, (wx, wy): (i16, i16)) -> Result<Vec<bool>> {
     let [rx, ry] = Anchors::room_of(rt2).context("wins: no `room` global with `x` and `y`")?;
-    let is = |c: u32, l: usize, want: i16| match rt2.cols[c as usize].at(l) {
-        AV::Num(n) => Ok(n == N::from_i16(want)),
-        other => bail!("wins: the `room` holds {other:?}"),
+    // A column at a time: every unit's and every new state's rows are asked.
+    let is = |c: u32, want: i16| -> Result<Vec<bool>> {
+        let want = N::from_i16(want);
+        let lanes: Vec<bool> = match &rt2.cols[c as usize] {
+            Col::U(AV::Num(n)) => vec![*n == want; rt2.width],
+            Col::N(v) => v.iter().map(|n| *n == want).collect(),
+            Col::V(v) => v.iter().map(|x| *x == AV::Num(want)).collect(),
+            other => bail!("wins: the `room` holds {other:?}"),
+        };
+        ensure!(lanes.len() == rt2.width, "wins: {} rows of the `room` for {} lanes: it is not decoded", lanes.len(), rt2.width);
+        Ok(lanes)
     };
-    (0..rt2.width).map(|l| Ok(is(rx, l, wx)? && is(ry, l, wy)?)).collect()
+    Ok(is(rx, wx)?.into_iter().zip(is(ry, wy)?).map(|(x, y)| x && y).collect())
 }
 
 /// Per lane: on the win target? The exit, plus the orb in the orb room,
@@ -833,7 +841,6 @@ mod tests {
     use crate::search::hull::Hull;
     use crate::storage::layer::Layer;
     use celeste_core::pico8_num::Pico8Num as P8;
-    use celeste_engine::runtime2::Col;
 
     /// The start room's initial block.
     fn start_blocks(s: &Settings) -> Vec<Rt2<P8>> {

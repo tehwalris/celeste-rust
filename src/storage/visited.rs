@@ -186,17 +186,30 @@ impl<N: Rem> VisitedSet<N> {
                 let (p, states) = (&parts[k], starts[k][e.start] as usize..starts[k][e.end] as usize);
                 out.reserve(states.len() + g.len());
                 let from = out.len();
-                let cells = e.flat_map(|x| super::layer::bits(p.new.mask(x as u32)).map(move |cell| (p.new.key(x as u32), cell as u8)));
-                out.extend(cells.zip(&p.hulls[states]).map(|((key, cell), &hull)| Change { key, cell, info: Some(StateInfo { hull, layer: p.layer }), new: true }));
-                let grown = out.len();
-                out.extend(p.grown[g].iter().map(|&o| {
-                    let o: super::hulls::Grown<N> = o.into();
-                    Change { key: o.sk.key, cell: o.sk.local, info: Some(StateInfo { hull: o.hull, layer: o.layer }), new: false }
-                }));
-                let by_state = |a: &Change<N>, b: &Change<N>| (a.key, a.cell) < (b.key, b.cell);
-                anyhow::ensure!(out[grown..].is_sorted_by(by_state), "region {}: grown states not by key and cell", p.region);
-                out[from..].sort_by_key(|c| (c.key, c.cell));
-                anyhow::ensure!(out[from..].is_sorted_by(by_state), "region {}: a state new and grown at once", p.region);
+                // The new states and the grown ones, merged by state.
+                let mut grown = p.grown[g]
+                    .iter()
+                    .map(|&o| {
+                        let o: super::hulls::Grown<N> = o.into();
+                        Change { key: o.sk.key, cell: o.sk.local, info: Some(StateInfo { hull: o.hull, layer: o.layer }), new: false }
+                    })
+                    .peekable();
+                let mut hulls = p.hulls[states].iter();
+                for x in e {
+                    let key = p.new.key(x as u32);
+                    for cell in super::layer::bits(p.new.mask(x as u32)) {
+                        let cell = cell as u8;
+                        while let Some(g) = grown.next_if(|g| (g.key, g.cell) < (key, cell)) {
+                            out.push(g);
+                        }
+                        out.push(Change { key, cell, info: Some(StateInfo { hull: *hulls.next().expect("counted above"), layer: p.layer }), new: true });
+                    }
+                }
+                out.extend(grown);
+                anyhow::ensure!(out[from..].is_sorted_by(|a, b| (a.key, a.cell) < (b.key, b.cell)), "region {}: a state new and grown at once, or grown states not by key and cell", p.region);
+            }
+            if r.parts.len() == 1 {
+                return Ok(out);
             }
             // By state, a state's in part order (stable), its last kept (NEW
             // where any was: new twice, the state stored twice).
