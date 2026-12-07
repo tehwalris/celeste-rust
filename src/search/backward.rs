@@ -399,6 +399,8 @@ pub struct Backward<'a, N: Rem> {
     local_compact: usize,
     /// The steps' stats, summed.
     stats: ArcStats,
+    /// Every fourth step's sets' sizes, logged at the end.
+    fragments: Vec<String>,
 }
 
 impl<'a, N: Rem> Backward<'a, N> {
@@ -423,6 +425,7 @@ impl<'a, N: Rem> Backward<'a, N> {
             cur,
             changed,
             runs: Vec::new(),
+            fragments: Vec::new(),
             run_bytes: Spill::mem(),
             spill: None,
             round_emits: ROUND_EMITS,
@@ -764,6 +767,7 @@ impl<'a, N: Rem> Backward<'a, N> {
             }
             closed.extend(o.closed);
         }
+        let (step_sets, step_kept, step_bytes) = (local.len(), to_arena.iter().filter(|&&s| s != u32::MAX).count(), local.bytes());
         drop(local);
         let run = Run::new(close_at, closed, &mut self.run_bytes);
         self.runs.push(run);
@@ -777,7 +781,7 @@ impl<'a, N: Rem> Backward<'a, N> {
         self.stats.merge(&st);
         super::events::record(super::events::Event::Arc { t, stats: st });
         eprintln!(
-            "[arc] f{t:03}: {}; {} changed | anon {:.2} GB: frame {:.2}, runs {:.2}, {} sets {:.2} ({:.2} mapped)",
+            "[arc] f{t:03}: {}; {} changed | anon {:.2} GB: frame {:.2}, runs {:.2}, {} sets {:.2} ({:.2} mapped), the step's {step_sets} sets {:.2} ({step_kept} kept)",
             st.line(),
             self.changed.len(),
             crate::metrics::current_rss_gb(),
@@ -786,7 +790,14 @@ impl<'a, N: Rem> Backward<'a, N> {
             self.sets.len(),
             self.sets.bytes() as f64 / 1e9,
             self.sets.mapped_bytes() as f64 / 1e9,
+            step_bytes as f64 / 1e9,
         );
+        if (self.horizon - 1 - t) % 4 == 0 {
+            let mut segs: Vec<usize> = self.cur.iter().filter(|c| c.layer & WIN == 0).map(|c| self.sets.get(c.set).n_segs()).collect();
+            segs.sort_unstable();
+            let q = |f: f64| segs.get((segs.len().saturating_sub(1) as f64 * f) as usize).copied().unwrap_or(0);
+            self.fragments.push(format!("[arc] W frame {t:3}: {} non-win nodes can win; rectangles per node med {} p90 {} max {}", segs.len(), q(0.5), q(0.9), q(1.0)));
+        }
         Ok(())
     }
 
@@ -889,6 +900,7 @@ impl<'a, N: Rem> Backward<'a, N> {
             w.sets.bytes() as f64 / 1e9,
             w.sets.arena.mapped_bytes() as f64 / 1e9,
         );
+        self.fragments.iter().for_each(|f| eprintln!("{f}"));
         Ok(w)
     }
 }

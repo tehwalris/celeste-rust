@@ -455,6 +455,9 @@ impl<C: Circle> Clone for RegionRef<'_, C> {
 impl<C: Circle> Copy for RegionRef<'_, C> {}
 
 impl<'a, C: Circle> RegionRef<'a, C> {
+    pub(crate) fn n_segs(self) -> usize {
+        self.xs.len()
+    }
     /// Slabs (a y segment and its x set), in y order.
     pub(crate) fn slabs(self) -> impl Iterator<Item = (Seg<C::P>, impl Iterator<Item = Seg<C::P>> + 'a)> + 'a {
         self.stored().map(|(y, xs)| (y, xs.iter().map(|s| s.seg::<C>())))

@@ -349,9 +349,9 @@ impl<N: Rem> ArcPhase<N> {
     /// next level's filter, and the UI's arc marks.
     fn reach(&self, threads: usize) -> Result<Vec<u32>> {
         let tr = std::time::Instant::now();
-        let last = inside_w(&self.seeds.store, &self.arcs.w, self.seeds.win_ids(), self.arcs.start, start_point::<N>(), self.arcs.horizon, threads)?;
+        let (last, [nodes, edges]) = inside_w(&self.seeds.store, &self.arcs.w, self.seeds.win_ids(), self.arcs.start, start_point::<N>(), self.arcs.horizon, threads)?;
         let reach_s = tr.elapsed().as_secs_f64();
-        eprintln!("[arc] reach {reach_s:.2} s");
+        eprintln!("[arc] reach {reach_s:.2} s ({nodes} reached nodes' {edges} out-edges loaded)");
         super::events::record(super::events::Event::Reach(reach_s));
         crate::metrics::mem_phase("arc: reach");
         Ok(last)

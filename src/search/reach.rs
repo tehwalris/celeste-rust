@@ -189,14 +189,15 @@ impl<N: Rem> Flow for InsideW<'_, N> {
 /// FORWARD inside W: `R_t(i)`, the remainders with which node `i` is reached
 /// at frame `t` from the start (at `point`) and still wins: `R_0 = {point}`,
 /// `R_{t+1}(m) = U push_e(R_t(p)) ∩ W_{t+1}(m)`. Per node the LAST frame its
-/// `R` is non-empty (`u32::MAX`: never). Sound as a filter where W's deadline
+/// `R` is non-empty (`u32::MAX`: never), and the nodes and out-edges loaded.
+/// Sound as a filter where W's deadline
 /// is: a concrete winner's remainder at `t` is in `W_t` of its node and is
 /// the image of its remainder at `t - 1` along the recorded edge (the arc
 /// model `check arcs` probes), so by induction it is in `R_t`; tighter, as a
 /// node W lets win only from remainders no path brings is not marked. A set
 /// past `REACH_SEGS` segments becomes `W_t` (a superset: the filter only
 /// loosens), which bounds the memory (W's sets are shared).
-pub(crate) fn inside_w<N: Rem>(store: &EdgeStore<N>, w: &Winning<N::C>, wins: Vec<Sk>, start: Option<u32>, point: (Point<N>, Point<N>), horizon: u32, threads: usize) -> Result<Vec<u32>> {
+pub(crate) fn inside_w<N: Rem>(store: &EdgeStore<N>, w: &Winning<N::C>, wins: Vec<Sk>, start: Option<u32>, point: (Point<N>, Point<N>), horizon: u32, threads: usize) -> Result<(Vec<u32>, [usize; 2])> {
     let mut last = vec![u32::MAX; w.len()];
     let mut cur: Vec<(u32, Option<Region<N::C>>)> = Vec::new();
     if let Some(s) = start.filter(|&s| w.at(0, s).is_some_and(|r| r.contains(point.0, point.1))) {
@@ -214,9 +215,8 @@ pub(crate) fn inside_w<N: Rem>(store: &EdgeStore<N>, w: &Winning<N::C>, wins: Ve
         Ok(())
     })?;
     let marked = last.iter().filter(|&&l| l != u32::MAX).count();
-    let edges: usize = flow.out.values().map(|l| l.len()).sum();
-    eprintln!("[arc] reach: {marked} of {} nodes reached inside W from the start ({edges} out-edges loaded)", w.len());
-    Ok(last)
+    eprintln!("[arc] reach: {marked} of {} nodes reached inside W from the start", w.len());
+    Ok((last, [flow.out.len(), flow.out.values().map(|l| l.len()).sum()]))
 }
 
 /// THE EXACT REACH, a test oracle (the hull forward is checked against
@@ -336,7 +336,7 @@ mod tests {
             let w = backward(&store, store.pairs(), &seeds, horizon, 2, None).expect("backward");
             let start = w.index(sid(0));
             let p0 = (r(CIRCLE), r(CIRCLE));
-            let got = super::inside_w(&store, &w, tree.win_ids(), start, p0, horizon, 2).expect("reach");
+            let got = super::inside_w(&store, &w, tree.win_ids(), start, p0, horizon, 2).expect("reach").0;
             let mut want = vec![u32::MAX; w.len()];
             let inside = |t: u32, i: u32, p: (u32, u32)| w.index(sid(i)).and_then(|k| w.at(t, k)).is_some_and(|reg| reg.contains(p.0, p.1));
             let mut cur: FxHashSet<(u32, (u32, u32))> = FxHashSet::default();
