@@ -38,7 +38,7 @@ function story(c: Category, level: number, { ours, record }: Replay, entry: Entr
     `This run leaves ${nameOf(level)}${berry} after ${frames(ours.frames)} (${seconds(ours.frames)})${against}`,
     `A program searched every way to play the room, in a model of the game, and found nothing faster.${entry.tried ? " You can watch it do so." : ""}`,
     "The replay is a recording of the real game, running on a real PICO-8.",
-    ...(luck === null ? [] : [`The strawberry comes out of its chest at a random spot, up to a pixel to the left or two to the right. In every run of this room it comes out ${spot(luck)}. The file you download says so too.`]),
+    ...(luck === null ? [] : [`Where the strawberry comes out of its chest is luck, within three pixels. In every run here it is ${spot(luck)}, as the TAS file says.`]),
   ];
 }
 
