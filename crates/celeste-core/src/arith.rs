@@ -28,7 +28,7 @@ pub trait Arithmetic: 'static + Copy + Default + Debug + Send + Sync + PartialEq
     type Ival: Copy + Debug + PartialEq + Eq + Hash + Send + Sync + 'static;
     /// A number as the kernels' graph IR stores a literal
     /// (`transpile::graph::Op::Const`): 16.16's raw `i32`, a double's bits.
-    type Lit: Copy + Debug + PartialEq + Eq + Hash + Send + Sync + 'static;
+    type Lit: Copy + Debug + PartialEq + Eq + Hash + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + 'static;
 
     /// `fixed` or `float`: the setting's value.
     const NAME: &'static str;

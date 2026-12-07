@@ -1,5 +1,5 @@
 //! The constant-lattice WALK over a room's (shape, region) nodes: every frame
-//! a kernel is built from (`lower::lattice_kernel_refs` binds and lowers them),
+//! a kernel is built from (`lower` binds and lowers them),
 //! with the no-player phase's ranges and the region key.
 
 use anyhow::Result;
@@ -791,7 +791,7 @@ impl<A: GraphArith> WalkState<A> {
     /// drop is followed up at once, where it costs a trace or two - in the
     /// node it came from, and in the shapes without a player, one node each
     /// (a death, the respawn) - then new nodes are traced, the stale rest last.
-    /// (Every room: 3.0 traces a node before this order, 1.2 to 1.9 with it.)
+    /// (Every room: 3.0 traces a node before this order, 1.1 to 2.1 with it.)
     fn frontier(&mut self) -> Vec<WalkNode> {
         let mut now: std::collections::BTreeSet<WalkNode> = self.stale.iter().filter(|n| n.1.is_none() || self.probes.contains(n)).copied().collect();
         self.probes.clear();
@@ -858,7 +858,7 @@ impl<A: GraphArith> WalkState<A> {
                 nodes.len()
             );
         }
-        Ok(LatticeWalk { lattice: self.lattice, reps: self.states, frames: self.frames, room: self.reps.room, tracer, start_key: self.start_key, ival_extra: self.ival_extra, start_ivals: self.start_ivals })
+        Ok(LatticeWalk { lattice: self.lattice, reps: self.states, frames: self.frames, room: self.room0, tracer, start_key: self.start_key, ival_extra: self.ival_extra, start_ivals: self.start_ivals })
     }
 }
 
@@ -1002,8 +1002,8 @@ pub struct LatticeWalk<A: GraphArith> {
     pub reps: std::collections::BTreeMap<ShapeKey, super::state::State<super::domain::Symbolic<A>>>,
     /// Per (shape, region), its converged frame, bounds and binding.
     pub frames: std::collections::BTreeMap<WalkNode, WalkFrame<A>>,
-    /// The start room's tiles.
-    pub room: &'static celeste_core::room::Room,
+    /// The start room.
+    pub room: (i16, i16),
     /// Per shape, input slots a reachable frame wrote an `rnd`-derived interval
     /// to, typed as interval inputs.
     pub ival_extra: std::collections::BTreeMap<ShapeKey, std::collections::BTreeSet<super::iface::Path>>,

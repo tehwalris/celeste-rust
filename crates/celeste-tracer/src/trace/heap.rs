@@ -195,9 +195,7 @@ impl<T> Objects<T> {
     pub fn iter(&self) -> impl Iterator<Item = (u32, &T)> {
         self.0.iter().map(|(id, o)| (*id, &**o))
     }
-}
 
-impl<T> Objects<T> {
     /// The ids of the objects both hold and one has written since they were
     /// one.
     fn differing(&self, o: &Self) -> Vec<u32> {

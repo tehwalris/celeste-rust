@@ -11,7 +11,8 @@ use super::garith::GraphArith;
 use super::graph::{NodeId, Ty};
 
 /// One stored field of an outcome.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(bound = "")]
 pub struct OutField<A: GraphArith> {
     pub cell: u32,
     /// The column's type (an interval column may hold a point).
@@ -31,7 +32,7 @@ pub struct OutField<A: GraphArith> {
 /// specialized `Body`, the assembler's slots): its stored fields in field
 /// order, the lanes it is live on (`live`, its guard), where its row is
 /// undefined (`error`), and its transfer roots (`arc`, level-0 traces only).
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Roots {
     pub fields: Vec<NodeId>,
     pub live: NodeId,
@@ -69,7 +70,7 @@ impl Roots {
 /// argument (`pre`), the fragment it took, the move's `ox`, and the
 /// remainder at the frame's end before any widening (`fin`; 0 without a
 /// player).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AxisRoots {
     pub took: NodeId,
     pub pre: NodeId,
@@ -93,7 +94,7 @@ impl AxisRoots {
 /// THE TRANSFER ROOTS of an outcome (`search::rem::decode`): per axis, and
 /// whether its `fin` roots are real (the outcome ends with a player).
 /// Computed per body, stored in no row.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ArcRoots {
     pub axes: [AxisRoots; 2],
     pub fin: bool,

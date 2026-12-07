@@ -1,5 +1,5 @@
 //! THE KERNEL CACHE: what a kernel build made, kept, so that nothing is
-//! traced or compiled twice. Three kinds of file, each named by a 128-bit hash
+//! traced or compiled twice. Four kinds of file, each named by a 128-bit hash
 //! of all it is a function of:
 //!
 //! - A kernel's CODE (`.code`), by its CONTENT: the kernel's IR and the
@@ -20,6 +20,9 @@
 //!     any% built;
 //!   - the arithmetic, the toolchain (a recipe records what its code's text
 //!     was) and the C library's version (the tracer folds its `sin`).
+//! - The exact level's WALK (`.walk`, `walk`), by its set's key: level -1 reads
+//!   it, so of a room's kernels at that level and its level -1 tables (one a
+//!   category) the first walks, and the others load what it traced.
 //!
 //! An edit outside those sources hits; one inside misses the set, traces it,
 //! and compiles the kernels whose IR it changed. A file ends in the hash of
@@ -36,6 +39,7 @@ use anyhow::{Context, Result};
 
 use super::KernelLanes;
 use celeste_tracer::recipe::Recipe;
+use celeste_tracer::trace::lower::Walked;
 use celeste_tracer::trace::start::Start;
 use celeste_tracer::transpile::asm::{self, BuildSecs, Code};
 
@@ -108,6 +112,25 @@ pub(crate) fn key<N: KernelLanes>(start: &Start<N>) -> Result<Key> {
         content.len()
     );
     Ok(Key { name: name_of((&text, &content)), text })
+}
+
+/// THE WALK from `start` on `threads` workers, through `store` (none: traced)
+/// where it is the exact level's.
+pub(crate) fn walk<N: KernelLanes>(start: &Start<N>, threads: usize, store: Option<&Store>) -> Result<Walked<N>> {
+    let Some(store) = store.filter(|_| start.level() == crate::abstraction::Level::EXACT) else { return N::walk(start, threads) };
+    let (t, file) = (std::time::Instant::now(), format!("{}.walk", key(start)?.name));
+    if let Some(bytes) = store.read(&file)? {
+        match bincode::deserialize::<Walked<N>>(&bytes) {
+            Ok(w) => {
+                eprintln!("[walk] {} frames, traced before: the kernel cache's {file}, {:.2} s", w.frames.len(), t.elapsed().as_secs_f64());
+                return Ok(w);
+            }
+            Err(_) => drop(store.damaged::<()>(&file)),
+        }
+    }
+    let w = N::walk(start, threads)?;
+    store.write(&file, &bincode::serialize(&w)?)?;
+    Ok(w)
 }
 
 impl Store {

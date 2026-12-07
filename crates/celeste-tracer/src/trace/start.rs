@@ -63,6 +63,10 @@ impl<A: GraphArith> Start<A> {
         Ok(Start { code: program.code, room: s.room, level: run.level, grid: s.region_grid(), block, draws, arena })
     }
 
+    pub fn level(&self) -> Level {
+        self.level
+    }
+
     /// Every field, to be hashed (the kernel cache's key).
     pub fn content(&self) -> impl serde::Serialize + '_ {
         let Start { code, room, level, grid, block, draws, arena } = self;

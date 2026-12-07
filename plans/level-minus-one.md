@@ -22,7 +22,9 @@ again without it where its table refuses (doubles).
 ## What it computes
 
 The lattice walk traces every (shape, region) frame the kernels are built
-from (`LatticeWalk::frames`, at the exact level). Each frame's graph, before
+from, at the exact level (`trace::lower::Walked`: the walk the `r0sx` kernels
+are lowered from, kept in the kernel cache, so a room is walked once for them
+and for every category's table). Each frame's graph, before
 the lowering duplicates it into bodies, is evaluated by the one abstract
 evaluator (`transpile::eval`, over the lanes, nothing forked):
 

@@ -26,14 +26,16 @@ pub const ANY_VALID: u8 = 0x80;
 
 /// What a `Pin` reads its input as: a number (a point, or a literal
 /// interval `[lo, hi]`, as literals: `Arithmetic::Lit`) or a boolean.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(bound = "")]
 pub enum Pinned<A: Arithmetic> {
     Num(A::Lit, A::Lit),
     Bool(bool),
 }
 
 /// The op vocabulary: one variant per MEANING, not per emitted form.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(bound = "")]
 pub enum Op<A: Arithmetic> {
     // Leaves.
     /// A literal: low and high bounds as `A::Lit` (raw 16.16, a double's
@@ -142,7 +144,7 @@ pub enum Op<A: Arithmetic> {
 }
 
 /// How a fork partitions its value (`trace::domain::Partition`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Cut {
     /// At the integer floors: `flr` of each fragment is one number
     /// (`__split_by_flr`).
@@ -166,7 +168,7 @@ impl Cut {
 }
 
 /// Which undecided boolean an `Op::UnknownBool` is.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Unknown {
     /// A fresh atom of this frame (`Symbolic::unknown_bool_atom`), by the
     /// order minted.
@@ -198,7 +200,8 @@ impl Ty {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(bound = "")]
 pub struct Node<A: Arithmetic> {
     pub op: Op<A>,
     pub args: Vec<NodeId>,
@@ -207,7 +210,8 @@ pub struct Node<A: Arithmetic> {
 /// A hash-consed arena: same op over same operand ids is the same node. A
 /// TYPED one: each node's lane type (`Ty`), from its op's signature
 /// (`Graph::type_of`) and, for a cell, the cell's recorded kind.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(bound = "", from = "Stored<A>", into = "Stored<A>")]
 pub struct Graph<A: GraphArith> {
     nodes: Vec<Node<A>>,
     /// Parallel to `nodes`: each node's lane type.
@@ -221,6 +225,32 @@ pub struct Graph<A: GraphArith> {
     /// every frame (`iface::symbolize`), so a kind may change: the nodes are
     /// retyped.
     cell_kinds: rustc_hash::FxHashMap<u32, Ty>,
+}
+
+/// A graph as it is stored: its nodes in order, its forks' arities, its cells'
+/// types in order.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(bound = "")]
+struct Stored<A: Arithmetic> {
+    nodes: Vec<Node<A>>,
+    fork_ways: Vec<u8>,
+    cell_kinds: std::collections::BTreeMap<u32, Ty>,
+}
+
+impl<A: GraphArith> From<Graph<A>> for Stored<A> {
+    fn from(g: Graph<A>) -> Self {
+        Stored { nodes: g.nodes, fork_ways: g.fork_ways, cell_kinds: g.cell_kinds.into_iter().collect() }
+    }
+}
+
+impl<A: GraphArith> From<Stored<A>> for Graph<A> {
+    fn from(s: Stored<A>) -> Self {
+        let mut g = Graph { fork_ways: s.fork_ways, cell_kinds: s.cell_kinds.into_iter().collect(), ..Default::default() };
+        for Node { op, args } in s.nodes {
+            g.add(op, args);
+        }
+        g
+    }
 }
 
 /// The most fragments one fork can have (a byte names a fragment).

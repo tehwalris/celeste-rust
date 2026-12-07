@@ -2,7 +2,8 @@
 //! from each (heap shape, player cell) of the start room, the search's
 //! filter (`--level-minus-one H`: a row at step t is dropped where t + d >
 //! H), built from the traced frames AS THEY ARE. The walk traces every
-//! (shape, region) frame the kernels are built from (`LatticeWalk::frames`);
+//! (shape, region) frame the kernels are built from (`Walked::frames`: the
+//! exact level's, which the kernel cache keeps: `compiled::cache::walk`);
 //! its graph, before the lowering duplicates it, is evaluated once per
 //! question (`transpile::eval`, nothing forked) over every state at once:
 //!
@@ -35,12 +36,10 @@ use std::path::{Path as FsPath, PathBuf};
 use anyhow::{anyhow, ensure, Result};
 
 use crate::settings::Settings;
-use crate::trace::heap::Value;
 use crate::trace::iface::{self, Conc};
-use crate::trace::start::Start;
-use crate::trace::walk::{room_constant_lattice, LatticeWalk, Region, ShapeKey, Walk};
+use crate::trace::lower::Walked;
+use crate::trace::walk::{Region, ShapeKey};
 use crate::trace::widen::field;
-use celeste_engine::shape::JOINT;
 use crate::transpile::eval::{eval, eval_forcing, fold, Lanes, Val};
 use crate::transpile::garith::GraphArith;
 use crate::transpile::graph::{Graph, NodeId, Op};
@@ -245,40 +244,34 @@ struct Flow<A: GraphArith> {
 }
 
 /// Every frame's flow, of the fields `keeps` (an outcome's shape, a cell) says.
-fn flows<A: GraphArith>(lw: &LatticeWalk<A>, pool: &crate::par::Pool, keeps: impl Fn(&ShapeKey, &u32) -> bool + Sync) -> Result<Vec<Flow<A>>> {
-    let (frames, inside): (Vec<_>, BTreeSet<ShapeKey>) = (lw.frames.iter().collect(), lw.reps.keys().copied().collect());
-    pool.map(frames.len(), |i| {
-        let (&(shape, region), f) = frames[i];
-        let b = f.bound.as_ref().map_err(|e| anyhow!("{e}"))?;
+fn flows<A: GraphArith>(w: &Walked<A>, pool: &crate::par::Pool, keeps: impl Fn(&ShapeKey, &u32) -> bool + Sync) -> Result<Vec<Flow<A>>> {
+    pool.map(w.frames.len(), |i| {
+        let ((shape, region), b) = &w.frames[i];
         let (mut roots, mut outs) = (Vec::new(), Vec::new());
-        for (o, b) in f.frame.outs.iter().zip(&b.outcomes) {
-            let to = o.rt2.shape_hash();
-            if inside.contains(&to) {
-                let kept = || b.fields.iter().zip(&b.roots.fields).filter(|(f, _)| keeps(&to, &f.cell));
-                roots.push(std::iter::once(b.roots.live).chain(kept().map(|(_, n)| *n)).collect());
-                outs.push((to, kept().map(|(f, _)| (f.cell, f.uniform.is_some())).collect(), o.ubool_cells.iter().copied().filter(|c| keeps(&to, c)).collect()));
-            }
+        for o in b.outcomes.iter().filter(|o| w.shapes.contains_key(&o.shape)) {
+            let kept = || o.fields.iter().zip(&o.roots.fields).filter(|(f, _)| keeps(&o.shape, &f.cell));
+            roots.push(std::iter::once(o.roots.live).chain(kept().map(|(_, n)| *n)).collect());
+            outs.push((o.shape, kept().map(|(f, _)| (f.cell, f.uniform.is_some())).collect(), o.unknown.iter().copied().filter(|c| keeps(&o.shape, c)).collect()));
         }
-        Ok(Flow { shape, region, cone: cone(&b.graph, &roots, lw.room), outs })
+        Ok(Flow { shape: *shape, region: *region, cone: cone(&b.graph, &roots, w.room()), outs })
     })
 }
 
 /// The start state's input cells: its constants, its `rnd` draws their
 /// literals.
-fn start_cells<A: GraphArith>(lw: &LatticeWalk<A>) -> Result<Vec<(u32, Val<A>)>> {
-    let start = lw.frames.iter().find(|((k, _), _)| *k == lw.start_key).ok_or_else(|| anyhow!("the start's frame is missing"))?.1;
-    let cells = start.frame.iface.slots.iter().zip(&start.frame.iface.init).zip(&start.frame.in_cells);
-    Ok(cells
-        .map(|((p, c), cell)| {
-            let v = match (lw.start_ivals.get(p), c) {
-                (Some(Some((lo, hi))), _) => Val::Num(A::ival(A::from_lit(*lo), A::from_lit(*hi))),
-                (Some(None), _) => Val::Num(A::unknown()),
+fn start_cells<A: GraphArith>(w: &Walked<A>) -> Vec<(u32, Val<A>)> {
+    let slots = w.shapes[&w.start].slots.iter();
+    slots
+        .map(|(p, c, cell)| {
+            let v = match (w.start_ivals.iter().find(|i| i.0 == *p), c) {
+                (Some((_, Some((lo, hi)))), _) => Val::Num(A::ival(A::from_lit(*lo), A::from_lit(*hi))),
+                (Some((_, None)), _) => Val::Num(A::unknown()),
                 (None, Conc::Num(v)) => Val::exact_num(*v),
                 (None, Conc::Bool(b)) => Val::Bool(Some(*b)),
             };
             (*cell, v)
         })
-        .collect())
+        .collect()
 }
 
 /// THE CLOCK's gate: the global that stops the platforms (a frame that
@@ -300,17 +293,17 @@ struct Slots {
 }
 
 impl Slots {
-    fn of<A: GraphArith>(lw: &LatticeWalk<A>) -> Result<Slots> {
+    fn of<A: GraphArith>(w: &Walked<A>) -> Result<Slots> {
         let mut s = Slots::default();
-        for ((k, _), wf) in &lw.frames {
-            let slot = |p: iface::Path| wf.frame.iface.slots.iter().position(|q| *q == p).map(|i| wf.frame.in_cells[i]).ok_or_else(|| anyhow!("shape {k:#x}: {} is no input", iface::show(&p)));
-            let mut clock = JOINT.cells(&wf.frame.in_rt2);
+        for (k, i) in &w.shapes {
+            let slot = |p: iface::Path| i.slots.iter().find(|q| q.0 == p).map(|q| q.2).ok_or_else(|| anyhow!("shape {k:#x}: {} is no input", iface::show(&p)));
+            let mut clock = i.joint.clone();
             if !clock.is_empty() {
                 clock.push(slot(vec![iface::key(GATE)])?);
             }
             s.clock.insert(*k, clock);
-            if let Some(p) = crate::trace::shapes::player_path(&lw.reps[k]) {
-                s.xy.insert(*k, [slot(field(&p, &["x"]))?, slot(field(&p, &["y"]))?]);
+            if let Some(p) = &i.player {
+                s.xy.insert(*k, [slot(field(p, &["x"]))?, slot(field(p, &["y"]))?]);
             }
         }
         Ok(s)
@@ -364,8 +357,8 @@ struct Over<'a, A: GraphArith> {
 ///   is at its range, as every other cell is), through the frames whose
 ///   region that place meets. An outcome's clock is split into numbers
 ///   (`split`), or is an error: nothing here enumerates a set.
-fn settle<A: GraphArith>(lw: &LatticeWalk<A>, flows: &[Flow<A>], over: Option<Over<A>>, pool: &crate::par::Pool) -> Result<Vec<Node<A>>> {
-    let (room, over) = (lw.room, over.as_ref());
+fn settle<A: GraphArith>(w: &Walked<A>, flows: &[Flow<A>], over: Option<Over<A>>, pool: &crate::par::Pool) -> Result<Vec<Node<A>>> {
+    let (room, over) = (w.room(), over.as_ref());
     let clock = |k: &ShapeKey| over.map_or(&[][..], |o| &o.slots.clock[k]);
     let mut nodes: Vec<Node<A>> = Vec::new();
     let (mut index, mut grown): (HashMap<(ShapeKey, Tuple<A>), usize>, HashMap<(usize, u32), u32>) = Default::default();
@@ -378,8 +371,8 @@ fn settle<A: GraphArith>(lw: &LatticeWalk<A>, flows: &[Flow<A>], over: Option<Ov
         }
         Ok(((to, key), step, holds))
     };
-    let start = start_cells(lw)?.into_iter().filter(|(c, _)| over.is_none_or(|o| o.slots.has(&lw.start_key, c))).collect();
-    let mut found = vec![seen(lw.start_key, 0, start)?];
+    let start = start_cells(w).into_iter().filter(|(c, _)| over.is_none_or(|o| o.slots.has(&w.start, c))).collect();
+    let mut found = vec![seen(w.start, 0, start)?];
     for round in 0..1000 {
         let mut grew: BTreeMap<ShapeKey, BTreeSet<usize>> = BTreeMap::new();
         for (key, step, holds) in found {
@@ -492,11 +485,11 @@ fn undecided<A: GraphArith>(g: &Graph<A>, vals: &[Val<A>], n: NodeId) -> Option<
     }
 }
 
-/// 100%: is the room's berry taken in `st` (by its shape: the slot is there)?
-/// Every other category: no matter, 1.
-fn class_of<D: crate::trace::domain::Domain>(st: &crate::trace::state::State<D>, s: &Settings) -> usize {
+/// 100%: is the room's berry among those taken (`berries`)? Every other
+/// category: no matter, 1.
+fn class_of(berries: &[usize], s: &Settings) -> usize {
     let i = crate::game_runner::level_index(s.room.0, s.room.1) as usize;
-    (!s.category.hundred() || matches!(iface::get(st, &[iface::key("got_fruit"), iface::Step::Idx(i)]), Some(Value::Bool(_)))) as usize
+    (!s.category.hundred() || berries.contains(&i)) as usize
 }
 
 /// What one frame can do from a cell: win, die (per class, `class_of`), and
@@ -539,22 +532,17 @@ struct Frame<'a, A: GraphArith> {
     roots: Vec<Vec<NodeId>>,
 }
 
-fn frames<'a, A: GraphArith>(lw: &'a LatticeWalk<A>, slots: &Slots, s: &Settings) -> Result<Vec<Frame<'a, A>>> {
+fn frames<'a, A: GraphArith>(w: &'a Walked<A>, slots: &Slots, s: &Settings) -> Result<Vec<Frame<'a, A>>> {
     let mut frames: Vec<Frame<A>> = Vec::new();
-    for ((shape, region), wf) in &lw.frames {
+    for ((shape, region), b) in &w.frames {
         let (Some(region), Some(xy)) = (region, slots.xy.get(shape)) else { continue };
-        let b = wf.bound.as_ref().map_err(|e| anyhow!("{e}"))?;
         let mut f = Frame { node: (*shape, *region), graph: &b.graph, xy: *xy, class: Vec::new(), to: Vec::new(), roots: Vec::new() };
-        for (o, bo) in wf.frame.outs.iter().zip(&b.outcomes) {
-            let at = |p: iface::Path| o.fields.iter().position(|(q, _, _)| *q == p).map(|i| bo.roots.fields[i]).ok_or_else(|| anyhow!("an outcome has no {}", iface::show(&p)));
-            let room = |k: &str| at(vec![iface::key(crate::trace::game::ROOM), iface::key(k)]);
-            let mut r = vec![bo.roots.live, bo.roots.error, room("x")?, room("y")?];
-            if let Some(p) = crate::trace::shapes::player_path(&o.st) {
-                r.extend([at(field(&p, &["x"]))?, at(field(&p, &["y"]))?]);
-            }
-            f.roots.push(r);
-            f.class.push(class_of(&o.st, s));
-            f.to.push(o.rt2.shape_hash());
+        for o in &b.outcomes {
+            let room = o.room.ok_or_else(|| anyhow!("an outcome has no room"))?;
+            let at = room.into_iter().chain(o.player.into_iter().flatten()).map(|i| o.roots.fields[i]);
+            f.roots.push([o.roots.live, o.roots.error].into_iter().chain(at).collect());
+            f.class.push(class_of(&o.berries, s));
+            f.to.push(o.shape);
         }
         frames.push(f);
     }
@@ -574,16 +562,16 @@ fn parts<A: GraphArith>(ts: Vec<&Tuple<A>>) -> Vec<Vec<&Tuple<A>>> {
     if parts.len() > 1 { parts } else { ts.into_iter().map(|t| vec![t]).collect() }
 }
 
-fn reach<A: GraphArith>(run: &crate::settings::Run, depth: Option<u32>) -> Result<Level1> {
+fn reach<A: crate::compiled::KernelLanes>(run: &crate::settings::Run, depth: Option<u32>) -> Result<Level1> {
     let t = std::time::Instant::now();
     let s = &*run.settings;
-    let lw = room_constant_lattice(&Walk { start: &Start::<A>::of(run)?, threads: s.threads(), only: None })?;
+    let w = crate::compiled::cache::walk::<A>(&A::start(run)?, s.threads(), Some(&Default::default()))?;
     let t_walk = t.elapsed().as_secs_f64();
     let pool = crate::par::Pool::new(s.threads());
     let px = s.region_grid().ok_or_else(|| anyhow!("level -1 reads the regions' frames: not under --region off"))?.px;
-    let slots = Slots::of(&lw)?;
+    let slots = Slots::of(&w)?;
     let t = std::time::Instant::now();
-    let nodes = settle(&lw, &flows(&lw, &pool, |_, _| true)?, None, &pool)?;
+    let nodes = settle(&w, &flows(&w, &pool, |_, _| true)?, None, &pool)?;
     let at: Ranges<A> = nodes.iter().map(|n| (n.shape, n.holds.clone())).collect();
     let t_ranges = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
@@ -592,7 +580,7 @@ fn reach<A: GraphArith>(run: &crate::settings::Run, depth: Option<u32>) -> Resul
         true => (nodes, None, String::new()),
         false => {
             let step = depth.ok_or_else(|| anyhow!("level -1: the room's moving platforms' tuples are enumerated up to the filter's horizon, and none is given (--level-minus-one H)"))?;
-            let nodes = settle(&lw, &flows(&lw, &pool, |k, c| slots.has(k, c))?, Some(Over { ranges: &at, slots: &slots, step, px: px as i64 }), &pool)?;
+            let nodes = settle(&w, &flows(&w, &pool, |k, c| slots.has(k, c))?, Some(Over { ranges: &at, slots: &slots, step, px: px as i64 }), &pool)?;
             let times = format!(", tuples {:.2} s ({} by step {step})", t.elapsed().as_secs_f64(), nodes.len());
             (nodes, Some(step), times)
         }
@@ -606,9 +594,9 @@ fn reach<A: GraphArith>(run: &crate::settings::Run, depth: Option<u32>) -> Resul
         }
     }
     let win = crate::frame::win_rect(s);
-    let class: BTreeMap<ShapeKey, usize> = lw.reps.iter().map(|(k, st)| (*k, class_of(st, s))).collect();
-    let frames = frames(&lw, &slots, s)?;
-    let (room, t) = (lw.room, std::time::Instant::now());
+    let class: BTreeMap<ShapeKey, usize> = w.shapes.iter().map(|(k, i)| (*k, class_of(&i.berries, s))).collect();
+    let frames = frames(&w, &slots, s)?;
+    let (room, t) = (w.room(), std::time::Instant::now());
     let per = pool.map(frames.len(), |i| {
         let f = &frames[i];
         let (mut out, mut ends) = (Vec::new(), Ends::default());
