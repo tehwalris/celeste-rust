@@ -84,7 +84,7 @@ pub(crate) enum Act<C: Circle> {
     Const(C::P),
 }
 
-/// ONE AXIS OF AN EDGE (`Rem::xfer`): the remainders that take it (its
+/// ONE AXIS OF AN EDGE: the remainders that take it (its
 /// GUARD: one piece of the circle, never wrapping) and what it does to
 /// them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

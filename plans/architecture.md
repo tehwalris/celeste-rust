@@ -507,9 +507,9 @@ player's own `rem` and decoded by ONE rule for both arithmetics
 guard = the piece, action = the translation or `Const(fin)`; identity on
 an axis without a split. One model for both arithmetics
 (`arcs::Transfer`): a guard and a MONOTONE action (16.16's translation,
-the doubles' `Mono(ox, k)`) or a constant; the tree's table keeps 16.16's
-as the rotation it is mod 1 (`rem::AxisXfer`, converted at load and
-checked not to wrap). A second player split on an axis in one path is refused (and cannot
+the doubles' `Mono(ox, k)`) or a constant; the tree's table stores 16.16's
+as the rotation it is mod 1 (`Rem::encode`; read back, it is checked not to
+wrap). A second player split on an axis in one path is refused (and cannot
 happen: `move` is the only splitter). A platform carry blocked by a wall
 sets `rem.x = 0` before the move: a split of one point, decoded as a
 constant. A body without transfer roots is refused at the kernel build.
