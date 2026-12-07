@@ -419,8 +419,33 @@ mod tests {
         let s = Settings { room: (6, 1), ..Default::default() };
         let start = crate::engines::reference::ReferenceEngine::<P8>::new(&s).expect("engine").initial().expect("start");
         assert!(!start.objects_of_type(celeste_names::global("balloon")).is_empty(), "the room has balloons");
-        let view = super::super::concrete::lookup_view(&start).expect("a view");
+        let view = super::super::concrete::lookup_view(&start, &s).expect("a view");
         assert_eq!(celeste_engine::exact::exact_rows(&view), celeste_engine::exact::exact_rows(&start));
+    }
+
+    /// A SEEDED CHEST'S BERRY IS LOOKED UP AS THE TREE'S: room (1,3)'s 100%
+    /// upload with its chest seeded (0.5) and not, until the player may touch
+    /// the berry. Its `x` is all they differ in, and the seeded view does not.
+    #[test]
+    fn the_seeded_view_has_a_chests_berry_wherever_it_may_appear() {
+        use crate::engines::reference::ReferenceEngine;
+        let (seeds, inputs) = crate::concrete::parse_tas(&std::fs::read_to_string("tas/tasdatabase/100/upload/TAS26.tas").expect("the upload")).expect("a TAS");
+        let tree = Settings { room: (1, 3), category: crate::settings::Category::Hundred, loading_jank: Some(6), balloon_seeds: seeds.map(|s| s.join(",")), ..Default::default() };
+        let seeded = Settings { seed_chests: true, ..tree.clone() };
+        let mut engines = [&tree, &seeded].map(|s| ReferenceEngine::<P8>::new(s).expect("an engine"));
+        let mut at = engines.each_ref().map(|e| e.initial().expect("the start"));
+        let bytes = celeste_engine::exact::exact_rows::<P8>;
+        let mut berry = 0;
+        for b in vec![0; crate::concrete::spawn_frame(&tree).expect("the spawn") as usize - 1].into_iter().chain(inputs) {
+            let next = [0, 1].map(|i| engines[i].frame(&at[i], b).expect("a frame"));
+            if next[0].len() > 1 {
+                break;
+            }
+            at = next.map(|mut n| n.remove(0));
+            berry += usize::from(bytes(&at[1]) != bytes(&at[0]));
+            assert_eq!(bytes(&super::super::concrete::lookup_view(&at[1], &seeded).expect("a view")), bytes(&at[0]));
+        }
+        assert!(berry > 0, "no berry came out");
     }
 
     /// A WRONG CUT IS NAMED, WITH ITS STEP: room (1,0)'s arc gate (the win

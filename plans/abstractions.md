@@ -136,7 +136,7 @@ side. What a slot cannot say is a HOOK:
 
 Not in the table: `rnd` (the cart's own draw, below); the region key (a
 dispatch); the bounds a kernel assumes (`Restrict`, pins: assumptions on an
-input, never a stored value); the concrete search's seeded-balloon view
+input, never a stored value); the concrete search's seeded view
 (`concrete::lookup_view`, part of the `rnd` caveat).
 
 ## The remainder: arcs, at every level
@@ -285,7 +285,10 @@ input, never a stored value); the concrete search's seeded-balloon view
   interval forks without narrowing it, so two comparisons of one draw fork
   independently: combinations no single draw gives are admitted (the same
   best-case caveat). A chest is never seeded in the search: its berry's `x` stays the
-  `rnd` interval and the runner picks the seed after.
+  `rnd` interval and the runner picks the seed after. (The site's routes ARE
+  one seed's, the room's file's: `search::runs` steps seeded chests, whose
+  berry is looked up as that interval, `concrete::lookup_view`. Unseeded,
+  292 of 300 of room (6,1)'s missed the berry on PICO-8.)
 - **The region key** (`RegionGrid`, not a widening): kernels are
   specialized on the player being in one 16 px square with speed in
   [-6, 6], checked per lane; a lane outside declines.

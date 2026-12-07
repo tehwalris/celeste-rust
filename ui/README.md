@@ -50,7 +50,8 @@ runner adds every job's to it; by hand:
 # (`search --frames OPTIMUM --ceiling`), or "in time" would not be.
 ./safe-run.sh -- ./target/quick/rewrite site heat --search-dir DIR --out DATA
 # Other runs as fast: all of them, or 300 through as many places as they can,
-# each played on a real PICO-8 (the replay above must be there).
+# each played on a real PICO-8 (the replay above must be there). Their luck (the
+# balloons, where a chest's berry comes out) is that replay's, its file's seeds.
 ./safe-run.sh -- ./target/quick/rewrite site routes --search-dir DIR --out DATA
 cd ui && npm run check:v2 DATA     # every frame against the real PICO-8's screen
 npm run build:v2                   # -> v2/dist/, static; DATA goes beside it as data/

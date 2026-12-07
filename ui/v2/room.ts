@@ -1,7 +1,7 @@
 // A room's page: a postcard that pops up. The run plays at once, the
 // database's as its ghost; under it, what the search tried, and other runs.
 
-import { CATEGORIES, FPS, LEVELS, loadHeat, nameOf, seconds, type Category, type Entry, type Heat, type Replay, type Run, type Site } from "./data.ts";
+import { CATEGORIES, FPS, LEVELS, chestLuck, loadHeat, nameOf, seconds, type Category, type Entry, type Heat, type Replay, type Run, type Site } from "./data.ts";
 import { h, icon, postmark } from "./dom.ts";
 import { loadInk } from "./field.ts";
 import { lay, papersOf } from "./paper.ts";
@@ -22,8 +22,15 @@ const NEAR = 5;
 const count = new Intl.NumberFormat("en");
 const frames = (n: number) => `${n} frame${n === 1 ? "" : "s"}`;
 
+/** Where a chest's strawberry comes out, in words. */
+function spot(luck: number): string {
+  if (!luck) return "right above the chest";
+  const far = Math.abs(luck);
+  return `${far === 1 ? "a pixel" : far === 0.5 ? "half a pixel" : `${far} pixels`} to the ${luck < 0 ? "left" : "right"}`;
+}
+
 /** The page's sentences. */
-function story(c: Category, level: number, { ours, record }: Replay, entry: Entry): string[] {
+function story(c: Category, level: number, { ours, record }: Replay, entry: Entry, luck: number | null): string[] {
   const berry = c === "100" ? " with the strawberry" : "";
   const gain = record && record.frames - ours.frames;
   const against = !record ? "." : gain ? `: ${frames(gain)} faster than the best run in the community's database, the gray ghost.` : record.draws.length ? ", as fast as the best run in the community's database (the gray ghost, where they part)." : ", and is the best run in the community's database.";
@@ -31,6 +38,7 @@ function story(c: Category, level: number, { ours, record }: Replay, entry: Entr
     `This run leaves ${nameOf(level)}${berry} after ${frames(ours.frames)} (${seconds(ours.frames)})${against}`,
     `A program searched every way to play the room, in a model of the game, and found nothing faster.${entry.tried ? " You can watch it do so." : ""}`,
     "The replay is a recording of the real game, running on a real PICO-8.",
+    ...(luck === null ? [] : [`The strawberry comes out of its chest at a random spot, up to a pixel to the left or two to the right. In every run of this room it comes out ${spot(luck)}. The file you download says so too.`]),
   ];
 }
 
@@ -249,7 +257,7 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
         strip,
         h("div.post", {}, playing, meter),
         entry.tried && every,
-        h("article.back", {}, h("div.words", {}, ...story(c, level, found, entry).map((s) => h("p", {}, s))), h("div.side", {}, stamp, share, save, h("a.more", { href: "#how" }, "How it works, and what it can't show"))),
+        h("article.back", {}, h("div.words", {}, ...story(c, level, found, entry, c === "100" ? chestLuck(site.rooms[level - 1], ours.tas) : null).map((s) => h("p", {}, s))), h("div.side", {}, stamp, share, save, h("a.more", { href: "#how" }, "How it works, and what it can't show"))),
         video,
       ),
     ),

@@ -81,5 +81,19 @@ export const nameOf = (level: number) => (level === 31 ? "Summit" : `${level * 1
 export const FPS = 30;
 export const seconds = (frames: number) => `${(frames / FPS).toFixed(2)} s`;
 
+/** A TAS file's luck: a number for each balloon and chest of its room, in the
+ *  order the game makes them (none: 0). */
+const seedsOf = (tas: string) => (/^\[(.*?)\]/.exec(tas)?.[1] ?? "").split(",").map(Number);
+
+const [BALLOON, CHEST] = [22, 20];
+
+/** Where the strawberry comes out of the room's chest in `tas`: how many pixels
+ *  to the right (no chest: null). */
+export function chestLuck(tiles: Uint8Array, tas: string): number | null {
+  // (The game makes a room's objects column by column.)
+  const lucky = Array.from(tiles, (_, i) => tiles[16 * (i % 16) + (i >> 4)]).filter((t) => t === BALLOON || t === CHEST);
+  return lucky.includes(CHEST) ? (seedsOf(tas)[lucky.indexOf(CHEST)] ?? 0) : null;
+}
+
 /** A TAS file's inputs, a byte a frame. */
 export const inputsOf = (tas: string) => tas.slice(tas.indexOf("]") + 1).split(",").map(Number);

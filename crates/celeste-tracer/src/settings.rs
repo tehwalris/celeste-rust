@@ -182,8 +182,8 @@ pub struct Settings {
     /// The start room's CHESTS seeded by `--balloon-seeds` too, in 16.16,
     /// as the TAS tools seed them (each one's last shake draws its seed + 1:
     /// `trace::cart::tool_seeds`): a tool file replayed as the tools play it
-    /// (`concrete::witness`). Not a flag, and never a tree's (`write`
-    /// refuses it).
+    /// (`concrete::witness`), other runs under its seeds (`site::routes`).
+    /// Not a flag, and never a tree's (`write` refuses it).
     #[arg(skip)]
     pub seed_chests: bool,
     /// DIAGNOSTIC: the wave workers' phase timings and the `[mem]` lines

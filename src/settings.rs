@@ -54,7 +54,8 @@ pub fn write(run: &Run, dir: &Path) -> Result<()> {
 /// THE RUN OF A FINISHED TREE, for a command that reads it: its record
 /// read back (each line its flag's text; the level) and its level -1
 /// filter (`prune::TreeL1`), with the run's own settings from `run`
-/// (the threads, the concrete phase's seeds, `--phases`).
+/// (the threads, the concrete phase's seeds and whether its chests are
+/// seeded, `--phases`).
 pub fn of_tree(dir: &Path, run: &Settings) -> Result<Run> {
     let rec = read_record(dir)?;
     let mut args = vec!["tree".to_string()];
@@ -82,6 +83,7 @@ pub fn of_tree(dir: &Path, run: &Settings) -> Result<Run> {
     let s = Settings {
         level_minus_one: minus_one,
         concrete_balloon_seeds: run.concrete_balloon_seeds.clone(),
+        seed_chests: run.seed_chests,
         threads: run.threads,
         region: run.region,
         phases: run.phases,
