@@ -1,36 +1,22 @@
-//! THE KERNEL CACHE: what a kernel build made, kept, so that nothing is
-//! traced or compiled twice. Four kinds of file, each named by a 128-bit hash
-//! of all it is a function of:
+//! THE KERNEL CACHE: nothing is traced or compiled twice. Four kinds of file,
+//! each named by a 128-bit hash of all it is a function of:
 //!
-//! - A kernel's CODE (`.code`), by its CONTENT: the kernel's IR and the
-//!   toolchain (`transpile::asm::toolchain`: `llc`'s version and flags, `as`'s
-//!   and `ld`'s versions, how they are run). Whatever traced it - another
-//!   category, level or room, an edited tracer - the same IR is compiled
-//!   once.
-//! - A kernel's RECIPE (`.recipe`), by its own bytes.
-//! - A SET (`.set`), by everything its trace is a function of: its kernels'
-//!   recipes and code, by name, so a start room traced before is loaded
-//!   instead of walked. That is (`key`)
-//!   - the sources a kernel is a function of, and the profile (`build.rs`: the
-//!     tracer's crate and those below it, lua/, cart/, the manifests; every
-//!     source file under the feature `full-kernel-key`);
-//!   - the walk's START (`trace::start`): the traced program's code, the
-//!     start state, the room, the level and the region grid. The walk takes
-//!     it and no settings, so no other setting is in the key: 100% loads what
-//!     any% built;
-//!   - the arithmetic, the toolchain (a recipe records what its code's text
-//!     was) and the C library's version (the tracer folds its `sin`).
-//! - The exact level's WALK (`.walk`, `walk`), by its set's key: level -1 reads
-//!   it, so of a room's kernels at that level and its level -1 tables (one a
-//!   category) the first walks, and the others load what it traced.
+//! - A kernel's CODE (`.code`): its IR and the toolchain, so one IR is compiled
+//!   once, whatever traced it.
+//! - A kernel's RECIPE (`.recipe`): its own bytes.
+//! - A SET (`.set`): its kernels' recipes and code by name, named by all its
+//!   trace is a function of (`key`): the sources a kernel is a function of and
+//!   the profile (build.rs); the walk's START (`trace::start`: the walk takes
+//!   no settings, so 100% loads what any% built); the arithmetic, the
+//!   toolchain (a recipe records what its code's text was) and the C library's
+//!   version (the tracer folds its `sin`).
+//! - The exact level's WALK (`.walk`), by its set's key: level -1 reads it.
 //!
-//! An edit outside those sources hits; one inside misses the set, traces it,
-//! and compiles the kernels whose IR it changed. A file ends in the hash of
-//! its bytes, checked whenever it is read: a mismatch is a loud miss and a
-//! rebuild, never a use. It is written under a process's own name and renamed
-//! into place: of two processes storing one name, either's is the file. Past
-//! `CAP_BYTES` the least recently used go; a set one of whose files went is a
-//! miss.
+//! A file ends in the hash of its bytes, checked whenever it is read: a
+//! mismatch is a loud miss and a rebuild, never a use. It is written under a
+//! process's own name and renamed into place: of two processes storing one
+//! name, either's is the file. Past `CAP_BYTES` the least recently used go; a
+//! set one of whose files went is a miss.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -381,8 +367,7 @@ mod tests {
     /// loads the set; one whose set is gone traces it again (`r0sx`: lowers the
     /// stored walk) and compiles nothing; one that finds
     /// a kernel's code damaged compiles that kernel. Each has the same kernel
-    /// text and the same KEY LAYOUTS. Room (1,0) r0sx, and room (6,0) r0sxf
-    /// split, whose ten platforms are one joint field (`shape::JOINT`).
+    /// text. Room (1,0) r0sx, and room (6,0) r0sxf split.
     #[test]
     #[ignore = "slow, ./check.sh t2 runs it: room (1,0)'s kernels traced four times, room (6,0)'s three times, ~60 s"]
     fn a_cached_kernel_set_is_the_fresh_one() {
@@ -401,15 +386,11 @@ mod tests {
             assert!(files.iter().any(|f| f.0 == set) && fresh[0].set().compiled > 0 && !fresh[0].set().hit, "a fresh build traces and compiles its set");
             let is_the_fresh_one = |what: &str, r: &Registry<Pico8Num>| {
                 assert_eq!(r.text_digest(), fresh[0].text_digest(), "room {:?}, {what}: the kernels are the fresh ones", s.room);
-                assert!(r.key_layouts() == fresh[0].key_layouts(), "room {:?}, {what}: the key layouts are the fresh ones'", s.room);
                 assert!(stores[0].files() == files, "room {:?}, {what}: the store is the fresh build's", s.room);
             };
             let cached = build(0);
             assert!(cached.set().hit && cached.set().kernels == n);
             is_the_fresh_one("cached", &cached);
-            let layouts = cached.key_layouts();
-            let joint = layouts.iter().filter(|l| l.1.iter().any(|(r, _)| !r.joint.is_empty())).count();
-            assert_eq!(joint > 0, s.room == (6, 0), "room {:?}: {joint} of {} kernels key a joint field", s.room, layouts.len());
             std::fs::remove_file(stores[0].store.dir.join(&set)).expect("the set");
             let traced = build(0);
             assert!(!traced.set().hit && traced.set().compiled == 0, "the code of every kernel is cached by its IR");

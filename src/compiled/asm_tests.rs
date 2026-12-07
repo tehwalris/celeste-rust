@@ -18,7 +18,9 @@ use celeste_core::room::Room;
 use celeste_core::lua_f64::LuaF64;
 use celeste_core::pico8_num::Pico8Num as P8;
 
-use crate::compiled::asm_kernel::KernelLanes;
+use celeste_engine::runtime2::{Col, AV};
+
+use crate::compiled::asm_kernel::{pack_input, KernelLanes};
 use crate::transpile::asm::{compile, compile_and_load, AsmCtx, CollisionEnv, Compiled, Loaded, PartSize};
 use crate::transpile::graph::{Cut, Graph, NodeId, Op, Ty, Unknown};
 
@@ -153,17 +155,6 @@ impl TestArith for Float {
     }
 }
 
-/// A lane's input cell.
-#[derive(Clone, Copy, Debug)]
-enum In<A: Arithmetic> {
-    N(A),
-    /// An interval, `lo <= hi`.
-    I(A, A),
-    B(bool),
-    /// A maybe-unknown boolean: `(val, known)`.
-    U(bool, bool),
-}
-
 /// A node's value on one lane.
 #[derive(Clone, Copy, Debug)]
 enum V<A: Arithmetic> {
@@ -248,7 +239,7 @@ fn arith1<A: Arithmetic>(op: &Op<A>, x: V<A>) -> Option<V<A>> {
 /// THE ORACLE: every node of `g` on one lane (`row`: its cells), in the
 /// arithmetic, `None` where undefined (`arith`, an unreached fragment, a
 /// floor that is not one).
-fn oracle<A: TestArith>(g: &Graph<A>, row: &[In<A>], env: Option<&CollisionEnv>) -> Vec<Option<V<A>>> {
+fn oracle<A: TestArith>(g: &Graph<A>, row: &[AV<A>], env: Option<&CollisionEnv>) -> Vec<Option<V<A>>> {
     let mut out: Vec<Option<V<A>>> = Vec::with_capacity(g.len());
     for id in 0..g.len() as NodeId {
         let v = lane_value(g, &out, id, row, env);
@@ -257,7 +248,7 @@ fn oracle<A: TestArith>(g: &Graph<A>, row: &[In<A>], env: Option<&CollisionEnv>)
     out
 }
 
-fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row: &[In<A>], env: Option<&CollisionEnv>) -> Option<V<A>> {
+fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row: &[AV<A>], env: Option<&CollisionEnv>) -> Option<V<A>> {
     let node = g.get(id);
     let arg = |k: usize| out[node.args[k] as usize];
     // Decided where every pair from the two boxes agrees.
@@ -268,10 +259,11 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
         Op::ConstBool(b) => V::B(*b, true),
         Op::UnknownBool(_) => V::B(false, false),
         Op::Cell(c) => match row[*c as usize] {
-            In::N(x) => V::N(x),
-            In::I(lo, hi) => V::I(A::ival(lo, hi)),
-            In::B(b) => V::B(b, true),
-            In::U(val, known) => V::B(val, known),
+            AV::Num(x) => V::N(x),
+            AV::Ival(lo, hi) => V::I(A::ival(lo, hi)),
+            AV::Bool(b) => V::B(b, true),
+            AV::UBool => V::B(false, false),
+            other => panic!("{other:?} in an input cell"),
         },
         // The operand unchanged: the range is the node's own error.
         Op::Restrict(..) => arg(0)?,
@@ -436,48 +428,17 @@ fn build_cut<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compil
     crate::transpile::asm::load(compiled, &ll, &sym).expect("build and load")
 }
 
-/// Run up to sixteen lanes (`rows[j]`: lane `j`'s cells; unused lanes repeat
-/// lane 0); per lane, per root, its slot.
-fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<In<A>>], env: Option<&CollisionEnv>) -> Vec<Vec<Out<A::Raw>>> {
+/// Run up to sixteen lanes (`rows[j]`: lane `j`'s cells); per lane, per root,
+/// its slot.
+fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<AV<A>>], env: Option<&CollisionEnv>) -> Vec<Vec<Out<A::Raw>>> {
     assert!(!rows.is_empty() && rows.len() <= 16);
     let halves = if c.halves { 2 } else { 1 };
     let (ib, ob) = (c.input_bytes as usize, c.out_bytes as usize);
     let mut inbuf = vec![0u8; halves * ib];
     let mut out = vec![0u8; halves * ob];
-    let row = |j: usize| &rows[if j < rows.len() { j } else { 0 }];
-    for (ci, cell) in c.input_cells.iter().enumerate() {
-        let off = c.input_offsets[ci] as usize;
-        let (mut val, mut known) = (0u16, 0u16);
-        for j in 0..16 {
-            let put = |buf: &mut Vec<u8>, at: usize, v: A| {
-                let mut c = A::col(buf, ib, at);
-                c[j] = v.raw();
-                A::put_col(buf, ib, at, c);
-            };
-            match (c.input_types[ci], row(j)[*cell as usize]) {
-                (Ty::Num, In::N(x)) => put(&mut inbuf, off, x),
-                (Ty::Ival, In::I(lo, hi)) => {
-                    put(&mut inbuf, off, lo);
-                    put(&mut inbuf, off + 64, hi);
-                }
-                (Ty::Ival, In::N(x)) => {
-                    put(&mut inbuf, off, x);
-                    put(&mut inbuf, off + 64, x);
-                }
-                (Ty::Bool, In::B(b)) => val |= (b as u16) << j,
-                (Ty::UBool, In::U(v, k)) => {
-                    val |= (v as u16) << j;
-                    known |= (k as u16) << j;
-                }
-                (r, v) => panic!("cell {cell}: {v:?} into a {r:?} input"),
-            }
-        }
-        match c.input_types[ci] {
-            Ty::Bool => A::put_masks(&mut inbuf, ib, off, val, None),
-            Ty::UBool => A::put_masks(&mut inbuf, ib, off, val, Some(known)),
-            Ty::Num | Ty::Ival => {}
-        }
-    }
+    let cols: Vec<Col<A>> = c.input_cells.iter().map(|&cell| Col::V(rows.iter().map(|r| r[cell as usize]).collect())).collect();
+    let inputs: Vec<_> = c.input_offsets.iter().zip(&c.input_types).zip(&cols).map(|((&off, &ty), col)| (off as usize, ty, col)).collect();
+    pack_input(&inputs, &(0..rows.len()).collect::<Vec<_>>(), &mut inbuf, ib);
     A::before_call();
     let ctx = AsmCtx::<A>::new(env.map_or(std::ptr::null(), |e| e as *const CollisionEnv as *const c_void));
     // SAFETY: the buffers have the layout `c` states (`halves` of each).
@@ -502,10 +463,7 @@ fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<In<A>>], env: Option<
 }
 
 /// Does a root's slot hold the oracle's value?
-fn agrees<A: Arithmetic>(got: Out<A::Raw>, want: V<A>) -> bool
-where
-    A: Arithmetic,
-{
+fn agrees<A: Arithmetic>(got: Out<A::Raw>, want: V<A>) -> bool {
     match (got, want) {
         (Out::N(r), V::N(x)) => r == x.raw(),
         (Out::I(lo, hi), V::I(i)) => (lo, hi) == (A::bounds(i).0.raw(), A::bounds(i).1.raw()),
@@ -520,7 +478,7 @@ where
 /// instruction (`build_cut`), each run on every lane of `rows`, and every
 /// root's slot against the oracle wherever it is defined. Returns the
 /// oracle's root values per row (for a test's own coverage counts).
-fn check<A: TestArith>(g: &Graph<A>, roots: &[NodeId], rows: &[Vec<In<A>>], env: Option<&CollisionEnv>, tag: &str) -> Vec<Vec<Option<V<A>>>> {
+fn check<A: TestArith>(g: &Graph<A>, roots: &[NodeId], rows: &[Vec<AV<A>>], env: Option<&CollisionEnv>, tag: &str) -> Vec<Vec<Option<V<A>>>> {
     let mut wants = Vec::with_capacity(rows.len());
     for (how, (c, l)) in [("whole", build(g, roots, tag)), ("cut", build_cut(g, roots, tag))] {
         let mut compared = 0usize;
@@ -563,6 +521,11 @@ fn intervals<A: TestArith>(sp: &[A]) -> Vec<(A, A)> {
     out
 }
 
+/// A maybe-unknown boolean.
+fn maybe_bool<A: TestArith>(rng: &mut Lcg) -> AV<A> {
+    if rng.bit() { AV::Bool(rng.bit()) } else { AV::UBool }
+}
+
 /// Cells `0..`, of the types `tys`.
 fn cells<A: TestArith>(g: &mut Graph<A>, tys: &[Ty]) -> Vec<NodeId> {
     g.set_cell_kinds(tys.iter().enumerate().map(|(c, t)| (c as u32, *t)));
@@ -575,22 +538,22 @@ fn num_or_ival(wide: bool) -> Ty {
 }
 
 /// Rows of one cell: `xs`, or (`wide`) intervals of them.
-fn one_cell<A: TestArith>(wide: bool, xs: &[A]) -> Vec<Vec<In<A>>> {
+fn one_cell<A: TestArith>(wide: bool, xs: &[A]) -> Vec<Vec<AV<A>>> {
     if wide {
-        intervals(xs).into_iter().map(|(lo, hi)| vec![In::I(lo, hi)]).collect()
+        intervals(xs).into_iter().map(|(lo, hi)| vec![AV::Ival(lo, hi)]).collect()
     } else {
-        xs.iter().map(|x| vec![In::N(*x)]).collect()
+        xs.iter().map(|x| vec![AV::Num(*x)]).collect()
     }
 }
 
 /// Rows of two cells from the specials, each a number or (`wide`) an interval.
-fn two_cells<A: TestArith>(wide: [bool; 2]) -> Vec<Vec<In<A>>> {
+fn two_cells<A: TestArith>(wide: [bool; 2]) -> Vec<Vec<AV<A>>> {
     let sp = A::specials();
-    let ival = |(lo, hi)| In::I(lo, hi);
+    let ival = |(lo, hi)| AV::Ival(lo, hi);
     match wide {
-        [false, false] => pairs(&sp, 1).into_iter().map(|(a, b)| vec![In::N(a), In::N(b)]).collect(),
+        [false, false] => pairs(&sp, 1).into_iter().map(|(a, b)| vec![AV::Num(a), AV::Num(b)]).collect(),
         [true, true] => pairs(&intervals(&sp), 5).into_iter().map(|(a, b)| vec![ival(a), ival(b)]).collect(),
-        _ => intervals(&sp).into_iter().flat_map(|a| sp.iter().step_by(3).map(move |b| vec![ival(a), In::N(*b)])).collect(),
+        _ => intervals(&sp).into_iter().flat_map(|a| sp.iter().step_by(3).map(move |b| vec![ival(a), AV::Num(*b)])).collect(),
     }
 }
 
@@ -755,7 +718,7 @@ fn the_boolean_layer_is_bit_exact<A: TestArith>() {
     }
     let mut rng = Lcg(0xdec1_dedd);
     let small = |rng: &mut Lcg| A::from_i16((rng.next_u64() % 4) as i16);
-    let rows: Vec<Vec<In<A>>> = (0..256).map(|_| vec![In::U(rng.bit(), rng.bit()), In::B(rng.bit()), In::N(small(&mut rng)), In::N(small(&mut rng))]).collect();
+    let rows: Vec<Vec<AV<A>>> = (0..256).map(|_| vec![maybe_bool(&mut rng), AV::Bool(rng.bit()), AV::Num(small(&mut rng)), AV::Num(small(&mut rng))]).collect();
     check(&g, &roots, &rows, None, "decided");
 }
 both!(the_boolean_layer_is_bit_exact, the_boolean_layer_is_bit_exact_fixed, the_boolean_layer_is_bit_exact_float);
@@ -789,11 +752,11 @@ fn fork_fragments<A: TestArith>() {
     // Spans of up to four floors from every special, kept where they fit.
     let quarter = A::div(A::from_i16(1), A::from_i16(4)).expect("1/4");
     let spans: Vec<A> = [0, 1, 2, 3, 5, 7, 9, 12, 15].iter().map(|q| A::mul(A::from_i16(*q), quarter).expect("q/4")).collect();
-    let mut rows: Vec<Vec<In<A>>> = Vec::new();
+    let mut rows: Vec<Vec<AV<A>>> = Vec::new();
     for lo in A::specials() {
         for s in &spans {
             if let Some(hi) = A::add(lo, *s) {
-                rows.push(vec![In::I(lo, hi)]);
+                rows.push(vec![AV::Ival(lo, hi)]);
             }
         }
     }
@@ -815,7 +778,7 @@ fn a_literals_split_ok_folds_to_the_kernels<A: TestArith>() {
     let (c, l) = build(&g, &roots, "litsplit");
     let lits = intervals(&A::specials());
     for chunk in lits.chunks(16) {
-        let rows: Vec<Vec<In<A>>> = chunk.iter().map(|(lo, hi)| vec![In::I(*lo, *hi)]).collect();
+        let rows: Vec<Vec<AV<A>>> = chunk.iter().map(|(lo, hi)| vec![AV::Ival(*lo, *hi)]).collect();
         let got = run::<A>(&c, &l, &rows, None);
         for ((lo, hi), got) in chunk.iter().zip(&got) {
             let k = g.leaf(Op::Const(A::lit(*lo), A::lit(*hi)));
@@ -843,7 +806,7 @@ fn collision_lookups<A: TestArith>() {
     }
     let mut rng = Lcg(0xc0111_5107);
     let mut coord = |lo: i64, n: u64| A::from_i16((lo + (rng.next_u64() % n) as i64) as i16);
-    let rows: Vec<Vec<In<A>>> = (0..512).map(|_| vec![In::N(coord(-8, 144)), In::N(coord(-8, 144)), In::N(coord(1, 9)), In::N(coord(1, 9))]).collect();
+    let rows: Vec<Vec<AV<A>>> = (0..512).map(|_| vec![AV::Num(coord(-8, 144)), AV::Num(coord(-8, 144)), AV::Num(coord(1, 9)), AV::Num(coord(1, 9))]).collect();
     let wants = check(&g, &roots, &rows, Some(&env), "collision");
     assert!(wants.iter().any(|w| as_bool(w[3].expect("decided")).0), "room (3,1) has ice");
 }
@@ -870,11 +833,11 @@ fn input_representations<A: TestArith>() {
         g.add(Op::Flr, vec![sum]),
         ival,
     ];
-    let rows: Vec<Vec<In<A>>> = (0..64)
+    let rows: Vec<Vec<AV<A>>> = (0..64)
         .map(|_| {
             let lo = A::random(&mut rng, true);
             let hi = A::add(lo, A::abs(A::random(&mut rng, true)).expect("small")).expect("small");
-            vec![In::N(A::random(&mut rng, false)), In::B(rng.bit()), In::N(A::random(&mut rng, false)), In::U(rng.bit(), rng.bit()), In::I(lo, hi)]
+            vec![AV::Num(A::random(&mut rng, false)), AV::Bool(rng.bit()), AV::Num(A::random(&mut rng, false)), maybe_bool(&mut rng), AV::Ival(lo, hi)]
         })
         .collect();
     check(&g, &roots, &rows, None, "inputs");

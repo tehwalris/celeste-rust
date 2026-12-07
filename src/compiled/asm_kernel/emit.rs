@@ -5,13 +5,10 @@
 //!
 //! Bodies share output slots (one per distinct root node), so a slice's
 //! bodies repeat each other's reads. A kernel's EMISSION PLAN (`Plan`) lists
-//! the distinct READS - a key field of an output shape (`KeyRead`: one
-//! cell's, or the joint field's tuple), a transfer's root set (`ArcSlots`), a
-//! cell's position sources (`PosSrc`),
-//! level -1's (shape, cell column) - once, each body naming its own by
-//! index. A slice evaluates each read ONCE over the union of the lanes the
-//! bodies that name it take (`Cols`), lanes of equal values in one probe;
-//! each body then ORs its fields' placed bits into its lanes' keys.
+//! the distinct reads once, each body naming its own by index. A slice
+//! evaluates each read ONCE over the union of the lanes the bodies that name
+//! it take (`Cols`), lanes of equal values in one probe; each body then ORs
+//! its fields' placed bits into its lanes' keys.
 
 use std::collections::HashMap;
 
@@ -372,15 +369,10 @@ impl<N: KernelLanes> KeyRead<N> {
 /// per group of lanes its read, lanes, place in `codes` (its members' codes,
 /// flat) and their content-hash terms summed (`MissKey::term`), which a
 /// lane's content copies (`miss_key`) instead of reading the tuple again.
+#[derive(Default)]
 pub(super) struct Tuples<N: Arithmetic> {
     codes: Vec<Code<N>>,
     missed: Vec<(u32, u16, u32, u64)>,
-}
-
-impl<N: Arithmetic> Default for Tuples<N> {
-    fn default() -> Self {
-        Tuples { codes: Vec::new(), missed: Vec::new() }
-    }
 }
 
 impl<N: Arithmetic> Tuples<N> {
@@ -538,16 +530,11 @@ fn cells_of<N: KernelLanes>(set: &PosSet, buf: &[u8], half: usize, need: u16, st
 /// and the `(cell, code)` of those that miss (`MissKey`'s, by the cell each
 /// goes by), with their content-hash terms summed (`MissKey::term`): the
 /// uniform part of a lane's content (`miss_key`), made once.
+#[derive(Default)]
 pub(super) struct PartKey<N: Arithmetic> {
     pub key: u128,
     pub missing: Vec<(u32, Code<N>)>,
     missing_terms: u64,
-}
-
-impl<N: Arithmetic> Default for PartKey<N> {
-    fn default() -> Self {
-        PartKey { key: 0, missing: Vec::new(), missing_terms: 0 }
-    }
 }
 
 impl<N: Arithmetic> PartKey<N> {
@@ -556,9 +543,7 @@ impl<N: Arithmetic> PartKey<N> {
     /// template's layout checked against the key space's.
     pub(super) fn of(t: &super::AccTemplate<N>, sk: Option<&ShapeKeys<N>>) -> PartKey<N> {
         if let Some(sk) = sk {
-            let (have, want) = (sk.layout(), &t.layout);
-            assert!(have.joint() == want.joint() || have.sig() != want.sig(), "exact keys: shape {:#x} under two key layouts", t.shape_hash);
-            assert!(**have == **want, "exact keys: two shapes under the hash {:#x} (a shape-hash collision)", t.shape_hash);
+            assert!(**sk.layout() == *t.layout, "exact keys: shape {:#x} under two key layouts", t.shape_hash);
         }
         let mut p = PartKey::default();
         let mut row = Vec::new();

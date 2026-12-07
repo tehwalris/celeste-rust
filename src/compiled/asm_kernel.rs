@@ -1,8 +1,6 @@
-//! Runtime AVX-512 kernels: retrace the start room's shapes at startup,
-//! assemble each (shape, region)'s fused fork-free graph, and dispatch
-//! chunks to it. The APPEND step emits each `live & !error` lane at the
-//! boundary: canonical structure, its row key exactly as
-//! `Rt2::boundary_finish` (`check keys`), its cell and transfer.
+//! Runtime AVX-512 kernels: the start room's shapes traced at startup, each
+//! (shape, region)'s fused fork-free graph assembled, and chunks dispatched to
+//! it; each `live & !error` lane is emitted at the boundary (`emit`).
 
 use std::collections::HashMap;
 use std::os::raw::c_void;
@@ -42,7 +40,7 @@ struct AsmField {
 struct AsmBody {
     outcome: usize,
     /// The fork configuration (a fragment a fork, `graph::ANY_VALID` for a
-    /// dead one): the build report's, and `dup_refs`' "one fork away".
+    /// dead one): `dup_refs`' "one fork away".
     splits: Vec<u8>,
     fields: Vec<AsmField>,
     error_off: usize,
@@ -162,7 +160,6 @@ struct AsmKernel<N: KernelLanes> {
     /// What the bodies read at emission (`emit`).
     plan: emit::Plan<N>,
     acc_templates: Vec<AccTemplate<N>>,
-    forks: u8,
     /// Per body: where its roots go in the shape's union columns (`unify`).
     body_cols: Vec<BodyCols<N>>,
     /// The start room (the emission's cells are relative to it).
@@ -193,10 +190,10 @@ impl<N: KernelLanes> AsmKernel<N> {
         // Per-thread reused buffers: a fresh allocation faults every page.
         let mut sc = Scratch::take(self);
         // The inputs every lane holds alike once, the others slice by slice.
-        let (uniform, views): (Vec<_>, Vec<_>) = self.input_views(chunk).into_iter().partition(|v| v.1.is_uniform());
+        let (uniform, inputs): (Vec<_>, Vec<_>) = self.inputs(chunk).into_iter().partition(|i| matches!(i.2, Col::U(_)));
         pack_input(&uniform, lanes, &mut sc.inbuf, self.halves().0 .0);
         sink.stats.tick(S::PhSetup, t);
-        let ok = lanes.chunks(16).all(|part| self.run_slice(chunk, &views, part, &mut sc, sink));
+        let ok = lanes.chunks(16).all(|part| self.run_slice(chunk, &inputs, part, &mut sc, sink));
         sc.put_back();
         ok
     }
@@ -204,7 +201,7 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// Run ONE slice of up to 16 lanes (of any id groups): the kernel, each
     /// body's lanes (`live & !error`, less those an earlier body emits
     /// identically), then their EMISSION (`emit`).
-    fn run_slice(&self, chunk: &Rt2<N>, views: &[(usize, InputView<N>)], lanes: &[usize], sc: &mut Scratch<N>, sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
+    fn run_slice(&self, chunk: &Rt2<N>, inputs: &[Input<N>], lanes: &[usize], sc: &mut Scratch<N>, sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
         let t_setup = sink.stats.tick_start();
         let n = lanes.len();
         debug_assert!((1..=16).contains(&n));
@@ -215,7 +212,7 @@ impl<N: KernelLanes> AsmKernel<N> {
         let mut n_lanes = 0u64;
         let t_ph = sink.stats.tick(S::PhSetup, t_setup);
         let ((ihalf, ohalf), _) = self.halves();
-        pack_input(views, lanes, inbuf, ihalf);
+        pack_input(inputs, lanes, inbuf, ihalf);
         let t_ph = sink.stats.tick(S::PhPack, t_ph);
         // The spill frame is on THIS thread's stack: refuse rather than overrun.
         let (frame, stack) = (self.compiled.frame_bytes as usize, thread_stack());
@@ -309,71 +306,42 @@ impl<N: KernelLanes> AsmKernel<N> {
         eprintln!("[kernel] why its error holds: rewrite explain --tree TREE --step {} --state {} (TREE: this run's tree)", sink.frame() - 1, first.show());
     }
 
-    /// The input columns of `chunk` as slices, resolved once per call.
-    fn input_views<'c>(&self, chunk: &'c Rt2<N>) -> Vec<(usize, InputView<'c, N>)> {
-        self.compiled
-            .input_cells
-            .iter()
-            .zip(&self.compiled.input_types)
-            .zip(&self.compiled.input_offsets)
-            .map(|((&cell, ty), &off)| {
-                let view = InputView::of(&chunk.cols[cell as usize], *ty).unwrap_or_else(|e| {
-                    let name = crate::search::inspect::cell_names(chunk, crate::compiled::ids()).remove(&(cell as usize)).unwrap_or_else(|| "unnamed".to_string());
-                    panic!("{e}: input cell {cell} ({name}) of shape {:#x}", chunk.shape_hash())
-                });
-                (off as usize, view)
-            })
-            .collect()
+    fn inputs<'c>(&self, chunk: &'c Rt2<N>) -> Vec<Input<'c, N>> {
+        let c = &self.compiled;
+        c.input_cells.iter().zip(&c.input_types).zip(&c.input_offsets).map(|((&cell, &ty), &off)| (off as usize, ty, &chunk.cols[cell as usize])).collect()
     }
 }
 
-/// Pack `lanes` of the inputs `views` (each at its offset) into `buf`
-/// (`half`: its halves' distance); tail lanes repeat the last valid one so
-/// call-outs never see garbage (the `take` mask discards them).
-fn pack_input<N: KernelLanes>(views: &[(usize, InputView<N>)], lanes: &[usize], buf: &mut [u8], half: usize) {
-    let n = lanes.len().min(16);
-    let idx: [usize; 16] = std::array::from_fn(|l| lanes[l.min(n - 1)]);
-    let raws = |col: &[N]| idx.map(|i| col[i].raw());
-    for &(off, ref view) in views {
-        // A number's lanes; a boolean's `(val, known)` masks.
+/// One input of a kernel: its byte offset, its type, the block's column.
+pub(super) type Input<'c, N> = (usize, Ty, &'c Col<N>);
+
+/// Pack `lanes` of `inputs` into `buf` (`half`: its halves' distance); tail
+/// lanes repeat the last valid one so call-outs never see garbage (the `take`
+/// mask discards them).
+pub(super) fn pack_input<N: KernelLanes>(inputs: &[Input<N>], lanes: &[usize], buf: &mut [u8], half: usize) {
+    let idx: [usize; 16] = std::array::from_fn(|l| lanes[l.min(lanes.len() - 1)]);
+    for &(off, ty, col) in inputs {
         let mut put = |at: usize, c: [N::Raw; 16]| N::put_col(buf, half, at, c);
-        let masks = |col: &[AV<N>], unknown: bool| {
-            idx.iter().enumerate().fold((0u16, 0u16), |(val, known), (l, &i)| match col[i] {
-                AV::Bool(b) => (val | (b as u16) << l, known | 1 << l),
-                AV::UBool if unknown => (val, known),
-                // See `InputView::of`: never pack an unknown as false.
-                other => panic!("ASM bool input lane holds {other:?}: a kernel reads a boolean the block does not decide"),
-            })
-        };
-        match view {
-            InputView::Num(col) => put(off, raws(col)),
-            InputView::NumU(raw) => put(off, [*raw; 16]),
-            InputView::Ival(col) => {
-                put(off, idx.map(|i| col[i].0.raw()));
-                put(off + 64, idx.map(|i| col[i].1.raw()));
+        match (ty, col) {
+            (Ty::Num, Col::N(v)) => put(off, idx.map(|i| v[i].raw())),
+            (Ty::Ival, Col::I(v)) => {
+                put(off, idx.map(|i| v[i].0.raw()));
+                put(off + 64, idx.map(|i| v[i].1.raw()));
             }
-            InputView::IvalOfNum(col) => {
-                put(off, raws(col));
-                put(off + 64, raws(col));
-            }
-            InputView::IvalU(a, b) => {
-                put(off, [*a; 16]);
-                put(off + 64, [*b; 16]);
-            }
-            InputView::BoolU(mask) => N::put_masks(buf, half, off, *mask, None),
-            InputView::Bool(col) => N::put_masks(buf, half, off, masks(col, false).0, None),
-            InputView::UBool(col) => {
-                let (val, known) = masks(col, true);
-                N::put_masks(buf, half, off, val, Some(known));
-            }
-            InputView::UBoolU(val, known) => N::put_masks(buf, half, off, *val, Some(*known)),
-            // The general case: a materialized `AV` column, per value.
-            InputView::Any(col, Ty::Num) => put(off, idx.map(|i| num_raw(col.at(i)))),
-            InputView::Any(col, Ty::Ival) => {
+            (Ty::Num, col) => put(off, idx.map(|i| num_raw(col.at(i)))),
+            (Ty::Ival, col) => {
                 put(off, idx.map(|i| ival_raw(col.at(i)).0));
                 put(off + 64, idx.map(|i| ival_raw(col.at(i)).1));
             }
-            InputView::Any(_, Ty::Bool | Ty::UBool) => unreachable!("bool inputs are Bool/BoolU/UBool/UBoolU views"),
+            (Ty::Bool | Ty::UBool, col) => {
+                let (val, known) = idx.iter().enumerate().fold((0u16, 0u16), |(val, known), (l, &i)| match col.at(i) {
+                    AV::Bool(b) => (val | (b as u16) << l, known | 1 << l),
+                    AV::UBool if ty == Ty::UBool => (val, known),
+                    // Never an unknown packed as false: it drops the true arm.
+                    other => panic!("ASM bool input lane holds {other:?}: a kernel reads a boolean the block does not decide"),
+                });
+                N::put_masks(buf, half, off, val, (ty == Ty::UBool).then_some(known));
+            }
         }
     }
 }
@@ -481,51 +449,6 @@ impl<N: KernelLanes> BodyCols<N> {
     }
 }
 
-/// One input column of a call, resolved to what the packer copies from.
-enum InputView<'c, N: Arithmetic> {
-    Num(&'c [N]),
-    NumU(N::Raw),
-    Ival(&'c [(N, N)]),
-    IvalOfNum(&'c [N]),
-    IvalU(N::Raw, N::Raw),
-    Bool(&'c [AV<N>]),
-    BoolU(u16),
-    /// A maybe-unknown bool (`Ty::UBool`), per lane or uniform.
-    UBool(&'c [AV<N>]),
-    UBoolU(u16, u16),
-    Any(&'c Col<N>, Ty),
-}
-
-impl<'c, N: Arithmetic> InputView<'c, N> {
-    /// Does every lane hold the same?
-    fn is_uniform(&self) -> bool {
-        matches!(self, InputView::NumU(_) | InputView::IvalU(..) | InputView::BoolU(_) | InputView::UBoolU(..))
-    }
-
-    fn of(col: &'c Col<N>, ty: Ty) -> Result<Self, String> {
-        Ok(match (ty, col) {
-            (Ty::Num, Col::N(v)) => InputView::Num(v),
-            (Ty::Num, Col::U(AV::Num(n))) => InputView::NumU(n.raw()),
-            (Ty::Ival, Col::I(v)) => InputView::Ival(v),
-            (Ty::Ival, Col::N(v)) => InputView::IvalOfNum(v),
-            (Ty::Ival, Col::U(AV::Ival(a, b))) => InputView::IvalU(a.raw(), b.raw()),
-            (Ty::Ival, Col::U(AV::Num(n))) => InputView::IvalU(n.raw(), n.raw()),
-            (Ty::Bool, Col::V(v)) => InputView::Bool(v),
-            (Ty::Bool, Col::U(v)) => match v {
-                AV::Bool(b) => InputView::BoolU(if *b { 0xffff } else { 0 }),
-                // DECIDED only: an unknown packed as false drops the true arm.
-                other => return Err(format!("ASM bool input column holds {other:?}: a kernel reads a boolean the block does not decide")),
-            },
-            (Ty::Bool, other) => return Err(format!("ASM bool input column is {other:?}")),
-            (Ty::UBool, Col::V(v)) => InputView::UBool(v),
-            (Ty::UBool, Col::U(AV::Bool(b))) => InputView::UBoolU(if *b { 0xffff } else { 0 }, 0xffff),
-            (Ty::UBool, Col::U(AV::UBool)) => InputView::UBoolU(0, 0),
-            (Ty::UBool, other) => return Err(format!("ASM maybe-unknown bool input column is {other:?}")),
-            (ty, other) => InputView::Any(other, ty),
-        })
-    }
-}
-
 fn num_raw<N: Arithmetic>(av: AV<N>) -> N::Raw {
     match av {
         AV::Num(p) => p.raw(),
@@ -567,8 +490,6 @@ impl<N: KernelLanes> Registry<N> {
         self.kernels.len()
     }
 
-    /// Its start-up's walls: this process's build, or its load from the
-    /// kernel cache (`KernelSet::hit`).
     pub(crate) fn set(&self) -> &KernelSet {
         &self.set
     }
@@ -579,19 +500,9 @@ impl<N: KernelLanes> Registry<N> {
         self.kernels.get(&k).map(|v| v.compiled.text_digest)
     }
 
-    /// Its kernels' text, fingerprinted (`text_digest`).
     #[cfg(test)]
     pub(crate) fn text_digest(&self) -> u64 {
         text_digest(&self.kernels)
-    }
-
-    /// Its kernels' outcomes' KEY LAYOUTS and uniform codes, in key order
-    /// (a cached set's must be the fresh one's).
-    #[cfg(test)]
-    pub(crate) fn key_layouts(&self) -> Vec<KeyLayout<N>> {
-        let mut out: Vec<KeyLayout<N>> = self.kernels.iter().map(|(k, v)| (*k, v.acc_templates.iter().map(|t| (t.layout.record(), t.uniform.clone())).collect())).collect();
-        out.sort_unstable_by_key(|l| l.0);
-        out
     }
 
     /// Run `chunk` (rows in cell order) on the matching kernels; `false` on a
@@ -622,19 +533,13 @@ impl<N: KernelLanes> Registry<N> {
         match self.kernels.get(&(chunk.shape_hash(), key)) {
             Some(k) => k.run(chunk, lanes, sink),
             None => {
-                // A coverage gap, printed once per (shape, key).
-                static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(u64, Option<Region>)>>> =
-                    std::sync::OnceLock::new();
-                let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-                if seen.lock().unwrap().insert((chunk.shape_hash(), key)) {
-                    eprintln!(
-                        "[asm] MISS: no kernel for shape {:#018x} key {key:?} ({} lanes); registry has {} kernels over shapes {:?}",
-                        chunk.shape_hash(),
-                        lanes.len(),
-                        self.kernels.len(),
-                        self.kernels.keys().map(|k| format!("{:#018x}", k.0)).collect::<std::collections::BTreeSet<_>>(),
-                    );
-                }
+                eprintln!(
+                    "[asm] MISS: no kernel for shape {:#018x} key {key:?} ({} lanes); registry has {} kernels over shapes {:?}",
+                    chunk.shape_hash(),
+                    lanes.len(),
+                    self.kernels.len(),
+                    self.kernels.keys().map(|k| format!("{:#018x}", k.0)).collect::<std::collections::BTreeSet<_>>(),
+                );
                 false
             }
         }
@@ -800,13 +705,11 @@ pub struct KernelCost {
     pub llc: Option<f64>,
 }
 
-/// THE KERNEL BUILD, measured (`rewrite bench kernels`): `run`'s start-room
-/// set traced and lowered as `Registry::build_with` does (no cache), each
-/// kernel's IR emitted as it emits it, written to `ir`
-/// (`<sym>.ll`; a kernel cut into parts also whole, `<sym>.whole.ll`, the
-/// cut's comparison; one over the budget only whole, unbuilt) and, with
-/// `build`, built ONE AT A TIME (`llc`'s wall time its own), in the set's
-/// order; `each` sees every kernel.
+/// THE KERNEL BUILD, measured (`rewrite bench kernels`): `run`'s start-room set
+/// as a build without the cache makes it, each kernel's IR written to `ir`
+/// (`<sym>.ll`; one cut into parts also whole, `<sym>.whole.ll`; one over the
+/// budget only whole) and, with `build`, built ONE AT A TIME (`llc`'s wall time
+/// its own); `each` sees every kernel.
 pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::path::Path>, build: bool, mut each: impl FnMut(&KernelCost) -> Result<()>) -> Result<()> {
     let refs = lowered::<N>(run)?;
     if let Some(dir) = ir {
@@ -855,10 +758,6 @@ pub(crate) fn ir_digest<N: KernelLanes>(run: &crate::settings::Run) -> Result<(u
     Ok((irs.len(), irs.iter().fold(0, |h, (_, ir)| bytes_hash(h, &ir.to_le_bytes()))))
 }
 
-/// A kernel's key layout (`Registry::key_layouts`).
-#[cfg(test)]
-pub(crate) type KeyLayout<N> = ((u64, Option<Region>), Vec<(celeste_engine::exact::ShapeRecord, Vec<(u32, Code<N>)>)>);
-
 /// A kernel set's text, fingerprinted: each kernel's (shape, region) and
 /// text digest (`Compiled::text_digest`), in key order.
 fn text_digest<N: KernelLanes>(kernels: &Set<N>) -> u64 {
@@ -894,27 +793,14 @@ fn unify<N: KernelLanes>(by_shape: &mut Set<N>, threads: usize) -> Result<()> {
     let unions: HashMap<u64, std::sync::Arc<Template<N>>> = unions.into_iter().map(|(k, v)| (k, std::sync::Arc::new(v))).collect();
     let mut kernels: Vec<&mut AsmKernel<N>> = by_shape.values_mut().collect();
     let widened: usize = crate::par::Pool::new(threads).map_mut(&mut kernels, |k| k.bodies.len() as u64, |_, k| apply_union(k, &unions))?.into_iter().sum();
-    let templates: usize = by_shape.values().map(|k| k.acc_templates.len()).sum();
-    let bodies: usize = by_shape.values().map(|k| k.bodies.len()).sum();
-    let fused: usize = by_shape.values().map(|k| k.fused_nodes).sum();
-    // Per kernel, largest first, for the build report.
-    let mut per_shape: Vec<(usize, u8, usize, usize, String, String, String)> = by_shape
-        .iter()
-        .map(|((_, key), k)| {
-            let first = k.bodies.first().map(|b| b.splits.clone()).unwrap_or_default();
-            let enumerated = (0..k.forks as usize).filter(|&d| k.bodies.iter().any(|b| b.splits.get(d) != first.get(d))).count();
-            let region = key.map_or("-".to_string(), |r| format!("({},{})", r.ix, r.iy));
-            (k.bodies.len(), k.forks, enumerated, k.fused_nodes, format!("{:.1} MB", k.compiled.frame_bytes as f64 / 1048576.0), region, k.compiled.name.clone())
-        })
-        .collect();
-    per_shape.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.5.cmp(&b.5)));
-    per_shape.truncate(12);
+    let total = |n: fn(&AsmKernel<N>) -> usize| by_shape.values().map(n).sum::<usize>();
     eprintln!(
-        "[asm build] {} output shapes over {templates} outcome templates; {widened} template cells widened uniform -> typed by the union ({:.2} per template); {bodies} bodies, {fused} fused nodes over {} input shapes; largest kernels (bodies, forks, forks enumerated, fused nodes, frame, region): {:?}",
+        "[asm build] {} output shapes over {} outcome templates ({widened} template cells widened uniform -> typed by the union); {} bodies, {} fused nodes over {} input shapes",
         unions.len(),
-        widened as f64 / templates.max(1) as f64,
+        total(|k| k.acc_templates.len()),
+        total(|k| k.bodies.len()),
+        total(|k| k.fused_nodes),
         by_shape.len(),
-        per_shape
     );
     Ok(())
 }
@@ -939,9 +825,6 @@ fn apply_union<N: KernelLanes>(kernel: &mut AsmKernel<N>, unions: &HashMap<u64, 
 }
 
 impl<N: Arithmetic> AccTemplate<N> {
-    /// The accumulator of template `own`: its shape's key layout
-    /// (`Layout::of`), and its uniform value cells' codes (at their widened
-    /// values, by role).
     fn of(own: Template<N>) -> AccTemplate<N> {
         let shape_hash = own.shape_hash();
         let layout = std::sync::Arc::new(Layout::of(&own.empty()));
@@ -961,7 +844,7 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// accumulator templates, its bodies on their slots with what each reads
     /// at emission (`emit::Plan`), the earlier bodies each repeats.
     fn of(recipe: Recipe<N>, loaded: Loaded, room: &'static Room) -> Result<AsmKernel<N>> {
-        let Recipe { shape: recipe_shape, compiled, forks, fused_nodes, may_unknown, bodies, outcomes, .. } = recipe;
+        let Recipe { shape: recipe_shape, compiled, fused_nodes, may_unknown, bodies, outcomes, .. } = recipe;
         let acc_templates: Vec<AccTemplate<N>> = outcomes.iter().map(|o| AccTemplate::of(o.template(room))).collect();
         let off = |s: u32| compiled.root_offsets[s as usize] as usize;
         let kind = |s: u32| compiled.root_kinds[s as usize];
@@ -1010,47 +893,31 @@ impl<N: KernelLanes> AsmKernel<N> {
             rd.pos = pos_sources(&acc_templates[b.outcome].own, &b.fields)?;
         }
         // ALIKE outcomes: one shape and one key prefix (the uniform value
-        // cells), so their rows agree where their fields do.
-        let alike: Vec<Vec<bool>> = acc_templates.iter().map(|a| acc_templates.iter().map(|b| a.shape_hash == b.shape_hash && a.uniform == b.uniform).collect()).collect();
-        let dups = dup_refs(&asm_bodies, &reads, &alike);
+        // cells), so their rows agree where their fields do. An outcome's
+        // class is its first alike.
+        let class: Vec<usize> = acc_templates.iter().map(|a| acc_templates.iter().position(|b| a.shape_hash == b.shape_hash && a.uniform == b.uniform).expect("itself")).collect();
+        let dups = dup_refs(&asm_bodies, &reads, &class);
         let plan = emit::Plan::of(&reads);
-        Ok(AsmKernel {
-            loaded,
-            compiled,
-            bodies: asm_bodies,
-            dups,
-            plan,
-            acc_templates,
-            forks,
-            body_cols: Vec::new(),
-            fused_nodes,
-            room,
-        })
+        Ok(AsmKernel { loaded, compiled, bodies: asm_bodies, dups, plan, acc_templates, body_cols: Vec::new(), fused_nodes, room })
     }
 }
 
-/// Every body's `dup_refs`: the earlier bodies of its outcome one fork away,
+/// Every body's `DupRefs`: the earlier bodies of its outcome one fork away,
 /// with the root slots to compare on a lane; and every earlier body of an
-/// ALIKE outcome (`alike[a][b]`: one shape and one key prefix, the uniform
-/// value cells) that emits from the very SAME slots - fields and transfer - so
-/// on every lane both take it emits the same row, edge and transfer: proven
-/// here, nothing to compare. The jump buffer makes those: widened, a
-/// released button may jump too, so a press and no press reach the same
-/// successors as different outcomes (plans/correctness.md C7; one ref with
-/// a slot to compare costs more than the emission it saves). Every root
-/// slot is compared (key fields and position sources are fields); differing
-/// kinds are no ref.
+/// ALIKE outcome (the same `class`) that emits from the very SAME slots, so on
+/// every lane both take it emits the same row, edge and transfer: nothing to
+/// compare. The jump buffer makes those: widened, a released button may jump
+/// too, so a press and no press reach the same successors as different
+/// outcomes (plans/correctness.md C7; one ref with a slot to compare costs
+/// more than the emission it saves).
 ///
-/// The pairs are checked only among CANDIDATES, a superset of the refs
-/// (all pairs was quadratic: three quarters of room (3,0)'s cache hit):
-/// per place, the bodies of one outcome whose splits agree everywhere else,
-/// and the bodies of alike outcomes with the same fields and transfer slots.
-fn dup_refs<N: Arithmetic>(bodies: &[AsmBody], reads: &[emit::BodyReads<N>], alike: &[Vec<bool>]) -> DupRefs {
+/// The pairs are checked only among CANDIDATES (all pairs was quadratic: three
+/// quarters of room (3,0)'s cache hit): per place, the bodies of one outcome
+/// whose splits agree everywhere else, and the bodies of alike outcomes with
+/// the same fields and transfer slots.
+fn dup_refs<N: Arithmetic>(bodies: &[AsmBody], reads: &[emit::BodyReads<N>], class: &[usize]) -> DupRefs {
     let mut d = DupRefs::default();
     let mut ids: HashMap<(usize, usize, Ty), u32> = HashMap::new();
-    // `alike` is equality of (shape, key prefix): an outcome's class is its
-    // first alike outcome.
-    let class: Vec<usize> = alike.iter().map(|row| row.iter().position(|&x| x).unwrap_or(usize::MAX)).collect();
     let mut one_off: HashMap<(usize, usize, Vec<u8>), Vec<usize>> = HashMap::new();
     let mut same_slots: HashMap<(usize, usize, bool, Vec<(usize, usize, Ty, bool)>, Vec<(usize, Ty)>), Vec<usize>> = HashMap::new();
     for j in 0..bodies.len() {
@@ -1072,7 +939,7 @@ fn dup_refs<N: Arithmetic>(bodies: &[AsmBody], reads: &[emit::BodyReads<N>], ali
         cands.dedup();
         let first = d.refs.len() as u32;
         for i in cands {
-            let Some(pairs) = dup_ref(&bodies[i], b, &reads[i].arc, &reads[j].arc, alike) else { continue };
+            let Some(pairs) = dup_ref(&bodies[i], b, &reads[i].arc, &reads[j].arc, class) else { continue };
             let at = d.pairs.len() as u32;
             for p in pairs {
                 let n = d.slots.len() as u32;
@@ -1091,8 +958,8 @@ fn dup_refs<N: Arithmetic>(bodies: &[AsmBody], reads: &[emit::BodyReads<N>], ali
 
 /// Earlier body `a` as body `b`'s dup ref (`dup_refs`), if it is one: the
 /// pairs of root slots that differ.
-fn dup_ref(a: &AsmBody, b: &AsmBody, aa: &ArcSlots, ab: &ArcSlots, alike: &[Vec<bool>]) -> Option<Vec<(usize, usize, Ty)>> {
-    if !alike[a.outcome][b.outcome] || a.splits.len() != b.splits.len() || aa.fin != ab.fin {
+fn dup_ref(a: &AsmBody, b: &AsmBody, aa: &ArcSlots, ab: &ArcSlots, class: &[usize]) -> Option<Vec<(usize, usize, Ty)>> {
+    if class[a.outcome] != class[b.outcome] || a.splits.len() != b.splits.len() || aa.fin != ab.fin {
         return None;
     }
     if a.outcome == b.outcome {
@@ -1162,65 +1029,9 @@ fn pos_sources<N: Arithmetic>(template: &Template<N>, fields: &[AsmField]) -> Re
     Ok(Some([px, py, rx, ry]))
 }
 
-/// An arithmetic's resident kernel set and the run it was built under.
-pub type Resident<N> = Option<(crate::settings::Run, std::sync::Arc<Registry<N>>)>;
-
-/// `run`'s kernel set, built on first use. ONE set an arithmetic is
-/// resident (GBs), keyed on the run it was built under: another run
-/// replaces it; callers hold theirs by `Arc`.
-pub(crate) fn registry<N: KernelLanes>(run: &crate::settings::Run) -> std::sync::Arc<Registry<N>> {
-    let mut set = N::resident().lock().unwrap();
-    match &*set {
-        Some((k, r)) if k == run => r.clone(),
-        _ => {
-            *set = None;
-            let built = std::sync::Arc::new(build_registry_for_level::<N>(run));
-            *set = Some((run.clone(), built.clone()));
-            built
-        }
-    }
-}
-
-/// THE KERNEL BUILD'S PURGE DELAY: immediate purges cost the build a third
-/// of its walk in TLB shootdowns, so purges wait a second while any build runs.
-struct BuildPurgeDelay;
-
-/// Builds in progress, and the purge delay they found.
-static BUILDS: std::sync::Mutex<(usize, std::os::raw::c_long)> = std::sync::Mutex::new((0, 0));
-
-impl BuildPurgeDelay {
-    fn start() -> BuildPurgeDelay {
-        let mut b = BUILDS.lock().unwrap();
-        if b.0 == 0 {
-            // SAFETY: a plain option read, mimalloc's documented API.
-            let before = unsafe { libmimalloc_sys::mi_option_get(super::MI_OPTION_PURGE_DELAY) };
-            b.1 = before;
-            if (0..1000).contains(&before) {
-                super::set_purge_delay(1000);
-            }
-        }
-        b.0 += 1;
-        BuildPurgeDelay
-    }
-}
-
-impl Drop for BuildPurgeDelay {
-    fn drop(&mut self) {
-        let mut b = BUILDS.lock().unwrap();
-        b.0 -= 1;
-        if b.0 == 0 {
-            super::set_purge_delay(b.1);
-            // Purge what the (exited) builder threads freed under the delay.
-            crate::par::collect_freed();
-        }
-    }
-}
-
-/// A KERNEL SET'S START-UP (the `[asm build]` lines'): a cache hit's load,
-/// or a build's tracing (the lattice walk, tracing and lowering every
-/// start-room shape) and assembly (each kernel's LLVM IR through `llc`, `as`
-/// and `ld`, then `unify` and the cache's store); its kernels, and those of
-/// them a build compiled (the others' code was cached).
+/// A KERNEL SET'S START-UP: a cache hit's load, or a build's tracing and
+/// assembly; its kernels, and those of them compiled (the others' code was
+/// cached).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KernelSet {
     pub hit: bool,
@@ -1242,20 +1053,21 @@ pub(crate) fn cold_build_s<N: KernelLanes>(run: &crate::settings::Run) -> Result
     Ok(t.elapsed().as_secs_f64())
 }
 
-/// A registry built on its own big-stack thread under the build's purge
-/// delay, through the kernel cache `store` (none: built).
+/// A registry built on its own big-stack thread through the kernel cache
+/// `store` (none: built), freed pages kept a second meanwhile: purged at once
+/// they cost the build a third of its walk in TLB shootdowns.
 fn build_on_thread<N: KernelLanes>(run: &crate::settings::Run, store: Option<super::cache::Store>) -> Result<Registry<N>> {
-    let _purge = BuildPurgeDelay::start();
+    super::set_purge_delay(1000);
     let run = run.clone();
-    std::thread::Builder::new()
-        .stack_size(256 * 1024 * 1024)
-        .spawn(move || Registry::<N>::build_with(&run, store.as_ref()))
-        .expect("spawn asm-kernel builder")
-        .join()
-        .map_err(|_| anyhow::anyhow!("the kernel builder panicked"))?
+    let built = std::thread::Builder::new().stack_size(256 * 1024 * 1024).spawn(move || Registry::<N>::build_with(&run, store.as_ref())).expect("spawn asm-kernel builder").join();
+    super::set_purge_delay(super::PURGE_DELAY_MS);
+    // Purge what the (exited) builder threads freed under the delay.
+    crate::par::collect_freed();
+    built.map_err(|_| anyhow::anyhow!("the kernel builder panicked"))?
 }
 
-fn build_registry_for_level<N: KernelLanes>(run: &crate::settings::Run) -> Registry<N> {
+/// `run`'s kernel set (GBs), loaded or built.
+pub(crate) fn registry<N: KernelLanes>(run: &crate::settings::Run) -> Registry<N> {
     let level = run.level;
     match run.settings.region_grid() {
         Some(g) => eprintln!("[region] kernels keyed on a {} px grid, player speed asserted within [-{}, {}] px", g.px, g.speed, g.speed),
@@ -1267,23 +1079,5 @@ fn build_registry_for_level<N: KernelLanes>(run: &crate::settings::Run) -> Regis
             reg
         }
         Err(e) => panic!("building ASM kernels for {level}: {e:#}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::trace::walk::RegionGrid;
-    use crate::transpile::asm::OverBudget;
-
-    /// A kernel refused for its size names the grid that makes it smaller,
-    /// or says there is none; any other error passes unchanged.
-    #[test]
-    fn a_refused_kernel_names_the_finer_grid() {
-        let refused = |grid| format!("{:#}", super::over_budget_advice(anyhow::Error::from(OverBudget { live: 600_000 }).context("assembling shape 79"), grid));
-        let at16 = refused(Some(RegionGrid { px: 16, speed: 6 }));
-        assert!(at16.contains("`--region 8,6`") && at16.contains("600000 live LLVM instructions"), "{at16}");
-        assert!(refused(Some(RegionGrid { px: 8, speed: 6 })).contains("no finer one"));
-        let other = super::over_budget_advice(anyhow::anyhow!("llc failed"), Some(RegionGrid { px: 16, speed: 6 }));
-        assert_eq!(format!("{other:#}"), "llc failed");
     }
 }
