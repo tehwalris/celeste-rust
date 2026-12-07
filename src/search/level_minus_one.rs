@@ -1037,7 +1037,7 @@ pub fn check_route<N: crate::search::rem::Rem>(inputs: &[u8], horizon: u32, s: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use celeste_core::arith::Fixed;
+    use celeste_core::arith::{Arithmetic, Fixed};
     use celeste_core::pico8_num::Pico8Num as P8;
 
     /// A table saved in a tree reads back as the tree's (its fingerprint
@@ -1070,7 +1070,7 @@ mod tests {
 
     fn hull(v: Val<Fixed>) -> (i32, i32) {
         let Val::Num(i) = v else { panic!("a number") };
-        (i.lo.to_bits() as i32, i.hi.to_bits() as i32)
+        (Fixed::lit(i.lo), Fixed::lit(i.hi))
     }
 
     fn lit(g: &mut Graph<Fixed>, raw: i32) -> NodeId {

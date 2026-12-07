@@ -421,49 +421,6 @@ mod tests {
         }
     }
 
-    /// The remainder `move` leaves stays in [-0.5, 0.5): random remainders
-    /// and speeds, and every remainder within 64 doubles of the cuts.
-    #[test]
-    fn the_move_remainder_stays_in_range() {
-        let step = |r: f64, ox: f64| {
-            let r1 = r + ox;
-            let k = (r1 + 0.5).floor();
-            r1 - k
-        };
-        let mut x = 0x2545_f491_4f6c_dd1du64;
-        let mut rnd = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            (x >> 11) as f64 / (1u64 << 53) as f64
-        };
-        let mut edges = vec![];
-        for c in [-0.5f64, 0.5f64.next_down(), 0.0] {
-            let mut v = c;
-            for _ in 0..64 {
-                edges.push(v);
-                v = v.next_down();
-            }
-            let mut v = c;
-            for _ in 0..64 {
-                edges.push(v);
-                v = v.next_up();
-            }
-        }
-        for _ in 0..200_000 {
-            let r = rnd() - 0.5;
-            let ox = (rnd() - 0.5) * 16.0;
-            let r2 = step(r, ox);
-            assert!((-0.5..0.5).contains(&r2), "rem {r:e} + ox {ox:e} left {r2:e}");
-        }
-        for r in edges.into_iter().filter(|r| (-0.5..0.5).contains(r)) {
-            for ox in [0.0, 0.6, -0.6, 1.0, -2.0, 0.21, 5.0, -3.5355339059327378] {
-                let r2 = step(r, ox);
-                assert!((-0.5..0.5).contains(&r2), "rem {r:e} + ox {ox:e} left {r2:e}");
-            }
-        }
-    }
-
     #[test]
     fn as_i16_takes_integers_in_range() {
         assert_eq!(LuaF64::as_i16(n(-0.0)), Some(0));

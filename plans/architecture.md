@@ -140,7 +140,7 @@ To the outer loop a state is opaque: `(shape, key, cell)`.
 
 `--arith fixed` (PICO-8's 16.16, the default and the real game) or `--arith
 float` (the TAS tools' Lua doubles: Celia's; `float-uct` for UCT's). It is a
-compile-time trait (`celeste_core::arith::Arith`; `Rem` for the remainder
+compile-time trait (`celeste_core::arith::Arithmetic`; `Rem` for the remainder
 model): the binary dispatches once, and a tree, kernel set and W of
 different arithmetics cannot mix. Fixed monomorphizes to the same code and
 bytes it had before. `rewrite dual` searches for a run valid in both.
@@ -150,10 +150,10 @@ Details: plans/float.md.
 interpreter, the kernels and the reference engine compute what the console
 computes or raise (in a kernel: decline the lane, a fatal coverage gap).
 The game never leaves 16.16, so every overflow, wrap, saturation and `x/0`
-is an error, for points and intervals alike. `Pico8Num` has no `+ - * /`
-operators: `checked_*`, and the console's `wrapping_*`/`saturating_*`
-spelled out for tests. The console's own values stay pinned by the
-`lua/probe` overflow corpora.
+is an error, for points and intervals alike. An interval is one type for
+both arithmetics, `arith::Interval<N>`, its operations the number's checked
+ones on its ends; `Pico8Num` has no `+ - * /` operators. The console's own
+values stay pinned by the `lua/probe` overflow corpora.
 
 ## The tracer and the kernel model
 
