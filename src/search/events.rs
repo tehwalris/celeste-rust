@@ -71,16 +71,14 @@ pub(crate) fn write(dir: &Path) -> Result<()> {
     write_events(dir, &EVENTS.lock().expect("the events"))
 }
 
-/// `events` written to `dir` (atomically).
+/// `events` written to `dir`.
 pub(crate) fn write_events(dir: &Path, events: &[Event]) -> Result<()> {
     let mut text = String::new();
     for e in events {
         text += &serde_json::to_string(e)?;
         text.push('\n');
     }
-    let (p, tmp) = (path(dir), path(dir).with_extension("jsonl.tmp"));
-    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &p).with_context(|| format!("writing {}", p.display()))
+    super::result::write_atomic(&path(dir), &text)
 }
 
 /// The events of the search in `dir`.

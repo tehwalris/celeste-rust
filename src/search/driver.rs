@@ -20,7 +20,7 @@ use crate::abstraction::Level;
 use crate::compiled::KernelLanes;
 use crate::frame::Visited;
 use crate::prune::MarkFilter;
-use crate::settings::{Run, Settings};
+use crate::settings::{Clock, Run, Settings};
 
 pub struct SearchSpec<'a> {
     /// The run's settings (a dual search's fixed half: real play).
@@ -65,23 +65,13 @@ pub fn run(spec: &SearchSpec) -> Result<SearchResult> {
         horizon: spec.horizon,
         ceiling: spec.ceiling,
         steps_per_frame: s.clock().per_frame,
-        levels: Vec::new(),
-        verdict: Verdict::BoundOnly,
-        optimal: None,
-        witness: None,
-        witness_file: None,
-        witness_path: None,
-        marks: None,
-        wall_s: 0.0,
-        peak_gb: 0.0,
-        error: None,
         dual: spec.dual.map(|f| DualResult { float: f.arith.to_string(), float_loading_jank: f.loading_jank, fixed_exit: None }),
+        ..Default::default()
     };
-    let verdict = match spec.dual {
+    res.verdict = match spec.dual {
         None => crate::with_arith!(s.arith, N => single::<N>(spec, &levels, &mut res)?),
         Some(float) => dual(spec, float, &levels, &mut res)?,
     };
-    res.verdict = verdict;
     res.wall_s = t0.elapsed().as_secs_f64();
     res.peak_gb = crate::metrics::peak_rss_gb();
     super::events::write(spec.dir)?;
@@ -111,22 +101,23 @@ fn single<N: KernelLanes>(spec: &SearchSpec, levels: &[Level], res: &mut SearchR
     if !tables(&[s], res) {
         return Ok(Verdict::LevelMinusOneRefused);
     }
-    let finish = if spec.bound_only { Finish::Bound } else { Finish::Concrete };
-    let solved = match run_levels::<N>(s, s.clock().steps(spec.horizon), levels, spec.dir, "", finish, Some(spec.dir), spec.prefer, res)? {
-        None => return Ok(Verdict::Refuted),
-        Some(solved) => solved,
-    };
-    let Some(w) = &solved.concrete else { return Ok(if spec.bound_only { Verdict::BoundOnly } else { Verdict::NoConcreteWin }) };
+    let Some((bound, arcs)) = run_levels::<N>(s, s.clock().steps(spec.horizon), levels, spec.dir, "", Some(spec.dir), spec.prefer, res)? else { return Ok(Verdict::Refuted) };
+    if spec.bound_only {
+        return Ok(Verdict::BoundOnly);
+    }
+    // At the LAST level only: a coarser level's bound is loose wherever its
+    // objects are (a try at it can cost most of a search), and the finer
+    // level decides anyway.
+    let Some(w) = concrete_search(&arcs.side()?, arcs.horizon, bound, spec.prefer)? else { return Ok(Verdict::NoConcreteWin) };
     let r = |a: i16, b: i16| if a == b { a.to_string() } else { format!("{a}..{b}") };
     let win_at = s.win_at.map_or(String::new(), |(x0, x1, y0, y1)| format!(" --win-at {},{}", r(x0, x1), r(y0, y1)));
     let last = res.levels.last().expect("a level");
     let header = format!(
         "# Room ({room}): the concrete witness of `rewrite search --level {} --frames {}`{win_at}.\n\
-         # Arc bound f{} (level {}, {}); no concrete win before f{} inside the winning sets (exhaustive).\n\
+         # Arc bound f{bound} (level {}, {}); no concrete win before f{} inside the winning sets (exhaustive).\n\
          # A balloon room's win may hold for some `rnd` draws only: replay with seeds.\n",
         spec.level,
         spec.horizon,
-        solved.arc,
         levels.len() - 1,
         last.spec,
         w.inputs.len()
@@ -137,13 +128,13 @@ fn single<N: KernelLanes>(spec: &SearchSpec, levels: &[Level], res: &mut SearchR
 
 /// The witness file `witness_frame_F.txt` (`header`, the inputs), recorded
 /// with its path.
-fn witness(dir: &Path, res: &mut SearchResult, w: &Witness, header: &str) -> Result<()> {
+fn witness(dir: &Path, res: &mut SearchResult, w: Witness, header: &str) -> Result<()> {
     let f = w.inputs.len();
     let path = dir.join(format!("witness_frame_{f}.txt"));
     std::fs::write(&path, format!("{header}{}\n", inputs_text(&w.inputs)))?;
     res.optimal = Some(f as u32);
-    res.witness = Some(w.inputs.clone());
-    res.witness_path = Some(w.cells.clone());
+    res.witness = Some(w.inputs);
+    res.witness_path = Some(w.cells);
     res.witness_file = Some(path.file_name().expect("a file").to_string_lossy().into_owned());
     Ok(())
 }
@@ -159,16 +150,14 @@ fn dual(spec: &SearchSpec, float: &Settings, levels: &[Level], res: &mut SearchR
     if !tables(&[cfg, float], res) {
         return Ok(Verdict::LevelMinusOneRefused);
     }
-    let Some(sx) = run_levels::<P8>(cfg, steps, levels, &spec.dir.join("fixed"), "fixed/", Finish::Arcs, None, spec.prefer, res)? else { return Ok(Verdict::Refuted) };
+    let Some((bx, ax)) = run_levels::<P8>(cfg, steps, levels, &spec.dir.join("fixed"), "fixed/", None, spec.prefer, res)? else { return Ok(Verdict::Refuted) };
     // The marks record: the float half's (the count's).
-    let Some(sf) = run_levels::<LuaF64>(float, steps, levels, &spec.dir.join("float"), "float/", Finish::Arcs, Some(spec.dir), spec.prefer, res)? else { return Ok(Verdict::Refuted) };
-    let (bx, bf) = (sx.arc, sf.arc);
+    let Some((bf, af)) = run_levels::<LuaF64>(float, steps, levels, &spec.dir.join("float"), "float/", Some(spec.dir), spec.prefer, res)? else { return Ok(Verdict::Refuted) };
     let bound = bx.max(bf);
     println!("DUAL BOUND: no dual win before f{bound} (the fixed half's arc bound f{bx}, the float half's f{bf})");
     if spec.bound_only {
         return Ok(Verdict::BoundOnly);
     }
-    let (ax, af) = (sx.arcs.expect("kept"), sf.arcs.expect("kept"));
     let Some(w) = super::dual::search(&super::dual::Half { arcs: &ax, settings: cfg }, &super::dual::Half { arcs: &af, settings: float }, bound, spec.prefer)? else { return Ok(Verdict::NoConcreteWin) };
     super::dual::replay::<P8, LuaF64>(&w, cfg, float)?;
     let f = w.inputs.len();
@@ -180,32 +169,21 @@ fn dual(spec: &SearchSpec, float: &Settings, levels: &[Level], res: &mut SearchR
     );
     // Its path: the float half's cells along it.
     let cells = super::replay::Replay::<LuaF64>::of(&w.inputs, None, float)?.win_cells(float.clock())?;
-    witness(spec.dir, res, &Witness { inputs: w.inputs.clone(), cells }, &header)?;
+    witness(spec.dir, res, Witness { inputs: w.inputs, cells }, &header)?;
     if let Some(d) = &mut res.dual {
         d.fixed_exit = Some(w.fixed_exit);
     }
     Ok(Verdict::Optimal)
 }
 
-/// How a search's LAST level ends (`run_levels`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Finish {
-    /// The concrete search inside its W: the witness.
-    Concrete,
-    /// The arc bound only (`--no-witness`).
-    Bound,
-    /// Its arcs kept for the dual search (`search::dual`).
-    Arcs,
-}
-
-/// THE LEVEL LOOP of a search and of `check known`: per level `(level,
-/// clock, horizon in steps)` (coarsest first) `step(li, last, filter)`,
-/// `filter` the previous level's arc marks (`MarkFilter`); a level's marks
-/// (`Some`) go to the next, `None` ends the loop.
-fn for_levels<N: Rem>(levels: &[(Level, crate::settings::Clock, u32)], mut step: impl FnMut(usize, bool, Option<&MarkFilter<N>>) -> Result<Option<Visited<N>>>) -> Result<()> {
+/// THE LEVEL LOOP of a search and of `check known`: per level (coarsest
+/// first) `step(li, last, filter)`, `filter` the previous level's arc marks
+/// (`MarkFilter`, to the horizon `steps`); a level's marks (`Some`) go to the
+/// next, `None` ends the loop.
+fn for_levels<N: Rem>(levels: &[Level], clock: Clock, steps: u32, mut step: impl FnMut(usize, bool, Option<&MarkFilter<N>>) -> Result<Option<Visited<N>>>) -> Result<()> {
     let mut prev: Option<Visited<N>> = None;
-    for (li, &(_, clock, steps)) in levels.iter().enumerate() {
-        let filter = prev.as_ref().map(|m| MarkFilter::new(m, levels[li - 1].0, clock, steps));
+    for li in 0..levels.len() {
+        let filter = prev.as_ref().map(|m| MarkFilter::new(m, levels[li - 1], clock, steps));
         match step(li, li + 1 == levels.len(), filter.as_ref())? {
             Some(marks) => prev = Some(marks),
             None => break,
@@ -215,10 +193,11 @@ fn for_levels<N: Rem>(levels: &[(Level, crate::settings::Clock, u32)], mut step:
 }
 
 /// The LEVELS of a search under `base`, each a forward and its arc phase,
-/// recorded in `res.levels` (dirs under `prefix`); the last ends as `finish`
-/// says; with `record` the final level's marks go to that directory
-/// (`result::marks_path`, `res.marks`). `None`: a level's arc phase REFUTED
-/// the horizon.
+/// recorded in `res.levels` (dirs under `prefix`); with `record` the final
+/// level's marks go to that directory (`result::marks_path`, `res.marks`).
+/// The last level's optimum in the rotation graph, a lower bound on the
+/// game's (frames), and its arcs; `None`: a level's arc phase REFUTED the
+/// horizon.
 #[allow(clippy::too_many_arguments)]
 fn run_levels<N: KernelLanes>(
     cfg: &Settings,
@@ -226,11 +205,10 @@ fn run_levels<N: KernelLanes>(
     levels: &[Level],
     base: &Path,
     prefix: &str,
-    finish: Finish,
     record: Option<&Path>,
     prefer: Option<&[u8]>,
     res: &mut SearchResult,
-) -> Result<Option<Solved<N>>> {
+) -> Result<Option<(u32, Arcs<N>)>> {
     // A ceiling is a KNOWN solution's: its route exits by it, or the checks
     // of it below would have nothing to check and pass.
     if let Some(inputs) = prefer.filter(|_| res.ceiling) {
@@ -238,8 +216,7 @@ fn run_levels<N: KernelLanes>(
         anyhow::ensure!(exit.is_some(), "--ceiling {}: the known route (--prefer, {} inputs) does not exit by it ({})", res.horizon, inputs.len(), cfg.arith);
     }
     let mut solved = None;
-    let clocked: Vec<(Level, crate::settings::Clock, u32)> = levels.iter().map(|&l| (l, cfg.clock(), steps)).collect();
-    for_levels::<N>(&clocked, |li, last, filter| {
+    for_levels::<N>(levels, cfg.clock(), steps, |li, last, filter| {
         let (lvl, dir) = (levels[li], base.join(format!("level{li:02}")));
         // THE FORWARD. Level 0's tree is reused or extended (`grow_tree`
         // refuses one filtered by level -1 below this horizon); a finer
@@ -268,17 +245,10 @@ fn run_levels<N: KernelLanes>(
         eprintln!("[search] level {li} ({lvl}): forward to f{steps} in {forward_s:.1} s; first win {first_win:?}");
         super::events::record(super::events::Event::Level { spec: lvl.to_string(), forward_s });
         crate::metrics::mem_phase("forward");
-        // THE ARC PHASE (the final level's marks recorded), and the concrete
-        // search at the LAST level only: a coarser level's bound is loose
-        // wherever its objects are (a try at it can cost most of a search),
-        // and the finer level decides anyway.
+        // THE ARC PHASE (the final level's marks recorded).
         let known = prefer.map(|inputs| super::known::Route { inputs, filter, hulls: false });
         let (arcs, marks, _) = arc_level::<N>(&dir, &run, steps, !last, record, known.as_ref())?;
-        let bound = arcs.bound(cfg.clock());
-        let concrete = match bound {
-            Some(b) if last && finish == Finish::Concrete => concrete_level(&arcs, b, prefer)?,
-            _ => None,
-        };
+        let bound = arcs.bound();
         let tree = format!("{prefix}level{li:02}");
         if record.is_some() && (last || bound.is_none()) {
             res.marks = Some(tree.clone());
@@ -287,21 +257,11 @@ fn run_levels<N: KernelLanes>(
         let Some(arc) = bound else { return Ok(None) };
         println!("ARC BOUND: no win before f{arc} (level {li}, {lvl}: remainder-exact, the level's objects over-approximated)");
         if last {
-            solved = Some(Solved { arc, concrete, arcs: (finish == Finish::Arcs).then_some(arcs) });
+            solved = Some((arc, arcs));
         }
         Ok(marks)
     })?;
     Ok(solved)
-}
-
-/// A search's last level, its horizon not refuted.
-pub(crate) struct Solved<N: Rem> {
-    /// The rotation graph's optimum, a lower bound on the game's, in FRAMES.
-    pub(crate) arc: u32,
-    /// The concrete optimum and its witness, when asked for and found.
-    pub(crate) concrete: Option<Witness>,
-    /// Its arcs, kept for a dual search's half (`Finish::Arcs`).
-    pub(crate) arcs: Option<Arcs<N>>,
 }
 
 /// A level's arc phase as the concrete searches read it: W, the tree's
@@ -326,8 +286,8 @@ impl<N: Rem> Arcs<N> {
     /// The optimum in FRAMES, a lower bound on the game's: a win at step s
     /// is during the frame it completes (a frame's win is a win at its last
     /// step at the latest). `None`: the horizon is refuted.
-    pub(crate) fn bound(&self, clock: crate::settings::Clock) -> Option<u32> {
-        self.steps.map(|k| clock.frame_of(k))
+    pub(crate) fn bound(&self) -> Option<u32> {
+        self.steps.map(|k| self.run.settings.clock().frame_of(k))
     }
 
     /// The level's states as the concrete searches admit them.
@@ -453,12 +413,6 @@ fn arc_level<N: KernelLanes>(dir: &Path, run: &Run, horizon: u32, next: bool, re
     Ok((arcs, marks, exit))
 }
 
-/// THE CONCRETE SEARCH of a search's last level (inside its W, from the arc
-/// bound `bound`): its witness.
-fn concrete_level<N: KernelLanes>(arcs: &Arcs<N>, bound: u32, prefer: Option<&[u8]>) -> Result<Option<Witness>> {
-    concrete_search(&arcs.side()?, arcs.horizon, bound, prefer)
-}
-
 /// A finished search's record (`result.json` in `search_dir`) and the trees
 /// of the levels it ran, in its order (a dual search's halves, fixed
 /// first): each one's directory and run (its record's, with the run's own
@@ -495,16 +449,16 @@ pub fn check_known(dir: &Path, inputs: &[u8], horizon: Option<u32>, run: &Settin
 
 fn check_known_in<N: KernelLanes>(trees: &[(std::path::PathBuf, Run)], inputs: &[u8], horizon: u32) -> Result<()> {
     let t0 = std::time::Instant::now();
-    let clocked: Vec<(Level, crate::settings::Clock, u32)> = trees.iter().map(|(_, r)| (r.level, r.settings.clock(), r.settings.clock().steps(horizon))).collect();
-    for_levels::<N>(&clocked, |li, last, filter| {
+    let levels: Vec<Level> = trees.iter().map(|(_, run)| run.level).collect();
+    let clock = trees[0].1.settings.clock();
+    let steps = clock.steps(horizon);
+    for_levels::<N>(&levels, clock, steps, |li, last, filter| {
         let (dir, tree) = &trees[li];
-        let (cfg, lvl) = (&*tree.settings, tree.level);
-        let steps = cfg.clock().steps(horizon);
-        anyhow::ensure!(crate::frame::tree_ends_by::<N>(dir, steps, cfg.threads())?.is_some(), "{}: no tree through step {steps} (run the search first)", dir.display());
+        anyhow::ensure!(crate::frame::tree_ends_by::<N>(dir, steps, tree.settings.threads())?.is_some(), "{}: no tree through step {steps} (run the search first)", dir.display());
         let route = super::known::Route { inputs, filter, hulls: true };
         let (arcs, marks, known) = arc_level::<N>(dir, tree, steps, !last, None, Some(&route))?;
         let f = known.ok_or_else(|| anyhow::anyhow!("the known route does not exit by f{horizon}: nothing to check"))?;
-        println!("[check known] level {li} ({lvl}): the known route (exit f{f}) survives (arc bound {:?})", arcs.bound(cfg.clock()));
+        println!("[check known] level {li} ({}): the known route (exit f{f}) survives (arc bound {:?})", tree.level, arcs.bound());
         Ok(marks)
     })?;
     println!("[check known] every level passes ({:.1} s)", t0.elapsed().as_secs_f64());
