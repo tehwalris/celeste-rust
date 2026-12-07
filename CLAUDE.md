@@ -197,8 +197,9 @@ budget): a change keeps them byte-identical, or re-pins them on evidence.
   process-global state; under cargo test the suite once took 70-85 minutes
   on one core).
 - **Never use `--release` for tests or tools** (`lto = "fat"`: ~100 s
-  relink after any edit). Tests and diagnostics use the `quick` profile;
-  `--release` is for the gate and benchmarks. Never make
+  relink after any edit). Tests and diagnostics use the `quick` profile,
+  which has the debug assertions and overflow checks a release build leaves
+  out; `--release` is for the gate and benchmarks. Never make
   `[profile.release]` cheaper: it silently reprices every recorded result.
 - **Every `#[ignore]` names the tier that runs it** (`slow, ` t2;
   `pre-merge, ` `all`; `local, ` `./check.sh local`): t0's "N skipped" are

@@ -211,6 +211,17 @@ of `src/`):
   runs ~1.2x slower; warm, t1 41 -> 51 s and t2 104 -> 126 s (load ~20). The
   release build is the perf tier's and is not this profile: the crate cut
   moved its three frames by 0.01-0.02%.
+- DEBUG ASSERTIONS AND OVERFLOW CHECKS are on in it (2026-12-07; std's own
+  checks of unsafe code come with them), so every tier but `perf` runs with
+  them, the real searches too; a release build has neither. Before, no tier had:
+  from `55bc78f0` (2026-10-25) any forward died at its first decode where they
+  were on (the decoder made a block before its columns, against `Rt2::new`'s
+  own assertion; the block it returned was whole), so the storage's, the
+  hulls' and the arcs' assertions had checked nothing for six weeks. They all
+  hold. Cost: `--content t1:frame-r62h` after a storage edit 11.3 -> 12.8 s,
+  after a tracer edit 32.7 -> 36.3; t1 36 -> 45 s, t2 62 -> 71, real 92 ->
+  100, `kernels` 102 -> 165, `all` 10.0 -> 12.0 min. In the RELEASE build they
+  would cost 27-34% of a step's instructions (11-18% of its wall).
 - Unit tests: `cargo nextest run <filter>` (debug, incremental) after a
   storage edit builds its test binary in ~2.5 s (`-p celeste-rust --lib`:
   2 s; `-p celeste-tracer` for the tracer's own tests: 4.6 s after a tracer
