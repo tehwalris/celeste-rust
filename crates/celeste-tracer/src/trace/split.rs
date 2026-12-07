@@ -638,11 +638,13 @@ fn rebuild_all<A: GraphArith>(d: &mut Symbolic<A>, roots: &[NodeId], subst: &[(N
     // With the conditions its nodes were evaluated under.
     let cone = d.graph.cone_with(roots, |n| d.frame.evaluated.get(n));
     let mut map: rustc_hash::FxHashMap<NodeId, NodeId> = subst.iter().copied().collect();
-    let mut changed = vec![false; d.graph.len()];
-    subst.iter().for_each(|(n, _)| changed[*n as usize] = true);
+    // The nodes `map` holds, a bit each.
+    let mut changed = vec![0u64; d.graph.len().div_ceil(64)];
+    let is = |changed: &[u64], n: NodeId| changed[n as usize / 64] >> (n % 64) & 1 == 1;
+    subst.iter().for_each(|(n, _)| changed[*n as usize / 64] |= 1 << (n % 64));
     for &i in &cone {
         let args = &d.graph.get(i).args;
-        if changed[i as usize] || !args.iter().any(|a| changed[*a as usize]) {
+        if is(&changed, i) || !args.iter().any(|a| is(&changed, *a)) {
             continue;
         }
         let mapped: Args = args.iter().map(|a| *map.get(a).unwrap_or(a)).collect();
@@ -658,9 +660,9 @@ fn rebuild_all<A: GraphArith>(d: &mut Symbolic<A>, roots: &[NodeId], subst: &[(N
             None => d.graph.fold(op, mapped),
         };
         map.insert(i, n);
-        changed[i as usize] = true;
+        changed[i as usize / 64] |= 1 << (i % 64);
     }
-    let moved: Vec<(NodeId, NodeId)> = cone.iter().filter(|i| changed[**i as usize]).filter_map(|i| Some((map[i], d.frame.evaluated.get(*i)?))).collect();
+    let moved: Vec<(NodeId, NodeId)> = cone.iter().filter(|i| is(&changed, **i)).filter_map(|i| Some((map[i], d.frame.evaluated.get(*i)?))).collect();
     for (n, at) in moved {
         let at = *map.get(&at).unwrap_or(&at);
         d.evaluated_at(&n, &at);
