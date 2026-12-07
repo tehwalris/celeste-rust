@@ -627,7 +627,6 @@ impl<N: Arithmetic> Plan<N> {
     pub(super) fn of(bodies: &[BodyReads<N>]) -> Plan<N> {
         let mut p = Plan { shapes: Vec::new(), reads: Vec::new(), body_reads: Vec::new(), arcs: Vec::new(), pos: Vec::new(), columns: Vec::new(), bodies: Vec::with_capacity(bodies.len()) };
         let (mut shapes, mut reads, mut arcs, mut pos, mut columns) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        let mut arc_sets: Vec<ArcSlots> = Vec::new();
         for b in bodies {
             let shape = intern(&mut p.shapes, &mut shapes, b.shape);
             let first = p.body_reads.len() as u32;
@@ -635,11 +634,10 @@ impl<N: Arithmetic> Plan<N> {
                 let r = intern(&mut p.reads, &mut reads, (shape, f.clone()));
                 p.body_reads.push(r);
             }
-            let n = arc_sets.len();
-            let arc = intern(&mut arc_sets, &mut arcs, b.arc);
-            if arc as usize == n {
+            let arc = *arcs.entry(b.arc).or_insert_with(|| {
                 p.arcs.push((b.arc, b.outcome));
-            }
+                p.arcs.len() as u32 - 1
+            });
             let ps = intern(&mut p.pos, &mut pos, b.pos);
             let column = intern(&mut p.columns, &mut columns, (shape, ps));
             p.bodies.push(BodyPlan { shape, reads: first..p.body_reads.len() as u32, arc, pos: ps, column });

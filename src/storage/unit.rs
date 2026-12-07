@@ -13,6 +13,7 @@ use super::cells;
 use super::decode::Skeletons;
 use super::route::{Chunk, Routes, UnitBundles};
 use super::visited::Key;
+use crate::compiled::asm_kernel::{RawWords, RAW_WORDS};
 use crate::search::rem::{Pair, Rem};
 use celeste_engine::exact::{is_provisional, KeySpace, MissKey, Provisional, RowKey};
 
@@ -196,23 +197,22 @@ struct Xfers<'a, N: Rem> {
     base: &'a super::edges::XferTable<N>,
     first_new: u32,
     ids: FxHashMap<Pair<N>, u32>,
-    /// Per local id its pair (the pushes').
+    /// Per local id its pair, for the pushes (read without a lock); and for
+    /// the gather.
     pairs: Vec<Pair<N>>,
-    cache: Vec<(crate::compiled::asm_kernel::RawWords<N>, u32)>,
-    /// The worker's table of local transfers (the gather reads it), its length.
     tab: &'a std::sync::RwLock<Vec<Pair<N>>>,
-    len: u32,
+    cache: Vec<(RawWords<N>, u32)>,
 }
 
 impl<'a, N: Rem> Xfers<'a, N> {
     fn new(base: &'a super::edges::XferTable<N>, tab: &'a std::sync::RwLock<Vec<Pair<N>>>) -> Self {
-        Xfers { base, first_new: u32::try_from(base.pairs.len()).expect("transfers past u32"), ids: Default::default(), pairs: Vec::new(), cache: Vec::new(), tab, len: 0 }
+        Xfers { base, first_new: u32::try_from(base.pairs.len()).expect("transfers past u32"), ids: Default::default(), pairs: Vec::new(), tab, cache: Vec::new() }
     }
 
     /// `id` through a direct-mapped raw -> id cache: few distinct transfers
     /// a frame, one lookup an emitted lane.
     #[inline]
-    fn id_raw(&mut self, worker: u32, words: &crate::compiled::asm_kernel::RawWords<N>, decode: impl FnOnce(&crate::compiled::asm_kernel::RawWords<N>) -> Pair<N>) -> u32 {
+    fn id_raw(&mut self, words: &RawWords<N>, decode: impl FnOnce(&RawWords<N>) -> Pair<N>) -> u32 {
         let mut h = 0u64;
         for pair in words.chunks_exact(2) {
             // 16.16's word is `lo << 32 | hi` (`Arithmetic::word`, `fold`).
@@ -220,31 +220,30 @@ impl<'a, N: Rem> Xfers<'a, N> {
         }
         let slot = (h as usize) & (XFER_CACHE - 1);
         if self.cache.is_empty() {
-            self.cache = vec![([N::Raw::default(); crate::compiled::asm_kernel::RAW_WORDS], u32::MAX); XFER_CACHE];
+            self.cache = vec![([N::Raw::default(); RAW_WORDS], u32::MAX); XFER_CACHE];
         }
         let (w, id) = &self.cache[slot];
         if *id != u32::MAX && w == words {
             return *id;
         }
-        let id = self.id(worker, decode(words));
+        let id = self.id(decode(words));
         self.cache[slot] = (*words, id);
         id
     }
 
     /// The pair `t`'s id: its global one if the tree's table holds it, else
     /// this worker's local one (interned on first use).
-    fn id(&mut self, worker: u32, t: Pair<N>) -> u32 {
+    fn id(&mut self, t: Pair<N>) -> u32 {
         if let Some(g) = self.base.find(&t) {
             return g;
         }
         if let Some(&id) = self.ids.get(&t) {
             return id;
         }
-        let id = self.first_new.checked_add(self.len).unwrap_or_else(|| panic!("worker {worker}: {} transfers past the table's {}", self.len, self.first_new));
+        let id = self.first_new.checked_add(self.pairs.len() as u32).expect("transfers past u32");
         self.tab.write().expect("a transfer table").push(t);
-        self.len += 1;
-        self.ids.insert(t, id);
         self.pairs.push(t);
+        self.ids.insert(t, id);
         id
     }
 
@@ -262,7 +261,7 @@ impl<'a, N: Rem> Xfers<'a, N> {
 pub(crate) struct RouteIds<'a> {
     routes: &'a Routes,
     ids: FxHashMap<(u64, u32), u32>,
-    slots: FxHashMap<u32, (u64, u32)>,
+    slots: FxHashMap<u32, u32>,
     last: (u64, u32, u32),
 }
 
@@ -281,7 +280,7 @@ impl<'a> RouteIds<'a> {
             None => {
                 let r = self.routes.id(shape, slot);
                 self.ids.insert((shape, slot), r);
-                self.slots.insert(r, (shape, slot));
+                self.slots.insert(r, slot);
                 r
             }
         };
@@ -289,7 +288,7 @@ impl<'a> RouteIds<'a> {
         r
     }
 
-    fn slot(&self, route: u32) -> (u64, u32) {
+    fn slot(&self, route: u32) -> u32 {
         *self.slots.get(&route).expect("a route this worker made")
     }
 }
@@ -586,13 +585,13 @@ impl<'a, N: Rem> UnitSink<'a, N> {
 
     /// A transfer's id through a direct-mapped raw -> id cache (`Xfers`).
     #[inline]
-    pub(crate) fn xfer_id_raw(&mut self, words: &crate::compiled::asm_kernel::RawWords<N>, decode: impl FnOnce(&crate::compiled::asm_kernel::RawWords<N>) -> Pair<N>) -> u32 {
-        self.xfers.id_raw(self.worker, words, decode)
+    pub(crate) fn xfer_id_raw(&mut self, words: &RawWords<N>, decode: impl FnOnce(&RawWords<N>) -> Pair<N>) -> u32 {
+        self.xfers.id_raw(words, decode)
     }
 
     /// The transfers this worker has met (its table's length).
     pub(crate) fn xfers_met(&self) -> usize {
-        self.xfers.len as usize
+        self.xfers.pairs.len()
     }
 
     /// The buffer of `shape` in `bufs` (made over `template`).
@@ -747,7 +746,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         // Its buffers (verdicts, the key check) hold the row as it is.
         let template = Template::of_row(&w);
         // One lane's: the state reached from unit lane `lane`.
-        let xfer = self.xfers.id(self.worker, pair);
+        let xfer = self.xfers.id(pair);
         let mut targets = Targets { cells: [cell; 16], ..Default::default() };
         self.targets(w.shape_hash(), 1, &[lane], &mut targets);
         self.guards.reference = true;
@@ -773,7 +772,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         let sources: std::sync::Arc<[(u32, Key)]> = self.src.unit_sources.as_slice().into();
         buckets.sort_unstable_by_key(|b| b.0);
         for (route, targets, bundles) in buckets {
-            let (_, slot) = self.routes.slot(route);
+            let slot = self.routes.slot(route);
             let (pushes, src_regions) = self.pusher.pushes(&self.src, &self.xfers, self.unit, slot, &targets, &bundles);
             self.outbox.push(Chunk { route, unit: self.unit, worker: self.worker, targets, pushes, sources: sources.clone(), bundles, src_regions });
         }
