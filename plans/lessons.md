@@ -312,8 +312,9 @@ sounds like one of these. The full write-ups are in git history.
   interval wrap (shaking floors never fell). Out of memory since the fix.
 - **Exact speed at level 0 in spring rooms** (room (2,0)): OOM at 90 GB in
   f79, +18% a frame. Fixed by `h` + level -1.
-- **Level -1 for every room** (reverted `4b31c1b`): did not rescue room
-  (6,0), whose every frame is new with exact platforms (d 31 against 46).
+- **Level -1 for every room** (reverted `4b31c1b`; on in every room since
+  2026-12-06, the platforms' tuples enumerated): did not rescue room (6,0),
+  whose every frame is new with exact platforms (d 31 against 46).
 - **Coarser level 0 for platforms by buckets**: OOM building kernels past
   60 GB. Platforms needed `p` (until `p` itself went: below).
 - **Platforms widened by `p`, decided per "platform world"** (2026-09-29 ..
