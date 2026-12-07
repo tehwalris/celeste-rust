@@ -231,6 +231,7 @@ pub fn aligned<D: Domain>(t: &State<D>, f: &State<D>) -> bool {
 
 /// What a merge compares and pairs a state by: its shape, and the canonical
 /// order of its reachable objects.
+#[derive(PartialEq)]
 pub struct Canon {
     shape: Shape,
     order: Vec<Root>,
@@ -269,8 +270,10 @@ fn merge_inner<D: Domain>(
     if t.frag != f.frag {
         return Ok(None);
     }
-    if matches!(sides, Sides::Canon(ct, cf) if ct.shape != cf.shape) {
-        return Ok(None);
+    match sides {
+        Sides::Canon(ct, cf) if ct.shape != cf.shape => return Ok(None),
+        Sides::Canon(..) => {}
+        Sides::Aligned => debug_assert!(Canon::of(t) == Canon::of(f), "aligned states are of one shape, numbered alike"),
     }
     // Two rooms are two successors, whatever their shapes.
     if !same_room(t, f) {

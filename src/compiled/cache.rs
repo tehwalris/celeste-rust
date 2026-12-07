@@ -377,8 +377,9 @@ mod tests {
     }
 
     /// CACHED = FRESH: per case, two fresh builds store the same files
-    /// (recipes and code, byte for byte); a build after them loads the set; one
-    /// whose set is gone traces it again and compiles nothing; one that finds
+    /// (recipes and code, byte for byte; `r0sx`: its walk); a build after them
+    /// loads the set; one whose set is gone traces it again (`r0sx`: lowers the
+    /// stored walk) and compiles nothing; one that finds
     /// a kernel's code damaged compiles that kernel. Each has the same kernel
     /// text and the same KEY LAYOUTS. Room (1,0) r0sx, and room (6,0) r0sxf
     /// split, whose ten platforms are one joint field (`shape::JOINT`).
@@ -396,6 +397,7 @@ mod tests {
             let files = stores[0].files();
             assert!(files == stores[1].files(), "room {:?}: two fresh builds store the same files", s.room);
             let n = fresh[0].len() as u64;
+            assert_eq!(files.iter().filter(|f| f.0.ends_with(".walk")).count(), (*level == "r0sx") as usize, "the exact level's walk is kept");
             assert!(files.iter().any(|f| f.0 == set) && fresh[0].set().compiled > 0 && !fresh[0].set().hit, "a fresh build traces and compiles its set");
             let is_the_fresh_one = |what: &str, r: &Registry<Pico8Num>| {
                 assert_eq!(r.text_digest(), fresh[0].text_digest(), "room {:?}, {what}: the kernels are the fresh ones", s.room);
