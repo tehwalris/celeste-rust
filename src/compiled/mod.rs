@@ -1,4 +1,4 @@
-//! ONE frame of the abstract search: `FrameEngine`, the runtime-assembled
+//! ONE frame of the abstract search: `Kernels`, the runtime-assembled
 //! ASM kernels (`asm_kernel`) over the engine's columnar blocks.
 
 use anyhow::Result;
@@ -37,13 +37,10 @@ pub struct Kernels<N: KernelLanes> {
     registry: std::sync::OnceLock<Registry<N>>,
 }
 
-/// 16.16's kernels: the real game's.
-pub type FrameEngine = Kernels<celeste_core::pico8_num::Pico8Num>;
-
 impl<N: KernelLanes> Kernels<N> {
     /// The engine of `run` (its start room, its frames at its level).
-    pub fn new(run: &crate::settings::Run) -> Result<Self> {
-        Ok(Kernels { run: run.clone(), registry: std::sync::OnceLock::new() })
+    pub fn new(run: &crate::settings::Run) -> Self {
+        Kernels { run: run.clone(), registry: std::sync::OnceLock::new() }
     }
 
     fn registry(&self) -> &Registry<N> {

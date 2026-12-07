@@ -3,7 +3,7 @@
 //! exact key and its cell (plans/architecture.md "Keys"), so the storage
 //! holds keys and cells only:
 //!
-//!   * every value cell is a key field (`exact::ShapeKeys::value_cells`);
+//!   * every value cell is a key field (`shape::Layout::value_cells`);
 //!   * the position's `x`/`y` keep only their fraction in the key
 //!     (`Code::of_pos`); the whole pixels are the cell's, less the room offset
 //!     (`cells::room_offset` of the row's own `room.x/y`);

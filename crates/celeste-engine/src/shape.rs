@@ -438,11 +438,6 @@ impl Layout {
         self.hash
     }
 
-    #[inline]
-    pub fn sig(&self) -> &Arc<[u32]> {
-        &self.sig
-    }
-
     /// The position's `x`/`y` cells (`Anchors::position`).
     #[inline]
     pub fn pos(&self) -> Option<(u32, u32)> {
@@ -463,12 +458,6 @@ impl Layout {
     #[inline]
     pub fn cells(&self) -> usize {
         self.roles.len()
-    }
-
-    /// The cells the fields go by (a dictionary each), in order.
-    #[inline]
-    pub fn keyed(&self) -> &[u32] {
-        &self.keyed
     }
 
     /// The fields: the cell each goes by and its cells (the joint field's
@@ -555,7 +544,7 @@ mod tests {
         let l = Layout::from_record(&rec).expect("a layout");
         let roles: Vec<KeyRole> = (0..6).map(|c| l.role(c)).collect();
         assert_eq!(roles, [KeyRole::Joint(0), KeyRole::Structure, KeyRole::Position, KeyRole::Position, KeyRole::Value, KeyRole::Joint(1)]);
-        assert_eq!(l.keyed(), [0, 2, 3, 4]);
+        assert_eq!(l.fields().map(|f| f.0).collect::<Vec<_>>(), [0, 2, 3, 4]);
         assert_eq!(l.value_cells().collect::<Vec<_>>(), [0, 2, 3, 4, 5]);
         assert_eq!(l.record(), rec);
         let x = P8::from_raw(0x0003_8000);

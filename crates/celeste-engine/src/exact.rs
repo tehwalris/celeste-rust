@@ -3,7 +3,7 @@
 //!
 //! A FIELD is one value cell, or the JOINT field's several (`shape::JOINT`),
 //! whose codes are the tuples of its members' codes. It is named by its first
-//! cell (`Layout::keyed`): the dictionary, the bit runs and the records go by
+//! cell (`Layout::fields`): the dictionary, the bit runs and the records go by
 //! it. Bits once given to a field never move and an old index is zero in a
 //! field's later bits, so a key never changes as the dictionaries grow.
 
@@ -260,16 +260,6 @@ impl<N: Arithmetic> FieldDict<N> {
         self.codes.len() / self.width
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.codes.is_empty()
-    }
-
-    /// Its cells: 1, or the joint field's members.
-    #[inline]
-    pub fn width(&self) -> usize {
-        self.width
-    }
-
     /// A one-cell field's code at `idx`.
     pub fn code(&self, idx: u32) -> Code<N> {
         debug_assert_eq!(self.width, 1, "a joint field's code is a tuple");
@@ -462,7 +452,7 @@ pub struct ShapeRecord {
     pub joint: Vec<u32>,
 }
 
-/// One shape's dictionaries, by the cell a field goes by (`Layout::keyed`).
+/// One shape's dictionaries, by the cell a field goes by (`Layout::fields`).
 #[derive(Clone, Debug)]
 pub struct ShapeKeys<N: Arithmetic> {
     layout: std::sync::Arc<Layout>,
@@ -503,26 +493,6 @@ impl<N: Arithmetic> ShapeKeys<N> {
     /// members in slot order) and its dictionary, in order.
     pub fn fields(&self) -> impl Iterator<Item = (u32, &[u32], &FieldDict<N>)> + '_ {
         self.layout.fields().map(|(c, cells)| (c, cells, self.field(c as usize).expect("a field goes by its cell")))
-    }
-
-    pub fn bits(&self) -> u32 {
-        self.next_bit
-    }
-
-    pub fn value_cells(&self) -> impl Iterator<Item = u32> + '_ {
-        self.layout.value_cells()
-    }
-
-    /// Value cell `c`'s code in key `k` (`None`: an index past its
-    /// dictionary).
-    pub fn code_in(&self, c: u32, k: Key) -> Option<Code<N>> {
-        let (f, slot) = match self.layout.role(c) {
-            KeyRole::Structure => return None,
-            KeyRole::Joint(slot) => (self.joint()?, slot as usize),
-            KeyRole::Value | KeyRole::Position => (self.field(c as usize)?, 0),
-        };
-        let i = f.index_in(k);
-        ((i as usize) < f.len()).then(|| f.row(i)[slot])
     }
 }
 
@@ -626,10 +596,6 @@ pub struct KeyAdditions<N: Arithmetic> {
 }
 
 impl<N: Arithmetic> KeyAdditions<N> {
-    pub fn is_empty(&self) -> bool {
-        self.shapes.is_empty() && self.codes.is_empty() && self.runs.is_empty()
-    }
-
     pub fn extend(&mut self, other: KeyAdditions<N>) {
         self.shapes.extend(other.shapes);
         self.codes.extend(other.codes);
@@ -663,19 +629,6 @@ impl<N: Arithmetic> KeySpace<N> {
         self.gen
     }
 
-    /// Bytes its dictionaries hold (approximately: their vectors' room).
-    pub fn alloc_bytes(&self) -> usize {
-        let field = |f: &FieldDict<N>| {
-            std::mem::size_of::<FieldDict<N>>()
-                + f.codes.capacity() * std::mem::size_of::<Code<N>>()
-                + f.rows.capacity() * (std::mem::size_of::<(Box<[Code<N>]>, u32)>() + f.width * std::mem::size_of::<Code<N>>())
-                + f.num_slots.capacity() * std::mem::size_of::<NumSlot<N>>()
-                + f.others.capacity() * std::mem::size_of::<(Code<N>, u32)>()
-                + f.runs.capacity() * 2
-        };
-        self.shapes.values().map(|s| s.fields.iter().flatten().map(field).sum::<usize>() + s.fields.capacity() * std::mem::size_of::<Option<FieldDict<N>>>()).sum()
-    }
-
     fn bump(&mut self) {
         self.gen = GEN.fetch_add(1, Ordering::Relaxed);
     }
@@ -683,10 +636,6 @@ impl<N: Arithmetic> KeySpace<N> {
     #[inline]
     pub fn shape(&self, hash: u64) -> Option<&ShapeKeys<N>> {
         self.shapes.get(&hash)
-    }
-
-    pub fn shapes(&self) -> impl Iterator<Item = &ShapeKeys<N>> {
-        self.shapes.values()
     }
 
     pub fn max_bits(&self) -> u32 {
@@ -1110,7 +1059,9 @@ mod tests {
 
     /// Every value cell's code in a key.
     fn decode(s: &ShapeKeys<P8>, k: Key) -> Vec<(u32, Code<P8>)> {
-        s.value_cells().map(|c| (c, s.code_in(c, k).expect("an index of the dictionary"))).collect()
+        let mut codes: Vec<(u32, Code<P8>)> = s.fields().flat_map(|(_, cells, f)| cells.iter().copied().zip(f.row(f.index_in(k)).iter().copied())).collect();
+        codes.sort_unstable_by_key(|c| c.0);
+        codes
     }
 
     /// The key of `codes` (every field's, by its cell), all in.
@@ -1197,7 +1148,7 @@ mod tests {
         ks.add_misses(&[miss(7, 1, 1, 1), miss(3, 1, 2, 1), miss(7, 1, 1, 1), miss(9, 2, 1, 1)], &mut adds);
         let s = ks.shape(5).unwrap();
         assert_eq!(s.joint().unwrap().len(), 3, "three tuples");
-        assert_eq!(s.bits(), 4, "cell 0's three codes and the tuples' three: two bits each");
+        assert_eq!(s.next_bit, 4, "cell 0's three codes and the tuples' three: two bits each");
         assert!(s.field(2).is_none(), "the joint field goes by its first member");
         assert_eq!(s.joint().unwrap().find_row(&[n(2), n(2)]), NONE, "a tuple the field lacks, its members' codes held");
         let k = ks.complete(&miss(9, 2, 1, 1));

@@ -251,13 +251,6 @@ impl MinusOne {
         s.level_minus_one.map(|h| MinusOne { h: s.clock().steps(h) })
     }
 
-    /// Its table as this binary builds it under `s` (a new tree's; a tree's
-    /// own is `TreeL1::read`): an error where the table cannot be built
-    /// (the search records the refusal before anything else needs it).
-    pub(crate) fn table(&self, s: &Settings) -> Result<&'static crate::search::level_minus_one::CostToGo> {
-        crate::search::level_minus_one::table(s)
-    }
-
     /// As a record names it: `off`, or `h H`.
     fn text(this: Option<MinusOne>) -> String {
         this.map_or("off".to_string(), |m| format!("h {}", m.h))
@@ -284,7 +277,7 @@ impl TreeL1 {
         let l1 = match want {
             None => None,
             Some(m) => {
-                let table = m.table(s)?;
+                let table = crate::search::level_minus_one::table(s)?;
                 table.save_in(dir)?;
                 Some(TreeL1 { h: m.h, table })
             }

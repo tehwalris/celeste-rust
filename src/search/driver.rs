@@ -83,12 +83,13 @@ pub fn run(spec: &SearchSpec) -> Result<SearchResult> {
 /// is a recorded refusal, not a panic somewhere in the forward.
 fn tables(halves: &[&Settings], res: &mut SearchResult) -> bool {
     for s in halves {
-        if let Some(m) = crate::prune::MinusOne::of(s) {
-            if let Err(e) = m.table(s) {
-                let half = if halves.len() > 1 { format!("{}: ", s.arith) } else { String::new() };
-                res.error = Some(format!("{half}{e:#}"));
-                return false;
-            }
+        if s.level_minus_one.is_none() {
+            continue;
+        }
+        if let Err(e) = super::level_minus_one::table(s) {
+            let half = if halves.len() > 1 { format!("{}: ", s.arith) } else { String::new() };
+            res.error = Some(format!("{half}{e:#}"));
+            return false;
         }
     }
     true
@@ -237,7 +238,7 @@ fn run_levels<N: KernelLanes>(
             }
         }
         let run = Run::new(cfg, lvl);
-        let engine = || -> Result<Box<dyn crate::frame::FrameStep<N>>> { Ok(Box::new(crate::compiled::Kernels::<N>::new(&run)?)) };
+        let engine = || -> Result<Box<dyn crate::frame::FrameStep<N>>> { Ok(Box::new(crate::compiled::Kernels::<N>::new(&run))) };
         let initial = || -> Result<Vec<Rt2<N>>> { Ok(vec![crate::engines::reference::ReferenceEngine::<N>::new(cfg)?.initial()?]) };
         let first_win = crate::frame::grow_tree(&dir, crate::frame::Grow::to(steps), want, filter, &run, engine, initial)?.win_frame;
         let forward_s = t.elapsed().as_secs_f64();

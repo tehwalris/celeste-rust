@@ -74,7 +74,7 @@ celeste-rust (src/)
   engines/              the reference engine (`reference`: the interpreter
                         over RefDomain as a frame step); the tracer's tests
                         that run an engine (oracle, probe)
-  compiled/             FrameEngine, the kernel registry, emission, the
+  compiled/             Kernels, the kernel registry, emission, the
                         kernel cache
   check/                the tools outside the core, which names none of
                         them (`conventions`): differential (the checks'
@@ -104,7 +104,7 @@ reference for semantics only.
 1. **The frame step** (`frame::FrameStep`): a range of input lanes of one
    block in; every output row out through the storage's `UnitSink`, keyed,
    with its cell (player position), widened for the level. Two impls: the
-   compiled `compiled::FrameEngine` and the reference `engines::reference`
+   compiled `compiled::Kernels` and the reference `engines::reference`
    (`ReferenceEngine`: the tracer's interpreter over `RefDomain`, one lane and
    one fork path at a time).
 2. **The block** (`Rt2`): THE STATE, everywhere but inside the interpreter:
@@ -332,7 +332,7 @@ The concrete search compares whole states, never keys.
 **The joint field** (`shape::JOINT`): a key FIELD is one value cell, or
 the JOINT field's several, whose codes are the whole TUPLES of its
 members' codes - one dictionary, named (its bits, records and missing
-codes) by its first member (`Layout::keyed`, `Layout::fields`). Its members
+codes) by its first member (`Layout::fields`). Its members
 are the moving platforms' `x`, `last`, `spd.x` and `rem.x`: a platform is a
 function of the updates it has had since the room loaded, so a room's
 platforms take one tuple an update count (per class of update counts where

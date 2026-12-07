@@ -253,7 +253,7 @@ impl<N: KernelLanes> Pruning<'_, N> {
             let sk = key.and_then(|k| tree.sk(shape, k, cell)).ok_or_else(|| anyhow!("its state at step {s0} is not in the tree either"))?;
             (sk, tree.layer_of(sk, s0 as u32)?.ok_or_else(|| anyhow!("its state at step {s0} is not in the tree by then"))?)
         };
-        let kernels = crate::compiled::Kernels::<N>::new(self.side.run)?;
+        let kernels = crate::compiled::Kernels::<N>::new(self.side.run);
         let mut blocks = vec![tree.row(layer, sk, settings.room)?];
         for k in 0..per_frame {
             blocks = crate::storage::wave::one_frame(&kernels, blocks, layer + 1 + k as u32)?.0;

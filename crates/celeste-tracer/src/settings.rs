@@ -253,12 +253,6 @@ impl Settings {
         ]
     }
 
-    /// Setting `key`'s text, as the record holds it (`rows`; a prune's
-    /// record line, `prune::Prune::record`).
-    pub fn row(&self, key: &str) -> String {
-        self.rows().into_iter().find(|r| r.key == key).unwrap_or_else(|| panic!("no setting {key:?}")).text
-    }
-
     /// The settings the flags give, validated and resolved: Celia's loading
     /// jank by default its IL load's.
     pub fn resolved(mut self) -> Result<Settings> {

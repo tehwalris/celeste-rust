@@ -348,10 +348,6 @@ impl<N: Rem> ForwardState<N> {
         &self.frontier
     }
 
-    pub fn xfers(&self) -> &edges::XferTable<N> {
-        &self.xfers
-    }
-
     /// ONE FRAME, `frames + 1`, under the tree's level -1 filter and the
     /// coarser level's `marks`: the wave (its edges into `edges_dir`;
     /// `None`: not recorded), then with `ckpt` its checkpoint into that
@@ -888,7 +884,7 @@ mod tests {
         let base = crate::testutil::TestDir::new("hull-between");
         let level = Level::parse("r0sx").expect("level");
         let run = Run::new(&s, level);
-        let e = crate::compiled::FrameEngine::new(&run).expect("kernels");
+        let e = crate::compiled::Kernels::<P8>::new(&run);
         let init = || start_blocks(&s);
         let to = 34;
         // Per frame, its states by content.
@@ -977,7 +973,7 @@ mod tests {
         // The kernels (they record transfers), past the spawn.
         let level = Level::parse("r0sx").expect("level");
         let run = Run::new(&s, level);
-        let e = crate::compiled::FrameEngine::new(&run).expect("kernels");
+        let e = crate::compiled::Kernels::<P8>::new(&run);
         let init = || start_blocks(&s);
         let ends = 30;
         ForwardState::start(init(), &a, ends, None, &run).expect("start").extend(&e, &a, ends, None).expect("extend");
@@ -1078,7 +1074,7 @@ mod tests {
             let run = Run::new(&s, level);
             let dir = base.join(if split_frame { "split" } else { "unsplit" });
             let per = s.clock().per_frame;
-            let engine = crate::compiled::FrameEngine::new(&run).expect("engine");
+            let engine = crate::compiled::Kernels::<P8>::new(&run);
             forward_run(&engine, start_blocks(&s), &dir, per * last).expect("forward");
             let tree = crate::storage::layer::Tree::<P8>::open(&dir, per * last).expect("the tree");
             let h = tree.space.content_hash();

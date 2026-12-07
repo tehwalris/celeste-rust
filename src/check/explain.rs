@@ -38,7 +38,7 @@ pub fn explain_row<N: KernelLanes>(run: &Run, row: &Rt2<N>) -> Result<String> {
     let cell = crate::storage::cells::block_cells(row)?[0];
     let region = run.settings.region_grid().filter(|_| !row.player_objects().is_empty()).and_then(|g| crate::storage::cells::region_of(g, cell));
     let key = (row.shape_hash(), region);
-    let kernels = Kernels::<N>::new(run)?;
+    let kernels = Kernels::<N>::new(run);
     let digest = kernels.digest_of(key).ok_or_else(|| anyhow::anyhow!("shape {:#x} region {region:?}: no kernel of the set ({}) takes the row: a miss, not a decline", row.shape_hash(), run.level))?;
     // The walk recurses deeply (as the kernel build does).
     Ok(crate::par::Pool::new(1).stack(256 << 20).map(1, |_| rebuilt_explains::<N>(run, row, key, digest))?.remove(0))

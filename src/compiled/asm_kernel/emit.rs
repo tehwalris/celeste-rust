@@ -285,7 +285,7 @@ pub(super) enum Member<N: Arithmetic> {
 }
 
 impl<N: KernelLanes> KeyRead<N> {
-    /// The cell its field goes by (`Layout::keyed`).
+    /// The cell its field goes by (`Layout::fields`).
     #[inline]
     pub(super) fn cell(&self) -> u32 {
         match self {

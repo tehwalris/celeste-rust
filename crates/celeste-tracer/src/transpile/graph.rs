@@ -455,10 +455,6 @@ impl<A: GraphArith> Graph<A> {
         self.nodes.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
     /// REBUILD into `out` the nodes `need` holds (every node for `None`),
     /// in id order (an operand before its user): each one `special`'s image
     /// of it from its operands' images, else `out.fold`ed from them. Returns

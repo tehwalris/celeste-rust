@@ -90,7 +90,7 @@ fn stored_keys<N: Arithmetic>(blk: &Rt2<N>, level: Level, keys: &KeySpace<N>) {
 /// least one.
 pub fn check<N: KernelLanes>(t: &TreeDir, step: u32) -> Result<(String, usize)> {
     let cfg = &*t.run.settings;
-    let engine = Kernels::<N>::new(&t.run)?;
+    let engine = Kernels::<N>::new(&t.run);
     let mut st = ForwardState::<N>::at(&t.dir, step, &t.run)?;
     // On disk, never inside the tree (the fixtures are read-only).
     let scratch = crate::storage::bench::Scratch::new("check-keys")?;

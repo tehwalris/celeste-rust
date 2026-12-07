@@ -123,7 +123,7 @@ impl Sample {
             crate::prune::MinusOne::of(&settings),
             None,
             &run,
-            || Ok(Box::new(Kernels::<N>::new(&run)?)),
+            || Ok(Box::new(Kernels::<N>::new(&run))),
             || Ok(vec![ReferenceEngine::<N>::new(&settings)?.initial()?]),
         )?;
         std::fs::write(tmp.join("manifest.txt"), format!("flags {}\nlevel {}\nhorizon {}\n{}\n", self.flags, self.level, self.horizon, self.places_line()))?;
@@ -140,7 +140,7 @@ impl Sample {
     pub fn forward<N: Rem + KernelLanes>(&self, t: &TreeDir, check: bool) -> Result<Forward> {
         let threads = t.run.settings.threads();
         let tk = Instant::now();
-        let engine = Kernels::<N>::new(&t.run)?;
+        let engine = Kernels::<N>::new(&t.run);
         engine.warm();
         let mut out = Forward { kernels_s: tk.elapsed().as_secs_f64(), built: engine.cold_build_s().is_some(), frames: Vec::new(), lines: String::new(), wall_s: 0.0, instructions: Some(0), peak_gb: 0.0, stats: Stats::default() };
         // The edge files into the page cache, as a forward's own are.

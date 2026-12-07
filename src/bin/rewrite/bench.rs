@@ -189,7 +189,7 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
     anyhow::ensure!(!a.pin || a.expect.is_some(), "--pin writes --expect: give it");
     anyhow::ensure!(!a.pin || a.expect.is_none() || checkpoint, "--pin --expect: a pin holds every line (--edges --checkpoint)");
     let frame = t.frame(a.step)?;
-    let engine = celeste_rust::compiled::Kernels::<N>::new(run)?;
+    let engine = celeste_rust::compiled::Kernels::<N>::new(run);
     let t = std::time::Instant::now();
     engine.warm();
     let t_kernels = t.elapsed().as_secs_f64();
