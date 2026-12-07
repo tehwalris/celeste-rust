@@ -1058,3 +1058,21 @@ pub(crate) fn registry<N: KernelLanes>(run: &crate::settings::Run) -> Registry<N
         Err(e) => panic!("building ASM kernels for {level}: {e:#}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::trace::walk::RegionGrid;
+    use crate::transpile::asm::OverBudget;
+
+    /// A kernel refused for its size names the grid that makes it smaller,
+    /// or says there is none; any other error passes unchanged.
+    #[test]
+    fn a_refused_kernel_names_the_finer_grid() {
+        let refused = |grid| format!("{:#}", super::over_budget_advice(anyhow::Error::from(OverBudget { live: 600_000 }).context("assembling shape 79"), grid));
+        let at16 = refused(Some(RegionGrid { px: 16, speed: 6 }));
+        assert!(at16.contains("`--region 8,6`") && at16.contains("600000 live LLVM instructions"), "{at16}");
+        assert!(refused(Some(RegionGrid { px: 8, speed: 6 })).contains("no finer one"));
+        let other = super::over_budget_advice(anyhow::anyhow!("llc failed"), Some(RegionGrid { px: 16, speed: 6 }));
+        assert_eq!(format!("{other:#}"), "llc failed");
+    }
+}

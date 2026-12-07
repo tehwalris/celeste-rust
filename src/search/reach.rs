@@ -317,6 +317,40 @@ mod tests {
     use super::super::arcs::CIRCLE;
     use rustc_hash::FxHashSet;
 
+    /// THE EXACT REACH HOLDS THE KNOWN ROUTE, its state at every frame with its
+    /// exact remainder, room (1,0) to its synthetic gate win: an oracle that
+    /// reached less would hold the hull forward to nothing.
+    #[test]
+    #[ignore = "slow, ./check.sh t2 runs it: room (1,0)'s kernels and a forward, ~25 CPU-s"]
+    fn the_exact_reach_holds_the_known_route_inside_the_tree() {
+        use crate::engines::reference::ReferenceEngine;
+        use celeste_core::arith::Fixed;
+        let s = crate::settings::Settings { win_at: Some((9, 9, 101, 101)), threads: Some(4), ..Default::default() };
+        let dir = crate::testutil::TestDir::new("reach");
+        let run = crate::settings::Run::new(&s, crate::abstraction::Level::EXACT);
+        let mut eng = ReferenceEngine::<Fixed>::new(&s).expect("engine");
+        let mut row = eng.initial().expect("initial").canonicalized();
+        crate::frame::grow_tree(&dir, crate::frame::Grow::to(35), None, None, &run, || Ok(Box::new(crate::compiled::FrameEngine::new(&run)?)), || Ok(vec![row.clone_block()])).expect("forward");
+        let tree = crate::storage::layer::Tree::<Fixed>::open(&dir, 35).expect("tree");
+        let start = super::super::arcs::point(0);
+        let mut reached = Vec::new();
+        let last = super::exact::reach(&dir, 35, (start, start), 4, |_, cur| {
+            reached.push(cur.to_vec());
+            Ok(())
+        })
+        .expect("reach");
+        assert!(reached[0].len() == 1 && last[&reached[0][0].0] == 0, "the start, at frame 0 only");
+        assert!((last.len() as u64) < (0..=35).map(|f| tree.states(f)).sum::<u64>(), "fewer states than the tree's");
+        let known = crate::concrete::read_inputs(concat!(env!("CARGO_MANIFEST_DIR"), "/gates/known_room10_win9-101.txt")).expect("known route");
+        for (t, &b) in (1..).zip(&known[..33]) {
+            row = eng.step_one(&row, b).expect("one successor");
+            let (shape, keys, cells) = crate::frame::widened_keys(&row, run.level, &tree.space).expect("keys");
+            let sk = keys[0].and_then(|k| tree.sk(shape, k, cells[0])).expect("a tree state");
+            let (x, y) = super::super::concrete::rem_of(&row).expect("rem");
+            assert!(reached[t as usize].iter().any(|(s, r)| *s == sk && r.as_ref().contains(x, y)), "f{t}: the known route's state is not reached with its exact remainder");
+        }
+    }
+
     /// `inside_w` against the points themselves: from one start point every
     /// frame's reached set is finite, so walk every (node, point) through the
     /// edges whose guards take it, keeping those inside W.

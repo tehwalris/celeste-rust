@@ -214,8 +214,7 @@ of `src/`):
 - Unit tests: `cargo nextest run <filter>` (debug, incremental) after a
   storage edit builds its test binary in ~2.5 s (`-p celeste-rust --lib`:
   2 s; `-p celeste-tracer` for the tracer's own tests: 4.6 s after a tracer
-  edit). The run is the cost then: `absorbing_frames_at_once` takes 15 s
-  unoptimized; such a test belongs under `--cargo-profile quick`.
+  edit). A test slow unoptimized belongs under `--cargo-profile quick`.
 - Tried and dropped (2026-12-05): the command line moved into the library
   (the binary a thin `main`; a storage edit 8.3 s against 11.0) moved the
   RELEASE step by +0.55% (r62h, r62h57) and +1.9% (f42n), over the perf
@@ -248,13 +247,12 @@ The steps run in four lanes:
   platform an update behind the other nine, a fresh forward to step 52 and
   `check keys` of its last step; plans/correctness.md C15);
 - **slow**: the `slow, ` tests. These are the hull forward between the exact
-  reach and the widened forward (f34), the bounds the region and platform
-  kernels check, the split frame at a near level, a run killed before its
-  done marker, the respawn and near-floor walks, the float goldens (UCT,
-  Celia), the fly fruit's pin, the reference at the fruit level and a
-  fault it catches, the exact reach of the known route, a wrong cut
-  `check known` names, the
-  maps' tile scans, and the concrete and dual searches' breadth-first
+  reach and the widened forward (f34), the exact reach of the known route,
+  the split frame at a near level, a run killed before its done marker, a
+  cached kernel set and one built at 1 and 8 workers, the float goldens (UCT,
+  Celia), the fly fruit's and the floors' pins, the reference at the fruit
+  level, level -1's tables on known routes, a wrong cut `check known` names,
+  the maps' tile scans, and the concrete and dual searches' breadth-first
   layers (room (1,0)'s arc gate with the depth-first try skipped: the
   witnesses pinned, the same at 3 and 32 threads).
 
