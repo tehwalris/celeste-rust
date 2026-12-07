@@ -126,18 +126,12 @@ fn crossing(ty: &str) -> Result<u32> {
     }
 }
 
-/// A kernel body, its dead lines dropped: whole, or in parts.
-pub(super) enum Body {
-    Whole(String),
-    Parts(Parts),
-}
-
-/// A kernel body in parts: the parts' function definitions (text), the
-/// kernel's own body calling them, and the output buffer's size with the
-/// crossing values.
-pub(super) struct Parts {
+/// A kernel's text: its body (its live lines, or the calls of its parts), its
+/// parts' function definitions (none: whole), and the output buffer's size with
+/// the values crossing its cuts.
+pub(super) struct Text {
+    pub body: String,
     pub parts: String,
-    pub calls: String,
     pub out_bytes: u32,
 }
 
@@ -145,7 +139,7 @@ pub(super) struct Parts {
 /// `part` live instructions (half as many again are left whole), each a function
 /// `{sym}.p{i}(inp, outp, ctx, buf)`, its crossing values from `out_bytes` (the
 /// roots' end, 64-aligned) on. Refused past `BUDGET`.
-pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, part: usize) -> Result<Body> {
+pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, part: usize) -> Result<Text> {
     let lines: Vec<Line> = body.lines().map(Line::parse).collect::<Result<_>>()?;
     // Live: what a store or a call-out reaches.
     let mut need: std::collections::HashSet<&str> = Default::default();
@@ -163,7 +157,7 @@ pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, part: usize) -> Result<
             whole.push_str(l.text);
             whole.push('\n');
         }
-        return Ok(Body::Whole(whole));
+        return Ok(Text { body: whole, parts: String::new(), out_bytes });
     }
     if live.len() > BUDGET {
         return Err(OverBudget { live: live.len() }.into());
@@ -266,7 +260,7 @@ pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, part: usize) -> Result<
         parts.push_str("  ret void\n}\n\n");
     }
     let calls = (0..n_parts).map(|p| format!("  call void @{sym}.p{p}(ptr %inp, ptr %outp, ptr %ctx, ptr %buf)\n")).collect();
-    Ok(Body::Parts(Parts { parts, calls, out_bytes: off.div_ceil(64) * 64 }))
+    Ok(Text { body: calls, parts, out_bytes: off.div_ceil(64) * 64 })
 }
 
 #[cfg(test)]
@@ -288,7 +282,7 @@ mod tests {
     fn a_body_past_the_budget_is_refused() {
         let e = cut("k", &chain(BUDGET + 1), 64, PART).err().expect("refused");
         assert!(e.to_string().contains("past the kernels' budget"), "{e}");
-        assert!(matches!(cut("k", &chain(BUDGET - 1), 64, PART), Ok(Body::Parts(_))));
+        assert!(cut("k", &chain(BUDGET - 1), 64, PART).is_ok_and(|t| !t.parts.is_empty()));
     }
 
     /// A body of at most a part and a half is emitted whole; past it, in parts
@@ -298,10 +292,10 @@ mod tests {
     #[test]
     fn a_large_body_is_cut_into_parts() {
         let dead = "  %dead = add <16 x i32> %v0, %v0\n";
-        let Ok(Body::Whole(w)) = cut("k", &(chain(PART * 3 / 2 - 1) + dead), 64, PART) else { panic!("whole") };
-        assert_eq!(w, chain(PART * 3 / 2 - 1), "whole, but for its dead line");
-        let Ok(Body::Parts(p)) = cut("k", &(chain(5 * PART - 1) + dead), 64, PART) else { panic!("in parts") };
-        assert_eq!(p.calls.lines().count(), 5, "parts");
+        let w = cut("k", &(chain(PART * 3 / 2 - 1) + dead), 64, PART).expect("whole");
+        assert_eq!((w.body, w.parts, w.out_bytes), (chain(PART * 3 / 2 - 1), String::new(), 64), "whole, but for its dead line");
+        let p = cut("k", &(chain(5 * PART - 1) + dead), 64, PART).expect("in parts");
+        assert_eq!(p.body.lines().count(), 5, "parts");
         assert!(!p.parts.contains("%dead"), "a dead line is dropped");
         assert_eq!(p.parts.matches("%v0 = load").count(), 5, "the input");
         // Each part's last value is read by the next: two slots, in turn.

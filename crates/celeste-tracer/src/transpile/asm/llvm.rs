@@ -1119,10 +1119,8 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: boo
         }
     }
     // A large body in parts (`parts`), its crossing values past the roots.
-    let (ll, out_bytes) = match parts::cut(sym, &e.body, out_bytes, part)? {
-        parts::Body::Whole(body) => (module(sym, &body, e.buf, halves.then_some((input_bytes, out_bytes)), ""), out_bytes),
-        parts::Body::Parts(c) => (module(sym, &c.calls, e.buf, halves.then_some((input_bytes, c.out_bytes)), &c.parts), c.out_bytes),
-    };
+    let parts::Text { body, parts, out_bytes } = parts::cut(sym, &e.body, out_bytes, part)?;
+    let ll = module(sym, &body, e.buf, halves.then_some((input_bytes, out_bytes)), &parts);
     let compiled = Compiled {
         text_digest: 0,
         input_cells: cells,
