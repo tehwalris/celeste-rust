@@ -180,29 +180,23 @@ pub(crate) struct Group {
     pub(crate) x: u32,
 }
 
-/// The low 32 bits of `v`, all below `n`, as a column: 2 bytes each where
-/// they fit, else 4.
+/// The bytes of a column of values below `n`.
+fn width(n: usize) -> usize {
+    if n <= 1 << 16 {
+        2
+    } else {
+        4
+    }
+}
+
+/// The low 32 bits of `v`, all below `n`, as a column.
 fn put_column(out: &mut Vec<u8>, v: &[u64], n: usize) {
-    let (at, w) = (out.len(), if n <= 1 << 16 { 2 } else { 4 });
+    let (at, w) = (out.len(), width(n));
     out.resize(at + w * v.len(), 0);
     match w {
         2 => out[at..].chunks_exact_mut(2).zip(v).for_each(|(b, &x)| b.copy_from_slice(&(x as u16).to_le_bytes())),
         _ => out[at..].chunks_exact_mut(4).zip(v).for_each(|(b, &x)| b.copy_from_slice(&(x as u32).to_le_bytes())),
     }
-}
-
-fn get_column(b: &[u8], pos: &mut usize, len: usize, n: usize) -> Result<Vec<u32>> {
-    let w = if n <= 1 << 16 { 2 } else { 4 };
-    ensure!(b.len() - *pos >= w * len, "an edge block ends in a column");
-    let b = &b[*pos..*pos + w * len];
-    *pos += w * len;
-    let v: Vec<u32> = match w {
-        2 => b.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]]) as u32).collect(),
-        _ => b.chunks_exact(4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect(),
-    };
-    let max = v.iter().fold(0, |m, &x| m.max(x));
-    ensure!(len == 0 || (max as usize) < n, "an edge block's column holds {max}, not below {n}");
-    Ok(v)
 }
 
 /// A bundle (24 B) naming its target and source by their index in lists: a
@@ -416,19 +410,23 @@ pub(crate) fn part_of(bundles: &[Bundle]) -> (Vec<(Key, u64)>, Vec<(u32, Key)>, 
     (targets, sources, ubs)
 }
 
-/// A block, read: a source's records are `starts[s]..starts[s + 1]` of the
-/// columns.
-pub(crate) struct Block {
+/// A block, its dictionaries and groups read; its records (a source's
+/// `starts[s]..starts[s + 1]` of the columns) where they are asked for.
+pub(crate) struct Block<'a> {
     pub(crate) t_keys: Vec<Key>,
     pub(crate) sources: Vec<(u32, Key)>,
     pub(crate) groups: Vec<Group>,
     starts: Vec<u32>,
-    g: Vec<u32>,
-    t: Vec<u32>,
+    /// The groups, as deltas in a source's run; those past a byte, and per
+    /// source its first of them.
+    deltas: &'a [u8],
+    wide: Vec<u32>,
+    wide_at: Vec<u32>,
+    t: &'a [u8],
 }
 
-impl Block {
-    pub(crate) fn open(raw: &[u8]) -> Result<Self> {
+impl<'a> Block<'a> {
+    pub(crate) fn open(raw: &'a [u8]) -> Result<Self> {
         let mut pos = 0usize;
         let nt = get_varint(raw, &mut pos) as usize;
         let mut t_keys = Vec::with_capacity(nt);
@@ -463,21 +461,23 @@ impl Block {
         pos += 8 * ng;
         groups.iter_mut().for_each(|g| g.o = get_off(raw, &mut pos));
         groups.iter_mut().for_each(|g| g.x = get_varint(raw, &mut pos) as u32);
-        ensure!(raw.len() - pos >= n as usize, "an edge block ends in its records");
-        let deltas = &raw[pos..pos + n as usize];
-        pos += n as usize;
-        let t = get_column(raw, &mut pos, n as usize, nt)?;
-        let mut g = Vec::with_capacity(n as usize);
-        for run in starts.windows(2) {
-            let mut at = 0u32;
-            g.extend(deltas[run[0] as usize..run[1] as usize].iter().map(|&d| {
-                at += if d < 255 { d as u32 } else { get_varint(raw, &mut pos) as u32 };
-                at
-            }));
-            ensure!((at as usize) < ng, "an edge block's record of group {at}, not below {ng}");
+        let (n, w) = (n as usize, width(nt));
+        ensure!(raw.len() - pos >= n + w * n, "an edge block ends in its records");
+        let (deltas, rest) = raw[pos..].split_at(n);
+        let (t, _) = rest.split_at(w * n);
+        pos += n + w * n;
+        let mut wide = Vec::new();
+        while pos < raw.len() {
+            wide.push(get_varint(raw, &mut pos) as u32);
         }
-        ensure!(pos == raw.len(), "an edge block did not decode to its end ({pos} of {} bytes)", raw.len());
-        Ok(Block { t_keys, sources, groups, starts, g, t })
+        let mut wide_at = Vec::with_capacity(ns);
+        let mut at = 0u32;
+        for run in starts.windows(2) {
+            wide_at.push(at);
+            at += deltas[run[0] as usize..run[1] as usize].iter().filter(|&&d| d == 255).count() as u32;
+        }
+        ensure!(pos == raw.len() && at as usize == wide.len(), "an edge block did not decode to its end");
+        Ok(Block { t_keys, sources, groups, starts, deltas, wide, wide_at, t })
     }
 
     /// Every record, by source.
@@ -492,13 +492,23 @@ impl Block {
 
     /// Source `s`'s records: each one's group and target.
     pub(crate) fn run(&self, s: u32) -> impl ExactSizeIterator<Item = (u32, u32)> + '_ {
+        let w = width(self.t_keys.len());
         let run = self.starts[s as usize] as usize..self.starts[s as usize + 1] as usize;
-        self.g[run.clone()].iter().copied().zip(self.t[run].iter().copied())
+        let mut wide = self.wide[self.wide_at[s as usize] as usize..].iter();
+        let mut g = 0u32;
+        self.deltas[run.clone()].iter().zip(self.t[w * run.start..w * run.end].chunks_exact(w)).map(move |(&d, t)| {
+            g += if d < 255 { d as u32 } else { *wide.next().expect("a delta past a byte") };
+            let t = match *t {
+                [a, b] => u16::from_le_bytes([a, b]) as u32,
+                _ => u32::from_le_bytes(t.try_into().expect("4 bytes")),
+            };
+            (g, t)
+        })
     }
 
     /// Its records' count.
     pub(crate) fn records_len(&self) -> usize {
-        self.g.len()
+        self.deltas.len()
     }
 
     /// Every bundle, keys resolved.

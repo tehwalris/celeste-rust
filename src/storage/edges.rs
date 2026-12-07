@@ -367,7 +367,7 @@ impl Default for Decoder {
 
 impl Decoder {
     /// Segment `s`'s raw block, opened (its dictionaries read).
-    pub(crate) fn open(&mut self, s: &SegRef) -> Result<bundle::Block> {
+    pub(crate) fn open(&mut self, s: &SegRef) -> Result<bundle::Block<'_>> {
         file::decompress(s.bytes, s.raw, &mut self.z, &mut self.raw)?;
         bundle::Block::open(&self.raw)
     }
@@ -414,6 +414,14 @@ impl EdgeFiles {
     /// Target region `region`'s segments at frame `frame`.
     pub(crate) fn segments(&self, frame: u32, region: u32) -> Vec<SegRef<'_>> {
         self.file(frame).into_iter().flat_map(|f| f.segs_of(region).iter().map(move |h| f.seg(h))).collect()
+    }
+
+    /// The source regions that edges into target region `region` at frame
+    /// `frame` leave, sorted.
+    pub(crate) fn sources_of(&self, frame: u32, region: u32) -> &[u32] {
+        let Some(f) = self.file(frame) else { return &[] };
+        let s = &f.head.sources;
+        s.binary_search_by_key(&region, |x| x.0).map_or(&[], |i| &s[i].1)
     }
 
     /// The target regions holding edges that leave source region `source`
