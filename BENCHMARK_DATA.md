@@ -103,6 +103,46 @@ both ways, all kernels' 78.8 -> 79.2 G (sampled by DSO), the frames'
 fingerprints identical. Its kernel set's build at 16 workers: `llc` 5.02
 -> 3.98 T instructions, assemble 68 -> 40 s.
 
+## Kernels built once (2026-12-07, branch `kernel-cas` against develop `135c9fad`)
+
+Release, 16 workers, an empty kernel cache (bound over
+`/var/tmp/celeste-kernels`, as the nightly does), under the heavy lock:
+room (3,0)'s three sets as any% searches it (`--region 8,6 --loading-jank
+4`), then as 100% does (`--category 100 --loading-jank 3`), seconds of
+kernel start-up (`[asm build]`):
+
+| set | any%, before | any%, now | 100%, before | 100%, now | again, before | again, now |
+|---|---|---|---|---|---|---|
+| `r0sxfn` (979 kernels) | 109.1 | 111.3 | built again: 117.4 | 1.04 | 1.64 | 1.03 |
+| `r0sxn` (978) | 101.5 | 93.5 | built again: 103.9 | 1.05 | | 1.04 |
+| `r0sx` (978) | 44.8 | 37.6 | built again: 50.5 | 0.44 | | 0.44 |
+
+(100% before: the night of 2026-12-06's.) A cold build's split: `r0sxfn`
+trace 79.3 s (the walk 53.5, the lowering the rest), then 32.1 s on 16
+workers, whose seconds are IR 15.6, `llc` 464.5, `as` and `ld` 12.4; `r0sx`
+29.3 s (24.2), then 8.3 s (3.9, 114.8, 5.4). Over every room, the night's
+1,141 s of kernel builds were 790 s of tracing and 317 s of assembly.
+
+After an edit to the tracer (quick), a set's start-up; the assembly compiles
+what changed:
+
+| set | cold | a comment in the tracer | the spring's bounce |
+|---|---|---|---|
+| (2,0) `r0sx`, 205 kernels | trace 2.50, assemble 1.76 s | 2.50, 0.09 s (0 compiled) | 2.49, 0.20 s (8 compiled) |
+| (6,2) `r0sxf`, 306 kernels | 4.11, 2.22 s | 4.14, 0.12 s (0) | 4.10, 0.11 s (0: no spring) |
+| (3,0) `r0sx`, 978 kernels (release) | 29.3, 8.3 s | 31.1, 0.71 s (0) | |
+
+The night's 77 sets have 58 keys (56 IR digests): 19 sets load, whose builds
+were 432 s of its 1,141. Not shared: (0,0)'s `r0sxn` and `r0sx` (two levels
+of one IR) and (5,1)'s `r0sxn` (any%'s and 100%'s loading frames leave one
+state and other graphs): their code alone.
+
+Per kernel, not per set: a set's load got no slower (a file a kernel was the
+layout already; its recipe is now one too, read on the workers), and a set
+whose one kernel changed would miss whole. Two kernels of one set are rarely
+one code (0 of (3,0)'s 979, 6 of (6,1)'s 1,219). The recipes were 59.9 of the
+cache's 68.7 GB, a copy a source edit.
+
 ## The forward outside the kernels, again (2026-12-07, branch `fwd-overhead`, `17cbbdcb` -> `0c9b953a`)
 
 Measured as the section below; each frame's f/h/e lines identical, its b
