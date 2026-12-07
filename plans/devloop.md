@@ -260,7 +260,8 @@ The steps run in four lanes:
 - **slow**: the `slow, ` tests. These are the hull forward between the exact
   reach and the widened forward (f34), the exact reach of the known route,
   the split frame at a near level, a run killed before its done marker, a
-  cached kernel set and one built at 1 and 8 workers, the float goldens (UCT,
+  cached kernel set and one built at 1 and 8 workers, the lanes the kernels
+  decline against each body's `live` and `error` compiled, the float goldens (UCT,
   Celia), the fly fruit's and the floors' pins, the reference at the fruit
   level, level -1's tables on known routes, a wrong cut `check known` names,
   the maps' tile scans, and the concrete and dual searches' breadth-first
@@ -382,10 +383,11 @@ For a profile, `perf record -g -m 8 -- rewrite bench frame ...`:
 
 A start room's kernel set at one `--level` under the run's flags, no tree:
 the walk and the lowering as a search builds them (no kernel cache), then
-per kernel (a TSV line) its fused and live nodes, bodies, roots, IR bytes
+per FUNCTION (a TSV line; `transpile::share`) the kernels it is, its first
+one's name and region, their fused nodes, bodies and roots, its IR bytes
 and the parts it is cut into (`asm::llvm::parts`; `REFUSED` past the
 budget). `--llc` builds each ONE AT A TIME, so `llc`'s wall time is its
-own. `--ir DIR` keeps the IR, a cut kernel's also whole
+own. `--ir DIR` keeps the IR, a cut function's also whole
 (`<sym>.whole.ll`), so `llc` can be studied on the files alone
 (`-time-passes`, `perf stat -e instructions:u`: on a loaded machine count
 instructions; peak memory with `/usr/bin/time -f %M llc ...`, not from

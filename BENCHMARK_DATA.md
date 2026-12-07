@@ -34,97 +34,63 @@ ends, re-pushes and the region phase (`bench frame`'s `[cost]` lines).
 The float twins (`f10`, `f42n`) are pinned by their f/h/e lines;
 plans/float.md has their costs.
 
-## The kernel build's `llc` (2026-11-28, the cut against `62bc83e3`, llc 23.1.5)
+## The kernels' build (2026-12-07, branch `llc-time` against develop `a99cdc5b`)
 
-Every kernel of the category runner's jobs' START SETS (plans/results.md's
-any% and 100% rooms, the first level of each job's ladder: what a search
-builds before its first frame; (3,0) also at the default 16 px grid, the
-jobs giving it `--region 8,6`), from `rewrite bench kernels
---threads 1 --ir`, then ONE `llc -O2` at a time on each file (`perf stat -e
-instructions:u`; wall seconds at a load of 10-25). BEFORE is every kernel
-whole (the base emitter's text: a cut kernel's `<sym>.whole.ll`), AFTER as
-built now: a kernel past 32k live instructions cut into parts of 8k, one
-past 500k refused (`asm::llvm::parts`); a kernel left whole is the same
-text before and after. A job whose start class and
-level give the same IR files as another's (most any%/100% pairs) is timed
-once. (3,0)'s later levels at 8 px built in 39.5 s (`r0sxn`) and 9.4 s
-(`r0sx`) of assembly at 16 workers on the base (the truth run).
+Every room's kernel sets as the truth's searches name them (77 sets, 19
+loaded), built cold in turn with one empty kernel cache, 100% first; release,
+16 workers, a quiet machine:
 
-| room, category level J (twins: the same IR) | kernels | IR MB (largest kernel) | largest kernel, fused nodes | cut / refused | `llc` G instructions, before -> after | `llc` s, one at a time | slowest kernel s |
-|---|---|---|---|---|---|---|---|
-| (0,0) 100 r0sxn IL; any r0sx | 305 | 71 (0.4) | 4198 | 0 / 0 | 333 -> 333 | 27 -> 27 | 0.1 -> 0.1 |
-| (0,1) 100 r0sxn J9; any r0sxn | 306 | 79 (1.5) | 12801 | 0 / 0 | 345 -> 345 | 29 -> 29 | 0.6 -> 0.6 |
-| (0,2) 100 r0sxn J8; any r0sxn | 306 | 79 (0.7) | 6726 | 0 / 0 | 332 -> 332 | 27 -> 27 | 0.2 -> 0.2 |
-| (0,3) 100 r0sxn J1; any r0sxn | 407 | 274 (9.8) | 73944 | 16 / 0 | 1343 -> 1144 | 192 -> 127 | 14.9 -> 4.7 |
-| (1,0) any r0sx J2 | 102 | 22 (0.3) | 2779 | 0 / 0 | 105 -> 105 | 9 -> 9 | 0.1 -> 0.1 |
-| (1,1) any r0sxn J6 | 103 | 45 (2.8) | 23756 | 0 / 0 | 188 -> 188 | 17 -> 17 | 1.2 -> 1.2 |
-| (1,2) any r0sxn J3 | 102 | 36 (0.6) | 5514 | 0 / 0 | 151 -> 151 | 12 -> 12 | 0.2 -> 0.2 |
-| (1,3) 100 r0sx J6; any r0sx | 406 | 109 (0.5) | 4065 | 0 / 0 | 491 -> 491 | 42 -> 42 | 0.3 -> 0.3 |
-| (2,0) 100 r0sx J1; any r0sx | 205 | 49 (0.5) | 3834 | 0 / 0 | 225 -> 225 | 27 -> 27 | 0.3 -> 0.3 |
-| (2,1) any r0sxn J5 | 103 | 52 (3.5) | 28837 | 1 / 0 | 222 -> 222 | 19 -> 19 | 1.7 -> 1.4 |
-| (2,2) 100 r0sx J7; any r0sx | 406 | 123 (0.5) | 4257 | 0 / 0 | 531 -> 531 | 61 -> 61 | 0.7 -> 0.7 |
-| (2,3) any r0sxn J3 | 102 | 25 (0.5) | 4704 | 0 / 0 | 111 -> 111 | 9 -> 9 | 0.2 -> 0.2 |
-| (3,0) 100 r0sxfn J3 8px; any r0sxfn | 979 | 760 (12.2) | 85771 | 57 / 0 | 5165 -> 4128 | 529 -> 366 | 32.7 -> 11.0 |
-| (3,0) any r0sxfn J4 | 307 | 779 (166.7) | 930930 | 40 / 4 | 6252 -> 2346 | 1718 -> 232 | >300 (4 at the 300 s cap) -> 10.0 |
-| (3,1) 100 r0sxf J7; any r0sxf | 306 | 63 (0.5) | 4023 | 0 / 0 | 310 -> 310 | 30 -> 30 | 0.4 -> 0.4 |
-| (3,2) any r0sxn J3 | 103 | 27 (0.7) | 7399 | 0 / 0 | 121 -> 121 | 16 -> 16 | 0.5 -> 0.5 |
-| (3,3) 100 r0sxn J3; any r0sxn | 407 | 192 (2.6) | 23709 | 2 / 0 | 833 -> 830 | 162 -> 159 | 4.2 -> 4.2 |
-| (4,0) 100 r0sxn J13 | 406 | 95 (0.4) | 3414 | 0 / 0 | 445 -> 445 | 50 -> 50 | 0.3 -> 0.3 |
-| (4,0) any r0sx J13 | 406 | 95 (0.4) | 3414 | 0 / 0 | 445 -> 445 | 57 -> 57 | 0.2 -> 0.2 |
-| (4,1) 100 r0sxn J2; any r0sxn | 406 | 137 (0.7) | 5372 | 0 / 0 | 617 -> 617 | 49 -> 49 | 0.3 -> 0.3 |
-| (4,2) any r0sxn J6 | 103 | 31 (1.0) | 8508 | 0 / 0 | 134 -> 134 | 18 -> 18 | 0.6 -> 0.6 |
-| (4,3) 100 r0sxn J5 | 205 | 70 (0.9) | 6217 | 0 / 0 | 313 -> 313 | 25 -> 25 | 0.5 -> 0.5 |
-| (4,3) any r0sxn J7 | 205 | 70 (0.9) | 6217 | 0 / 0 | 313 -> 313 | 41 -> 41 | 0.8 -> 0.8 |
-| (5,0) any r0sxn J3 | 102 | 22 (0.3) | 3063 | 0 / 0 | 102 -> 102 | 14 -> 14 | 0.2 -> 0.2 |
-| (5,1) 100 r0sxn J4; any r0sxn | 205 | 65 (1.6) | 16434 | 0 / 0 | 294 -> 294 | 24 -> 24 | 0.6 -> 0.6 |
-| (5,2) any r0sxn J8 | 426 | 86 (0.4) | 3779 | 0 / 0 | 393 -> 393 | 54 -> 54 | 0.2 -> 0.2 |
-| (5,3) 100 r0sxn J5 | 407 | 169 (1.8) | 14686 | 0 / 0 | 713 -> 713 | 58 -> 58 | 0.7 -> 0.7 |
-| (5,3) any r0sxn J6 | 407 | 169 (1.8) | 14686 | 0 / 0 | 713 -> 713 | 97 -> 97 | 1.2 -> 1.2 |
-| (6,0) 100 r0sxf J2 split; any r0sxf | 918 | 121 (0.5) | 3802 | 0 / 0 | 463 -> 463 | 41 -> 41 | 0.2 -> 0.2 |
-| (6,1) 100 r0sxn J4 split; any r0sxn | 1219 | 266 (12.2) | 83237 | 16 / 0 | 1363 -> 1025 | 138 -> 94 | 10.8 -> 4.3 |
-| (6,2) 100 r0sxf J2; any r0sxf | 306 | 58 (0.5) | 4247 | 0 / 0 | 288 -> 288 | 23 -> 23 | 0.2 -> 0.2 |
-| (6,3) any r0sx J7 | 102 | 14 (0.2) | 2606 | 0 / 0 | 69 -> 69 | 8 -> 8 | 0.2 -> 0.2 |
-| (7,0) any r0sxn J11 | 103 | 57 (4.7) | 53160 | 4 / 0 | 279 -> 259 | 29 -> 25 | 3.4 -> 1.8 |
-| (7,1) any r0sxn J11 | 103 | 67 (7.6) | 61416 | 4 / 0 | 298 -> 268 | 35 -> 28 | 6.8 -> 3.2 |
-| (7,2) any r0sx J2 | 102 | 25 (0.4) | 3106 | 0 / 0 | 115 -> 115 | 12 -> 12 | 0.3 -> 0.3 |
-
-Room (3,0) at 16 px: its four largest kernels (931k, 649k, 600k and 189k
-fused nodes; 3.16M, 678k, 630k and 642k live instructions) are refused;
-whole, they took past 50 min (4.7 GB), 20-35 min, the like, and 559 s; cut
-they would take ~3 min, ~30 s, ~30 s and 31 s. At 8 px no kernel nears the
-budget (the largest 230k live, 11 s cut).
-
-The kernels' speed: unchanged where they are whole (the perf tier: r62h
-+0.07%, r62h57 +0.02%, f42n -0.02%). Cut, a kernel emits 2-10% more
-instructions statically (the crossing values' loads and stores) with fewer
-spills; dynamically, room (3,0) 8 px `r0sxfn` f0 -> f70 (57 kernels cut,
-those of regions (11-14, 7-12) run): the cut kernels' instructions 4.1 G
-both ways, all kernels' 78.8 -> 79.2 G (sampled by DSO), the frames'
-fingerprints identical. Its kernel set's build at 16 workers: `llc` 5.02
--> 3.98 T instructions, assemble 68 -> 40 s.
-
-## A state is a block (2026-12-07, branch `one-state` against develop `b44d2552`)
-
-Release, 16 workers, under the heavy lock, two runs each (the instructions
-alike to 0.1%); the same kernels, tables and steps. The concrete step
-(`estimate probe --reps 3`), millions of user instructions and us of a worker:
-
-| route | before | now |
+| | develop | now |
 |---|---|---|
-| 100% (4,3) | 4.32 M, 411-432 us | 3.47 M, 342-348 us |
-| 100% (6,1) | 9.10 M, 829-835 us | 6.35 M, 607-628 us |
+| assembly, s | 174.5 | 61.8 |
+| `llc`, worker-s | 2,422 | 731 |
+| `as` and `ld` / IR, worker-s | 112 / 71 | 41 / 55 |
+| kernels, functions compiled | 20,476, 18,154 | 20,476, 5,935 |
+| tracing, s | 44.3 | 46.9 |
 
-A set traced, lowered and emitted (`bench kernels`), and a level -1 table
-with every cache empty (`l1 table`), G instructions and seconds (a set's: its
-walk's):
+| room | assembly, s | `llc`, worker-s | kernels -> functions |
+|---|---|---|---|
+| (3,0) 100% `r0sxfn,r0sxn,r0sx` | 57.3 -> 19.7 | 824 -> 235 | 2935 -> 1060 |
+| (6,1) 100% `r0sxn,r0sxo` | 10.1 -> 2.5 | 140 -> 32 | 2438 -> 459 |
+| (5,3) 100% `r0sxn,r0sx` | 8.6 -> 3.8 | 122 -> 50 | 814 -> 388 |
+| (5,3) any% `r0sxn`, after it | 4.6 -> 0.3 | 66 -> 0 | 407 -> 197 |
+| (0,3) 100% `r0sxn` | 7.6 -> 4.0 | 110 -> 53 | 407 -> 202 |
+| (6,0) 100% `r0sx`, split | 3.0 -> 0.9 | 42 -> 11 | 915 -> 226 |
+| (6,2) 100% `r0sxf,r0sx` | 2.6 -> 0.8 | 35 -> 8 | 611 -> 160 |
 
-| room | the set, before -> now | the table, before -> now |
-|---|---|---|
-| (2,0) `r0sx` | 42.1 -> 37.5, 0.4-0.5 -> 0.4 s | 42.5 -> 37.9, 0.7 -> 0.5-0.6 s |
-| (5,3) `r0sxn` | 101.3 -> 91.1, 0.7 -> 0.6 s | 112.6 -> 99.8, 1.2-1.3 -> 1.1 s |
-| (6,0) `r0sxf`, split | 154.4 -> 120.1, 1.7-1.8 -> 1.1 s | |
-| (6,1), split | | 243.0 -> 185.4, 3.6 -> 2.6 s |
-| (3,0) `r0sxfn` 8 px | 714.4 -> 641.7, 6.4-6.5 -> 5.5 s | 459.4 -> 388.4, 4.6 -> 3.5 s |
+`llc`'s G instructions (user), each change on the last, one set a column:
+
+| | (1,0) `r0sx` | (6,2) `r0sxf` | (6,0) `r0sxf` split | (5,3) `r0sxn` | (6,1) `r0sxn` split | (3,0) `r0sxfn` |
+|---|---|---|---|---|---|---|
+| develop | 105 | 288 | 465 | 714 | 1027 | 4130 |
+| a boolean's planes must and may, no dead lines | 105 | 269 | 411 | 684 | 1008 | 3339 |
+| call-outs in rounds | 121 | 312 | 412 | 810 | 1025 | 3498 |
+| kernels nearly alike one function | 31 | 117 | 159 | 544 | 675 | 2647 |
+| the error's logic outside the code | 26 | 100 | 139 | 468 | 401 | 1999 |
+| parts of 512 instructions, depth first | 17 | 67 | 108 | 316 | 288 | 1157 |
+
+Where `llc`'s time went on develop (`-time-passes`): instruction selection
+45-60% (nearly all of it the DAG combiner, four times over every node), the
+register allocator 20-35% (seven mask registers, a third of the instructions
+spills), the machine scheduler 3-12%; start-up 6 ms a process, 4%. All are
+per node, so the gains are fewer nodes, then smaller blocks.
+
+The kernels' speed (`bench frame --phase-counts`, release, 16 threads, the
+kernel phase a lane in; the step's instructions):
+
+| frame | ns a lane | instructions a lane | the step, G |
+|---|---|---|---|
+| r62h57 f56 | 78 -> 59 | 1089 -> 488 | 23.8 -> 22.9 |
+| r42n f60 | 192 -> 143 | 2837 -> 1278 | 1.71 -> 1.62 |
+| (3,0) any% f68 | 296 -> 285 | 2854 -> 2298 | 344.0 -> 333.5 |
+| (2,1) any% f59 | 339 -> 293 | 3934 -> 2778 | 440.6 -> 412.0 |
+| (6,0) any% s114 | 80 -> 72 | 1029 -> 725 | 240.7 -> 232.1 |
+| (6,1) 100% s136 | 471 -> 340 | 6607 -> 3500 | 97.7 -> 91.1 |
+| (1,0) any% f81 | 154 -> 105 | 2422 -> 890 | 24.6 -> 23.6 |
+
+A shared function costs a slice 5-22% more instructions than its kernel's own;
+the map look-ups as gathers (they were more instructions than the kernels) and
+the error's logic pay for it. The emission reads no `error` a body.
 
 ## The trace (2026-12-07, branch `trace-speed` against develop `f73af42a`)
 
@@ -353,8 +319,8 @@ tool (the children's `wait4` usage, the emitting thread's clock):
 
 The largest kernels (2.7-3.8k fused nodes): 23-31 ms -> 126-238 ms.
 `llc` is linear, ~45-50 us a fused node, on these kernels (to ~40k fused
-nodes; past that, the section above). plans/lessons.md has the flags
-measured on the way.
+nodes; `llc` sees small functions since: "The kernels' build").
+plans/lessons.md has the flags measured on the way.
 
 ## Whole searches (2026-10-13, the hull forward)
 

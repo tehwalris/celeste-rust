@@ -92,6 +92,24 @@ sounds like one of these. The full write-ups are in git history.
   `llc`, +12% code): the 126k-node kernel 283 -> 111 G instructions of
   `llc` (45 -> ~10 s), the 189k one 559 -> 31 s; and a budget, since no
   cut makes a 931k-node kernel cheap (~3 min of `llc`).
+- **Cheaper `llc`, what did not work** (2026-12-07, branch `llc-time`; what
+  did: BENCHMARK_DATA.md "The kernels' build").
+  - *IR that needs no legalizing*: two of SelectionDAG's four combiner passes
+    (15% of `llc`) run only where legalizing types or vector operations changed
+    something. Compares with `<` turned around, boolean selects as and-or,
+    shifts and the 16.16 product as x86 intrinsics, compare literals loaded from
+    memory: the combiner makes new such forms itself (`x > 0 ? 0 : y` becomes
+    an inverted compare), and one is enough. Not a game to play with LLVM.
+  - *Minimizing the error's and-or logic*: factoring it took 7-13% off its
+    nodes, absorption (`x and (x or y)`, proved through four levels) 20%. It is
+    not compiled at all now (`transpile::gates`).
+  - *Many kernels an `llc` process*: its start-up is 6 ms, 4% of the build,
+    and code is cached a function at a time.
+  - *A shape's constants read after the split pass* (the walk reads them
+    before): the IR of six sets byte for byte the same.
+  - *One constant for another*: 25-55% of the kernels of a set differ in
+    literals alone, so literals as inputs would make them one; sharing
+    (`transpile::share`) finds most of it without.
 - **The local BDD** (`bdd::simplify_local`, 888 lines, deleted
   2026-10-27): a ROBDD per boolean node over its bounded cone, between the
   lowering's two interval folds. Off, with the folds kept (audit N4,
