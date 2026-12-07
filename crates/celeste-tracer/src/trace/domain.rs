@@ -10,7 +10,7 @@ use anyhow::{bail, Result};
 use celeste_core::arith::Arithmetic;
 use crate::transpile::garith::GraphArith;
 use crate::transpile::eval::Known;
-use crate::transpile::graph::{Cut, Graph, NodeId, Op, Ty, Unknown, UNBUILT};
+use crate::transpile::graph::{Args, Cut, Graph, NodeId, Op, Ty, Unknown, UNBUILT};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Arith {
@@ -661,8 +661,8 @@ impl<A: GraphArith> Symbolic<A> {
             Op::And | Op::Or => {
                 let parts: Vec<(NodeId, NodeId)> = args.iter().map(|a| self.may_answers(*a)).collect();
                 let (join_t, join_f) = if op == Op::And { (Op::And, Op::Or) } else { (Op::Or, Op::And) };
-                let t = self.graph.fold(join_t, parts.iter().map(|p| p.0).collect());
-                let f = self.graph.fold(join_f, parts.iter().map(|p| p.1).collect());
+                let t = self.graph.fold(join_t, parts.iter().map(|p| p.0).collect::<Args>());
+                let f = self.graph.fold(join_f, parts.iter().map(|p| p.1).collect::<Args>());
                 (t, f)
             }
             _ => (yes, yes),
@@ -838,7 +838,7 @@ impl<A: GraphArith> Symbolic<A> {
                 stack.extend(args.iter().filter(|a| !done.contains_key(a)).map(|a| (*a, false)));
                 continue;
             }
-            let new_args: Vec<NodeId> = args.iter().map(|a| done[a]).collect();
+            let new_args: Args = args.iter().map(|a| done[a]).collect();
             let out = if new_args == args { n } else { self.graph.fold(op, new_args) };
             done.insert(n, out);
         }

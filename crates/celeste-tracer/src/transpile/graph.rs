@@ -204,7 +204,82 @@ impl Ty {
 #[serde(bound = "")]
 pub struct Node<A: Arithmetic> {
     pub op: Op<A>,
-    pub args: Vec<NodeId>,
+    pub args: Args,
+}
+
+/// A node's operands, in the node (no operation has more than `TileFlagAt`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Args {
+    n: u8,
+    of: [NodeId; 5],
+}
+
+impl<T: AsRef<[NodeId]>> From<T> for Args {
+    fn from(a: T) -> Args {
+        a.as_ref().iter().copied().collect()
+    }
+}
+
+impl FromIterator<NodeId> for Args {
+    fn from_iter<I: IntoIterator<Item = NodeId>>(it: I) -> Args {
+        let mut args = Args::default();
+        for a in it {
+            args.of[args.n as usize] = a;
+            args.n += 1;
+        }
+        args
+    }
+}
+
+impl std::ops::Deref for Args {
+    type Target = [NodeId];
+    fn deref(&self) -> &[NodeId] {
+        &self.of[..self.n as usize]
+    }
+}
+
+impl std::ops::DerefMut for Args {
+    fn deref_mut(&mut self) -> &mut [NodeId] {
+        &mut self.of[..self.n as usize]
+    }
+}
+
+/// Where each node of an arena is, by its hash: an open-addressed table of
+/// hashes and ids (`UNBUILT`: none), at most half full.
+#[derive(Clone, Default)]
+struct Index {
+    slots: Vec<(u32, NodeId)>,
+    len: usize,
+}
+
+impl Index {
+    /// The id of the node `is` says, hashed `hash`, or where it goes.
+    fn find(&self, hash: u32, is: impl Fn(NodeId) -> bool) -> Result<NodeId, usize> {
+        let mut i = hash as usize;
+        loop {
+            i &= self.slots.len().wrapping_sub(1);
+            match self.slots.get(i) {
+                None | Some(&(_, UNBUILT)) => return Err(i),
+                Some(&(h, id)) if h == hash && is(id) => return Ok(id),
+                _ => i += 1,
+            }
+        }
+    }
+
+    fn insert(&mut self, hash: u32, id: NodeId) {
+        self.len += 1;
+        if 2 * self.len > self.slots.len() {
+            let slots = vec![(0, UNBUILT); 4 * self.len.next_power_of_two()];
+            for (h, id) in std::mem::replace(&mut self.slots, slots) {
+                if id != UNBUILT {
+                    let at = self.find(h, |_| false).expect_err("a new table");
+                    self.slots[at] = (h, id);
+                }
+            }
+        }
+        let at = self.find(hash, |_| false).expect_err("a new node");
+        self.slots[at] = (hash, id);
+    }
 }
 
 /// A hash-consed arena: same op over same operand ids is the same node. A
@@ -216,10 +291,9 @@ pub struct Graph<A: GraphArith> {
     nodes: Vec<Node<A>>,
     /// Parallel to `nodes`: each node's lane type.
     tys: Vec<Ty>,
-    /// rustc-hash 2 (1.1's Fx made probing dominate). Never iterated. Not
-    /// stored: a graph read back is only read (`add` asserts it).
+    /// Not stored: a graph read back is only read (`add` asserts it).
     #[serde(skip)]
-    intern: rustc_hash2::FxHashMap<Node<A>, NodeId>,
+    index: Index,
     /// Per fork `d`, its fragment count (absent = 2).
     fork_ways: Vec<u8>,
     /// Each input cell's type, recorded where made and carried through every
@@ -346,25 +420,26 @@ impl<A: GraphArith> Graph<A> {
         self.fork_ways[d as usize] = self.fork_ways[d as usize].max(ways);
     }
 
-    pub fn add(&mut self, op: Op<A>, args: Vec<NodeId>) -> NodeId {
+    pub fn add(&mut self, op: Op<A>, args: impl Into<Args>) -> NodeId {
         if let Op::ForkValid(cut, _) | Op::FragOk(cut, _) | Op::ForkOk(cut, _) = op {
             assert_eq!(cut, cut.grid(), "{op:?}: a validity op is over the grid");
         }
-        let node = Node { op, args };
-        if let Some(id) = self.intern.get(&node) {
-            return *id;
+        let node = Node { op, args: args.into() };
+        // (rustc-hash 2: 1.1's ends in a bare multiply, its low bits poor.)
+        let hash = std::hash::BuildHasher::hash_one(&rustc_hash2::FxBuildHasher, &node) as u32;
+        if let Ok(id) = self.index.find(hash, |id| self.nodes[id as usize] == node) {
+            return id;
         }
         let id = self.nodes.len() as NodeId;
-        assert_eq!(self.nodes.len(), self.intern.len(), "a graph read back is only read");
-        let ty = self.type_of(&node.op, &node.args);
-        self.nodes.push(node.clone());
-        self.tys.push(ty);
-        self.intern.insert(node, id);
+        assert_eq!(self.nodes.len(), self.index.len, "a graph read back is only read");
+        self.tys.push(self.type_of(&node.op, &node.args));
+        self.nodes.push(node);
+        self.index.insert(hash, id);
         id
     }
 
     pub fn leaf(&mut self, op: Op<A>) -> NodeId {
-        self.add(op, Vec::new())
+        self.add(op, Args::default())
     }
 
     pub fn get(&self, id: NodeId) -> &Node<A> {
@@ -412,7 +487,7 @@ impl<A: GraphArith> Graph<A> {
                     }
                     seen[w] |= bit;
                     n_seen += 1;
-                    stack.extend(&self.get(n).args);
+                    stack.extend(self.get(n).args.iter());
                     stack.extend(also(n));
                 }
             }
@@ -458,7 +533,7 @@ impl<A: GraphArith> Graph<A> {
             if need.is_some_and(|n| !n[i]) {
                 continue;
             }
-            let args: Vec<NodeId> = node.args.iter().map(|a| map[*a as usize]).collect();
+            let args: Args = node.args.iter().map(|a| map[*a as usize]).collect();
             map[i] = match special(i as NodeId, node, &args, out) {
                 Some(n) => n,
                 None => out.fold(node.op.clone(), args),
@@ -483,7 +558,11 @@ impl<A: GraphArith> Graph<A> {
     /// so no error `c` would owe is lost (errors are derived from the folded
     /// graph, `trace::error`), and a lane is only ever more decided
     /// (`a_complement_rule_only_refines`).
-    pub fn fold(&mut self, op: Op<A>, mut args: Vec<NodeId>) -> NodeId {
+    pub fn fold(&mut self, op: Op<A>, args: impl Into<Args>) -> NodeId {
+        self.folded(op, args.into())
+    }
+
+    fn folded(&mut self, op: Op<A>, mut args: Args) -> NodeId {
         if args.len() == 2 {
             if Self::commutes(&op) {
                 if args[0] > args[1] {
@@ -711,7 +790,7 @@ impl<'g, A: GraphArith> Specialized<'g, A> {
             if let Op::Fork(_, d) | Op::ForkValid(_, d) = node.op {
                 r[d as usize / 64] |= 1 << (d % 64);
             }
-            for a in &node.args {
+            for a in node.args.iter() {
                 let of_arg = reads[s.place[*a as usize].0 as usize];
                 r.iter_mut().zip(of_arg).for_each(|(x, y)| *x |= y);
             }
@@ -759,7 +838,7 @@ impl<'g, A: GraphArith> Specialized<'g, A> {
         todo.sort();
         for n in todo {
             let node = self.of.get(n);
-            let args: Vec<NodeId> = node.args.iter().map(|a| self.image(*a)).collect();
+            let args: Args = node.args.iter().map(|a| self.image(*a)).collect();
             let s = |d: u8| cfg[d as usize];
             let m = match node.op {
                 Op::Fork(cut, d) if s(d) != OPEN => self.out.fold(Op::Frag(cut, s(d) & !ANY_VALID), args),

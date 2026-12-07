@@ -166,7 +166,7 @@ fn schedule<A: GraphArith>(g: &Graph<A>, live: &[bool], roots: &[NodeId], batch:
             continue;
         }
         let d = depth[id as usize];
-        for a in &g.get(id).args {
+        for a in g.get(id).args.iter() {
             let e = &mut depth[*a as usize];
             *e = (*e).min(d.saturating_sub(1));
         }

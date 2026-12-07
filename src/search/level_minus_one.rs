@@ -171,7 +171,7 @@ fn never<A: GraphArith>(g: &Graph<A>, vals: &[Val<A>], n: NodeId, mut budget: us
         let (op, bool) = (&g.get(n).op, g.ty(n).is_bool());
         let arith = matches!(op, Op::Const(..) | Op::ConstBool(_) | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Neg | Op::Abs | Op::Flr | Op::Min | Op::Max);
         let m = if arith || matches!(op, Op::And | Op::Or | Op::Not | Op::Lt | Op::Le | Op::Gt | Op::Ge) || (bool && *op == Op::Sel) {
-            let args = g.get(n).args.iter().map(|a| cut(g, *a, out, made)).collect();
+            let args: Vec<NodeId> = g.get(n).args.iter().map(|a| cut(g, *a, out, made)).collect();
             out.fold(op.clone(), args)
         } else {
             out.set_cell_kind(n, g.ty(n));

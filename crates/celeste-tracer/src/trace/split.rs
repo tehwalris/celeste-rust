@@ -7,7 +7,7 @@ use anyhow::Result;
 use super::domain::{Domain, Symbolic};
 use super::frame::FrameOut;
 use crate::transpile::garith::GraphArith;
-use crate::transpile::graph::NodeId;
+use crate::transpile::graph::{Args, NodeId};
 
 /// An outcome's row as `Waiting` indexes it: its shape class and its fields.
 type RowKey = (usize, Vec<NodeId>);
@@ -415,7 +415,7 @@ fn three_valued<A: GraphArith>(d: &mut Symbolic<A>, root: NodeId) -> NodeId {
             map.insert(n, n);
             continue;
         }
-        let a: Vec<NodeId> = args.iter().map(|x| *map.get(x).unwrap_or(x)).collect();
+        let a: Args = args.iter().map(|x| *map.get(x).unwrap_or(x)).collect();
         let sel_undecided = op == Op::Sel && (d.lane_undecidable(args[0]) || d.lane_undecidable(a[0]));
         // Undecided as REWRITTEN: a condition made undecidable here turns a
         // decided select into an undecided one.
@@ -565,7 +565,7 @@ fn arms<A: GraphArith>(
         }
     } else {
         let mut combos: Option<Vec<(NodeId, Vec<NodeId>)>> = Some(vec![(yes, Vec::new())]);
-        for x in &args {
+        for x in args.iter() {
             let alts = if numeric(d, affected, *x) { arms(d, *x, map, affected, memo) } else { Some(vec![(yes, *map.get(x).unwrap_or(x))]) };
             combos = arm_product(d, combos, alts);
         }
@@ -645,7 +645,7 @@ fn rebuild_all<A: GraphArith>(d: &mut Symbolic<A>, roots: &[NodeId], subst: &[(N
         if changed[i as usize] || !args.iter().any(|a| changed[*a as usize]) {
             continue;
         }
-        let mapped: Vec<NodeId> = args.iter().map(|a| *map.get(a).unwrap_or(a)).collect();
+        let mapped: Args = args.iter().map(|a| *map.get(a).unwrap_or(a)).collect();
         if mapped == *args {
             continue;
         }

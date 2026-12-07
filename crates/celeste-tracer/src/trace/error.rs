@@ -108,7 +108,7 @@ pub fn for_outcomes<A: GraphArith>(d: &mut Symbolic<A>, outcomes: &[Vec<NodeId>]
             continue;
         }
         let mut u = sets[first as usize].clone();
-        for a in args {
+        for a in args.iter() {
             for (w, x) in u.iter_mut().zip(&sets[set_of[*a as usize] as usize]) {
                 *w |= x;
             }

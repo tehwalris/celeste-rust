@@ -496,7 +496,7 @@ mod tests {
             ref v => panic!("expected a number, got {:?}", v),
         };
         assert_eq!(d.graph.get(x).op, Op::Sel);
-        assert_eq!(d.graph.get(x).args, vec![cond, a, b]);
+        assert_eq!(d.graph.get(x).args[..], [cond, a, b]);
     }
 
     /// The merge selects on the separating DECISION `c`, not on the guards
@@ -523,7 +523,7 @@ mod tests {
         let m = merge(&mut d, &t, &f).unwrap().expect("same shape merges");
         assert_eq!(m.cond, c, "siblings share a split: the select condition is the branch condition");
         let Some(&Value::Num(x)) = m.state.global("x") else { panic!("expected a number") };
-        assert_eq!(d.graph.get(x).args, vec![c, b, a]);
+        assert_eq!(d.graph.get(x).args[..], [c, b, a]);
         assert_eq!(m.state.guard, d.or(&tg, &fg), "the guard is still the OR of both sides");
         assert_eq!(m.state.path, vec![(g, true)], "the merged path is the common prefix");
 
