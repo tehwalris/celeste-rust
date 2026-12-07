@@ -139,7 +139,7 @@ By phase (the walk; the rest of the trace is the lowering, and `Walked`):
 | (5,3) `r0sxn`, 407 | 1,130, 4.9 -> 535, 0.7 | 7.1 -> 0.9 |
 | (2,0) `r0sx`, 205 (level -1's too) | 614, 1.8 -> 385, 0.5 | 2.4 -> 0.05 (the walk loaded) |
 
-Where (3,0) `r0sxfn`'s 1,500 CPU-s of trace went, before: 44% the interpreter
+Where (3,0) `r0sxfn`'s 1,300-1,500 CPU-s of trace went, before: 44% the interpreter
 (the heap copied at every fork, the two sides' whole shapes at every merge),
 15% the split pass, 32% the lowering; now ~60 CPU-s: a quarter the split pass,
 a fifth the interpreter, an eighth the lowering. A walk at 16 workers is bound
