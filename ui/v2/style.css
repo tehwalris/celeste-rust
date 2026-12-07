@@ -128,5 +128,5 @@ b { font-variant-numeric: tabular-nums; }
   .rooms { grid-template-columns: repeat(6, 1fr); gap: 20px; }
   .postcard .name { font-size: 22px; }
   .room { display: grid; grid-template-columns: minmax(0, 620px) minmax(320px, 1fr); gap: 32px; align-items: start; padding: 0 var(--side); }
-  .stage { width: clamp(330px, calc((100vh - 190px) / 1.06), 100%); margin: auto; }
+  .stage { width: clamp(330px, calc((100vh - 190px) / 1.06), 100%); margin: 0 auto; }
 }
