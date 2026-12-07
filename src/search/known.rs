@@ -316,7 +316,6 @@ impl<N: KernelLanes> Pruning<'_, N> {
     fn pruned(&self, b: &Rt2<N>, s: u32, filters: bool) -> Result<Option<Miss>> {
         let mut row = self.side.view(b)?;
         row.widen_to(self.side.run.level);
-        row.canonical();
         for q in self.prunes.each.iter().filter(|q| q.is_filter() == filters) {
             if q.prunes(&row, s, &self.side.run.settings)?[0] {
                 let does = if filters { "DROPS" } else { "does NOT EXPAND" };
@@ -418,8 +417,8 @@ mod tests {
     #[test]
     fn the_seeded_view_leaves_a_loaded_balloon() {
         let s = Settings { room: (6, 1), ..Default::default() };
-        let start = crate::engines::reference::ReferenceEngine::<P8>::new(&s).expect("engine").initial().expect("start").canonicalized();
-        assert!(!start.objects_of_type(crate::compiled::ids().g_balloon).is_empty(), "the room has balloons");
+        let start = crate::engines::reference::ReferenceEngine::<P8>::new(&s).expect("engine").initial().expect("start");
+        assert!(!start.objects_of_type(celeste_names::global("balloon")).is_empty(), "the room has balloons");
         let view = super::super::concrete::lookup_view(&start).expect("a view");
         assert_eq!(celeste_engine::exact::exact_rows(&view), celeste_engine::exact::exact_rows(&start));
     }

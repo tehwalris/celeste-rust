@@ -1,7 +1,6 @@
-//! THE GAME'S NAMES the tracer and the reference engine read off a state by
-//! path: the player and its spawn (objects by `type`), the remainder and
-//! position fields, the room, the button states. The search reads its own
-//! as ids (`compiled::BoundaryIds`), the widening table its own as data.
+//! THE GAME'S NAMES the tracer and the reference engine read off a state: the
+//! player and its spawn (objects by `type`), the remainder and
+//! position fields, the room, the button states.
 
 /// The player object's type, and its spawn's (before the player exists).
 pub const PLAYER: &str = "player";

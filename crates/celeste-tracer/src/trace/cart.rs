@@ -45,7 +45,7 @@ pub fn inject_tile_flag_at<D: Domain>(st: &mut State<D>) {
     st.set_global("tile_flag_at", Value::Builtin("tile_flag_at"));
 }
 
-/// What ONE FRAME is, for the tracer (`trace_frame` runs the button reset
+/// What ONE FRAME is, for the tracer (`Tracer::trace` runs the button reset
 /// before it). `_draw()` is NOT cosmetic: the player's screen clamp (`x` to
 /// [-1, 121], `spd.x = 0`) lives in the player's `draw`.
 pub const FRAME_CODE: &str = "_update()\n_draw()";

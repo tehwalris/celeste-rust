@@ -42,7 +42,7 @@ impl<N: Rem> Concrete for Route<'_, N> {
     }
 
     fn start(&self, eng: &mut Self::Engine) -> Result<(Rt2<N>, ())> {
-        Ok((eng.initial()?.canonicalized(), ()))
+        Ok((eng.initial()?, ()))
     }
 
     fn successors(&self, eng: &mut Self::Engine, st: &Rt2<N>, byte: u8, _t: u32, _: &dyn Fn(&ExactRow) -> bool, steps: &mut u64) -> Result<(Vec<Next<Self>>, u8)> {

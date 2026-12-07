@@ -82,7 +82,6 @@ pub fn census(run: &Settings, a: CensusArgs) -> Result<()> {
     let cfg = &*t.run.settings;
     let (frame, only) = a.rows.of(&t)?;
     let tree = Tree::<Fixed>::open(&t.dir, frame)?;
-    let ids = celeste_rust::compiled::ids();
     let keep = |s: Sk| only.is_none_or(|c| s.cell() == c);
     // Per shape: its rows, per column its distinct codes (capped), whether
     // it varies, the rows holding an interval or an unknown bool, the named
@@ -99,7 +98,7 @@ pub fn census(run: &Settings, a: CensusArgs) -> Result<()> {
     let mut by_shape: std::collections::BTreeMap<u64, S> = Default::default();
     for (_, rt2) in tree.rows(frame, cfg.room, 1 << 20, &keep, cfg.threads())? {
         let n = rt2.cols.len();
-        let st = by_shape.entry(rt2.shape_hash()).or_insert_with(|| S { rows: 0, cols: vec![Default::default(); n], varying: vec![false; n], ivals: vec![0; n], ubools: vec![0; n], names: cell_names(&rt2, ids), spd: Default::default() });
+        let st = by_shape.entry(rt2.shape_hash()).or_insert_with(|| S { rows: 0, cols: vec![Default::default(); n], varying: vec![false; n], ivals: vec![0; n], ubools: vec![0; n], names: cell_names(&rt2), spd: Default::default() });
         st.rows += rt2.width as u64;
         for (c, col) in rt2.cols.iter().enumerate() {
             if !matches!(rt2.cells()[c], Cell::Val) {
@@ -162,7 +161,7 @@ pub fn census(run: &Settings, a: CensusArgs) -> Result<()> {
             let (mut new, mut here) = (0u64, rustc_hash::FxHashSet::<Box<[u8]>>::default());
             for (_, rt2) in tree.rows(f, cfg.room, 1 << 20, &keep, cfg.threads())? {
                 new += rt2.width as u64;
-                let names = cell_names(&rt2, ids);
+                let names = cell_names(&rt2);
                 let mut cells: Vec<(String, usize)> = (0..rt2.cols.len())
                     .filter(|&c| matches!(rt2.cells()[c], Cell::Val))
                     .map(|c| (names.get(&c).cloned().unwrap_or_else(|| format!("cell{c}")), c))

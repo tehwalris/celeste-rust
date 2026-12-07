@@ -253,11 +253,3 @@ pub static FN_NAMES: &[&str] = &[
     "psfx_106",
     "camera_107",
 ];
-pub fn global_id(name: &str) -> Option<u32> {
-    GLOBAL_NAMES.iter().position(|n| *n == name).map(|i| i as u32)
-}
-
-pub fn field_id(name: &str) -> Option<u32> {
-    FIELD_NAMES.iter().position(|n| *n == name).map(|i| i as u32)
-}
-

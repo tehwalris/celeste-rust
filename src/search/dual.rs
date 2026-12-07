@@ -88,7 +88,7 @@ impl<X: Rem, F: Rem> Concrete for Pairs<'_, X, F> {
     }
 
     fn start(&self, (ex, ef): &mut Self::Engine) -> Result<(Pair<X, F>, bool)> {
-        Ok((Pair { fixed: Some(ex.initial()?.canonicalized()), float: ef.initial()?.canonicalized() }, false))
+        Ok((Pair { fixed: Some(ex.initial()?), float: ef.initial()? }, false))
     }
 
     fn successors(&self, (ex, ef): &mut Self::Engine, p: &Pair<X, F>, byte: u8, t: u32, _: &dyn Fn(&Key) -> bool, steps: &mut u64) -> Result<(Vec<Next<Self>>, u8)> {
@@ -138,10 +138,10 @@ impl<X: Rem, F: Rem> Concrete for Pairs<'_, X, F> {
                     let exact = exact_state(&b, cell);
                     for (x, fixed_won) in &fixed {
                         let (fixed_row, fixed_key) = match x {
-                            Some((r, e)) => (Some(r.clone_block()), Some(e.clone())),
+                            Some((r, e)) => (Some(r.clone()), Some(e.clone())),
                             None => (None, None),
                         };
-                        out.push(Next::State(Pair { fixed: fixed_row, float: b.clone_block() }, (fixed_key, exact.clone()), *fixed_won));
+                        out.push(Next::State(Pair { fixed: fixed_row, float: b.clone() }, (fixed_key, exact.clone()), *fixed_won));
                     }
                 }
             }

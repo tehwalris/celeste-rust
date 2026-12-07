@@ -81,7 +81,7 @@ pub fn starts(s: &crate::settings::Settings) -> Result<Starts> {
     let mut classes: Vec<(celeste_engine::exact::ExactRow, u32, Vec<usize>)> = Vec::new();
     for &j in &feasible {
         let sj = crate::settings::Settings { loading_jank: Some(j), ..s.clone() };
-        let b = ReferenceEngine::<Fixed>::new(&sj)?.initial()?.canonicalized();
+        let b = ReferenceEngine::<Fixed>::new(&sj)?.initial()?;
         let row = celeste_engine::exact::exact_rows(&b).swap_remove(0);
         let cell = crate::storage::cells::block_cells(&b)?[0];
         match classes.iter_mut().find(|(r, c, _)| *r == row && *c == cell) {

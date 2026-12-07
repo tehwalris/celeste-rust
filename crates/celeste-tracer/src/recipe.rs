@@ -114,9 +114,8 @@ pub struct Outcome<N: Arithmetic> {
 }
 
 impl<N: Arithmetic> Outcome<N> {
-    /// A traced outcome's, but for its fields. (Canonical: `block::skeleton`
-    /// ends in `Rt2::canonicalize_ids`. A pointer is the shape's, every other
-    /// value the fields'.)
+    /// A traced outcome's, but for its fields. (A pointer is the shape's, every
+    /// other value the fields'.)
     pub fn of(out: &Rt2<N>) -> Outcome<N> {
         let cols = out.cols.iter().map(|c| ColRepr::Uniform(if let Col::U(AV::Ptr(t)) = c { AV::Ptr(*t) } else { AV::Nil })).collect();
         Outcome { cells: out.cells().to_vec(), globals: out.shape.globals().to_vec(), cols }
@@ -140,7 +139,7 @@ impl<N: Arithmetic> Outcome<N> {
     /// The template, in `room`.
     pub fn template(&self, room: &'static Room) -> Template<N> {
         let shape = celeste_engine::shape::Shape::intern(self.cells.clone(), self.globals.clone());
-        Template { shape, strings: celeste_engine::runtime2::static_strings(), room, cols: self.cols.clone().into_boxed_slice() }
+        Template { shape, room, cols: self.cols.clone().into_boxed_slice() }
     }
 }
 

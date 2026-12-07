@@ -45,7 +45,7 @@ crates/celeste-tracer   the tracer, from the Lua to a kernel set's recipes   dep
                         (which runs it), state, heap, domain (Symbolic) and
                         refdomain (RefDomain), frame (one frame traced), split (the
                         split pass), widen, error, walk (the lattice walk),
-                        lower, bind, block (states <-> blocks), cart
+                        shapes, lower, block (blocks <-> the heap), cart
   transpile/            graph IR, eval (the one abstract evaluation), garith,
                         lowering, asm (the LLVM IR emitter and its doubles,
                         call-outs, jit)
@@ -105,11 +105,17 @@ reference for semantics only.
    with its cell (player position), widened for the level. Two impls: the
    compiled `compiled::FrameEngine` and the reference `engines::reference`
    (`ReferenceEngine`: the tracer's interpreter over `RefDomain`, one lane and
-   one fork path at a time). Both convert states to blocks through one
-   converter (`trace::block`), so their rows key alike.
-2. **The block** (`Rt2`): columnar; key and cell exposed, fields opaque.
+   one fork path at a time).
+2. **The block** (`Rt2`): THE STATE, everywhere but inside the interpreter:
+   columnar; key and cell exposed, fields opaque.
    A transient: the forward holds states as keys, a block exists only
    inside a wave's unit (decoded right before the kernels) and in readers.
+   A slot of a state is named by its cell. The interpreter's heap
+   (`trace::heap`: scopes, a call stack, half-built tables, the two sides of
+   a fork) is the working memory of one frame: a trace and a reference step
+   start from a block (`block::Base::load`) and end in one (`block::to_rt2`,
+   which numbers the cells in the canonical order), through the one
+   converter, so their rows key alike.
 3. **The kernel set** (`compiled::asm_kernel::Registry`): one assembled
    kernel per (shape, region), built at startup (LLVM IR, `llc`, `as`,
    `ld`) and loaded with dlopen. Nothing is checked in; what runs is what
@@ -207,9 +213,7 @@ fallback to the interpreter.
 region) nodes from the start in parallel rounds, traced against the
 round's lattice snapshot. A shape is its block's shape hash, the kernels'
 key; its representative is a one-lane block (its own scalars blanked, every
-other one a constant), and a trace starts from its `from_block`: the heap
-the reference engine reads. A frame's outcomes hold integer keys as a
-block does (`block::dense_ints`). A trace under a constant that drops later is
+other one a constant), which a trace starts from. A trace under a constant that drops later is
 made again, so the ORDER of the rounds is most of the walk's cost, and none of
 its result (`WalkState::frontier`). A region (`--region px,S`, default 16 px, S <= 7
 because `move`'s loop is unrolled for `|amount| <= 8`) bounds the player's
@@ -278,8 +282,8 @@ code), each field's index in append-only bit runs of a 127-bit key that
 never moves as dictionaries grow. A shape needing more bits is fatal. The
 append step looks keys up read-only during a wave; a code they lack makes
 the key PROVISIONAL until the frame's end appends the new codes sorted.
-`check keys` compares every row's key with `Rt2::boundary_canonicalize`
-(`check::keys`, through the forward's one observer seam `frame::RowCheck`).
+`check keys` compares every row's key with its boundary widening's
+(`Rt2::widen_to`; `check::keys`, through the forward's one observer seam `frame::RowCheck`).
 
 The key holds NO POSITION: the position object's x/y contribute only their
 part past the cell's whole pixel (`Code::pos`). States sharing all but the
@@ -290,8 +294,7 @@ globals PRESENT, so appending a name to a table moves nothing.
 GLOBAL_NAMES' order is the cell numbering (the walk from the globals): a
 reordering is a different search. The signature names a value cell, never
 what it points at, nor a closure capture's target, yet a kernel is bound
-to the cells of one representative of its shape (each traced slot to the
-cell the converter made for it, `block::skeleton_bound`): THE POINTER TOPOLOGY IS
+to the cells of one representative of its shape: THE POINTER TOPOLOGY IS
 THE SHAPE'S, a premise guarded twice, FATAL - a key field holding a
 pointer holds exactly one code (`exact::check_pointer`), and every block
 `block::to_rt2` makes under one hash has one signature and one topology,
@@ -300,8 +303,8 @@ key LAYOUT (`shape::Layout`, recorded as an `exact::ShapeRecord`) gives
 every cell its `KeyRole` - structure, a keyed value, a position coordinate
 (keyed by its fraction), a member of the joint field - and
 `KeyRole::code` is the code rule's one site; the position object's, the
-`room`'s and the first player's cells are `shape::Anchors::of`'s one rule. A block of no rows is a TEMPLATE (`runtime2::Template`: its shape,
-strings and room, per cell its `ColRepr` - one value in every row, or per
+`room`'s and the first player's remainder's cells are `shape::Anchors`' one rule. A block of no rows is a TEMPLATE (`runtime2::Template`: its shape
+and room, per cell its `ColRepr` - one value in every row, or per
 row numbers, intervals, booleans, any values): a kernel outcome's rows and
 their union, a reference row's, a stored shape's skeleton
 (`layer::SkelRecord`, which decodes numbers by `ColRepr::decoded`).
@@ -663,8 +666,8 @@ plans/refactor.md: `git show c4dd3241:plans/refactor.md`).
   - The cart patches are written twice, for the tracer (`trace::cart`) and
     for PICO-8 (`tools::pico8`); their two semantic differences are named
     (`tools::pico8::FENCED`: C4, C11) until plans/correctness.md decides them.
-  - The engine crate knows the game (`runtime2::BoundaryIds`,
-    `Rt2::player_objects`).
+  - The engine crate knows the game (`Rt2::player_objects`, `shape::JOINT`,
+    the widening table).
   - The tracer beyond its audit: one trace for every level (today each
     level re-traces), the split pass replaced. These change behaviour.
   - `--category onlydiag` has no run yet (kept by Philippe).

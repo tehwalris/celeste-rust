@@ -297,7 +297,6 @@ where
         None => differential::spread(all.len(), a.samples).into_iter().map(|k| all[k]).collect(),
     };
     let n = picked.len();
-    let ids = celeste_rust::compiled::ids();
     // One row: (its report, reference-only successors, kernel-only,
     // skipped over the path cap, lanes converted alike, the kernels' frame
     // stats).
@@ -314,17 +313,17 @@ where
         agree(reference, &rt2)?;
         // The kernels' successors (with `--row`, printed): ONE forward
         // frame of the row (an empty visited set, no filter).
-        let (next, kstats) = one_frame(&kernels, vec![rt2.clone_block()], frame + 1)?;
+        let (next, kstats) = one_frame(&kernels, vec![rt2.clone()], frame + 1)?;
         let mut kset: std::collections::BTreeSet<Proj> = Default::default();
         let mut shown = String::new();
-        let me = project_row(&rt2, &cell_names(&rt2, ids), 0);
+        let me = project_row(&rt2, &cell_names(&rt2), 0);
         if a.row.is_some() {
             shown += &format!("    the row: {}\n", me.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
         }
         for mut b in next {
             agree(reference, &b)?;
             if a.row.is_some() {
-                let (cells, names) = (celeste_rust::storage::cells::block_cells(&b)?, cell_names(&b, ids));
+                let (cells, names) = (celeste_rust::storage::cells::block_cells(&b)?, cell_names(&b));
                 for i in 0..b.width {
                     let p = project_row(&b, &names, i as u32);
                     let changed: Vec<String> = p.iter().filter(|(k, v)| me.get(*k) != Some(*v)).map(|(k, v)| format!("{k}={v}")).collect();
@@ -334,7 +333,7 @@ where
             kset.extend(project_onto(&mut b, level));
         }
         // The reference engine's, from the row projected onto the level.
-        let mut input = rt2.clone_block();
+        let mut input = rt2.clone();
         input.widen_to(level);
         let mut rset: std::collections::BTreeSet<Proj> = Default::default();
         let leaves = match reference.run_lane(&input, 0) {
@@ -412,19 +411,16 @@ fn widen_check<N: Rem + KernelLanes>(t: &TreeDir, frame: u32, emitted: usize) ->
     // the lanes it moved (the first few printed, `shown` so far).
     let check = |rt2: &Rt2<N>, what: &str, shown: usize| -> usize {
         let mut moved = 0;
-        let mut a = rt2.clone_block();
-        a.canonical();
-        let mut b = rt2.clone_block();
+        let (a, mut b) = (rt2, rt2.clone());
         b.widen_to(level);
-        b.canonical();
-        let (ea, eb) = (celeste_engine::exact::exact_rows(&a), celeste_engine::exact::exact_rows(&b));
+        let (ea, eb) = (celeste_engine::exact::exact_rows(a), celeste_engine::exact::exact_rows(&b));
         for l in 0..rt2.width {
-            if a.shape_hash() == b.shape_hash() && ea[l] == eb[l] {
+            if ea[l] == eb[l] {
                 continue;
             }
             moved += 1;
             if shown + moved <= 8 {
-                let (pa, pb) = (project_all(&a).swap_remove(l), project_all(&b).swap_remove(l));
+                let (pa, pb) = (project_all(a).swap_remove(l), project_all(&b).swap_remove(l));
                 println!("[check widen] {what} row {l} of shape {:#x} MOVED: {}", a.shape_hash(), differential::field_diff(&pa, &pb).join(", "));
             }
         }
@@ -443,7 +439,7 @@ fn widen_check<N: Rem + KernelLanes>(t: &TreeDir, frame: u32, emitted: usize) ->
         let all: Vec<(usize, u32)> = blocks.iter().enumerate().flat_map(|(bi, (_, rt2))| (0..rt2.width as u32).map(move |r| (bi, r))).collect();
         for k in differential::spread(all.len(), emitted) {
             let (bi, r) = all[k];
-            let mut rt2 = blocks[bi].1.clone_block();
+            let mut rt2 = blocks[bi].1.clone();
             rt2.retain_lanes(&[r]);
             for b in one_frame(&kernels, vec![rt2], frame + 1)?.0 {
                 emitted_rows += b.width;

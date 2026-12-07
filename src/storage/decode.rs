@@ -1,5 +1,5 @@
 //! ROWS FROM KEYS: a state's row is a function of its shape's SKELETON
-//! (structure, closure captures, globals, strings, non-value cells), its
+//! (structure, closure captures, globals), its
 //! exact key and its cell (plans/architecture.md "Keys"), so the storage
 //! holds keys and cells only:
 //!
@@ -23,6 +23,7 @@ use celeste_engine::runtime2::{Col, ColRepr, Rt2, Template, AV};
 use celeste_engine::shape::{Cell, KeyRole};
 
 use crate::storage::cells::{cell_xy, room_offset, NO_CELL};
+use crate::storage::layer::SkelRecord;
 
 /// The rows `(key, cell)` of `skel`'s shape as a block (`skel`'s values
 /// unread). A run of one key's rows differs only in position: codes are
@@ -96,7 +97,7 @@ pub(crate) fn decode_cells<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>
         };
         cols.push(col.with_context(|| format!("decode: shape {shape:016x} cell {c}"))?);
     }
-    let mut out = Rt2::new(n, skel.shape.clone(), cols, skel.strings.clone(), skel.room);
+    let mut out = Rt2::new(n, skel.shape.clone(), cols, skel.room);
     out.row_keys = rows.iter().map(|r| r.0).collect();
     let Some((px, py)) = layout.pos() else {
         ensure!(rows.iter().all(|r| r.1 == NO_CELL), "decode: shape {shape:016x} has no position object, a row has a cell");
@@ -194,27 +195,24 @@ fn values<T: Copy + PartialEq>(runs: usize, end: impl Fn(usize) -> usize, value:
 
 /// THE SHAPES' SKELETONS: per shape the first registered (a kernel's union
 /// template, `asm_kernel::unify`, or a `reference_skeleton`), as its
-/// `layer::SkelRecord` and that record's template. Another record under one
+/// `SkelRecord` decodes. Another under one
 /// shape (it would decode otherwise) is FATAL.
 #[derive(Default)]
-pub(crate) struct Skeletons<N: Arithmetic>(std::sync::RwLock<rustc_hash::FxHashMap<u64, (super::layer::SkelRecord<N>, std::sync::Arc<Template<N>>)>>);
+pub(crate) struct Skeletons<N: Arithmetic>(std::sync::RwLock<rustc_hash::FxHashMap<u64, std::sync::Arc<Template<N>>>>);
 
 impl<N: Arithmetic> Skeletons<N> {
     /// Register `skel` for its shape (checked against the shape's).
     pub(crate) fn register(&self, skel: &Template<N>) -> Result<()> {
-        let rec = super::layer::SkelRecord::of(skel)?;
-        if let Some(a) = self.0.read().expect("skeletons").get(&skel.shape_hash()) {
-            ensure!(a.0 == rec, "ROWS FROM KEYS: two skeletons of shape {:016x} (another structure, non-value cell or column kind): its rows would decode as the first's", skel.shape_hash());
-            return Ok(());
-        }
-        let t = std::sync::Arc::new(rec.template(skel.room)?);
-        self.0.write().expect("skeletons").entry(skel.shape_hash()).or_insert((rec, t));
+        let t: Template<N> = SkelRecord::of(skel).template(skel.room)?;
+        let mut held = self.0.write().expect("skeletons");
+        let first = held.entry(t.shape_hash()).or_insert_with(|| std::sync::Arc::new(t.clone()));
+        ensure!(first.cols == t.cols, "ROWS FROM KEYS: two skeletons of shape {:016x} (another column kind): its rows would decode as the first's", t.shape_hash());
         Ok(())
     }
 
     /// The records of the shapes registered, but not `skip`ped.
-    pub(crate) fn records(&self, skip: impl Fn(u64) -> bool) -> Vec<super::layer::SkelRecord<N>> {
-        let mut v: Vec<super::layer::SkelRecord<N>> = self.0.read().expect("skeletons").iter().filter(|(h, _)| !skip(**h)).map(|(_, r)| r.0.clone()).collect();
+    pub(crate) fn records(&self, skip: impl Fn(u64) -> bool) -> Vec<SkelRecord> {
+        let mut v: Vec<SkelRecord> = self.0.read().expect("skeletons").iter().filter(|(h, _)| !skip(**h)).map(|(_, t)| SkelRecord::of(t)).collect();
         v.sort_by_key(|r| r.shape_hash);
         v
     }
@@ -224,7 +222,7 @@ impl<N: Arithmetic> Skeletons<N> {
     }
 
     pub(crate) fn get(&self, shape: u64) -> Result<std::sync::Arc<Template<N>>> {
-        self.0.read().expect("skeletons").get(&shape).map(|x| x.1.clone()).ok_or_else(|| anyhow!("ROWS FROM KEYS: no skeleton of shape {shape:016x} (it was never emitted)"))
+        self.0.read().expect("skeletons").get(&shape).cloned().ok_or_else(|| anyhow!("ROWS FROM KEYS: no skeleton of shape {shape:016x} (it was never emitted)"))
     }
 }
 
@@ -236,8 +234,8 @@ pub(crate) fn check_decodes<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N
     let keyed: Vec<(Key, u32)> = rows.row_keys.iter().copied().zip(cells.iter().copied()).collect();
     let d = decode_rows(keys, skel, &keyed)?;
     let lossy = |what: String| anyhow!("ROWS FROM KEYS: a row of shape {:016x} is not what its key and cell decode to ({what}): it would be stored as another state", rows.shape_hash());
-    if d.shape != rows.shape || d.strings != rows.strings {
-        return Err(lossy("structure, globals or strings".into()));
+    if d.shape != rows.shape {
+        return Err(lossy("structure or globals".into()));
     }
     for (c, (a, b)) in rows.cols.iter().zip(&d.cols).enumerate() {
         for r in 0..rows.width {
@@ -251,9 +249,8 @@ pub(crate) fn check_decodes<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N
     Ok(())
 }
 
-/// A reference row's skeleton: every value cell left to the decode (`Other`),
-/// the static strings.
+/// A reference row's skeleton: every value cell left to the decode (`Other`).
 pub(crate) fn reference_skeleton<N: Arithmetic>(row: &Rt2<N>) -> Template<N> {
     let cols = row.cells().iter().zip(&row.cols).map(|(cell, c)| if *cell == Cell::Val { ColRepr::Other } else { ColRepr::Uniform(c.at(0)) }).collect();
-    Template { shape: row.shape.clone(), strings: celeste_engine::runtime2::static_strings(), room: row.room, cols }
+    Template { shape: row.shape.clone(), room: row.room, cols }
 }

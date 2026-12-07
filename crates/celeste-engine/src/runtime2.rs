@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use celeste_core::arith::Arithmetic;
 use celeste_core::room::Room;
+use celeste_names::{field, global};
 use serde::{Deserialize, Serialize};
 
 use crate::shape::{Cell, Shape};
@@ -34,7 +35,6 @@ pub enum AV<N> {
     UBool,
     /// An UNKNOWN number (a fully widened field); no kernel reads it.
     UNum,
-    Str(u32),
     Nil,
     Ptr(u32),
 }
@@ -89,6 +89,7 @@ impl<N: Arithmetic> ColRepr<N> {
             Col::U(v) => ColRepr::Uniform(*v),
             Col::N(_) => ColRepr::Num,
             Col::I(_) => ColRepr::Ival,
+            Col::V(vs) if vs.iter().all(|v| matches!(v, AV::Ival(..))) => ColRepr::Ival,
             Col::V(_) => ColRepr::Other,
         }
     }
@@ -152,13 +153,12 @@ impl<N: Arithmetic> ColRepr<N> {
     }
 }
 
-/// A TEMPLATE: a block of no rows - its shape, strings and room, and per
+/// A TEMPLATE: a block of no rows - its shape and room, and per
 /// cell how its rows hold their values (`ColRepr`; a non-value cell's
 /// uniform). A kernel outcome's rows, a reference row's, a stored shape's.
 #[derive(Clone)]
 pub struct Template<N> {
     pub shape: Arc<Shape>,
-    pub strings: Arc<[String]>,
     pub room: &'static Room,
     pub cols: Box<[ColRepr<N>]>,
 }
@@ -166,13 +166,13 @@ pub struct Template<N> {
 impl<N: Arithmetic> Template<N> {
     /// The template of block `b` (its columns as they are: `ColRepr::of`).
     pub fn of_block(b: &Rt2<N>) -> Template<N> {
-        Template { shape: b.shape.clone(), strings: b.strings.clone(), room: b.room, cols: b.cols.iter().map(ColRepr::of).collect() }
+        Template { shape: b.shape.clone(), room: b.room, cols: b.cols.iter().map(ColRepr::of).collect() }
     }
 
     /// The template of one-row block `row`'s rows: by its values
-    /// (`ColRepr::of_value`), the static strings.
+    /// (`ColRepr::of_value`).
     pub fn of_row(row: &Rt2<N>) -> Template<N> {
-        Template { shape: row.shape.clone(), strings: static_strings(), room: row.room, cols: row.cols.iter().map(|c| ColRepr::of_value(c.at(0))).collect() }
+        Template { shape: row.shape.clone(), room: row.room, cols: row.cols.iter().map(|c| ColRepr::of_value(c.at(0))).collect() }
     }
 
     #[inline]
@@ -182,29 +182,21 @@ impl<N: Arithmetic> Template<N> {
 
     /// As a block of no rows (`ColRepr::empty`).
     pub fn empty(&self) -> Rt2<N> {
-        Rt2::new(0, self.shape.clone(), self.cols.iter().map(|c| c.empty()).collect(), self.strings.clone(), self.room)
+        Rt2::new(0, self.shape.clone(), self.cols.iter().map(|c| c.empty()).collect(), self.room)
     }
 }
 
-/// The names the engine reads itself (`shape::Anchors`), as their ids.
-pub struct Names {
-    pub objects: u32,
-    pub player: u32,
-    pub player_spawn: u32,
-    pub room: u32,
-    pub type_: u32,
-    pub x: u32,
-    pub y: u32,
-}
+/// The names the engine reads itself, as ids.
+const OBJECTS: u32 = global("objects");
+const PLAYER: u32 = global("player");
+pub(crate) const PLAYER_SPAWN: u32 = global("player_spawn");
+pub(crate) const ROOM: u32 = global("room");
+pub(crate) const REM: u32 = field("rem");
+const TYPE: u32 = field("type");
+pub(crate) const X: u32 = field("x");
+pub(crate) const Y: u32 = field("y");
 
-pub fn names() -> &'static Names {
-    static N: std::sync::OnceLock<Names> = std::sync::OnceLock::new();
-    N.get_or_init(|| {
-        let (g, f) = (celeste_names::global, celeste_names::field);
-        Names { objects: g("objects"), player: g("player"), player_spawn: g("player_spawn"), room: g("room"), type_: f("type"), x: f("x"), y: f("y") }
-    })
-}
-
+#[derive(Clone)]
 pub struct Rt2<N> {
     pub width: usize,
     /// The structure every lane shares (its hash the block's shape key).
@@ -212,9 +204,6 @@ pub struct Rt2<N> {
     /// Per-cell value columns, parallel to the shape's cells (a non-value
     /// cell's uniform and unread).
     pub cols: Vec<Col<N>>,
-    /// The strings a `Str` value names: `celeste_names::STRINGS`, then the
-    /// block's own.
-    pub strings: Arc<[String]>,
     /// The search's start room (the kernels read its tiles; a row's cell
     /// is relative to it).
     pub room: &'static Room,
@@ -251,27 +240,10 @@ pub fn collapse_uniform<N: Copy + PartialEq>(c: Col<N>) -> Col<N> {
     }
 }
 
-/// The static strings (`celeste_names::STRINGS`), shared.
-pub fn static_strings() -> Arc<[String]> {
-    static S: std::sync::OnceLock<Arc<[String]>> = std::sync::OnceLock::new();
-    S.get_or_init(|| celeste_names::STRINGS.iter().map(|s| s.to_string()).collect()).clone()
-}
-
 impl<N: Arithmetic> Rt2<N> {
-    pub fn new(width: usize, shape: Arc<Shape>, cols: Vec<Col<N>>, strings: Arc<[String]>, room: &'static Room) -> Rt2<N> {
+    pub fn new(width: usize, shape: Arc<Shape>, cols: Vec<Col<N>>, room: &'static Room) -> Rt2<N> {
         assert_eq!(cols.len(), shape.cells().len(), "a block's columns are its shape's cells");
-        Rt2 { width, shape, cols, strings, room, row_keys: Vec::new() }
-    }
-
-    /// The block of `cells`, `cols` and `globals` in any numbering, made
-    /// CANONICAL (`canonical_ids`) and its shape interned (its pointers the
-    /// shape's: `Shape::points_as`); and each given cell's canonical id
-    /// (`NONE`: unreachable, dropped).
-    pub fn canonical_of(width: usize, cells: Vec<Cell>, cols: Vec<Col<N>>, globals: Vec<u32>, strings: Arc<[String]>, room: &'static Room) -> (Rt2<N>, Vec<u32>) {
-        let (cells, cols, globals, new_id) = canonical_ids(cells, &cols, &globals);
-        let shape = Shape::intern(cells, globals);
-        shape.points_as(cols.iter().map(|c| if let Col::U(AV::Ptr(t)) = c { *t } else { NONE }));
-        (Rt2::new(width, shape, cols, strings, room), new_id)
+        Rt2 { width, shape, cols, room, row_keys: Vec::new() }
     }
 
     #[inline]
@@ -283,70 +255,6 @@ impl<N: Arithmetic> Rt2<N> {
     pub fn shape_hash(&self) -> u64 {
         self.shape.hash()
     }
-}
-
-/// CANONICAL ORDER: every cell renumbered by breadth-first discovery from the
-/// globals (an object's fields by name, whatever order they were made in) and
-/// the unreachable dropped, every pointer remapped - so isomorphic heaps are
-/// identical; a value column typed (`col_of`) and collapsed where uniform, a
-/// non-value cell's column `Nil`. Last, each old cell's new id (`NONE`:
-/// dropped).
-fn canonical_ids<N: Arithmetic>(mut cells: Vec<Cell>, cols: &[Col<N>], globals: &[u32]) -> (Vec<Cell>, Vec<Col<N>>, Vec<u32>, Vec<u32>) {
-    for c in &mut cells {
-        if let Cell::Obj(fields) = c {
-            fields.sort_by_key(|f| celeste_names::FIELD_NAMES[f.0 as usize]);
-        }
-    }
-    fn visit(t: u32, order: &mut Vec<u32>, new_id: &mut [u32]) {
-        if new_id[t as usize] == NONE {
-            new_id[t as usize] = order.len() as u32;
-            order.push(t);
-        }
-    }
-    // The live cells in discovery order, the queue of the search too.
-    let mut order: Vec<u32> = Vec::new();
-    let mut new_id = vec![NONE; cells.len()];
-    for &cell in globals.iter().filter(|&&c| c != NONE) {
-        visit(cell, &mut order, &mut new_id);
-    }
-    let mut next = 0;
-    while next < order.len() {
-        let c = order[next] as usize;
-        next += 1;
-        let mut visit = |t: u32| visit(t, &mut order, &mut new_id);
-        match &cells[c] {
-            Cell::Val => match &cols[c] {
-                Col::U(AV::Ptr(t)) => visit(*t),
-                Col::V(vs) => vs.iter().for_each(|v| if let AV::Ptr(t) = v { visit(*t) }),
-                Col::U(_) | Col::N(_) | Col::I(_) => {}
-            },
-            Cell::Obj(fields) => fields.iter().for_each(|f| visit(f.1)),
-            Cell::Arr(ts) | Cell::Clo { caps: ts, .. } => ts.iter().for_each(|&t| visit(t)),
-            Cell::Unk | Cell::Bi(_) => {}
-        }
-    }
-    let id = |t: u32| new_id[t as usize];
-    let value = |v: AV<N>| if let AV::Ptr(t) = v { AV::Ptr(id(t)) } else { v };
-    let new_cells = order
-        .iter()
-        .map(|&old| match &cells[old as usize] {
-            Cell::Obj(fields) => Cell::Obj(fields.iter().map(|&(k, t)| (k, id(t))).collect()),
-            Cell::Arr(items) => Cell::Arr(items.iter().map(|&t| id(t)).collect()),
-            Cell::Clo { f, caps } => Cell::Clo { f: *f, caps: caps.iter().map(|&t| id(t)).collect() },
-            c => c.clone(),
-        })
-        .collect();
-    let new_cols = order
-        .iter()
-        .map(|&old| match (&cells[old as usize], &cols[old as usize]) {
-            (Cell::Val, Col::U(v)) => Col::U(value(*v)),
-            (Cell::Val, Col::V(vs)) => collapse_uniform(col_of(vs.iter().map(|v| value(*v)).collect())),
-            (Cell::Val, col) => collapse_uniform(col.clone()),
-            _ => Col::U(AV::Nil),
-        })
-        .collect();
-    let new_globals = globals.iter().map(|&g| if g == NONE { NONE } else { id(g) }).collect();
-    (new_cells, new_cols, new_globals, new_id)
 }
 
 impl<N: Arithmetic> Rt2<N> {
@@ -376,44 +284,57 @@ impl<N: Arithmetic> Rt2<N> {
     /// The player INSTANCES in `objects` (the global `player` is the type
     /// table).
     pub fn player_objects(&self) -> Vec<u32> {
-        self.objects_of_type(names().player)
+        self.objects_of_type(PLAYER)
     }
 
     /// Instances in `objects` whose `type` is global `type_global`'s table.
     pub fn objects_of_type(&self, type_global: u32) -> Vec<u32> {
-        let (Some(arr), Some(table)) = (self.global_target(names().objects), self.global_target(type_global)) else { return Vec::new() };
-        let Cell::Arr(items) = &self.cells()[arr as usize] else { return Vec::new() };
-        let of_type = |o: &u32| self.obj_field_cell(*o, names().type_).and_then(|c| self.target(c)) == Some(table);
-        items.iter().filter_map(|&i| self.target(i)).filter(of_type).collect()
+        let Some(table) = self.global_target(type_global) else { return Vec::new() };
+        let of_type = |o: &u32| self.obj_field_cell(*o, TYPE).and_then(|c| self.target(c)) == Some(table);
+        self.objects().filter(of_type).collect()
     }
 
-    /// The `x`/`y` cells of the table at `obj`'s field `f` (`rem`, `spd`).
-    pub fn xy_cells(&self, obj: u32, f: u32) -> Option<(u32, u32)> {
-        let sub = self.target(self.obj_field_cell(obj, f)?)?;
-        Some((self.obj_field_cell(sub, names().x)?, self.obj_field_cell(sub, names().y)?))
-    }
-
-    /// The block as it is, CANONICAL (`canonical_ids`; no widening), its row
-    /// keys cleared: what a key space keys (`exact::KeySpace::row_keys`,
-    /// `exact::exact_rows`).
-    pub fn canonical(&mut self) {
-        let full = |c: &Col<N>| match c {
-            Col::U(_) => true,
-            Col::V(v) => v.len() == self.width,
-            Col::N(v) => v.len() == self.width,
-            Col::I(v) => v.len() == self.width,
+    /// The objects in `objects`, in order.
+    pub fn objects(&self) -> impl Iterator<Item = u32> + '_ {
+        let items = match self.global_target(OBJECTS).map(|t| &self.cells()[t as usize]) {
+            Some(Cell::Arr(items)) => &items[..],
+            _ => &[],
         };
-        debug_assert!(self.cols.iter().all(full), "a column not at the block's width (a block decoded for some of its cells?)");
-        let (cells, cols, globals, _) = canonical_ids(self.cells().to_vec(), &self.cols, self.shape.globals());
-        self.shape = Shape::intern(cells, globals);
-        self.cols = cols;
-        self.row_keys.clear();
+        items.iter().filter_map(|&i| self.target(i))
     }
 
-    /// `canonical`, by value.
-    pub fn canonicalized(mut self) -> Self {
-        self.canonical();
-        self
+    /// The cell of a slot: `fields` below the object `base`, else from the
+    /// globals.
+    pub(crate) fn slot_cell(&self, base: Option<u32>, fields: &[u32]) -> Option<u32> {
+        let (first, rest) = fields.split_first()?;
+        let mut cell = match base {
+            Some(obj) => self.obj_field_cell(obj, *first)?,
+            None => Some(self.shape.globals()[*first as usize]).filter(|c| *c != NONE)?,
+        };
+        for f in rest {
+            cell = self.obj_field_cell(self.target(cell)?, *f)?;
+        }
+        Some(cell)
+    }
+
+    /// `slot_cell` by name.
+    pub fn slot(&self, base: Option<u32>, fields: &[&str]) -> Option<u32> {
+        let id = |(i, n): (usize, &&str)| if i == 0 && base.is_none() { celeste_names::global_id(n) } else { celeste_names::field_id(n) };
+        self.slot_cell(base, &fields.iter().enumerate().map(id).collect::<Option<Vec<u32>>>()?)
+    }
+
+    /// Cell `c`'s name from the globals (`objects[0].spd.x`), for messages.
+    pub fn name_of(&self, c: u32) -> String {
+        if let Some(g) = self.shape.globals().iter().position(|g| *g == c) {
+            return celeste_names::GLOBAL_NAMES[g].to_string();
+        }
+        let key = |(up, cell): (usize, &Cell)| match cell {
+            Cell::Obj(fields) => fields.iter().find(|f| f.1 == c).map(|f| format!(".{}", celeste_names::FIELD_NAMES[f.0 as usize])),
+            Cell::Arr(items) => items.iter().position(|i| *i == c).map(|i| format!("[{i}]")),
+            _ => (self.target(up as u32) == Some(c) && up as u32 != c).then(String::new),
+        }
+        .map(|key| self.name_of(up as u32) + &key);
+        self.cells().iter().enumerate().find_map(key).unwrap_or_else(|| format!("cell {c}"))
     }
 
     /// Keep only the given lanes (ascending) in every column and row key.
@@ -433,17 +354,5 @@ impl<N: Arithmetic> Rt2<N> {
             pick(&mut self.row_keys, keep);
         }
         self.width = keep.len();
-    }
-
-    /// A clone (its shape, strings and room shared).
-    pub fn clone_block(&self) -> Rt2<N> {
-        Rt2 { width: self.width, shape: self.shape.clone(), cols: self.cols.clone(), strings: self.strings.clone(), room: self.room, row_keys: self.row_keys.clone() }
-    }
-
-    /// The BOUNDARY: level-0 widenings (`level`'s: an exact bob stays) and the
-    /// canonical form.
-    pub fn boundary_canonicalize(&mut self, level: crate::widening::Level) {
-        self.widen_to(crate::widening::Level { bob_exact: level.bob_exact, ..crate::widening::Level::EXACT });
-        self.canonical();
     }
 }

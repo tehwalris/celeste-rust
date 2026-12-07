@@ -28,7 +28,7 @@ pub fn run<N: Rem>(dir: &Path, run: &Run, to: u32, scratch: &Path) -> Result<()>
 fn compare<N: Rem>(dir: &Path, run: &Run, to: u32, scratch: &Path, engine: RefFrameStep<N>) -> Result<(usize, usize)> {
     let s = &*run.settings;
     let engine: Box<dyn crate::frame::FrameStep<N>> = Box::new(engine);
-    crate::frame::grow_tree(scratch, crate::frame::Grow::to(to), crate::prune::MinusOne::of(s), None, run, || Ok(engine), || Ok(vec![ReferenceEngine::<N>::new(s)?.initial()?.canonicalized()]))?;
+    crate::frame::grow_tree(scratch, crate::frame::Grow::to(to), crate::prune::MinusOne::of(s), None, run, || Ok(engine), || Ok(vec![ReferenceEngine::<N>::new(s)?.initial()?]))?;
     let frames: Vec<u32> = (0..=to).collect();
     let kernels = crate::storage::fingerprint::<N>(dir, &frames, true, true, s.threads())?;
     let reference = crate::storage::fingerprint::<N>(scratch, &frames, true, true, s.threads())?;
@@ -61,7 +61,7 @@ mod tests {
         let base = crate::testutil::TestDir::new("reference-fruit");
         let (kernels, to) = (base.join("kernels"), 6);
         let engine = crate::compiled::FrameEngine::new(&run).expect("kernels");
-        crate::frame::forward_run(&engine, vec![ReferenceEngine::<P8>::new(&s).expect("engine").initial().expect("the start").canonicalized()], &kernels, to).expect("the kernels' forward");
+        crate::frame::forward_run(&engine, vec![ReferenceEngine::<P8>::new(&s).expect("engine").initial().expect("the start")], &kernels, to).expect("the kernels' forward");
         let (lines, bad) = compare::<P8>(&kernels, &run, to, &base.join("reference"), RefFrameStep::<P8>::new(&run).expect("engines")).expect("compare");
         // A step's lines: its states, hulls and edges (the start's no edges).
         assert_eq!((lines, bad), (3 * to as usize + 2, 0), "the reference's tree is not the kernels' at r0sxf");

@@ -340,7 +340,7 @@ impl<N: Rem> Side<'_, N> {
 
     /// `b` as the tree holds it before the level's widening.
     pub(crate) fn view(&self, b: &Rt2<N>) -> Result<Rt2<N>> {
-        if self.seeded { lookup_view(b) } else { Ok(b.clone_block()) }
+        if self.seeded { lookup_view(b) } else { Ok(b.clone()) }
     }
 
     /// `b`'s node: its shape, its key in the tree's key space (`None`: a code
@@ -375,7 +375,7 @@ impl<N: Rem> Concrete for Single<'_, '_, N> {
     }
 
     fn start(&self, eng: &mut Self::Engine) -> Result<(Rt2<N>, u32)> {
-        let start = eng.initial()?.canonicalized();
+        let start = eng.initial()?;
         let cell = crate::storage::cells::block_cells(&start)?[0];
         Ok((start, cell))
     }
@@ -482,11 +482,10 @@ pub(crate) fn exact_state<N: Arithmetic>(b: &Rt2<N>, cell: u32) -> ExactRow {
 pub(super) fn lookup_view<N: Arithmetic>(row: &Rt2<N>) -> Result<Rt2<N>> {
     use celeste_engine::runtime2::{Col, AV};
     use celeste_engine::widening::{BALLOON_BOB_RAW, BALLOON_PERIOD_RAW};
-    let mut rt2 = row.clone_block();
-    let ids = crate::compiled::ids();
+    let mut rt2 = row.clone();
     let num = N::from_fixed_raw;
-    for obj in rt2.objects_of_type(ids.g_balloon) {
-        let (Some(oc), Some(yc), Some(sc)) = (rt2.obj_field_cell(obj, ids.f_offset), rt2.obj_field_cell(obj, ids.f_y), rt2.obj_field_cell(obj, ids.f_start)) else { continue };
+    for obj in rt2.objects_of_type(celeste_names::global("balloon")) {
+        let [Some(oc), Some(yc), Some(sc)] = ["offset", "y", "start"].map(|f| rt2.slot(Some(obj), &[f])) else { continue };
         // Unseeded (an interval: a room loaded by the tree's own `rnd`), it
         // is the tree's already.
         if !matches!(rt2.cols[oc as usize].at(0), AV::Num(_)) {
@@ -503,10 +502,8 @@ pub(super) fn lookup_view<N: Arithmetic>(row: &Rt2<N>) -> Result<Rt2<N>> {
 /// A concrete state's exact remainder per axis (`None`: no player).
 pub(crate) fn rem_raw<N: Rem>(rt2: &Rt2<N>) -> Result<Option<(N, N)>> {
     use celeste_engine::runtime2::AV;
-    let ids = crate::compiled::ids();
-    let Some((cx, cy)) = celeste_engine::shape::Anchors::of(rt2).player_xy(rt2, ids.f_rem) else { return Ok(None) };
-    let (cx, cy) = (cx as usize, cy as usize);
-    let num = |c: usize| match rt2.cols[c].at(0) {
+    let Some((cx, cy)) = celeste_engine::shape::Anchors::rem_of(rt2) else { return Ok(None) };
+    let num = |c: u32| match rt2.cols[c as usize].at(0) {
         AV::Num(n) => Ok(n),
         other => Err(anyhow::anyhow!("a concrete remainder expected, got {other:?}")),
     };

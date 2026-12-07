@@ -174,7 +174,7 @@ impl MayErr {
 /// `Symbolic::evaluated`'s conditions, rewritten by `three_valued`.
 pub(super) fn three_valued_evaluated<A: GraphArith>(d: &mut Symbolic<A>, outs: &[FrameOut<A>]) {
     // The stored fields, guards and errors (not the transfer roots).
-    let roots: Vec<NodeId> = outs.iter().flat_map(|o| o.fields.iter().map(|f| f.1).chain([o.guard, o.error])).collect();
+    let roots: Vec<NodeId> = outs.iter().flat_map(|o| o.fields.iter().copied().chain([o.guard, o.error])).collect();
     let mut done: rustc_hash::FxHashSet<NodeId> = Default::default();
     let mut todo = d.graph.cone(&roots);
     while !todo.is_empty() {
@@ -204,8 +204,8 @@ pub(super) fn three_valued_evaluated<A: GraphArith>(d: &mut Symbolic<A>, outs: &
 pub(super) fn split_undecided_selects<A: GraphArith>(d: &mut Symbolic<A>, outs: Vec<FrameOut<A>>) -> Result<Vec<FrameOut<A>>> {
     use crate::transpile::graph::Op;
     const MAX_OUTCOMES: usize = 4096;
-    // Templates of one shape share a class: their outcomes dedupe together.
-    let class: Vec<usize> = (0..outs.len()).map(|i| (0..=i).find(|&j| outs[j].shape == outs[i].shape).expect("itself")).collect();
+    // Templates of one block share a class: their outcomes dedupe together.
+    let class: Vec<usize> = (0..outs.len()).map(|i| (0..=i).find(|&j| outs[j].end.alike(&outs[i].end)).expect("itself")).collect();
     // LARGEST CONE FIRST: a split only shrinks a cone, so every path into a
     // state merges before it is split.
     let mut work = Waiting::default();
@@ -216,7 +216,7 @@ pub(super) fn split_undecided_selects<A: GraphArith>(d: &mut Symbolic<A>, outs: 
             error: o.error,
             // The transfer roots ride with the fields: same substitutions, and
             // part of what makes two outcomes one.
-            fields: o.fields.iter().map(|f| f.1).chain(o.arc.iter().flat_map(|a| a.nodes())).collect(),
+            fields: o.fields.iter().copied().chain(o.arc.iter().flat_map(|a| a.nodes())).collect(),
             rests: Vec::new(),
         };
         let size = d.graph.cone(&lite.fields).len();
@@ -361,11 +361,9 @@ fn reassemble<A: GraphArith>(d: &mut Symbolic<A>, outs: &[FrameOut<A>], done: Ve
         let mut o = outs[lite.t].clone();
         o.guard = three_valued(d, lite.guard);
         o.error = lite.error;
-        let nf = o.fields.len();
-        for (f, n) in o.fields.iter_mut().zip(&lite.fields[..nf]) {
-            f.1 = *n;
-        }
-        let mut arc = lite.fields[nf..].iter().copied();
+        let (fields, arc) = lite.fields.split_at(o.fields.len());
+        o.fields = fields.to_vec();
+        let mut arc = arc.iter().copied();
         o.arc = o.arc.map(|a| a.map(|_| arc.next().expect("the transfer roots ride with the fields")));
         whole.push(o);
     }
