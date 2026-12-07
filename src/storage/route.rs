@@ -244,9 +244,8 @@ pub(crate) struct RouteState<N: Rem> {
     /// job (slice) a segment, re-encoded with the final keys (`reencode`).
     /// Compressed: a frame can hold ~100M.
     pub(crate) prov: Vec<(u32, Segment)>,
-    /// Its segments by (kind (0: a job's, 1: waited, made final), slice):
-    /// jobs run out of slice order; the edge file sorts them by this.
-    pub(crate) segs: Vec<((u8, u32), Segment)>,
+    /// Its segments, per job (slice): jobs run out of slice order.
+    pub(crate) segs: Vec<(u32, Segment)>,
     /// The source regions its edges leave.
     pub(crate) sources: FxHashSet<u32>,
     /// Edge pushes merged.
@@ -414,7 +413,7 @@ pub(crate) fn run_route<N: Rem>(st: &mut RouteState<N>, slice: u32, chunks: &[&C
         .collect();
     if let Some(mut seg) = Segment::encode(st.region.unwrap_or(u32::MAX), &parts, |k| !is_provisional(k), enc)? {
         seg.bytes = seg.bytes.spill(cx.spool)?;
-        st.segs.push(((0, slice), seg));
+        st.segs.push((slice, seg));
     }
     if waits {
         st.prov.extend(Segment::encode(u32::MAX, &parts, is_provisional, enc)?.map(|seg| (slice, seg)));

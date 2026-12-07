@@ -600,77 +600,44 @@ fn number_new_shapes<N: Rem>(visited: &mut VisitedSet<N>, states: &[RouteState<N
     new_shapes.into_iter().map(|h| (visited.add_shape(h), h)).collect()
 }
 
-/// The routes SEALED (`route::seal_sort`, `seal_part`, `sealed`): touched
-/// keys sorted (a route a thread, biggest first), compared in parts (a big
-/// route's on every thread), put together; by region.
+/// The routes SEALED (`route::seal_sort`, `seal_part`, `sealed`), by region.
+/// A big route's parts run on every thread, the others a route a thread; each
+/// one's touched keys go as soon as it is sealed.
 fn seal<N: Rem>(states: &mut [RouteState<N>], regions: &[Option<u32>], finals: &FxHashMap<Key, Key>, visited: &VisitedSet<N>, frame: u32, workers: usize) -> Result<Vec<super::route::Sealed<N>>> {
-    use super::route::{SealPart, Sealed, Touch};
-    let touches: Vec<Option<Touch<N>>> = crate::par::Pool::new(workers).map_mut(states, |r| r.touched.len() as u64, |k, st| match regions[k] {
+    use super::route::{seal_part, sealed, Sealed, Touch, SEAL_PART};
+    let pool = crate::par::Pool::new(workers);
+    let touches = pool.map_mut(states, |r| r.touched.len() as u64, |k, st| match regions[k] {
         Some(region) => Ok(Some(super::route::seal_sort(st, region, finals)?)),
         // A new shape's route whose records the coarser level dropped.
         None if !st.is_used() => Ok(None),
         None => Err(anyhow::anyhow!("frame {frame}: a used route of an unnumbered shape")),
     })?;
-    // The parts by route, biggest first: a route's last part puts it
-    // together, so its touched keys and parts go as soon as it is sealed.
-    let mut by_size: Vec<usize> = (0..touches.len()).filter(|&i| touches[i].is_some()).collect();
-    by_size.sort_by_key(|&i| std::cmp::Reverse(touches[i].as_ref().map_or(0, |t| t.touched.len())));
-    let mut parts: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
-    let mut left: Vec<AtomicUsize> = (0..touches.len()).map(|_| AtomicUsize::new(0)).collect();
-    for i in by_size {
-        let n = touches[i].as_ref().map_or(0, |t| t.touched.len());
-        let before = parts.len();
-        parts.extend((0..n.max(1)).step_by(super::route::SEAL_PART).map(|a| (i, a..(a + super::route::SEAL_PART).min(n))));
-        *left[i].get_mut() = parts.len() - before;
+    let (big, small): (Vec<Touch<N>>, Vec<Touch<N>>) = touches.into_iter().flatten().partition(|t| t.touched.len() > 4 * SEAL_PART);
+    let mut new: Vec<Sealed<N>> = Vec::with_capacity(big.len() + small.len());
+    for t in big {
+        let n = t.touched.len();
+        let parts = pool.map(n.div_ceil(SEAL_PART), |k| seal_part(&t, k * SEAL_PART..((k + 1) * SEAL_PART).min(n), visited))?;
+        new.push(sealed(t, parts)?);
     }
-    let touches: Vec<std::sync::RwLock<Option<Touch<N>>>> = touches.into_iter().map(std::sync::RwLock::new).collect();
-    let got: Vec<std::sync::Mutex<Vec<(usize, SealPart<N>)>>> = (0..touches.len()).map(|_| Default::default()).collect();
-    let out: Vec<std::sync::Mutex<Option<Sealed<N>>>> = (0..touches.len()).map(|_| Default::default()).collect();
-    for r in crate::par::map(&parts, workers, |(i, rg)| -> Result<()> {
-        let p = {
-            let t = touches[*i].read().expect("a route's touched keys");
-            super::route::seal_part(t.as_ref().expect("a part of a route with touched keys"), rg.clone(), visited)?
-        };
-        got[*i].lock().expect("a route's parts").push((rg.start, p));
-        if left[*i].fetch_sub(1, Ordering::AcqRel) == 1 {
-            let t = touches[*i].write().expect("a route's touched keys").take().expect("sealed once");
-            let mut p = std::mem::take(&mut *got[*i].lock().expect("a route's parts"));
-            p.sort_by_key(|x| x.0);
-            *out[*i].lock().expect("a sealed route") = Some(super::route::sealed(t, p.into_iter().map(|x| x.1).collect())?);
-        }
-        Ok(())
-    }) {
-        r?;
-    }
-    let mut new: Vec<Sealed<N>> = out.into_iter().filter_map(|o| o.into_inner().expect("a sealed route")).collect();
+    let mut small: Vec<Option<Touch<N>>> = small.into_iter().map(Some).collect();
+    new.extend(pool.map_mut(&mut small, |t| t.as_ref().map_or(0, |t| t.touched.len() as u64), |_, t| {
+        let t = t.take().expect("sealed once");
+        let part = seal_part(&t, 0..t.touched.len(), visited)?;
+        sealed(t, vec![part])
+    })?);
     new.sort_unstable_by_key(|x| x.region);
     Ok(new)
 }
 
-/// A route's segments for the edge file: its jobs' (final once sealed,
-/// by (0, slice)) and its waited ones (by slice).
-type RouteSegs = (u32, Vec<((u8, u32), super::edges::Segment)>, Vec<(u32, super::edges::Segment)>);
-
 /// THE EDGE FILE, on a thread of its own beside the frame's end: the new
-/// transfers flushed, the waited segments made final (`route::reencode`,
-/// one job each), every route's in slice order; its bytes.
+/// transfers flushed, the `waited` segments (of their regions) made final
+/// after the others; its bytes.
 #[allow(clippy::too_many_arguments)]
-fn edge_file_writer<N: Rem>(dir: std::path::PathBuf, frame: u32, flush: super::edges::Flush, routes_segs: Vec<RouteSegs>, src_index: Vec<(u32, Vec<u32>)>, finals: std::sync::Arc<FxHashMap<Key, Key>>, spool: Option<std::sync::Arc<super::scratch::Scratch>>, threads: usize) -> Result<std::thread::JoinHandle<Result<u64>>> {
+fn edge_file_writer(dir: std::path::PathBuf, frame: u32, flush: super::edges::Flush, mut segs: Vec<super::edges::Segment>, waited: Vec<(u32, super::edges::Segment)>, src_index: Vec<(u32, Vec<u32>)>, finals: std::sync::Arc<FxHashMap<Key, Key>>, spool: Option<std::sync::Arc<super::scratch::Scratch>>, threads: usize) -> Result<std::thread::JoinHandle<Result<u64>>> {
     Ok(std::thread::Builder::new().name("edge file".into()).spawn(move || -> Result<u64> {
         flush.write(&dir)?;
-        let waited: Vec<(usize, u32, &super::edges::Segment)> = routes_segs.iter().enumerate().flat_map(|(k, r)| r.2.iter().map(move |(slice, seg)| (k, *slice, seg))).collect();
-        let again = crate::par::map(&waited, threads, |&(k, _, seg)| super::route::reencode(seg, routes_segs[k].0, &finals));
-        let mut per: Vec<Vec<((u8, u32), super::edges::Segment)>> = (0..routes_segs.len()).map(|_| Vec::new()).collect();
-        for (&(k, slice, _), seg) in waited.iter().zip(again) {
-            per[k].push(((1, slice), seg?));
-        }
+        segs.extend(crate::par::Pool::new(threads).map(waited.len(), |k| super::route::reencode(&waited[k].1, waited[k].0, &finals))?);
         drop(waited);
-        let mut segs = Vec::new();
-        for ((_, mut jobs, _), waited) in routes_segs.into_iter().zip(per) {
-            jobs.extend(waited);
-            jobs.sort_unstable_by_key(|g| g.0);
-            segs.extend(jobs.into_iter().map(|g| g.1));
-        }
         super::edges::write_file(&super::edges::file_path(&dir, frame), frame, segs, src_index, spool.as_deref())
     })?)
 }
@@ -802,20 +769,27 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
         st.add(S::WaitedBundles, sl.waited.1);
     }
     st.lap(S::EndSeal, &mut lap);
-    let mut routes_segs: Vec<RouteSegs> = Vec::new();
+    // The edge file's segments: a region's in slice order, then those that
+    // waited (the file's order by region is stable).
+    let (mut segs, mut waited) = (Vec::new(), Vec::new());
     let mut src_index: Vec<(u32, Vec<u32>)> = Vec::new();
-    for (r, region) in states.into_iter().zip(&regions) {
+    for (mut r, region) in states.into_iter().zip(&regions) {
         let Some(region) = *region else { continue };
-        st.add(S::Bundles, r.segs.iter().map(|g| g.1.bundles as u64).sum::<u64>() + r.prov.iter().map(|g| g.1.bundles as u64).sum::<u64>());
-        st.add(S::Edges, r.segs.iter().map(|g| g.1.edges).sum::<u64>() + r.prov.iter().map(|g| g.1.edges).sum::<u64>());
+        for (_, seg) in r.segs.iter().chain(&r.prov) {
+            st.add(S::Bundles, seg.bundles as u64);
+            st.add(S::Edges, seg.edges);
+        }
         st.add(S::Routes, 1);
         if !r.sources.is_empty() {
             src_index.push((region, r.sources.into_iter().collect()));
         }
-        routes_segs.push((region, r.segs, r.prov));
+        r.segs.sort_unstable_by_key(|s| s.0);
+        r.prov.sort_unstable_by_key(|s| s.0);
+        segs.extend(r.segs.into_iter().map(|s| s.1));
+        waited.extend(r.prov.into_iter().map(|s| (region, s.1)));
     }
     let edge_file = match edges_dir {
-        Some(dir) => Some(edge_file_writer::<N>(dir.to_path_buf(), frame, xfers.take_flush(), routes_segs, src_index, finals.clone(), spool.clone(), s.threads())?),
+        Some(dir) => Some(edge_file_writer(dir.to_path_buf(), frame, xfers.take_flush(), segs, waited, src_index, finals.clone(), spool.clone(), s.threads())?),
         None => None,
     };
     if let Some(f) = prunes.ladder {
@@ -1238,7 +1212,10 @@ fn layer_wins<N: Rem>(visited: &VisitedSet<N>, next: &Layer<N>, frame: u32, s: &
         }
         let mut wins: Vec<(u32, u64)> = Vec::new();
         for (_, &(e, local)) in won.into_iter().zip(&at).filter(|x| x.0) {
-            add_cell(&mut wins, e, local);
+            match wins.last_mut() {
+                Some(w) if w.0 == e => w.1 |= 1u64 << local,
+                _ => wins.push((e, 1u64 << local)),
+            }
         }
         Ok(wins)
     });
@@ -1247,14 +1224,6 @@ fn layer_wins<N: Rem>(visited: &VisitedSet<N>, next: &Layer<N>, frame: u32, s: &
         out.extend(p?);
     }
     Ok(out)
-}
-
-/// Cell `local` of entry `e` (the last of `out`, or the next) added to its cells.
-fn add_cell(out: &mut Vec<(u32, u64)>, e: u32, local: u32) {
-    match out.last_mut() {
-        Some(l) if l.0 == e => l.1 |= 1u64 << local,
-        _ => out.push((e, 1u64 << local)),
-    }
 }
 
 /// A region job: one route's chunks of one slice (in unit order), its remaps.
@@ -1388,21 +1357,12 @@ fn finalize_keys<N: Rem>(visited: &mut VisitedSet<N>, states: &[RouteState<N>], 
 /// (`backward::Seeds::load`, `known::Pruning::start`). Each row must decode
 /// to itself (`check_decodes`).
 pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start: HullOf<N>, s: &crate::settings::Settings) -> Result<Wave<N>> {
-    let mut canon: Vec<celeste_engine::runtime2::Rt2<N>> = Vec::with_capacity(blocks.len());
-    for b in blocks {
-        let mut r = b.clone_block();
-        r.canonical();
-        canon.push(r);
-    }
+    let mut canon: Vec<Rt2<N>> = blocks.iter().map(|b| b.clone_block().canonicalized()).collect();
     let keys_added = visited.keys.absorb(&canon.iter().collect::<Vec<_>>());
     let mut shapes: Vec<u64> = canon.iter().map(|r| r.shape_hash()).filter(|s| visited.shape_index(*s).is_none()).collect();
     shapes.sort_unstable();
     shapes.dedup();
-    let mut numbered = Vec::new();
-    for h in shapes {
-        let i = visited.add_shape(h);
-        numbered.push((i, h));
-    }
+    let numbered = shapes.into_iter().map(|h| (visited.add_shape(h), h)).collect();
     // Every row's state, checked to decode to the row; its win.
     let mut states: Vec<(Sk, bool)> = Vec::new();
     let mut skels: FxHashMap<u64, super::layer::SkelRecord<N>> = FxHashMap::default();
@@ -1424,23 +1384,17 @@ pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start
     ensure!(states.windows(2).all(|w| w[0].0 != w[1].0), "the initial states hold one state twice");
     let mut next = Layer::<N>::default();
     let mut wins: Vec<(u32, u64)> = Vec::new();
-    let mut i = 0;
-    while i < states.len() {
-        let region = states[i].0.region;
-        let j = i + states[i..].iter().take_while(|x| x.0.region == region).count();
+    for of_region in states.chunk_by(|a, b| a.0.region == b.0.region) {
         let (mut keys, mut masks): (Vec<Key>, Vec<u64>) = (Vec::new(), Vec::new());
-        for &(sk, w) in &states[i..j] {
-            if keys.last() != Some(&sk.key) {
-                keys.push(sk.key);
-                masks.push(0);
+        for entry in of_region.chunk_by(|a, b| a.0.key == b.0.key) {
+            let cells = |won: bool| entry.iter().filter(|x| x.1 || !won).fold(0u64, |m, x| m | 1u64 << x.0.local);
+            if cells(true) != 0 {
+                wins.push(((next.entries() + keys.len()) as u32, cells(true)));
             }
-            *masks.last_mut().expect("pushed") |= 1u64 << sk.local;
-            if w {
-                add_cell(&mut wins, (next.entries() + keys.len() - 1) as u32, sk.local as u32);
-            }
+            keys.push(entry[0].0.key);
+            masks.push(cells(false));
         }
-        next.push_region(region, keys, masks)?;
-        i = j;
+        next.push_region(of_region[0].0.region, keys, masks)?;
     }
     let hulls = vec![start; next.states() as usize];
     let mut parts: Vec<super::visited::Part<N, Old<N>>> = Vec::new();
@@ -1456,12 +1410,7 @@ pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start
     for (h, rec) in skels {
         next.skeletons.insert(h, std::sync::Arc::new(rec.template(canon[0].room)?));
     }
-    let n = next.states() as usize;
-    let mut stats = Stats::default();
-    for (k, v) in [(S::Kept, n as u64), (S::LanesOut, n as u64), (S::EntriesOut, next.entries() as u64)] {
-        stats.set(k, v);
-    }
-    Ok(Wave { frontier: Frontier { new: next, hulls, old: Vec::new() }, wins, stats, shapes: numbered, keys: keys_added })
+    Ok(Wave { frontier: Frontier { new: next, hulls, old: Vec::new() }, wins, stats: Stats::default(), shapes: numbered, keys: keys_added })
 }
 
 /// ONE FRAME of `rows` (widened to the engine's level) against an EMPTY
