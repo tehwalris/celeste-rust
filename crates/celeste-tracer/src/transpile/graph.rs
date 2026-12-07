@@ -386,16 +386,40 @@ impl<A: GraphArith> Graph<A> {
 
     /// The nodes `roots` read, ascending; costs the cone, not the arena.
     pub fn cone(&self, roots: &[NodeId]) -> Vec<NodeId> {
-        let mut seen: rustc_hash::FxHashSet<NodeId> = Default::default();
-        let mut stack: Vec<NodeId> = roots.to_vec();
-        while let Some(n) = stack.pop() {
-            if seen.insert(n) {
-                stack.extend(self.get(n).args.iter().copied());
+        self.cone_with(roots, |_| None)
+    }
+
+    /// `cone`, a node also reading the one `also` gives.
+    pub fn cone_with(&self, roots: &[NodeId], also: impl Fn(NodeId) -> Option<NodeId>) -> Vec<NodeId> {
+        // A bit a node, and the words that hold one.
+        thread_local!(static SEEN: std::cell::RefCell<(Vec<u64>, Vec<usize>)> = Default::default());
+        SEEN.with_borrow_mut(|(seen, used)| {
+            seen.resize(seen.len().max(self.len().div_ceil(64)), 0);
+            let mut stack: Vec<NodeId> = roots.to_vec();
+            let mut n_seen = 0;
+            while let Some(n) = stack.pop() {
+                let (w, bit) = (n as usize / 64, 1u64 << (n % 64));
+                if seen[w] & bit == 0 {
+                    if seen[w] == 0 {
+                        used.push(w);
+                    }
+                    seen[w] |= bit;
+                    n_seen += 1;
+                    stack.extend(&self.get(n).args);
+                    stack.extend(also(n));
+                }
             }
-        }
-        let mut out: Vec<NodeId> = seen.into_iter().collect();
-        out.sort_unstable();
-        out
+            used.sort_unstable();
+            let mut out = Vec::with_capacity(n_seen);
+            for w in used.drain(..) {
+                let mut bits = std::mem::take(&mut seen[w]);
+                while bits != 0 {
+                    out.push((w * 64) as NodeId + bits.trailing_zeros());
+                    bits &= bits - 1;
+                }
+            }
+            out
+        })
     }
 
     pub fn len(&self) -> usize {

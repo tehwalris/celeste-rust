@@ -10,7 +10,7 @@ use anyhow::{bail, Result};
 use celeste_core::arith::Arithmetic;
 use crate::transpile::garith::GraphArith;
 use crate::transpile::eval::Known;
-use crate::transpile::graph::{Cut, Graph, NodeId, Op, Ty, Unknown};
+use crate::transpile::graph::{Cut, Graph, NodeId, Op, Ty, Unknown, UNBUILT};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Arith {
@@ -357,12 +357,31 @@ pub struct Symbolic<A: GraphArith> {
     atom_memo: rustc_hash::FxHashMap<NodeId, bool>,
     /// `unknown_select`'s memo: structural, like `lane_memo`.
     select_memo: rustc_hash::FxHashMap<NodeId, bool>,
-    /// These three depend on the input cells' types (the graph's
+    /// These four depend on the input cells' types (the graph's
     /// `cell_kind`; dropped by `forget_intervals`).
     undecidable_memo: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, bool>>,
     beneath_memo: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, bool>>,
     /// `may_answers`'s memo: `(may_true, may_false)`.
     may_memo: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, (NodeId, NodeId)>>,
+    /// `first_undecided`'s memo, node by node (`UNBUILT`: none).
+    first_memo: std::cell::RefCell<Vec<[NodeId; 2]>>,
+}
+
+/// A node a node, for some (`FrameScratch::evaluated`).
+#[derive(Default, Clone)]
+pub struct Sites(Vec<NodeId>);
+
+impl Sites {
+    pub fn get(&self, n: NodeId) -> Option<NodeId> {
+        self.0.get(n as usize).copied().filter(|at| *at != UNBUILT)
+    }
+    pub fn insert(&mut self, n: NodeId, at: NodeId) {
+        self.0.resize(self.0.len().max(n as usize + 1), UNBUILT);
+        self.0[n as usize] = at;
+    }
+    pub fn values(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.0.iter().copied().filter(|at| *at != UNBUILT)
+    }
 }
 
 /// What ONE trace accumulates. `frame::trace` replaces it wholesale at its
@@ -383,7 +402,7 @@ pub struct FrameScratch<A: GraphArith> {
     pub escaped: rustc_hash::FxHashMap<NodeId, NodeId>,
     /// WHERE each node with an own error was evaluated (the OR of its path
     /// guards).
-    pub evaluated: rustc_hash::FxHashMap<NodeId, NodeId>,
+    pub evaluated: Sites,
     /// The frame's INPUT ASSUMPTIONS, in the order made: `Op::Restrict` (a
     /// bounded input, the only source of a static range) and `Op::Pin` (an input
     /// the body reads as a constant), each charged to every outcome.
@@ -413,6 +432,7 @@ impl<A: GraphArith> Symbolic<A> {
         self.undecidable_memo.get_mut().clear();
         self.beneath_memo.get_mut().clear();
         self.may_memo.get_mut().clear();
+        self.first_memo.get_mut().clear();
     }
 
     /// THE FORK TRIGGER: can ONE LANE hold this condition both ways? (Not
@@ -449,6 +469,23 @@ impl<A: GraphArith> Symbolic<A> {
             r
         }
         go(self, &mut self.undecidable_memo.borrow_mut(), b)
+    }
+
+    /// The first nodes `n` reads (the lowest) that a lane can hold both ways:
+    /// a select, by its condition; a comparison or an unknown atom.
+    pub fn first_undecided(&self, n: NodeId) -> [Option<NodeId>; 2] {
+        let mut memo = self.first_memo.borrow_mut();
+        for m in memo.len() as NodeId..=n {
+            let node = self.graph.get(m);
+            let mut first = node.args.iter().fold([UNBUILT; 2], |[s, t], a| [s.min(memo[*a as usize][0]), t.min(memo[*a as usize][1])]);
+            match node.op {
+                Op::Sel if self.lane_undecidable(node.args[0]) => first[0] = first[0].min(m),
+                Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::UnknownBool(_) if self.lane_undecidable(m) => first[1] = first[1].min(m),
+                _ => {}
+            }
+            memo.push(first);
+        }
+        memo[n as usize].map(|m| (m != UNBUILT).then_some(m))
     }
 
     /// Does `n` denote a SET of values, judged STOPPING at operators a lane
@@ -1074,8 +1111,8 @@ impl<A: GraphArith> Domain for Symbolic<A> {
     }
 
     fn evaluated_at(&mut self, n: &NodeId, at: &NodeId) {
-        let at = match self.frame.evaluated.get(n) {
-            Some(before) => self.graph.fold(Op::Or, vec![*before, *at]),
+        let at = match self.frame.evaluated.get(*n) {
+            Some(before) => self.graph.fold(Op::Or, vec![before, *at]),
             None => *at,
         };
         self.frame.evaluated.insert(*n, at);
