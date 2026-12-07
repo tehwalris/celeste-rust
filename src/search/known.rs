@@ -2,7 +2,7 @@
 //! "Checks"; `check known`, and `search --prefer` when it wins by the
 //! horizon): a wrong pruning step drops real winners silently, so the route
 //! is stepped through the reference engine and checked at every step `s`:
-//! * EVERY PRUNE of the level's forward (`prune::Prunes::each`, the list
+//! * EVERY PRUNE of the level's forward (`Prunes::each`, the list
 //!   its forward cuts by, from the tree's record and settings and the
 //!   ladder's marks), each by its projection of the level's row (the state
 //!   widened as the tree holds it): every FILTER keeps it at every step
@@ -28,7 +28,7 @@ use super::concrete::{lookup_keys, lookup_view, rem_of, rem_raw, Side};
 use super::rem::Rem;
 use crate::compiled::KernelLanes;
 use crate::frame::Visited;
-use crate::prune::{Kind, MarkFilter, Prunes, Recorded};
+use crate::prune::{MarkFilter, Prunes, Recorded};
 use crate::storage::Sk;
 
 /// A known solution to check, and the filter the level's forward ran under.
@@ -88,21 +88,21 @@ struct Pruning<'a, N: Rem> {
 pub(super) fn check_level<N: KernelLanes>(route: &Route<N>, side: &Side<N>, arcs: &super::driver::Arcs<N>, reached: Option<&Visited<N>>, dir: &std::path::Path) -> anyhow::Result<Option<u32>> {
     let s = &*side.run.settings;
     let prunes = Prunes::of(s, Recorded::read(dir)?, route.filter);
-    // The prunes checked are the ones the tree's forward applied: each one's
-    // record line is the tree's (the ladder's for the tree's horizon: for an
-    // earlier one its marks are fewer, a stricter filter), and its horizon
-    // serves the check's.
-    let rec = crate::storage::record::Record::of(dir)?;
-    for q in prunes.each() {
-        let (key, value) = q.record(s);
-        let have = rec.get(key);
-        if have != Some(value.as_str()) {
-            let stricter = key == MarkFilter::<N>::KEY && have.and_then(MarkFilter::<N>::recorded_steps).is_some_and(|h| arcs.horizon < h);
-            anyhow::ensure!(stricter, "{}: the tree's `{key}` is {have:?}, {}'s here {value:?}: the check would apply another prune than the forward did", dir.display(), q.about().name);
-            eprintln!("[known] {} for step {}, the tree's for a later horizon ({have:?}): a stricter filter", q.about().name, arcs.horizon);
+    // The ladder's filter checked is the one the tree's forward applied (for
+    // an earlier horizon its marks are fewer, a stricter filter; the other
+    // prunes are the tree's record's), and every horizon serves the check's.
+    if let Some(f) = route.filter {
+        let (rec, want) = (crate::storage::record::Record::of(dir)?, f.record_line(s));
+        let have = rec.get(MarkFilter::<N>::KEY);
+        if have != Some(want.as_str()) {
+            let stricter = have.and_then(MarkFilter::<N>::recorded_steps).is_some_and(|h| arcs.horizon < h);
+            anyhow::ensure!(stricter, "{}: the tree was filtered for {have:?}, the check's filter is {want:?}", dir.display());
+            eprintln!("[known] the ladder's filter for step {}, the tree's for a later horizon ({have:?}): a stricter filter", arcs.horizon);
         }
+    }
+    for q in &prunes.each {
         if let Some(h) = q.horizon() {
-            anyhow::ensure!(arcs.horizon <= h, "{}: {} is for step {h}, below the check's step {}", dir.display(), q.about().name, arcs.horizon);
+            anyhow::ensure!(arcs.horizon <= h, "{}: {} is for step {h}, below the check's step {}", dir.display(), q.name(), arcs.horizon);
         }
     }
     // The hull forward's claim keys every step's state: whole frames only.
@@ -147,7 +147,7 @@ fn check<N: KernelLanes>(route: &Route<N>, p: &Pruning<N>) -> anyhow::Result<Opt
         held.push(h);
     }
     // The winning leaves, made at the exit's step: the filters keep them.
-    let leaves: Vec<Option<Miss>> = winners.iter().map(|(_, b)| pruned(b, *exit, Kind::Filter, seeded, p)).collect::<anyhow::Result<_>>()?;
+    let leaves: Vec<Option<Miss>> = winners.iter().map(|(_, b)| pruned(b, *exit, true, seeded, p)).collect::<anyhow::Result<_>>()?;
     // A state is good when it and every state before it on its lineage pass.
     let mut good: Vec<Vec<bool>> = Vec::with_capacity(run.layers.len());
     for (s, layer) in run.layers.iter().enumerate() {
@@ -156,17 +156,8 @@ fn check<N: KernelLanes>(route: &Route<N>, p: &Pruning<N>) -> anyhow::Result<Opt
     }
     let last = run.layers.len() - 1;
     let states: usize = run.layers.iter().map(Vec::len).sum();
-    let settings = &*p.side.run.settings;
     if winners.iter().zip(&leaves).any(|(&(w, _), leaf)| good[last][w as usize] && leaf.is_none()) {
-        let prunes: Vec<String> = p
-            .prunes
-            .each()
-            .into_iter()
-            .map(|q| {
-                let (key, value) = q.record(settings);
-                format!("{} (`{key} {value}`)", q.about().name)
-            })
-            .collect();
+        let prunes: Vec<&str> = p.prunes.each.iter().map(|q| q.name()).collect();
         eprintln!(
             "[known] level {}: the known route (exit f{frame}) survives every pruning step at h{}: {states} states over {} steps; every prune ({}), {}; {:.2} s",
             p.side.run.level,
@@ -360,25 +351,18 @@ fn hull_claim<N: Rem>(b: &Rt2<N>, s: u32, sk: Option<Sk>, from: Option<Held<N>>,
     Ok(Ok((sk, r)))
 }
 
-/// The first prune of `kind` that prunes the state `b` at step `s` (a
-/// filter: dropped where made; a cut: not expanded), decided on the level's
+/// The first prune that prunes the state `b` at step `s`, of the filters
+/// (dropped where made) or the cuts (not expanded), decided on the level's
 /// row (`lookup_view`, widened as the tree holds it) as the forward decides
-/// it (`prune::verdict`).
-fn pruned<N: Rem>(b: &Rt2<N>, s: u32, kind: Kind, seeded: bool, p: &Pruning<N>) -> anyhow::Result<Option<Miss>> {
-    let settings = &*p.side.run.settings;
+/// it.
+fn pruned<N: Rem>(b: &Rt2<N>, s: u32, filters: bool, seeded: bool, p: &Pruning<N>) -> anyhow::Result<Option<Miss>> {
     let mut row = lookup_view(b, seeded)?;
     row.widen_to(p.side.run.level);
     row.canonical();
-    for q in p.prunes.each().into_iter().filter(|q| q.about().kind == kind) {
-        if let Some(why) = crate::prune::verdict(q, &row, s, settings)? {
-            let (key, value) = q.record(settings);
-            let does = match kind {
-                Kind::Filter => "DROPS",
-                Kind::Cut => "does NOT EXPAND",
-            };
-            let about = q.about();
-            let what = format!("{} {does} it at step {s}: {why} (by {}; the tree's `{key} {value}`; {})", about.name, about.projection, node_of(b, seeded, p)?);
-            return Ok(forward(what));
+    for q in p.prunes.each.iter().filter(|q| q.is_filter() == filters) {
+        if q.prunes(&row, s, &p.side.run.settings)?[0] {
+            let does = if filters { "DROPS" } else { "does NOT EXPAND" };
+            return Ok(forward(format!("{} {does} it at step {s}, horizon {:?} ({})", q.name(), q.horizon(), node_of(b, seeded, p)?)));
         }
     }
     Ok(None)
@@ -411,7 +395,7 @@ fn verdict<N: Rem>(b: &Rt2<N>, s: u32, exit: u32, from: Option<Held<N>>, seeded:
     // The filters run where rows are made, so on every step but the start
     // (the initial block is never made).
     if s > 0 {
-        if let Some(m) = pruned(b, s, Kind::Filter, seeded, p)? {
+        if let Some(m) = pruned(b, s, true, seeded, p)? {
             return Ok((Some(m), None));
         }
     }
@@ -425,7 +409,7 @@ fn verdict<N: Rem>(b: &Rt2<N>, s: u32, exit: u32, from: Option<Held<N>>, seeded:
         }
     }
     // Every state before the exit's step is expanded on the route.
-    let cut = if s < exit { pruned(b, s, Kind::Cut, seeded, p)? } else { None };
+    let cut = if s < exit { pruned(b, s, false, seeded, p)? } else { None };
     if !p.side.run.settings.clock().boundary(s) {
         return Ok((cut, held));
     }
@@ -511,22 +495,22 @@ mod tests {
         let run = super::super::replay::Replay::<P8>::of(&inputs, Some(35), &s).expect("the replay");
         assert_eq!(run.layers[30].len(), 1, "one state at step 30");
         let cell = crate::storage::cells::block_cells(&run.layers[30][0].1).expect("its cell")[0];
-        *crate::prune::FAULT.lock().expect("the fault") = Some(("the exit cut", 30, cell));
+        *crate::prune::FAULT.lock().expect("the fault") = Some((30, cell));
         let faulted = base.join("faulted");
         search(&faulted, None);
         let err = super::super::check_known(&faulted, &inputs, None, &s).expect_err("the faulted cut drops the known route");
         let text = format!("{err:#}");
         assert!(text.contains("PRUNED at level r0sx by step 30"), "{text}");
-        assert!(text.contains("the exit cut does NOT EXPAND it at step 30: a TEST FAULT"), "{text}");
+        assert!(text.contains("the exit cut does NOT EXPAND it at step 30,"), "{text}");
         // At step 20 the route's cell is every state's: the cut ends the
         // tree there, and the check still reads it and names the cut.
         let cell = crate::storage::cells::block_cells(&run.layers[20][0].1).expect("its cell")[0];
-        *crate::prune::FAULT.lock().expect("the fault") = Some(("the exit cut", 20, cell));
+        *crate::prune::FAULT.lock().expect("the fault") = Some((20, cell));
         let dead = base.join("dead");
         search(&dead, None);
         assert_eq!(crate::frame::tree_first_win_through::<P8>(&dead.join("level00"), 35).expect("the tree"), None, "the faulted tree ends before step 35");
         let err = super::super::check_known(&dead, &inputs, None, &s).expect_err("the faulted cut drops the known route");
         let text = format!("{err:#}");
-        assert!(text.contains("PRUNED at level r0sx by step 20") && text.contains("the exit cut does NOT EXPAND it at step 20: a TEST FAULT"), "{text}");
+        assert!(text.contains("PRUNED at level r0sx by step 20") && text.contains("the exit cut does NOT EXPAND it at step 20,"), "{text}");
     }
 }
