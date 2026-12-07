@@ -31,7 +31,7 @@ use super::driver::Arcs;
 use super::rem::Rem;
 use super::replay::Replay;
 use crate::compiled::KernelLanes;
-use crate::frame::Visited;
+use crate::frame::Reached;
 use crate::prune::{MarkFilter, Prunes, Recorded};
 use crate::storage::Sk;
 
@@ -70,7 +70,7 @@ struct Pruning<'a, N: Rem> {
     side: Side<'a, N>,
     arcs: &'a Arcs<N>,
     /// This level's reached nodes (the next level's filter), if it has one.
-    reached: Option<&'a Visited<N>>,
+    reached: Option<&'a Reached<N>>,
     /// THE FORWARD'S PRUNES: the tree's (`Recorded::read`), the ladder's
     /// filter (`Route::filter`), the cuts its settings imply.
     prunes: Prunes<'a, N>,
@@ -108,7 +108,7 @@ type Held<N> = (Sk, Option<(N, N)>);
 /// `Route::hulls` (whole frames only), against the hull forward's claim.
 /// `Ok(None)`: no win by the horizon; `Ok(Some(f))`: it wins in frame `f` and
 /// survives; an error: PRUNED.
-pub(super) fn check_level<N: KernelLanes>(route: &Route<N>, arcs: &Arcs<N>, reached: Option<&Visited<N>>, dir: &Path) -> Result<Option<u32>> {
+pub(super) fn check_level<N: KernelLanes>(route: &Route<N>, arcs: &Arcs<N>, reached: Option<&Reached<N>>, dir: &Path) -> Result<Option<u32>> {
     let t0 = std::time::Instant::now();
     let (s, level, horizon) = (&*arcs.run.settings, arcs.run.level, arcs.horizon);
     let clock = s.clock();

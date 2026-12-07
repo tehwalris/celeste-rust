@@ -401,7 +401,7 @@ fn apply_union<N: KernelLanes>(kernel: &mut AsmKernel<N>, unions: &HashMap<u64, 
 /// builds and stores it, into a scratch cache (`estimate run --startup`):
 /// its seconds, the build thread's end (the purge after it) included.
 pub(crate) fn cold_build_s<N: KernelLanes>(run: &Run) -> Result<f64> {
-    let root = crate::storage::bench::Scratch::new("estimate-kernels")?;
+    let root = crate::storage::bench::ScratchDir::new("estimate-kernels")?;
     let t = std::time::Instant::now();
     Registry::<N>::build_on_thread(run, Store::at(root.path()))?;
     Ok(t.elapsed().as_secs_f64())

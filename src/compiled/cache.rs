@@ -259,12 +259,12 @@ mod tests {
     /// A store of a test's own, removed when dropped.
     struct Scratch {
         store: Store,
-        _dir: crate::storage::bench::Scratch,
+        _dir: crate::storage::bench::ScratchDir,
     }
 
     impl Scratch {
         fn new(what: &str) -> Scratch {
-            let dir = crate::storage::bench::Scratch::new(&format!("kernels-{what}")).expect("a scratch dir");
+            let dir = crate::storage::bench::ScratchDir::new(&format!("kernels-{what}")).expect("a scratch dir");
             Scratch { store: Store::at(dir.path()), _dir: dir }
         }
 

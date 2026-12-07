@@ -60,7 +60,7 @@ pub struct FrameArgs {
     /// agree).
     #[arg(long, default_value_t = 1)]
     reps: usize,
-    /// Record the frame's edges (into the run's scratch dir, `Scratch`,
+    /// Record the frame's edges (into the run's scratch dir, `ScratchDir`,
     /// cleared per rep), as the search's forward does.
     #[arg(long)]
     edges: bool,
@@ -211,7 +211,7 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
         cfg.threads(),
         celeste_rust::metrics::current_rss_gb()
     );
-    let scratch_dir = celeste_rust::storage::bench::Scratch::new("bench-frame")?;
+    let scratch_dir = celeste_rust::storage::bench::ScratchDir::new("bench-frame")?;
     let scratch = scratch_dir.path();
     let mut lines: Option<String> = None;
     let mut costs: Vec<celeste_rust::storage::bench::Rep> = Vec::new();

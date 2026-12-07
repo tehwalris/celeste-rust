@@ -438,14 +438,14 @@ pub(crate) fn bytes_hash(h: u64, bytes: &[u8]) -> u64 {
 /// A run's own scratch dir, `/var/tmp/celeste-NAME-PID` (on disk: a frame's
 /// files can be GBs), removed when dropped. Never inside the tree: a check
 /// only reads its tree (the shared fixtures are read-only).
-pub struct Scratch(PathBuf);
+pub struct ScratchDir(PathBuf);
 
-impl Scratch {
+impl ScratchDir {
     pub fn new(name: &str) -> Result<Self> {
         let p = PathBuf::from(format!("/var/tmp/celeste-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).with_context(|| p.display().to_string())?;
-        Ok(Scratch(p))
+        Ok(ScratchDir(p))
     }
 
     pub fn path(&self) -> &Path {
@@ -453,7 +453,7 @@ impl Scratch {
     }
 }
 
-impl Drop for Scratch {
+impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }

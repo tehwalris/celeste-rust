@@ -745,19 +745,20 @@ pub(crate) fn save_marks<N: Arithmetic>(path: &Path, mut rows: Vec<MarkRow>, hor
     crate::storage::file::save_value::<N, _>(path, &(rows, horizon, keys.to_additions()))
 }
 
-/// A level's MARKED states `(shape, cell, key)`, in memory, their keys in the
-/// key space of its tree: what filters the next level (`prune::MarkFilter`).
-pub(crate) struct Visited<N: Arithmetic> {
+/// A level's nodes REACHED inside W (`reach::inside_w`), `(shape, cell, key)`,
+/// their keys in the key space of its tree: what filters the next level
+/// (`prune::MarkFilter`).
+pub(crate) struct Reached<N: Arithmetic> {
     /// By (shape, cell); each key maps to its DEADLINE, the last frame
     /// from which it still wins by the horizon.
     shards: rustc_hash::FxHashMap<(u64, u32), rustc_hash::FxHashMap<(u64, u64), u16>>,
     keys: KeySpace<N>,
 }
 
-impl<N: Arithmetic> Visited<N> {
+impl<N: Arithmetic> Reached<N> {
     /// An empty set over the key space `keys`.
     pub(crate) fn new(keys: KeySpace<N>) -> Self {
-        Visited { shards: Default::default(), keys }
+        Reached { shards: Default::default(), keys }
     }
     pub(crate) fn keys(&self) -> &KeySpace<N> {
         &self.keys
