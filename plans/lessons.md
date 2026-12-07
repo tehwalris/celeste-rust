@@ -166,7 +166,9 @@ sounds like one of these. The full write-ups are in git history.
   unless said): the emission's keys ORed down a trie of their fields (the
   emission +14%: 256-byte copies); every dup-ref pair compared up front (the
   emission +8%; most are never asked); no dup refs, the slice's merge instead
-  (3.8x the emissions, the frame's instructions +21%);
+  (3.8x the emissions, the frame's instructions +21%), nor with a slice's
+  bodies of equal key slots, transfers and targets made one row first (+24%,
+  the forward +5%, room (2,1) +8%: finding equal slots costs what it saves);
   more dup refs (a remaining duplicate costs ~51 instructions: under 4.5%);
   software prefetch of the touched tables (0); the visited set's blocks at a
   faster zstd (room (6,0): absorbing -19 to -45% of its instructions, at most
