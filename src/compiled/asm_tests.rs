@@ -288,10 +288,9 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
                 _ => tri(A::le(bh, al), A::lt(ah, bl)),
             }
         }
-        // Booleans: equal planes where both are known. Numbers: the cart's
-        // `==`. Intervals: decided on two points, or two boxes apart.
+        // Numbers: the cart's `==`. Intervals: decided on two points, or two
+        // boxes apart.
         Op::Eq => match (arg(0)?, arg(1)?) {
-            (V::B(p, pk), V::B(q, qk)) => V::B(p == q && pk && qk, pk && qk),
             (V::N(x), V::N(y)) => V::B(A::num_eq(x, y), true),
             (x, y) => {
                 let (x, y) = (as_ival(x), as_ival(y));
@@ -719,7 +718,7 @@ fn the_boolean_layer_is_bit_exact<A: TestArith>() {
         roots.push(g.add(Op::Known, vec![p]));
         roots.push(g.add(Op::Sel, vec![p, x, y]));
         for &q in &leaves {
-            for op in [Op::And, Op::Or, Op::Eq] {
+            for op in [Op::And, Op::Or] {
                 roots.push(g.add(op, vec![p, q]));
             }
             for &r in &leaves {

@@ -499,16 +499,6 @@ impl<A: LlArith> Emit<'_, A> {
         self.m_and(np, q)
     }
 
-    fn m_xor(&mut self, p: Mask, q: Mask) -> Mask {
-        match (p, q) {
-            (Mask::Const(a), Mask::Const(b)) => Mask::Const(a != b),
-            (Mask::Const(false), x) | (x, Mask::Const(false)) => x,
-            (Mask::Const(true), x) | (x, Mask::Const(true)) => self.m_not(x),
-            (Mask::Reg(a), Mask::Reg(b)) if a == b => Mask::Const(false),
-            (Mask::Reg(a), Mask::Reg(b)) => self.mbin("xor", a, b),
-        }
-    }
-
     /// A boolean plane by plane, a decided one (`decided`: every operand is)
     /// once.
     fn planes(&mut self, decided: bool, mut f: impl FnMut(&mut Self, usize) -> Mask) -> Value {
@@ -624,19 +614,6 @@ impl<A: LlArith> Emit<'_, A> {
                         Value::Ival([lo, self.load(off + 64)])
                     }
                 }
-            }
-            Op::Eq if self.g.ty(a[0]).is_bool() => {
-                let (p, q) = (self.as_bool(a[0])?, self.as_bool(a[1])?);
-                let x = self.m_xor(p[0], q[0]);
-                let same = self.m_not(x);
-                if p[0] == p[1] && q[0] == q[1] {
-                    return Ok(Some(exact(same)));
-                }
-                let (kp, kq) = (self.known(p), self.known(q));
-                let known = self.m_and(kp, kq);
-                let must = self.m_and(same, known);
-                let unknown = self.m_not(known);
-                Value::Bool([must, self.m_or(same, unknown)])
             }
             Op::Known if self.g.ty(a[0]).is_bool() => {
                 let b = self.as_bool(a[0])?;

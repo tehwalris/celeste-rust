@@ -398,15 +398,9 @@ fn rule<A: GraphArith>(
     }
 }
 
-/// The comparison `op` of two values: decided iff the answer is the same
-/// for every pair in the boxes; booleans compare with `==` only.
+/// The comparison `op` of two numbers: decided iff the answer is the same
+/// for every pair in the boxes.
 fn compare<A: Arithmetic>(op: &Op<A>, x: Known<A>, y: Known<A>) -> Known<A> {
-    if let (Known::Bool(p), Known::Bool(q)) = (x, y) {
-        return Known::Bool(match (op, p, q) {
-            (Op::Eq, Some(a), Some(b)) => Some(a == b),
-            _ => None,
-        });
-    }
     let (Some(a), Some(b)) = (x.num(), y.num()) else { return Known::Bool(None) };
     // Order comparisons: the corners bound the box (`a.hi < b.lo` decides `a < b`).
     let order = |yes: bool, no: bool| if yes { Some(true) } else if no { Some(false) } else { None };

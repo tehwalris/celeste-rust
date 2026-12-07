@@ -840,7 +840,7 @@ mod tests {
                 both(op, &[x]);
             }
             for y in bools {
-                for op in [Op::And, Op::Or, Op::Eq] {
+                for op in [Op::And, Op::Or] {
                     both(op, &[x, y]);
                 }
                 for z in bools {
