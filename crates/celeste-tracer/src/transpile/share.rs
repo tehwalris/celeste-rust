@@ -9,7 +9,7 @@
 use std::hash::{BuildHasher, Hash, Hasher};
 
 use anyhow::{ensure, Result};
-use rustc_hash2::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::garith::GraphArith;
 use super::graph::{Graph, NodeId, Op};

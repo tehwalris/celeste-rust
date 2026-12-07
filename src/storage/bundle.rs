@@ -222,10 +222,10 @@ pub(crate) struct Part<'a> {
 pub(crate) struct Encoder {
     /// The block's targets and sources numbered as met; per part's target
     /// its number, then its rank (`NONE`: not the block's).
-    t_id: rustc_hash2::FxHashMap<Key, u32>,
+    t_id: rustc_hash::FxHashMap<Key, u32>,
     t_keys: Vec<(Key, u32)>,
     t_of: Vec<u32>,
-    s_id: rustc_hash2::FxHashMap<(u32, Key), u32>,
+    s_id: rustc_hash::FxHashMap<(u32, Key), u32>,
     sources: Vec<((u32, Key), u32)>,
     /// The part's sources' numbers, each bundle's.
     s_of: Vec<u32>,

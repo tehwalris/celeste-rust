@@ -243,10 +243,10 @@ pub struct Graph<A: GraphArith> {
     nodes: Vec<Node<A>>,
     /// Parallel to `nodes`: each node's lane type (`type_of`).
     tys: Vec<Ty>,
-    /// rustc-hash 2 (1.1's Fx made probing dominate). Never iterated. Not
+    /// Never iterated. Not
     /// stored: a graph read back is only read (`add` asserts it).
     #[serde(skip)]
-    intern: rustc_hash2::FxHashMap<Node<A>, NodeId>,
+    intern: rustc_hash::FxHashMap<Node<A>, NodeId>,
     /// Per fork `d`, its fragment count (absent = 2).
     fork_ways: Vec<u8>,
     /// Each input cell's type, recorded where made and carried through every
@@ -678,7 +678,7 @@ struct Class {
     nodes: usize,
     /// Per reading of its forks, where its nodes' images start in `images`,
     /// and the last cone imaged there.
-    readings: rustc_hash2::FxHashMap<Vec<u8>, (usize, u32)>,
+    readings: rustc_hash::FxHashMap<Vec<u8>, (usize, u32)>,
     images: Vec<NodeId>,
     /// Where the images of the configuration asked for last start.
     now: usize,
@@ -693,7 +693,7 @@ pub struct Cone {
 impl<'g, A: GraphArith> Specialized<'g, A> {
     pub fn new(of: &'g Graph<A>) -> Self {
         let mut s = Specialized { of, out: of.like(), place: Vec::with_capacity(of.len()), classes: Vec::new(), cones: 0 };
-        let mut index: rustc_hash2::FxHashMap<[u64; 4], u32> = Default::default();
+        let mut index: rustc_hash::FxHashMap<[u64; 4], u32> = Default::default();
         let mut reads: Vec<[u64; 4]> = Vec::new();
         for node in &of.nodes {
             let mut r = [0; 4];

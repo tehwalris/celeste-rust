@@ -115,7 +115,7 @@ pub(crate) struct Sources<N: Rem> {
     lanes: Vec<(u32, u32)>,
     hulls: Vec<HullOf<N>>,
     unit_sources: Vec<(u32, Key)>,
-    src_idx: rustc_hash2::FxHashMap<(u32, Key), u32>,
+    src_idx: rustc_hash::FxHashMap<(u32, Key), u32>,
     src_first: Vec<u32>,
     entry_next: Vec<(u32, u32, u64, u32)>,
 }
@@ -299,7 +299,7 @@ impl<'a> RouteIds<'a> {
 struct Verdicts<'a, N: Rem> {
     marks: Option<&'a crate::prune::MarkFilter<'a, N>>,
     /// Was the target refused? (No, while it awaits its verdict.)
-    refused: rustc_hash2::FxHashMap<Target, bool>,
+    refused: rustc_hash::FxHashMap<Target, bool>,
     /// The rows awaiting a verdict, per shape, and their targets.
     bufs: Vec<RowBuf<N>>,
     at: Vec<Vec<Target>>,

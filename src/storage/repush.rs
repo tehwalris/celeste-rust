@@ -122,7 +122,7 @@ impl<'a, N: Rem> Olds<'a, N> {
 /// a run of `slots` by cell (moved to the end, capacity doubled, when full).
 #[derive(Default)]
 struct CellAccs<N: Rem> {
-    idx: rustc_hash2::FxHashMap<(u32, Key), u32>,
+    idx: rustc_hash::FxHashMap<(u32, Key), u32>,
     /// Per target: (route, key, cells), (its run's start, its capacity).
     targets: Vec<(u32, Key, u64)>,
     runs: Vec<(u32, u32)>,
@@ -210,7 +210,7 @@ pub(super) struct Scratch<N: Rem> {
     /// The segment's `shifts_of`, per offset its own (from, how many); its
     /// groups' of them, per group its own (`MAX`: not asked yet).
     shifts: Vec<Shift>,
-    of_offset: rustc_hash2::FxHashMap<u32, (usize, usize)>,
+    of_offset: rustc_hash::FxHashMap<u32, (usize, usize)>,
     leaves: Vec<Shift>,
     of_group: Vec<std::ops::Range<u32>>,
     /// The segment's sources that are old entries (`Olds::join`).
