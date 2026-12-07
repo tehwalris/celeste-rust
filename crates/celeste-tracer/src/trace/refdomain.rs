@@ -1,17 +1,13 @@
 //! The REFERENCE domain: a scalar abstract interpreter over the Lua AST, the
 //! oracle the kernels are checked against. It plugs into `Interp<D>` like
-//! `Symbolic`, but runs one ABSTRACT scalar path and enumerates the fork
-//! tree by RE-EXECUTION (`engines::reference::run_frame_all`). `Num` is an
-//! interval (a point is `[n,n]`); `Bool` is a plain `bool`: every fork (a
-//! straddling comparison, an unknown button, a `__split_by_flr` fragment) is
-//! resolved by a DECISION CURSOR, so `decide` never returns `None` and
-//! `Interp` never merges.
+//! `Symbolic`, but runs one ABSTRACT scalar path: `Num` is an interval (a point
+//! is `[n,n]`), `Bool` a plain `bool`, every fork (a straddling comparison, an
+//! unknown button, a `__split_by_flr` fragment) resolved by a DECISION CURSOR
+//! and the fork tree enumerated by RE-EXECUTION
+//! (`engines::reference::run_frame_all`), so `Interp` never merges.
 //!
-//! OVERFLOW IS AN ERROR, for a point as for an interval: an operation whose
-//! exact result can leave the 16.16 range (where PICO-8 wraps `+ - *` and
-//! saturates `/` and `abs`) fails the frame, loudly, with the operands. The
-//! game never overflows, so one is a modelling surprise to investigate; an
-//! interval's overflow is the kernels' lane error too (`Op::NoWrap`).
+//! OVERFLOW IS AN ERROR, for a point as for an interval: the game never
+//! overflows, so one is a modelling surprise.
 
 use anyhow::{bail, Result};
 

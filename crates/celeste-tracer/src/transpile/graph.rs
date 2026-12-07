@@ -60,12 +60,10 @@ pub enum Op<A: Arithmetic> {
     /// with per-lane bounds (a fruit's bob band); containment is the widening's
     /// own error.
     Span,
-    /// `Restrict(lo, hi)(x)`: `x`, ASSUMED to lie in `[lo, hi]` (inclusive). A
-    /// bounded kernel input enters the body only through one, so the range
-    /// analyses take the range from this node, never from a seeded environment.
-    /// The kernel computes `x` unchanged; the assumption is the node's OWN
-    /// ERROR on the raw operand, charged to every outcome of the frame (a
-    /// comparison the range decided no longer reads the node).
+    /// `Restrict(lo, hi)(x)`: `x`, ASSUMED to lie in `[lo, hi]` (inclusive): the
+    /// one source of a static range. The kernel computes `x` unchanged; the
+    /// assumption is the node's OWN ERROR on the raw operand, charged to every
+    /// outcome of the frame (a comparison the range decided no longer reads it).
     Restrict(A::Lit, A::Lit),
     /// `Pin(c)(x)`: the input `x` ASSUMED to lie in the constant `c`, the twin
     /// of `Restrict` that DISCONNECTS its input: every USE of the input reads
@@ -238,14 +236,12 @@ impl std::ops::Deref for Args {
     }
 }
 
-/// A hash-consed arena: same op over same operand ids is the same node. A
-/// TYPED one: each node's lane type (`Ty`), from its op's signature
-/// (`Graph::type_of`) and, for a cell, the cell's recorded kind.
+/// A hash-consed arena: same op over same operand ids is the same node.
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(bound = "")]
 pub struct Graph<A: GraphArith> {
     nodes: Vec<Node<A>>,
-    /// Parallel to `nodes`: each node's lane type.
+    /// Parallel to `nodes`: each node's lane type (`type_of`).
     tys: Vec<Ty>,
     /// rustc-hash 2 (1.1's Fx made probing dominate). Never iterated. Not
     /// stored: a graph read back is only read (`add` asserts it).
@@ -306,13 +302,9 @@ impl<A: GraphArith> Graph<A> {
         self.tys[n as usize]
     }
 
-    /// THE OP SIGNATURES: the lane type of `op` over operands `args`. A
-    /// boolean from a comparison, a connective, a premise or a validity; an
-    /// interval from a literal interval, a span, an interval input, a fork's
-    /// unresolved value or a floor or round fragment; an exact number from a
-    /// floor, an integer fragment, an interval's end or a map read; an
-    /// arithmetic operation is an interval where an operand is (a select:
-    /// an ARM - the condition does not make the result one).
+    /// THE OP SIGNATURES: the lane type of `op` over operands `args`. An
+    /// arithmetic operation is an interval where an operand is (a select: an
+    /// ARM - the condition does not make the result one).
     fn type_of(&self, op: &Op<A>, args: &[NodeId]) -> Ty {
         let wide = |xs: &[NodeId]| if xs.iter().any(|a| self.tys[*a as usize] == Ty::Ival) { Ty::Ival } else { Ty::Num };
         match op {
@@ -531,11 +523,9 @@ impl<A: GraphArith> Graph<A> {
             })
         };
         // What the one evaluation decides of literal operands
-        // (`eval::literal`): an operation on literal POINTS exactly (the
-        // arithmetic's own, bit for bit, so a select on it folds instead of
-        // being split both ways), a literal's fragment, span, coverage or
-        // bits, a `NoWrap` its operands' literals or weakest values decide
-        // (`x * 0.5`, `x / 0`). A literal operation past the arithmetic
+        // (`eval::literal`): an operation on literal POINTS exactly, a literal's
+        // fragment, span, coverage or bits, a `NoWrap` its operands' literals or
+        // weakest values decide (`x / 0`). A literal operation past the arithmetic
         // panics: `fold` has no error to return, the traced Lua's constant
         // arithmetic errs in the domain (`Symbolic::arith`), and what a
         // specialization or a substitution folds overflows nowhere.

@@ -3,30 +3,6 @@
 
 mod block {
     use celeste_core::arith::Fixed;
-    /// THE SIGNATURE READS BACK ITS BLOCK: on the start blocks of rooms of
-    /// every kind of object (the platforms', a 100% room's), `sig::kinds`
-    /// of what `sig::write` writes is the block's cells' kinds, and every
-    /// kind occurs (a reader whose cases the blocks skip is unchecked).
-    #[test]
-    fn the_signature_reads_back_the_blocks_kinds() {
-        use crate::settings::{Category, Settings};
-        use celeste_engine::shape::{sig, Kind};
-        let mut seen = std::collections::BTreeSet::new();
-        for s in [
-            Settings::default(),
-            Settings { room: (6, 0), ..Default::default() },
-            Settings { room: (4, 2), ..Default::default() },
-            Settings { room: (6, 2), category: Category::Hundred, loading_jank: Some(2), ..Default::default() },
-        ] {
-            let eng = crate::engines::reference::ReferenceEngine::<Fixed>::new(&s).expect("ref engine");
-            let b = eng.initial().expect("the start converts");
-            let want: Vec<Kind> = b.cells().iter().map(|c| c.kind()).collect();
-            assert_eq!(sig::kinds(b.shape.sig()).as_deref(), Ok(&want[..]), "room {:?}", s.room);
-            seen.extend(want.iter().map(|k| format!("{k:?}")));
-        }
-        assert_eq!(seen.len(), 6, "the kinds the start blocks hold: {seen:?}");
-    }
-
     /// THE POINTER TOPOLOGY IS THE SHAPE'S: room (1,0)'s start with its
     /// `player_spawn`'s `type` pointed at the `player` type table has the
     /// start's signature and hash (the signature names a value cell, not

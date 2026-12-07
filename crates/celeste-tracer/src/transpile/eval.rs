@@ -1,42 +1,26 @@
-//! THE ONE ABSTRACT EVALUATION of the graph IR: per node what is KNOWN of
-//! its value (`Known`: an interval for a number, or nothing; three values for
-//! a boolean; the tiles an `mget` may read) from what is known of its inputs,
-//! one rule per operator (`rule`). Every decision and fold made on a graph
-//! reads it:
-//!
-//! - the TRACER's static ranges (`Symbolic::range_of`, `Facts::default`:
-//!   over the lanes, nothing known of an input but its restriction, no
-//!   map): the comparisons they decide, the overflow they rule out
-//!   (`trace::error`), a fork's arity, the walk's regions, a widening's
-//!   containment (`within`, under a select's branch facts);
-//! - `Graph::fold` and the tracer on LITERAL operands (`literal`: every
-//!   lane holds a literal; an operand not one is any number);
-//! - the LOWERING's fold (`fold`: over the lanes, `mget` over intervals read
-//!   as the set of tiles the rectangle holds);
-//! - ONE LANE (`eval` with `Lanes::One`: a row, as level -1 and `explain`
-//!   read it).
+//! THE ONE ABSTRACT EVALUATION of the graph IR: per node what is KNOWN of its
+//! value (`Known`) from what is known of its inputs, one rule per operator
+//! (`rule`). Every decision and fold made on a graph reads it: the TRACER's
+//! static ranges (`Symbolic::range_of`), the LITERAL operands of `Graph::fold`
+//! and the tracer (`literal`), the LOWERING's `fold`, and ONE LANE (`eval`: a
+//! row, as level -1 and `explain` read it).
 //!
 //! **What a value covers**: what the CONSOLE computes, on every lane the
-//! inputs stand for (16.16 wraps a sum that leaves the range, and
-//! `abs(-32768)` saturates to the greatest number, so `abs` of a hull
-//! reaching it is the hull's above it), so a decision holds on every lane
-//! whatever its errors - the tracer decides before they are derived. What
-//! no interval is known to hold (a double that may not be finite, an
-//! operation the rules do not model) is UNKNOWN. A RESTRICTION is the
-//! one assumption: its operand inside its range, its own error charged to
-//! every outcome (`trace::error`).
+//! inputs stand for (16.16 wraps a sum that leaves the range and saturates
+//! `abs(-32768)`), so a decision holds on every lane whatever its errors: the
+//! tracer decides before they are derived. What no interval is known to hold
+//! (a double that may not be finite) is UNKNOWN. A RESTRICTION is the one
+//! assumption, its own error charged to every outcome (`trace::error`).
 //!
 //! **Over the lanes** (`Lanes::Over`) a value is a hull of every lane's: a
 //! fork's fragment is its operand, a lane's check the hull does not decide
-//! unknown (a lane inside the hull may pass), `Known` of a set unknown.
-//! **One lane** (`Lanes::One`) a value is that lane's, as its kernel
-//! computes it: a fragment exact, `Known` of a set false, a check the
-//! lane's interval fails false, an operation the kernel computes on exact
-//! operands only (`Graph::exact_operands_only`) unknown on a set.
+//! unknown, `Known` of a set unknown. **One lane** (`Lanes::One`) it is that
+//! lane's, as its kernel computes it: a fragment exact, `Known` of a set
+//! false, an operation computed on exact operands only
+//! (`Graph::exact_operands_only`) unknown on a set.
 //!
-//! **Exact, not merely sound**, where it folds (`fold`, `literal`): a node
-//! known to be one value is that value under every assignment its graph is
-//! defined on, so replacing it changes nothing the graph computes.
+//! **Exact, not merely sound**, where it folds: a node known to be one value is
+//! that value under every assignment its graph is defined on.
 
 use std::collections::HashMap;
 

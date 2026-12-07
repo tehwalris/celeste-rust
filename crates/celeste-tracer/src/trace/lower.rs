@@ -9,12 +9,14 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
+use celeste_engine::runtime2::AV;
 
 use crate::recipe::Outcome;
 use crate::transpile::garith::GraphArith;
-use crate::transpile::graph::{Graph, NodeId};
-use crate::transpile::kernel::{AxisRoots, Body, OutField, Roots};
+use crate::transpile::graph::{Graph, NodeId, Op};
+use crate::transpile::kernel::{Body, OutField, Roots};
 
+use super::frame::Frame;
 use super::heap::Value;
 use super::iface::{self, Conc, Path, Step};
 use super::state::State;
@@ -110,46 +112,28 @@ impl<A: GraphArith> Walked<A> {
     }
 }
 
-/// What each root of the frame's outcomes, flattened (`Roots::flat`), is:
-/// for error messages.
-fn root_legend<A: GraphArith>(f: &crate::trace::frame::Frame<A>) -> String {
-    let mut out: Vec<String> = Vec::new();
-    for (i, o) in f.outs.iter().enumerate() {
-        let arc = o.arc.iter().flat_map(|_| crate::trace::game::AXES.iter().flat_map(|axis| AxisRoots::NAMES.iter().map(move |r| format!("transfer {axis} {r}"))));
-        let what = o.fields.iter().map(|(p, _, _)| format!("field {}", crate::trace::iface::show(p))).chain(["error".to_string(), "live".to_string()]).chain(arc);
-        for w in what {
-            out.push(format!("  #{} outcome {i} {w}", out.len()));
-        }
-    }
-    out.join("\n")
-}
-
 /// Resolve a traced frame against the engine's numbering: the whole arena
 /// `g` (frames traced through one interpreter share it) renumbered and the
 /// frame's roots remapped.
-pub fn bind<A: GraphArith>(f: &crate::trace::frame::Frame<A>, g: &Graph<A>) -> Result<Bound<A>> {
+pub fn bind<A: GraphArith>(f: &Frame<A>, g: &Graph<A>) -> Result<Bound<A>> {
     let flat: Vec<NodeId> = f.outs.iter().flat_map(|o| o.roots().flat()).collect();
-    let (mut graph, map) = crate::trace::bind::renumber_cells(g, &f.in_cells, &flat)
-        .map_err(|e| anyhow::anyhow!("{:#}\nwhere the roots are\n{}", e, root_legend(f)))?;
+    let (mut graph, map) = super::bind::renumber_cells(g, &f.in_cells, &flat)?;
     graph.reset_forks();
-    for d in 0..f.forks {
-        if let Some(&w) = f.fork_ways.get(d as usize) {
-            graph.set_fork_ways(d, w);
-        }
+    for (d, w) in (0..).zip(&f.fork_ways) {
+        graph.set_fork_ways(d, *w);
     }
-
     // THE UNKNOWN NUMBER never reaches a kernel: a field holding it is stored
     // as the uniform `AV::UNum` (its root gets a literal placeholder), and
     // any other root that reads one is refused.
-    use celeste_engine::runtime2::AV;
+    let unknown = |g: &Graph<A>, n: NodeId| matches!(g.get(n).op, Op::UnknownNum { .. });
     let zero = A::lit(A::from_i16(0));
-    let placeholder = graph.leaf(crate::transpile::graph::Op::Const(zero, zero));
+    let placeholder = graph.leaf(Op::Const(zero, zero));
     let mut outcomes = Vec::with_capacity(f.outs.len());
     for o in &f.outs {
         let mut roots = o.roots().map(|n| map[n as usize]);
         let mut fields: Vec<OutField<A>> = o.fields.iter().zip(&o.cells).map(|((_, _, ty), cell)| OutField { cell: *cell, ty: *ty, uniform: None }).collect();
         for (r, f) in roots.fields.iter_mut().zip(&mut fields) {
-            if matches!(graph.get(*r).op, crate::transpile::graph::Op::UnknownNum { .. }) {
+            if unknown(&graph, *r) {
                 *r = placeholder;
                 // Uniform, off the per-lane key fold (unknown BOOLEANS are stored
                 // uniform by `frame::out_fields`; a widening that stores a
@@ -170,12 +154,10 @@ pub fn bind<A: GraphArith>(f: &crate::trace::frame::Frame<A>, g: &Graph<A>) -> R
         });
     }
     let roots: Vec<NodeId> = outcomes.iter().flat_map(|o| o.roots.flat()).collect();
-    let reach = graph.reachable(&roots);
-    if let Some(n) = (0..graph.len() as NodeId).find(|n| reach[*n as usize] && matches!(graph.get(*n).op, crate::transpile::graph::Op::UnknownNum { .. })) {
-        // Name the roots that read it: the field, the guard or the error.
-        let reaches = |r: NodeId| graph.cone(&[r]).contains(&n);
-        let which: Vec<String> = roots.iter().enumerate().filter(|(_, r)| reaches(**r)).map(|(i, r)| format!("#{i} {}", crate::transpile::why::Explain::of(&graph).tree(*r, 4))).collect();
-        anyhow::bail!("an unknown number reaches the kernel: node {n} is read by root(s)\n{}\nwhere the roots are\n{}", which.join("\n"), root_legend(f))
+    if graph.cone(&roots).iter().any(|n| unknown(&graph, *n)) {
+        let names = f.outs.iter().flat_map(|o| o.fields.iter().map(|(p, _, _)| iface::show(p)).chain(["error".into(), "guard".into()]).chain(o.arc.iter().flat_map(|a| a.nodes().map(|_| "transfer".into()))));
+        let reads: Vec<String> = names.zip(&roots).filter(|(_, r)| graph.cone(&[**r]).iter().any(|n| unknown(&graph, *n))).map(|(what, r)| format!("{what}: {}", crate::transpile::why::Explain::of(&graph).tree(*r, 4))).collect();
+        anyhow::bail!("an unknown number reaches the kernel, read by its outcomes'\n{}", reads.join("\n"))
     }
     Ok(Bound { graph, forks: f.forks, outcomes })
 }
