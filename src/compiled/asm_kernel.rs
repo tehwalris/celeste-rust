@@ -107,6 +107,12 @@ fn thread_stack() -> usize {
 /// One shape's assembled kernel and the metadata the append needs, in the
 /// lanes of `N` (`KernelLanes`).
 struct AsmKernel<N: KernelLanes> {
+    /// Its id, never another kernel's in this process (an address is: a
+    /// level's kernels are freed, the next level's may be made there, and the
+    /// pool's threads, with their `Scratch`, live on).
+    id: u64,
+    /// Alive while the kernel is (`Scratch::alive`).
+    alive: Arc<()>,
     /// Its function: maybe other kernels' too (`transpile::share`).
     loaded: Arc<Loaded>,
     compiled: Compiled,
@@ -328,7 +334,11 @@ pub(super) fn pack_input<N: KernelLanes>(inputs: &[Input<N>], lanes: &[usize], b
 
 /// Per (thread, kernel) reusable input and output buffers.
 pub struct Scratch<N: KernelLanes> {
-    kernel: usize,
+    /// The kernel's id.
+    kernel: u64,
+    /// Dead once the kernel is dropped: the thread drops its scratch when it
+    /// next makes one.
+    alive: std::sync::Weak<()>,
     inbuf: Vec<u8>,
     outbuf: Vec<u8>,
     /// The bodies taking lanes of this slice, and the lanes.
@@ -344,21 +354,24 @@ pub struct Scratch<N: KernelLanes> {
 impl<N: KernelLanes> Scratch<N> {
     /// This thread's scratch for `k`, taken out until `put_back`.
     fn take(k: &AsmKernel<N>) -> Scratch<N> {
-        let id = k as *const AsmKernel<N> as usize;
         let (_, (ib, ob)) = k.halves();
         N::scratch().with(|c| {
             let mut c = c.borrow_mut();
-            match c.iter().position(|s| s.kernel == id) {
+            match c.iter().position(|s| s.kernel == k.id) {
                 Some(i) => c.swap_remove(i),
-                None => Scratch {
-                    kernel: id,
-                    inbuf: vec![0u8; ib],
-                    outbuf: vec![0u8; ob],
-                    takes: Vec::new(),
-                    dups: DupMemo::default(),
-                    parts: (0..k.acc_templates.len()).map(|_| (0, PartKey::default())).collect(),
-                    tuples: emit::Tuples::default(),
-                },
+                None => {
+                    c.retain(|s| s.alive.strong_count() > 0);
+                    Scratch {
+                        kernel: k.id,
+                        alive: Arc::downgrade(&k.alive),
+                        inbuf: vec![0u8; ib],
+                        outbuf: vec![0u8; ob],
+                        takes: Vec::new(),
+                        dups: DupMemo::default(),
+                        parts: (0..k.acc_templates.len()).map(|_| (0, PartKey::default())).collect(),
+                        tuples: emit::Tuples::default(),
+                    }
+                }
             }
         })
     }
@@ -515,7 +528,9 @@ impl<N: KernelLanes> AsmKernel<N> {
         let class: Vec<usize> = acc_templates.iter().map(|a| acc_templates.iter().position(|b| a.shape_hash == b.shape_hash && a.uniform == b.uniform).expect("itself")).collect();
         let dups = DupRefs::of(&asm_bodies, &reads, &class);
         let plan = emit::Plan::of(&reads);
-        Ok(AsmKernel { loaded, compiled, bodies: asm_bodies, error, dups, plan, acc_templates, body_cols: Vec::new(), fused_nodes, room })
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(AsmKernel { id, alive: Arc::new(()), loaded, compiled, bodies: asm_bodies, error, dups, plan, acc_templates, body_cols: Vec::new(), fused_nodes, room })
     }
 }
 
