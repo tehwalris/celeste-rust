@@ -211,12 +211,14 @@ pub struct Node<A: Arithmetic> {
 /// TYPED one: each node's lane type (`Ty`), from its op's signature
 /// (`Graph::type_of`) and, for a cell, the cell's recorded kind.
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(bound = "", from = "Stored<A>", into = "Stored<A>")]
+#[serde(bound = "")]
 pub struct Graph<A: GraphArith> {
     nodes: Vec<Node<A>>,
     /// Parallel to `nodes`: each node's lane type.
     tys: Vec<Ty>,
-    /// rustc-hash 2 (1.1's Fx made probing dominate). Never iterated.
+    /// rustc-hash 2 (1.1's Fx made probing dominate). Never iterated. Not
+    /// stored: a graph read back is only read (`add` asserts it).
+    #[serde(skip)]
     intern: rustc_hash2::FxHashMap<Node<A>, NodeId>,
     /// Per fork `d`, its fragment count (absent = 2).
     fork_ways: Vec<u8>,
@@ -224,33 +226,7 @@ pub struct Graph<A: GraphArith> {
     /// rebuild (undeclared: a number). A tracer's arena renumbers its cells
     /// every frame (`iface::symbolize`), so a kind may change: the nodes are
     /// retyped.
-    cell_kinds: rustc_hash::FxHashMap<u32, Ty>,
-}
-
-/// A graph as it is stored: its nodes in order, its forks' arities, its cells'
-/// types in order.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(bound = "")]
-struct Stored<A: Arithmetic> {
-    nodes: Vec<Node<A>>,
-    fork_ways: Vec<u8>,
     cell_kinds: std::collections::BTreeMap<u32, Ty>,
-}
-
-impl<A: GraphArith> From<Graph<A>> for Stored<A> {
-    fn from(g: Graph<A>) -> Self {
-        Stored { nodes: g.nodes, fork_ways: g.fork_ways, cell_kinds: g.cell_kinds.into_iter().collect() }
-    }
-}
-
-impl<A: GraphArith> From<Stored<A>> for Graph<A> {
-    fn from(s: Stored<A>) -> Self {
-        let mut g = Graph { fork_ways: s.fork_ways, cell_kinds: s.cell_kinds.into_iter().collect(), ..Default::default() };
-        for Node { op, args } in s.nodes {
-            g.add(op, args);
-        }
-        g
-    }
 }
 
 /// The most fragments one fork can have (a byte names a fragment).
@@ -379,6 +355,7 @@ impl<A: GraphArith> Graph<A> {
             return *id;
         }
         let id = self.nodes.len() as NodeId;
+        assert_eq!(self.nodes.len(), self.intern.len(), "a graph read back is only read");
         let ty = self.type_of(&node.op, &node.args);
         self.nodes.push(node.clone());
         self.tys.push(ty);
