@@ -692,7 +692,8 @@ pub enum Lit<N> {
 /// interpreter decides what each `Stored` checks, owes and writes, and in
 /// which order (the tracer's node order follows it); a target says what a
 /// value, a check and an obligation are in its terms. `e` is the entry, `c` a
-/// slot's cell of the target's block. An `Err` is a modelling surprise (the tracer refuses; the block side panics).
+/// slot's cell of the target's block. An `Err` is a modelling surprise (the
+/// tracer refuses; the block side panics).
 pub trait Widener {
     type Val;
     type N: Arithmetic;

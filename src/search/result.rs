@@ -16,10 +16,10 @@ pub(crate) fn path(checkpoint_dir: &Path) -> PathBuf {
 }
 
 /// THE MARKS RECORD of a search in `dir`, written by its final level's arc
-/// phase (`SearchResult::marks`) and read by `export-ui`: `support` W's support, each node with its last frame in W;
-/// `arc` the nodes reached inside W from the start (`reach::inside_w`), each
-/// with the last frame it is reached - marks files (`frame::save_marks`) in
-/// that tree's key space and arithmetic.
+/// phase (`SearchResult::marks`) and read by the UIs' exports: `support` W's
+/// support, each node with its last frame in W; `arc` the nodes reached inside
+/// W from the start (`reach::inside_w`), each with the last frame it is reached
+/// - marks files (`frame::save_marks`) in that tree's key space and arithmetic.
 pub fn marks_path(dir: &Path, which: Marks) -> PathBuf {
     dir.join(match which {
         Marks::Support => "support.marks.bin",

@@ -110,8 +110,8 @@ fn spawn_frame(s: &crate::settings::Settings, room: (i16, i16)) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     /// The starts of two rooms as PICO-8 gives them (the boot chain,
-    /// `rewrite pico8 chain`, one `rewrite run --dump-start` per J): room (3,0) takes J 3 or 4 into ONE class, room (4,1) J 2 and 3
-    /// into two.
+    /// `rewrite pico8 chain`, one `rewrite run --dump-start` per J): room (3,0)
+    /// takes J 3 or 4 into ONE class, room (4,1) J 2 and 3 into two.
     #[test]
     fn the_starts_of_two_rooms() {
         let at = |room: (i16, i16)| {

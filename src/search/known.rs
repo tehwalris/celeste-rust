@@ -5,11 +5,11 @@
 //! * EVERY PRUNE of the level's forward (`prune::Prunes::each`), by its
 //!   projection of the level's row (the state widened as the tree holds it):
 //!   every FILTER keeps it at every step past the start, its winning leaf
-//!   too; every CUT expands it at every step before its exit. (A mid-frame row also carries the split frame's
-//!   cut widening, which `Rt2::widen_to` does not: of the floors' `state`
-//!   and `collideable`, which no cut reads; the ladder admits mid-frame
-//!   rows by construction, and level -1 decides by the shape and the cell,
-//!   which no widening moves);
+//!   too; every CUT expands it at every step before its exit. (A mid-frame
+//!   row also carries the split frame's cut widening, which `Rt2::widen_to`
+//!   does not: of the floors' `state` and `collideable`, which no cut reads;
+//!   the ladder admits mid-frame rows by construction, and level -1 decides by
+//!   the shape and the cell, which no widening moves);
 //! * at a frame boundary: its projection is a node of W's support whose
 //!   `W_s` holds its exact remainder (the concrete search's admission test)
 //!   and, where the level filters the next, it is REACHED
