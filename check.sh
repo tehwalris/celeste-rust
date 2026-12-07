@@ -8,7 +8,7 @@
 #     t2         end to end, and the slow tests
 #     big        the reference frame (6,2) 100% f56 -> f57 and the platform
 #                frame
-#     real       whole searches of eight rooms to their real exits: bounds,
+#     real       whole searches of nine rooms to their real exits: bounds,
 #                optimum and witness
 #     perf       the RELEASE binary's instruction budget: more than 0.5% over
 #                its pin (gates/perf.txt) or 1% over the frozen baseline FAILS
@@ -475,6 +475,7 @@ real() {
     realroom any_1_0 --room 1,0 --loading-jank 2 --concrete-balloon-seeds= --level r0sx --level-minus-one 99 --frames 99
     realroom any_7_0 --room 7,0 --loading-jank 11 --concrete-balloon-seeds=0 --level r0sxn,r0sx --level-minus-one 84 --frames 84
     realroom any_1_2 --room 1,2 --loading-jank 3 --concrete-balloon-seeds=0.93967494187012,0,0,0,0 --level r0sxn,r0sx --level-minus-one 103 --frames 103
+    realroom any_6_2 --room 6,2 --loading-jank 2 --concrete-balloon-seeds=0,0,0,0,0,0 --level r0sxf,r0sx --level-minus-one 75 --frames 75
     realroom 100_4_3 --room 4,3 --category 100 --loading-jank 5 --concrete-balloon-seeds=0,0,0 --level r0sxn,r0sxo --level-minus-one 109 --frames 109
     step real-pins same "$C/real.txt" gates/real/pins.txt
 }

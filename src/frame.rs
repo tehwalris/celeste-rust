@@ -108,30 +108,27 @@ pub fn wins_of<N: Arithmetic>(rt2: &Rt2<N>, s: &crate::settings::Settings) -> Re
     for (w, d) in wins.iter_mut().zip(died(rt2)?) {
         *w &= !d;
     }
+    anyhow::ensure!(wins.len() == rt2.width, "wins: {} decided of {} rows: a cell they read is not decoded", wins.len(), rt2.width);
     Ok(wins)
 }
 
-/// The cells `wins_of` reads in a block of `skel`'s shape (by cell): what
-/// the frame end decodes of a new state to test its win (`decode_cells`;
-/// `wave::layer_wins` checks each shape's first piece against a full decode).
-pub(crate) fn win_cells<N: Arithmetic>(skel: &celeste_engine::Template<N>, s: &crate::settings::Settings) -> Vec<bool> {
+/// The cells `wins_of` reads in the blocks of `row`'s shape (by cell): what
+/// the frame end decodes of a new state to test its win (`decode_cells`).
+/// Found through `row`'s pointers, which every row of a shape holds alike
+/// (`exact`: a pointer's field holds one code), and which a SKELETON does
+/// not hold: `row` is a decoded row.
+pub(crate) fn win_cells<N: Arithmetic>(row: &Rt2<N>, s: &crate::settings::Settings) -> Vec<bool> {
     use celeste_engine::runtime2::NONE;
-    use celeste_engine::shape::Cell;
-    let b = skel.empty();
-    let globals = b.shape.globals();
-    let mut want = vec![false; skel.cols.len()];
+    let globals = row.shape.globals();
     let mut cells: Vec<u32> = vec![globals[celeste_names::global("will_restart") as usize]];
-    cells.extend(celeste_engine::shape::Anchors::room_of(&b).into_iter().flatten());
-    cells.extend(celeste_engine::shape::Anchors::of(&b).pos().into_iter().flat_map(|(x, y)| [x, y]));
+    cells.extend(celeste_engine::shape::Anchors::room_of(row).into_iter().flatten());
     if s.category.hundred() {
-        let (x, y) = s.room;
-        if let Some(Cell::Arr(items)) = b.global_target(celeste_names::global("got_fruit")).map(|a| &b.cells()[a as usize]) {
-            cells.extend(items.get(crate::game_runner::level_index(x, y) as usize).copied());
-        }
+        cells.extend(berry_cell(row, s.room));
     }
     if orb_required(s) {
         cells.push(globals[crate::compiled::ids().g_max_djump as usize]);
     }
+    let mut want = vec![false; row.cols.len()];
     for c in cells.into_iter().filter(|&c| c != NONE) {
         want[c as usize] = true;
     }
@@ -172,18 +169,22 @@ fn reaches_win<N: Arithmetic>(rt2: &Rt2<N>, s: &crate::settings::Settings) -> Re
     Ok(exits.iter().zip(&has_orb).map(|(e, o)| *e && *o).collect())
 }
 
-/// Per lane: is start room `(x, y)`'s berry taken (`got_fruit[1 +
-/// level_index()]`, nil-padded)? An unknown (a coarse level) counts as
-/// taken: a win there over-approximates, and the exact level decides.
-pub(crate) fn got_fruit<N: Arithmetic>(rt2: &Rt2<N>, (x, y): (i16, i16)) -> Result<Vec<bool>> {
+/// The cell of room `(x, y)`'s berry, `got_fruit[1 + level_index()]`
+/// (`None`: past the list's end, so never taken).
+fn berry_cell<N: Arithmetic>(rt2: &Rt2<N>, (x, y): (i16, i16)) -> Option<u32> {
+    match &rt2.cells()[rt2.global_target(celeste_names::global("got_fruit"))? as usize] {
+        celeste_engine::shape::Cell::Arr(items) => items.get(crate::game_runner::level_index(x, y) as usize).copied(),
+        _ => None,
+    }
+}
+
+/// Per lane: is `room`'s berry taken (`berry_cell`; nil: no)? An unknown (a
+/// coarse level) counts as taken: a win there over-approximates, and the
+/// exact level decides.
+pub(crate) fn got_fruit<N: Arithmetic>(rt2: &Rt2<N>, room: (i16, i16)) -> Result<Vec<bool>> {
     use celeste_engine::runtime2::{Col, AV};
-    use celeste_engine::shape::Cell;
     let lanes = rt2.width;
-    let g = celeste_names::global("got_fruit");
-    let i = crate::game_runner::level_index(x, y) as usize;
-    let Some(arr) = rt2.global_target(g) else { return Ok(vec![false; lanes]) };
-    let Cell::Arr(items) = &rt2.cells()[arr as usize] else { return Ok(vec![false; lanes]) };
-    let Some(&c) = items.get(i) else { return Ok(vec![false; lanes]) };
+    let Some(c) = berry_cell(rt2, room) else { return Ok(vec![false; lanes]) };
     Ok((0..lanes)
         .map(|l| match &rt2.cols[c as usize] {
             Col::U(v) => matches!(v, AV::Bool(true) | AV::UBool),
