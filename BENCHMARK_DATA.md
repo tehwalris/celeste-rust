@@ -92,6 +92,13 @@ A shared function costs a slice 5-22% more instructions than its kernel's own;
 the map look-ups as gathers (they were more instructions than the kernels) and
 the error's logic pay for it. The emission reads no `error` a body.
 
+`rewrite estimate run --startup` (its truth the searches of the night of
+2026-12-06; load 9-11), develop -> now: the total 1778.2 -> 1577.8 s, the
+forward 1057.4 -> 1029.5, the kernel builds 327.4 -> 154.8 (tracing too; three
+rooms' scaled), the searches' peak 34.2 -> 33.1 GB, the kernels' execution 44.9
+-> 41.8 s. Every any% and 100% room's level-0 forward to frame 50 is the same
+(states, edges, hulls).
+
 ## The trace (2026-12-07, branch `trace-speed` against develop `f73af42a`)
 
 Every room's START-UP as the truth's searches ran it (level -1's table and
