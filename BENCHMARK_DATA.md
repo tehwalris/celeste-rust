@@ -103,6 +103,29 @@ both ways, all kernels' 78.8 -> 79.2 G (sampled by DSO), the frames'
 fingerprints identical. Its kernel set's build at 16 workers: `llc` 5.02
 -> 3.98 T instructions, assemble 68 -> 40 s.
 
+## A state is a block (2026-12-07, branch `one-state` against develop `b44d2552`)
+
+Release, 16 workers, under the heavy lock, two runs each (the instructions
+alike to 0.1%); the same kernels, tables and steps. The concrete step
+(`estimate probe --reps 3`), millions of user instructions and us of a worker:
+
+| route | before | now |
+|---|---|---|
+| 100% (4,3) | 4.32 M, 411-432 us | 3.47 M, 342-348 us |
+| 100% (6,1) | 9.10 M, 829-835 us | 6.35 M, 607-628 us |
+
+A set traced, lowered and emitted (`bench kernels`), and a level -1 table
+with every cache empty (`l1 table`), G instructions and seconds (a set's: its
+walk's):
+
+| room | the set, before -> now | the table, before -> now |
+|---|---|---|
+| (2,0) `r0sx` | 42.1 -> 37.5, 0.4-0.5 -> 0.4 s | 42.5 -> 37.9, 0.7 -> 0.5-0.6 s |
+| (5,3) `r0sxn` | 101.3 -> 91.1, 0.7 -> 0.6 s | 112.6 -> 99.8, 1.2-1.3 -> 1.1 s |
+| (6,0) `r0sxf`, split | 154.4 -> 120.1, 1.7-1.8 -> 1.1 s | |
+| (6,1), split | | 243.0 -> 185.4, 3.6 -> 2.6 s |
+| (3,0) `r0sxfn` 8 px | 714.4 -> 641.7, 6.4-6.5 -> 5.5 s | 459.4 -> 388.4, 4.6 -> 3.5 s |
+
 ## The trace (2026-12-07, branch `trace-speed` against develop `f73af42a`)
 
 Every room's START-UP as the truth's searches ran it (level -1's table and

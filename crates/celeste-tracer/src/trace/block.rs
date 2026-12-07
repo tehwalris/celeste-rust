@@ -113,10 +113,9 @@ fn held<D: Domain>(table: &Table<D>, key: SlotKey) -> Option<&Value<D>> {
     }
 }
 
-/// What a cell is OF.
-#[derive(Clone, Copy)]
-enum Of {
-    Slot(TableId, SlotKey),
+/// What a cell is OF: a slot of a table (what it holds), a table, a closure.
+enum Of<'s, D: Domain> {
+    Slot(TableId, SlotKey, Option<&'s Value<D>>),
     Table(TableId),
     Closure(ClosureId),
 }
@@ -137,58 +136,56 @@ pub fn to_rt2<D: Domain, N: Arithmetic>(
     };
     let mut cx = ToRt2 { st, of: Vec::new(), objects: vec![NONE; st.heap.mark() as usize] };
     let present = &st.heap.tables[&st.globals].hash;
-    let globals = GLOBALS.iter().map(|g| if present.contains_key(g) { cx.met(Of::Slot(st.globals, SlotKey::Hash(*g))) } else { NONE }).collect();
+    let globals = GLOBALS.iter().map(|g| present.get(g).map_or(NONE, |v| cx.met(Of::Slot(st.globals, SlotKey::Hash(*g), Some(v))))).collect();
     let (mut cells, mut cols): (Vec<Cell>, Vec<AV<N>>) = (Vec::new(), Vec::new());
     // (Each cell as the walk meets it, in order: `of` is its queue.)
-    while let Some(&of) = cx.of.get(cells.len()) {
-        let (cell, value) = match of {
+    while let Some(of) = cx.of.get(cells.len()) {
+        let (cell, value) = match *of {
             Of::Table(t) => (cx.table(t)?, AV::Nil),
             Of::Closure(c) => (cx.function(c)?, AV::Nil),
-            Of::Slot(t, key) => match held(&st.heap.tables[&t], key) {
-                Some(Value::Builtin(name)) => {
-                    let i = BUILTIN_NAMES.iter().position(|n| n == name).ok_or_else(|| anyhow!("unknown builtin {name:?}"))?;
-                    (Cell::Bi(i as u32), AV::Nil)
-                }
-                v => {
-                    let value = match v {
-                        Some(Value::Num(n)) => num(n)?,
-                        Some(Value::Bool(_)) if Some(t) == buttons => AV::UBool,
-                        Some(Value::Bool(b)) => boolean(b)?,
-                        Some(Value::Str(s)) => bail!("a state holds the string {s:?}, which no block does"),
-                        Some(Value::Table(u)) => AV::Ptr(cx.object(*u, Of::Table(*u))),
-                        Some(Value::Func(c)) => AV::Ptr(cx.closure(*c, t)?),
-                        _ => AV::Nil,
-                    };
-                    (Cell::Val, value)
-                }
-            },
+            Of::Slot(_, _, Some(Value::Builtin(name))) => {
+                let i = BUILTIN_NAMES.iter().position(|n| n == name).ok_or_else(|| anyhow!("unknown builtin {name:?}"))?;
+                (Cell::Bi(i as u32), AV::Nil)
+            }
+            Of::Slot(t, _, v) => {
+                let value = match v {
+                    None | Some(Value::Nil | Value::Builtin(_)) => AV::Nil,
+                    Some(Value::Num(n)) => num(n)?,
+                    Some(Value::Bool(_)) if Some(t) == buttons => AV::UBool,
+                    Some(Value::Bool(b)) => boolean(b)?,
+                    Some(Value::Str(s)) => bail!("a state holds the string {s:?}, which no block does"),
+                    Some(Value::Table(u)) => AV::Ptr(cx.object(*u, Of::Table(*u))),
+                    Some(Value::Func(c)) => AV::Ptr(cx.closure(*c, t)?),
+                };
+                (Cell::Val, value)
+            }
         };
         cells.push(cell);
         cols.push(value);
     }
     let shape = time(St::to_block_intern, || Shape::intern(cells, globals));
     shape.points_as(cols.iter().map(|v| if let AV::Ptr(t) = v { *t } else { NONE }));
-    let at = cx.of.into_iter().map(|of| if let Of::Slot(t, key) = of { Some((t, key)) } else { None }).collect();
+    let at = cx.of.into_iter().map(|of| if let Of::Slot(t, key, _) = of { Some((t, key)) } else { None }).collect();
     Ok((Rt2::new(1, shape, cols.into_iter().map(Col::U).collect(), room), at))
 }
 
 struct ToRt2<'a, D: Domain> {
     st: &'a State<D>,
     /// Per cell met so far, what it is of.
-    of: Vec<Of>,
+    of: Vec<Of<'a, D>>,
     /// By id, each table's and closure's cell (an id is one object's).
     objects: Vec<u32>,
 }
 
-impl<D: Domain> ToRt2<'_, D> {
+impl<'a, D: Domain> ToRt2<'a, D> {
     /// A new cell.
-    fn met(&mut self, of: Of) -> u32 {
+    fn met(&mut self, of: Of<'a, D>) -> u32 {
         self.of.push(of);
         self.of.len() as u32 - 1
     }
 
     /// The cell of the table or closure `id`.
-    fn object(&mut self, id: u32, of: Of) -> u32 {
+    fn object(&mut self, id: u32, of: Of<'a, D>) -> u32 {
         if self.objects[id as usize] == NONE {
             self.objects[id as usize] = self.met(of);
         }
@@ -207,10 +204,10 @@ impl<D: Domain> ToRt2<'_, D> {
         let len = table.ints.keys().next_back().map_or(0, |k| *k as usize).max(table.arr.len());
         ensure!(len == 0 || table.hash.is_empty(), "table #{t} has both named fields and integer keys");
         Ok(if !table.hash.is_empty() {
-            let kept = table.hash.keys().filter_map(|k| Some(((*FIELD_OF.get(k.id() as usize)?)?, *k)));
-            Cell::Obj(kept.map(|(f, k)| (f, self.met(Of::Slot(t, SlotKey::Hash(k))))).collect())
+            let kept = table.hash.iter().filter_map(|(k, v)| Some(((*FIELD_OF.get(k.id() as usize)?)?, *k, v)));
+            Cell::Obj(kept.map(|(f, k, v)| (f, self.met(Of::Slot(t, SlotKey::Hash(k), Some(v))))).collect())
         } else if len > 0 {
-            Cell::Arr((0..len).map(|i| self.met(Of::Slot(t, SlotKey::Arr(i)))).collect())
+            Cell::Arr((0..len).map(|i| self.met(Of::Slot(t, SlotKey::Arr(i), held(table, SlotKey::Arr(i))))).collect())
         } else {
             Cell::Unk
         })

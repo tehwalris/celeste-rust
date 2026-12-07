@@ -129,6 +129,15 @@ sounds like one of these. The full write-ups are in git history.
   once (`WalkState::frontier`): (3,0) `r0sx` 2,090 -> 1,706 traces, (2,0)
   385 -> 381, (3,0) `r0sxfn` 1,035 -> 1,069, (5,3) `r0sx` 740 -> 791, for 25
   lines.
+- **The interpreter on the block's cells** (2026-12-07, branch `one-state`:
+  one representation of a state, an audit's -1,000 to -1,500 lines; not
+  done). What the interpreter's heap is made of - scopes, the call stack,
+  forks sharing what they have not written, the two sides' objects paired at
+  a merge - a frame's boundary has none of, and on cells it would all still
+  be needed, with every slot boxed; the converters would keep about half (the
+  boundary's form is another: a closure's scope is its owner, names are
+  dropped, arrays are dense). Done instead: a block is the state everywhere
+  outside one frame's interpretation.
 - **A fresh probe arena per configuration in `decided_roots`** (audit,
   2026-10-22): the kernel build's user instructions moved +0.00% (r10),
   +0.01% (r62h) and +0.19% (r60s). The build is the TRACER's (r62h profile:

@@ -669,8 +669,8 @@ impl<A: GraphArith> WalkState<A> {
             let entry = Entry::of(end, &tr.it.d, self.opts)?;
             // An interval beyond the boundary's widenings came from `rnd`.
             let widened = end.block.slots_where(self.opts, |s| widen::interval_input(s) || widen::stores_widened(s));
-            let drawn = |c: u32, n, ty: crate::transpile::graph::Ty| !ty.is_bool() && tr.it.d.is_interval(n) && !widened.contains(&c) && entry.state.contains(&c);
-            let ival = end.fields.iter().filter(|(c, n, ty)| drawn(*c, n, *ty)).map(|f| f.0).collect();
+            let drawn = end.fields.iter().filter(|(c, n, ty)| !ty.is_bool() && tr.it.d.is_interval(n) && !widened.contains(c));
+            let ival = drawn.map(|f| f.0).filter(|c| entry.state.contains(c)).collect();
             let regions = successor_regions(&end.block, self.grid, |c| end.node(c).and_then(|n| tr.it.d.range_of(n)))?;
             let spawn_phase = end.block.player_objects().is_empty() && spawning(&end.block);
             outs.push(WalkOutcome { entry, ival, regions, respawn: self.grid.is_some() && spawn_phase && !spawning(&rep.block) });
