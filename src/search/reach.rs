@@ -340,7 +340,7 @@ mod tests {
         let mut nonempty = 0;
         for _ in 0..80 {
             let n = 3 + r(14);
-            let (layers, edges, wins) = random_graph(&mut r, n, true);
+            let (layers, edges, wins) = random_graph(&mut r, n);
             if edges.is_empty() {
                 continue;
             }

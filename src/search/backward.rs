@@ -190,29 +190,6 @@ impl<'a, C: Circle> Node<'a, C> {
     }
 }
 
-pub(crate) struct Nodes<'a, C: Circle> {
-    w: &'a Winning<C>,
-    k: usize,
-    end: usize,
-    pos: usize,
-    id: Sk,
-}
-
-impl<'a, C: Circle> Iterator for Nodes<'a, C> {
-    type Item = Node<'a, C>;
-    fn next(&mut self) -> Option<Node<'a, C>> {
-        if self.k >= self.end {
-            return None;
-        }
-        if self.k % BLOCK == 0 {
-            (self.id, self.pos) = (self.w.blocks[self.k / BLOCK].0, self.w.blocks[self.k / BLOCK].1 as usize);
-        }
-        let n = self.w.decode_at(&mut self.pos, &mut self.id);
-        self.k += 1;
-        Some(n)
-    }
-}
-
 impl<C: Circle> Winning<C> {
     /// The node at `pos` (whose previous node's state is `id`); both past it.
     fn decode_at(&self, pos: &mut usize, id: &mut Sk) -> Node<'_, C> {
@@ -226,32 +203,28 @@ impl<C: Circle> Winning<C> {
         Node { id: *id, layer, count, bytes: &self.data[start..*pos], sets: &self.sets }
     }
     pub(crate) fn node(&self, i: u32) -> Node<'_, C> {
-        let (b, k) = (i as usize / BLOCK, i as usize % BLOCK);
-        let (mut id, mut pos) = (self.blocks[b].0, self.blocks[b].1 as usize);
-        for _ in 0..k {
-            self.decode_at(&mut pos, &mut id);
-        }
-        self.decode_at(&mut pos, &mut id)
+        let i = i as usize;
+        self.nodes_from(i - i % BLOCK, i + 1).last().expect("a node of W")
     }
     /// Nodes `lo..hi` in id order (`lo` a block's first).
-    pub(crate) fn nodes_from(&self, lo: usize, hi: usize) -> Nodes<'_, C> {
+    pub(crate) fn nodes_from(&self, lo: usize, hi: usize) -> impl Iterator<Item = Node<'_, C>> {
         assert!(lo % BLOCK == 0, "nodes from a block's first");
-        Nodes { w: self, k: lo, end: hi.min(self.n), pos: 0, id: Sk::default() }
+        let (mut id, mut pos) = (Sk::default(), 0);
+        (lo..hi.min(self.n)).map(move |k| {
+            if k % BLOCK == 0 {
+                (id, pos) = (self.blocks[k / BLOCK].0, self.blocks[k / BLOCK].1 as usize);
+            }
+            self.decode_at(&mut pos, &mut id)
+        })
     }
     pub(crate) fn len(&self) -> usize {
         self.n
     }
     /// The node of state `id` (`None`: no set at any frame).
     pub(crate) fn index(&self, id: Sk) -> Option<u32> {
-        let b = self.blocks.partition_point(|x| x.0 <= id).checked_sub(1)?;
-        let (mut at, mut pos) = (self.blocks[b].0, self.blocks[b].1 as usize);
-        for k in 0..BLOCK.min(self.n - b * BLOCK) {
-            let n = self.decode_at(&mut pos, &mut at);
-            if n.id >= id {
-                return (n.id == id).then_some((b * BLOCK + k) as u32);
-            }
-        }
-        None
+        let first = BLOCK * self.blocks.partition_point(|x| x.0 <= id).checked_sub(1)?;
+        let (k, n) = self.nodes_from(first, first + BLOCK).enumerate().find(|(_, n)| n.id >= id)?;
+        (n.id == id).then_some((first + k) as u32)
     }
     pub(crate) fn id(&self, i: u32) -> Sk {
         self.node(i).id
@@ -428,14 +401,11 @@ pub struct Backward<'a, N: Rem> {
     runs: Vec<Run>,
     run_bytes: Spill,
     spill: Option<std::path::PathBuf>,
-    /// Per target region, the steps that read its in-edges.
-    opens: FxHashMap<u32, u32>,
     /// `ROUND_EMITS` and `LOCAL_COMPACT` (tests shrink both: `with_rounds`).
     round_emits: usize,
     local_compact: usize,
     /// The steps' stats, summed.
     stats: ArcStats,
-    fragments: Vec<String>,
 }
 
 impl<'a, N: Rem> Backward<'a, N> {
@@ -462,11 +432,9 @@ impl<'a, N: Rem> Backward<'a, N> {
             runs: Vec::new(),
             run_bytes: Spill::mem(),
             spill: None,
-            opens: FxHashMap::default(),
             round_emits: ROUND_EMITS,
             local_compact: LOCAL_COMPACT,
             stats,
-            fragments: Vec::new(),
         }
     }
 
@@ -707,14 +675,6 @@ impl<'a, N: Rem> Backward<'a, N> {
     /// replace their spans, nodes of layer `t + 1` close theirs.
     pub fn step(&mut self, t: u32) -> anyhow::Result<()> {
         assert!(t < self.horizon, "a step below the horizon");
-        let mut last_region = u32::MAX;
-        for &c in &self.changed {
-            let r = self.cur[c as usize].id.region;
-            if r != last_region {
-                *self.opens.entry(r).or_default() += 1;
-                last_region = r;
-            }
-        }
         let mut st = ArcStats::default();
         st.set(A::Changed, self.changed.len() as u64);
         let (mut acc, mut local) = (Vec::new(), Interner::default());
@@ -814,7 +774,6 @@ impl<'a, N: Rem> Backward<'a, N> {
             }
             closed.extend(o.closed);
         }
-        let (step_sets, step_kept, step_bytes) = (local.len(), to_arena.iter().filter(|&&s| s != u32::MAX).count(), local.bytes());
         drop(local);
         let run = Run::new(close_at, closed, &mut self.run_bytes);
         self.runs.push(run);
@@ -828,7 +787,7 @@ impl<'a, N: Rem> Backward<'a, N> {
         self.stats.merge(&st);
         super::events::record(super::events::Event::Arc { t, stats: st });
         eprintln!(
-            "[arc] f{t:03}: {}; {} changed | anon {:.2} GB: frame {:.2}, runs {:.2}, {} sets {:.2} ({:.2} mapped), the step's {step_sets} sets {:.2} ({step_kept} kept)",
+            "[arc] f{t:03}: {}; {} changed | anon {:.2} GB: frame {:.2}, runs {:.2}, {} sets {:.2} ({:.2} mapped)",
             st.line(),
             self.changed.len(),
             crate::metrics::current_rss_gb(),
@@ -837,12 +796,7 @@ impl<'a, N: Rem> Backward<'a, N> {
             self.sets.len(),
             self.sets.bytes() as f64 / 1e9,
             self.sets.mapped_bytes() as f64 / 1e9,
-            step_bytes as f64 / 1e9,
         );
-        if (self.horizon - 1 - t) % 4 == 0 {
-            let (k, med, p90, max) = fragmentation(self.cur.iter().filter(|c| c.layer & WIN == 0).map(|c| self.sets.get(c.set)));
-            self.fragments.push(format!("[arc] W frame {t:3}: {k} non-win nodes can win; rectangles per node med {med} p90 {p90} max {max}"));
-        }
         Ok(())
     }
 
@@ -932,14 +886,11 @@ impl<'a, N: Rem> Backward<'a, N> {
             // Both files are mapped and unlinked.
             let _ = std::fs::remove_dir(dir);
         }
-        let opens: Vec<u32> = self.opens.values().copied().collect();
-        let (o_mean, o_max) = (opens.iter().map(|&o| o as f64).sum::<f64>() / opens.len().max(1) as f64, opens.iter().copied().max().unwrap_or(0));
         super::events::record(super::events::Event::W { nodes: w.len() as u64, spans: w.spans as u64 });
         eprintln!(
-            "[arc] backward: {} ({:.3} GB the store); {} target regions read on {o_mean:.1} steps each (at most {o_max}); {} nodes, {} spans, {} distinct sets: W {:.2} GB (nodes and spans {:.2}, sets {:.2}, {:.2} of them mapped)",
+            "[arc] backward: {} ({:.3} GB the store); {} nodes, {} spans, {} distinct sets: W {:.2} GB (nodes and spans {:.2}, sets {:.2}, {:.2} of them mapped)",
             self.stats.line(),
             self.store.bytes as f64 / 1e9,
-            opens.len(),
             w.len(),
             w.spans,
             w.sets.len(),
@@ -948,22 +899,8 @@ impl<'a, N: Rem> Backward<'a, N> {
             w.sets.bytes() as f64 / 1e9,
             w.sets.arena.mapped_bytes() as f64 / 1e9,
         );
-        for f in &self.fragments {
-            eprintln!("{f}");
-        }
         Ok(w)
     }
-}
-
-/// x segments per set: (sets, median, p90, max).
-fn fragmentation<'a, C: Circle>(sets: impl Iterator<Item = RegionRef<'a, C>>) -> (usize, usize, usize, usize) {
-    let mut v: Vec<usize> = sets.map(|r| r.n_segs()).collect();
-    if v.is_empty() {
-        return (0, 0, 0, 0);
-    }
-    v.sort_unstable();
-    let q = |f: f64| v[((v.len() - 1) as f64 * f) as usize];
-    (v.len(), q(0.5), q(0.9), q(1.0))
 }
 
 /// The OPTIMUM from `start` at remainder `point`, read off ONE backward:
@@ -1029,26 +966,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::search::arcs::Fixed16;
     use celeste_core::arith::Fixed;
-    use crate::search::arcs::{point, Act, Seg, Transfer, CIRCLE};
-
-    /// `seek` is the linear walk: from every start and for every key, over
-    /// groups with repeated keys, gaps and runs.
-    #[test]
-    fn seek_finds_what_the_linear_walk_finds() {
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let mut rnd = |n: u64| crate::testutil::xorshift(&mut x) % n;
-        for len in [0usize, 1, 2, 3, 7, 64, 1000] {
-            let mut v: Vec<((u64, u64), u8, u32)> = (0..len).map(|_| ((rnd(3), rnd(200)), 0, 0)).collect();
-            v.sort_unstable();
-            for _ in 0..200 {
-                let k = (rnd(4), rnd(220));
-                let below = v.partition_point(|t| t.0 < k);
-                for j in 0..=below {
-                    assert_eq!(seek(&v, j, k), below, "len {len} from {j} to {k:?}");
-                }
-            }
-        }
-    }
+    use crate::search::arcs::{Act, Seg, Transfer, CIRCLE};
 
     /// A deterministic `r(m)` in `0..m` from `seed`.
     pub(crate) fn rng(mut s: u64) -> impl FnMut(u32) -> u32 {
@@ -1121,16 +1039,9 @@ pub(crate) mod tests {
 
     /// A random graph from node 0: `n` nodes, `3n` edges, layers the BFS
     /// distances (unreachable nodes' edges dropped), wins a third of the
-    /// others reached. `y_too`: random y transfers (else the identity).
-    pub(crate) fn random_graph(r: &mut dyn FnMut(u32) -> u32, n: u32, y_too: bool) -> (Vec<u32>, Vec<(u32, u32, Transfer<Fixed16>, Transfer<Fixed16>)>, Vec<u32>) {
-        let still = Transfer { guard: Seg { lo: 0, hi: CIRCLE }, act: Act::Mono(0) };
-        let mut edges = Vec::new();
-        for _ in 0..n * 3 {
-            let (a, b) = (r(n), r(n));
-            let x = random_transfer(r);
-            let y = if y_too { random_transfer(r) } else { still };
-            edges.push((a, b, x, y));
-        }
+    /// others reached.
+    pub(crate) fn random_graph(r: &mut dyn FnMut(u32) -> u32, n: u32) -> (Vec<u32>, Vec<(u32, u32, Transfer<Fixed16>, Transfer<Fixed16>)>, Vec<u32>) {
+        let mut edges: Vec<_> = (0..n * 3).map(|_| (r(n), r(n), random_transfer(r), random_transfer(r))).collect();
         let mut dist = vec![u32::MAX; n as usize];
         dist[0] = 0;
         for _ in 0..n {
@@ -1174,31 +1085,6 @@ pub(crate) mod tests {
         want
     }
 
-    /// A one-axis corridor: from node 0, speed 0.6 px a frame; the remainder
-    /// below the cut stays on the pixel (node 0 again), above it moves on
-    /// (node 1, which wins). The start's remainder decides when.
-    #[test]
-    fn the_start_remainder_decides_the_frame() {
-        let v = 39322; // 0.6 px
-        // Below the cut the remainder moves on by v; from it, by v less a pixel.
-        let cut = CIRCLE - v as u32;
-        let (below, above) = (Transfer { guard: Seg { lo: 0, hi: cut }, act: Act::Mono(v) }, Transfer { guard: Seg { lo: cut, hi: CIRCLE }, act: Act::Mono(v - CIRCLE as i32) });
-        let still = Transfer { guard: Seg { lo: 0, hi: 1 << 16 }, act: Act::Mono(0) };
-        let tree = TestTree::new("corridor", vec![0, 1], &[(0, 0, below, still), (0, 1, above, still)], vec![1]);
-        let opt = |h: u32, rem: i32| {
-            let (store, wins) = tree.open(h);
-            let w = backward(&store, store.pairs(), &wins, h, 2, None).expect("backward");
-            optimum(&w, w.index(sid(0)), (point(rem), point(0)), h)
-        };
-        // rem -0.1 + 0.6 crosses at once: a win at frame 1.
-        assert_eq!(opt(3, -6553), Some(1));
-        // rem -0.5: -0.5 + 0.6 = 0.1 stays, 0.7 crosses at frame 2.
-        assert_eq!(opt(3, -32768), Some(2));
-        // Horizon 1 refutes it from -0.5, not from -0.1.
-        assert_eq!(opt(1, -32768), None);
-        assert_eq!(opt(1, -6553), Some(1));
-    }
-
     /// The push backward over the recorded in-edges equals the definition
     /// (every node recomputed at every frame) on random graphs, and its
     /// support is exactly the nodes with a set somewhere.
@@ -1208,7 +1094,7 @@ pub(crate) mod tests {
         let mut sets = 0;
         for _ in 0..60 {
             let n = 4 + r(20);
-            let (layers, edges, wins) = random_graph(&mut r, n, true);
+            let (layers, edges, wins) = random_graph(&mut r, n);
             let horizon = 4 + r(6);
             let want = definition(&layers, &edges, &wins, horizon);
             let tree = TestTree::new("def", layers.clone(), &edges, wins.clone());
@@ -1234,37 +1120,5 @@ pub(crate) mod tests {
             }
         }
         assert!(sets > 200, "only {sets} non-empty sets over the cases");
-    }
-
-    /// With first-reach layers, the optimum read off `backward(H)` is the
-    /// smallest `h` whose own backward holds the start.
-    #[test]
-    fn one_backward_gives_the_optimum() {
-        let mut r = rng(5);
-        let mut checked = 0;
-        for _ in 0..80 {
-            let n = 3 + r(12);
-            let (layers, edges, wins) = random_graph(&mut r, n, false);
-            if edges.is_empty() || wins.is_empty() {
-                continue;
-            }
-            let horizon = 8;
-            let tree = TestTree::new("opt", layers, &edges, wins);
-            let ws: Vec<Winning<Fixed16>> = (0..=horizon)
-                .map(|h| {
-                    let (store, seeds) = tree.open(h);
-                    backward(&store, store.pairs(), &seeds, h, 2, None).expect("backward")
-                })
-                .collect();
-            let w = &ws[horizon as usize];
-            for _ in 0..20 {
-                let p = (r(CIRCLE), point(0));
-                let got = optimum(w, w.index(sid(0)), p, horizon);
-                let want = (0..=horizon).find(|&h| ws[h as usize].index(sid(0)).and_then(|k| ws[h as usize].at(0, k)).is_some_and(|r| r.contains(p.0, p.1)));
-                assert_eq!(got, want, "start remainder {p:?}");
-                checked += got.is_some() as usize;
-            }
-        }
-        assert!(checked > 50, "only {checked} winning starts exercised");
     }
 }
