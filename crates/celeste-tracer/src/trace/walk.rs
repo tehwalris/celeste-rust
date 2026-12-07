@@ -542,7 +542,7 @@ pub fn room_constant_lattice<A: GraphArith>(walk: &Walk<A>) -> Result<LatticeWal
         }
         frontier = w.frontier();
     }
-    w.finish(Tracer { it, chunks }, format!("{traces} traces in {round} rounds, {:.1} s ({n_workers} workers)", t_walk.elapsed().as_secs_f64()))
+    w.finish(format!("{traces} traces in {round} rounds, {:.1} s ({n_workers} workers)", t_walk.elapsed().as_secs_f64()))
 }
 
 /// THE WALK between its rounds (`room_constant_lattice`).
@@ -568,6 +568,8 @@ struct WalkState<A: GraphArith> {
     illegal: std::collections::BTreeMap<String, usize>,
     /// The nodes whose `Frame::raise` did not fold to false.
     raising: std::collections::BTreeSet<WalkNode>,
+    /// Per shape, input slots a reachable frame wrote an `rnd`-derived interval
+    /// to, typed as interval inputs.
     ival_extra: std::collections::BTreeMap<ShapeKey, std::collections::BTreeSet<super::iface::Path>>,
     /// The nodes to trace: reached and never traced; traced under what no
     /// longer holds (a constant dropped, a bound grown). The walk ends when
@@ -824,7 +826,7 @@ impl<A: GraphArith> WalkState<A> {
 
     /// The fixpoint reached (`rounds`: what it took, for the log): every
     /// reachable node has its frame, or the walk fails.
-    fn finish(self, tracer: Tracer<A>, rounds: String) -> Result<LatticeWalk<A>> {
+    fn finish(self, rounds: String) -> Result<LatticeWalk<A>> {
         // Every reachable node needs a frame, or the gap shows only at runtime.
         let nodes: Vec<WalkNode> = self.regions.iter().flat_map(|(k, rs)| rs.iter().map(move |r| (*k, *r))).collect();
         let missing: Vec<String> = nodes
@@ -858,7 +860,7 @@ impl<A: GraphArith> WalkState<A> {
                 nodes.len()
             );
         }
-        Ok(LatticeWalk { lattice: self.lattice, reps: self.states, frames: self.frames, room: self.room0, tracer, start_key: self.start_key, ival_extra: self.ival_extra, start_ivals: self.start_ivals })
+        Ok(LatticeWalk { reps: self.states, frames: self.frames, room: self.room0, start_key: self.start_key, start_ivals: self.start_ivals })
     }
 }
 
@@ -979,7 +981,7 @@ fn walk_trace<A: GraphArith>(
     Ok(WalkTraced::Traced { frame: f, bound, outs, illegal, can_raise })
 }
 
-/// The tracer a walk ran in, kept to re-trace a shape in the same arena.
+/// A walk's tracer: each of its jobs traces in a copy.
 #[derive(Clone)]
 pub struct Tracer<A: GraphArith> {
     pub it: super::interp::Interp<super::domain::Symbolic<A>>,
@@ -995,18 +997,13 @@ pub struct Walk<'a, A: GraphArith> {
 }
 
 pub struct LatticeWalk<A: GraphArith> {
-    pub tracer: Tracer<A>,
     pub start_key: ShapeKey,
-    pub lattice: std::collections::BTreeMap<ShapeKey, std::collections::BTreeMap<super::iface::Path, super::iface::Conc<A>>>,
-    /// Each shape's representative, a state in `tracer`'s arena.
+    /// Each shape's representative.
     pub reps: std::collections::BTreeMap<ShapeKey, super::state::State<super::domain::Symbolic<A>>>,
     /// Per (shape, region), its converged frame, bounds and binding.
     pub frames: std::collections::BTreeMap<WalkNode, WalkFrame<A>>,
     /// The start room.
     pub room: (i16, i16),
-    /// Per shape, input slots a reachable frame wrote an `rnd`-derived interval
-    /// to, typed as interval inputs.
-    pub ival_extra: std::collections::BTreeMap<ShapeKey, std::collections::BTreeSet<super::iface::Path>>,
     /// The start state's own intervals by path, the literal or `None` (the
     /// representative holds a blanked point there; level -1 seeds from this). A
     /// path absent here holds its start value in the representative.

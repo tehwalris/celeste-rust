@@ -318,8 +318,11 @@ fn merge_inner<D: Domain>(
     let refuse_selects = !rejoin && (d.reads_unknown_atom(cond) || d.reads_merge_refused(cond));
     let mut joined = Joined { writes: Vec::new(), selects: false, first_select: None };
     for (rt, rf) in pairs {
-        for ((k, a), (_, b)) in t.heap.slots(rt).into_iter().zip(f.heap.slots(rf)).filter(|(a, b)| a.1 != b.1) {
-            joined.slot(d, cond, rt, k, a, b)?;
+        for ((k, a), (l, b)) in t.heap.slots(rt).into_iter().zip(f.heap.slots(rf)) {
+            ensure!(k == l, "merge: {k:?} against {l:?} after equal shapes");
+            if a != b {
+                joined.slot(d, cond, rt, k, a, b)?;
+            }
         }
         if refuse_selects && joined.selects {
             return Ok(None);
