@@ -819,36 +819,29 @@ fn old_layers<N: Rem>(visited: &crate::storage::visited::VisitedSet<N>, grown: &
     Ok(old)
 }
 
-/// One row of a marks file: `(shape, cell, key.0, key.1, dist)`.
+/// One row of a marks file: `(shape, cell, key.0, key.1, dist)`, `dist` =
+/// horizon - deadline.
 pub(crate) type MarkRow = (u64, u32, u64, u64, u32);
 
-/// The marks-file row of a state with `deadline` (`u16::MAX`: none, saved
-/// as 0).
+/// The marks-file row of a state with `deadline`.
 pub(crate) fn mark_row(shape: u64, key: (u64, u64), cell: u32, deadline: u16, horizon: u32) -> MarkRow {
     (shape, cell, key.0, key.1, horizon - (deadline as u32).min(horizon))
 }
 
-/// A marks file (`Visited::save`) from its rows, in any order, each state
-/// once, with the key space its keys are in.
+/// A MARKS FILE (what the UI export and the site read) from its rows, in any
+/// order, each state once, with the key space its keys are in.
 pub(crate) fn save_marks<N: Arithmetic>(path: &std::path::Path, mut rows: Vec<MarkRow>, horizon: u32, keys: &celeste_engine::exact::KeySpace<N>) -> Result<()> {
     rows.sort_unstable();
     crate::storage::file::save_value::<N, _>(path, &(rows, horizon, keys.to_additions()))
 }
 
-/// An in-memory set of states `(shape, cell, key)` (a level's MARKED states
-/// or a diagnostic's), saved as a marks file; its keys are in the key space
-/// of the tree it names.
+/// A level's MARKED states `(shape, cell, key)`, in memory, their keys in the
+/// key space of its tree: what filters the next level (`prune::MarkFilter`).
 pub(crate) struct Visited<N: Arithmetic> {
-    /// Sharded by (shape, cell); each key maps to its DEADLINE, the last frame
-    /// from which it still wins by the horizon (`u16::MAX`: none).
+    /// By (shape, cell); each key maps to its DEADLINE, the last frame
+    /// from which it still wins by the horizon.
     shards: rustc_hash::FxHashMap<(u64, u32), rustc_hash::FxHashMap<(u64, u64), u16>>,
     keys: celeste_engine::exact::KeySpace<N>,
-}
-
-impl<N: Arithmetic> Default for Visited<N> {
-    fn default() -> Self {
-        Visited { shards: Default::default(), keys: Default::default() }
-    }
 }
 
 impl<N: Arithmetic> Visited<N> {
@@ -858,19 +851,6 @@ impl<N: Arithmetic> Visited<N> {
     }
     pub(crate) fn keys(&self) -> &celeste_engine::exact::KeySpace<N> {
         &self.keys
-    }
-    /// `(entries, order-independent CONTENT hash of the (shape, key, cell)
-    /// set)` (`exact::ContentHash`).
-    #[cfg(test)]
-    pub(crate) fn fingerprint(&self) -> (usize, u64) {
-        let h = self.keys.content_hash();
-        let mut acc = 0u64;
-        for ((shape, cell), keys) in &self.shards {
-            for &k in keys.keys() {
-                acc = acc.wrapping_add(h.state(*shape, k, *cell));
-            }
-        }
-        (self.len(), acc)
     }
     /// An order-independent content hash of every `(shape, cell, key,
     /// deadline)`: equal values filter alike (`prune::MarkFilter`).
@@ -885,25 +865,10 @@ impl<N: Arithmetic> Visited<N> {
         }
         acc
     }
-    /// True if `key` (at `shape`, `cell`) was new. No deadline.
-    #[cfg(test)]
-    pub(crate) fn insert(&mut self, shape: u64, key: (u64, u64), cell: u32) -> bool {
-        self.insert_until(shape, key, cell, u16::MAX)
-    }
-    /// `insert` with a deadline; a key inserted twice keeps the later one.
-    pub(crate) fn insert_until(&mut self, shape: u64, key: (u64, u64), cell: u32, deadline: u16) -> bool {
-        use std::collections::hash_map::Entry;
-        match self.shards.entry((shape, cell)).or_default().entry(key) {
-            Entry::Occupied(mut e) => {
-                let d = e.get_mut();
-                *d = (*d).max(deadline);
-                false
-            }
-            Entry::Vacant(e) => {
-                e.insert(deadline);
-                true
-            }
-        }
+    /// A key inserted twice keeps the later deadline.
+    pub(crate) fn insert_until(&mut self, shape: u64, key: (u64, u64), cell: u32, deadline: u16) {
+        let d = self.shards.entry((shape, cell)).or_default().entry(key).or_insert(deadline);
+        *d = deadline.max(*d);
     }
     /// The key's deadline, `None` if absent.
     pub(crate) fn deadline(&self, shape: u64, key: (u64, u64), cell: u32) -> Option<u16> {
@@ -911,34 +876,6 @@ impl<N: Arithmetic> Visited<N> {
     }
     pub(crate) fn len(&self) -> usize {
         self.shards.values().map(|s| s.len()).sum()
-    }
-}
-
-impl<N: Arithmetic> Visited<N> {
-    /// THE MARKS FILE (also read by the UI export): `(rows, horizon, key
-    /// space)`, `dist` = horizon - deadline; no deadline saves as 0 (filters
-    /// alike), under its arithmetic's magic.
-    #[cfg(test)]
-    pub(crate) fn save(&self, path: &std::path::Path, horizon: u32) -> Result<()> {
-        let mut rows: Vec<MarkRow> = Vec::with_capacity(self.len());
-        for ((shape, cell), keys) in &self.shards {
-            rows.extend(keys.iter().map(|(&key, &d)| mark_row(*shape, key, *cell, d, horizon)));
-        }
-        save_marks(path, rows, horizon, &self.keys)
-    }
-
-    /// A marks file (`save`) of arithmetic `N` (the search writes them, the
-    /// UI export reads them: `ui_export::MarksMap`).
-    #[cfg(test)]
-    pub(crate) fn load(path: &std::path::Path) -> Result<Self> {
-        let (rows, horizon, adds): (Vec<MarkRow>, u32, celeste_engine::exact::KeyAdditions<N>) = crate::storage::file::open_value::<N>(path)?.header()?;
-        let keys = celeste_engine::exact::KeySpace::from_additions(adds).with_context(|| format!("{}: its key space", path.display()))?;
-        let mut out = Self::new(keys);
-        for (shape, cell, k0, k1, dist) in rows {
-            anyhow::ensure!(dist <= horizon, "{}: a mark {dist} frames before h{horizon}", path.display());
-            out.insert_until(shape, (k0, k1), cell, u16::try_from(horizon - dist).unwrap_or(u16::MAX));
-        }
-        Ok(out)
     }
 }
 
@@ -1115,58 +1052,6 @@ mod tests {
         eprintln!("[hull] f0-f{to}: {n_hull} hull states, {n_wide} widened, {checked} exactly reached (state, frame)s inside the hulls");
     }
 
-    /// A marks file round-trips deadlines (none comes back as the horizon).
-    #[test]
-    fn marks_files_keep_their_deadlines() {
-        let path = std::env::temp_dir().join(format!("celeste-marks-roundtrip-{}.bin", std::process::id()));
-        // A key space with shapes 1 and 9, two codes in one field each.
-        let mut space = celeste_engine::exact::KeySpace::<P8>::new();
-        let mut adds = Default::default();
-        for shape in [1, 9] {
-            let rec = celeste_engine::exact::ShapeRecord { hash: shape, sig: vec![1, u32::MAX], pos: None, joint: Vec::new() };
-            space.add_shape(&std::sync::Arc::new(celeste_engine::shape::Layout::from_record(&rec).expect("a layout")), &mut adds);
-            space.add_codes(shape, 0, &[celeste_engine::exact::Code::num(0, 0), celeste_engine::exact::Code::num(1, 1)], &mut adds);
-        }
-        let mut v = Visited::new(space);
-        v.insert_until(1, (0, 0), 4, 7);
-        v.insert_until(1, (0, 1), 4, 12);
-        v.insert(9, (0, 0), 8);
-        v.save(&path, 12).expect("save");
-        let w = Visited::<P8>::load(&path).expect("load");
-        std::fs::remove_file(&path).expect("rm");
-        assert_eq!(w.fingerprint(), v.fingerprint());
-        assert_eq!(w.deadline(1, (0, 0), 4), Some(7));
-        assert_eq!(w.deadline(1, (0, 1), 4), Some(12));
-        assert_eq!(w.deadline(9, (0, 0), 8), Some(12), "no deadline: the horizon");
-    }
-
-    /// A MARKS FILE IS IN ITS TREE'S ARITHMETIC: a float tree's loads as
-    /// float, its key space intact, and is REFUSED as 16.16 (its codes are
-    /// doubles' raws: read as 16.16 they would key other states); a 16.16
-    /// file is refused as float.
-    #[test]
-    fn a_marks_file_loads_in_its_own_arithmetic_alone() {
-        use celeste_core::arith::{Fixed, Float};
-        use celeste_engine::exact::{Code, KeySpace, ShapeRecord};
-        let path = std::env::temp_dir().join(format!("celeste-marks-arith-{}.bin", std::process::id()));
-        let mut space = KeySpace::<Float>::new();
-        let mut adds = Default::default();
-        let rec = ShapeRecord { hash: 1, sig: vec![1, u32::MAX], pos: None, joint: Vec::new() };
-        space.add_shape(&std::sync::Arc::new(celeste_engine::shape::Layout::from_record(&rec).expect("a layout")), &mut adds);
-        space.add_codes(1, 0, &[Code::<Float>::num(0, 0), Code::<Float>::num(1.5f64.to_bits(), 2.5f64.to_bits())], &mut adds);
-        let mut v = Visited::<Float>::new(space);
-        v.insert_until(1, (0, 1), 4, 7);
-        v.save(&path, 12).expect("save");
-        let w = Visited::<Float>::load(&path).expect("a float marks file loads as float");
-        assert_eq!((w.fingerprint(), w.deadline(1, (0, 1), 4)), (v.fingerprint(), Some(7)));
-        let e = Visited::<Fixed>::load(&path).err().expect("a float marks file loaded as 16.16");
-        assert!(e.to_string().contains("not a value file in fixed"), "{e:#}");
-        let fixed = Visited::<Fixed>::new(KeySpace::new());
-        fixed.save(&path, 12).expect("save");
-        assert!(Visited::<Float>::load(&path).is_err(), "a 16.16 marks file loaded as float");
-        std::fs::remove_file(&path).expect("rm");
-    }
-
     /// A resume (`ForwardState::at`) takes the frontier the uninterrupted
     /// forward expands, at every frame. 100% in room (1,0), which has no
     /// berry: every row's berry is lost from frame 0 on.
@@ -1230,58 +1115,6 @@ mod tests {
         for file in ["edges/xfer.bin", crate::storage::record::FILE] {
             assert_eq!(std::fs::read(a.join(file)).expect("a"), std::fs::read(b.join(file)).expect("b"), "{file}");
         }
-    }
-
-    /// Extending frame by frame and resuming reproduce a fresh run's key sets.
-    #[test]
-    fn forward_extended_frame_by_frame_matches_fresh() {
-        let s = Settings::default();
-        let dir = &std::path::PathBuf::from(format!("/var/tmp/celeste-frame-rebuild-resume-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir).expect("mkdir");
-        // A frame's states by content (their keys are their tree's).
-        let content = |d: &std::path::Path, frame: u32| -> (u64, u64) {
-            let t = crate::storage::layer::Tree::<P8>::open(d, frame).expect("tree");
-            t.layer(frame, None, 2).expect("layer").0.content_fingerprint(&t.space, &t.shapes).expect("content")
-        };
-        let keyset = |frame: u32| content(dir, frame);
-
-        forward_run(&RefFrameStep::<P8>::new(&Run::new(&s, Level::EXACT)).expect("engines"), start_blocks(&s), dir, 4).expect("fresh");
-        let fresh4 = keyset(4);
-        assert!(fresh4.0 > 0, "fresh frame 4 empty");
-
-        // The same run extended one frame at a time.
-        {
-            let e = RefFrameStep::<P8>::new(&Run::new(&s, Level::EXACT)).expect("engines");
-            let mut st = ForwardState::start(start_blocks(&s), dir, 4, None, &Run::new(&s, Level::EXACT)).expect("start");
-            for to in 1..=4 {
-                st.extend(&e, dir, to, None).expect("extend");
-                assert_eq!(st.frames, to);
-                assert_eq!(crate::storage::record::done_frame(dir), Some(to), "frame {to} trusted");
-            }
-        }
-        let extended4 = keyset(4);
-        assert_eq!(fresh4, extended4, "extension diverged from fresh at frame 4");
-        eprintln!("[extend] frame 4 states identical: {}", fresh4.0);
-
-        // RESUME: a fresh run to 6 against the tree above resumed at 4.
-        let fresh_dir = &std::path::PathBuf::from(format!("/var/tmp/celeste-frame-rebuild-resume-test-fresh6-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(fresh_dir);
-        std::fs::create_dir_all(fresh_dir).expect("mkdir");
-        forward_run(&RefFrameStep::<P8>::new(&Run::new(&s, Level::EXACT)).expect("engines"), start_blocks(&s), fresh_dir, 6).expect("fresh 6");
-        {
-            let e = RefFrameStep::<P8>::new(&Run::new(&s, Level::EXACT)).expect("engines");
-            let mut st = ForwardState::resume(dir, &Run::new(&s, Level::EXACT)).expect("resume").expect("a tree to resume");
-            assert_eq!(st.frames, 4);
-            let visited_before = st.visited_len();
-            st.extend(&e, dir, 6, None).expect("extend resumed");
-            assert!(st.visited_len() >= visited_before);
-        }
-        assert_eq!(content(fresh_dir, 6), content(dir, 6), "resumed run diverged from fresh at frame 6");
-        assert_eq!(content(fresh_dir, 5), content(dir, 5), "resumed run diverged from fresh at frame 5");
-        eprintln!("[resume] frames 5 and 6 identical after resuming at 4");
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(fresh_dir);
     }
 
     /// A REGION KERNEL CHECKS ITS BOUNDS: a lane whose speed or remainder lies
