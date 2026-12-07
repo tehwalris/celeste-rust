@@ -1,5 +1,5 @@
 //! THE EMISSION of a kernel slice (plans/architecture.md, "The forward"): what
-//! a body's `live & !error` lanes become - per lane its state's cell, key and
+//! a body's `live` lanes become - per lane its state's cell, key and
 //! transfer - computed COLUMN-WISE, then merged over the slice's bodies
 //! (`Merged`) and handed to the sink.
 //!
@@ -23,6 +23,7 @@ use super::{AsmKernel, KernelLanes};
 use crate::transpile::graph::Ty;
 use crate::transpile::kernel::AxisRoots;
 use crate::search::rem::Capture;
+use crate::storage::index::Index;
 use crate::storage::unit::lanes_of;
 use crate::storage::visited::Key;
 
@@ -285,7 +286,7 @@ pub(super) enum Member<N: Arithmetic> {
 }
 
 impl<N: KernelLanes> KeyRead<N> {
-    /// The cell its field goes by (`Layout::keyed`).
+    /// The cell its field goes by (`Layout::fields`).
     #[inline]
     pub(super) fn cell(&self) -> u32 {
         match self {
@@ -627,7 +628,6 @@ impl<N: Arithmetic> Plan<N> {
     pub(super) fn of(bodies: &[BodyReads<N>]) -> Plan<N> {
         let mut p = Plan { shapes: Vec::new(), reads: Vec::new(), body_reads: Vec::new(), arcs: Vec::new(), pos: Vec::new(), columns: Vec::new(), bodies: Vec::with_capacity(bodies.len()) };
         let (mut shapes, mut reads, mut arcs, mut pos, mut columns) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        let mut arc_sets: Vec<ArcSlots> = Vec::new();
         for b in bodies {
             let shape = intern(&mut p.shapes, &mut shapes, b.shape);
             let first = p.body_reads.len() as u32;
@@ -635,11 +635,10 @@ impl<N: Arithmetic> Plan<N> {
                 let r = intern(&mut p.reads, &mut reads, (shape, f.clone()));
                 p.body_reads.push(r);
             }
-            let n = arc_sets.len();
-            let arc = intern(&mut arc_sets, &mut arcs, b.arc);
-            if arc as usize == n {
+            let arc = *arcs.entry(b.arc).or_insert_with(|| {
                 p.arcs.push((b.arc, b.outcome));
-            }
+                p.arcs.len() as u32 - 1
+            });
             let ps = intern(&mut p.pos, &mut pos, b.pos);
             let column = intern(&mut p.columns, &mut columns, (shape, ps));
             p.bodies.push(BodyPlan { shape, reads: first..p.body_reads.len() as u32, arc, pos: ps, column });
@@ -724,61 +723,25 @@ fn set_lanes(a: &mut [u32; 16], m: u16, b: &[u32; 16]) {
 #[derive(Default)]
 struct Merged {
     of: Vec<(Key, u32, u16)>,
-    /// Open addressing, at most half full: `base` + an entry + 1 (others
-    /// are past slices': empty).
-    index: Vec<u32>,
-    base: u32,
+    index: Index,
 }
 
 impl Merged {
-    fn clear(&mut self) {
-        self.base += self.of.len() as u32;
+    /// Empty, with room for `n`.
+    fn reset(&mut self, n: usize) {
         self.of.clear();
-        if self.base > 1 << 31 {
-            self.index.fill(0);
-            self.base = 0;
-        }
-    }
-
-    #[inline]
-    fn slot(&self, k: Key, pair: u32) -> usize {
-        let h = (k.1 ^ k.0.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pair as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
-        (h >> (64 - self.index.len().trailing_zeros())) as usize
-    }
-
-    #[cold]
-    fn grow(&mut self) {
-        let n = (self.index.len() * 2).max(1 << 10);
-        self.index.clear();
-        self.index.resize(n, 0);
-        for e in 0..self.of.len() {
-            let (k, pair, _) = self.of[e];
-            let mut i = self.slot(k, pair);
-            while self.index[i] > self.base {
-                i = (i + 1) & (n - 1);
-            }
-            self.index[i] = self.base + e as u32 + 1;
-        }
+        self.index.reset(n);
     }
 
     /// `lanes` reach key `k` in pair `pair`.
     #[inline]
     fn or(&mut self, k: Key, pair: u32, lanes: u16) {
-        if (self.of.len() + 1) * 2 > self.index.len() {
-            self.grow();
+        let h = (k.1 ^ k.0.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pair as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        let at = self.index.place(h, |e| (self.of[e as usize].0, self.of[e as usize].1) == (k, pair));
+        match self.of.get_mut(at as usize) {
+            Some(x) => x.2 |= lanes,
+            None => self.of.push((k, pair, lanes)),
         }
-        let m = self.index.len() - 1;
-        let mut i = self.slot(k, pair);
-        while let Some(e) = self.index[i].checked_sub(self.base + 1) {
-            let x = &mut self.of[e as usize];
-            if x.0 == k && x.1 == pair {
-                x.2 |= lanes;
-                return;
-            }
-            i = (i + 1) & m;
-        }
-        self.of.push((k, pair, lanes));
-        self.index[i] = self.base + self.of.len() as u32;
     }
 }
 
@@ -824,8 +787,8 @@ pub(super) struct Slice<'a, N: Arithmetic> {
     pub buf: &'a [u8],
     /// The output buffer's halves' distance (`KernelLanes`).
     pub half: usize,
-    /// The bodies that emit, each the lanes it does (`live & !error`, the dup
-    /// masks applied; level -1's drops go, here).
+    /// The bodies that emit, each the lanes it does (`live`, but those an
+    /// earlier one emits alike; level -1's drops go, here).
     pub takes: &'a mut Vec<(u32, u16)>,
     /// Per outcome, its uniform fields keyed (`PartKey`, by key space
     /// generation).
@@ -949,6 +912,7 @@ impl<N: KernelLanes> AsmKernel<N> {
                 }
             }
         }
+        c.merged.reset(takes.iter().map(|t| t.1.count_ones() as usize).sum());
         // Each body's emissions: its keys assembled, into the sink.
         let generation = keys.generation();
         // Any key past 64 bits? (Asked of the columns, just stored by lanes,
@@ -999,7 +963,6 @@ impl<N: KernelLanes> AsmKernel<N> {
         for &(key, pair, lanes) in &c.merged.of {
             sink.bundle(lanes, key, &c.targets[pair as usize & 0xffff], &c.arc_ids[pair as usize >> 16]);
         }
-        c.merged.clear();
     }
 
     /// Body `bi`'s lane `i`'s exact content where a code is missing, into

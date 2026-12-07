@@ -6,7 +6,7 @@
 //! or frees an object shifts every cell after the change, so its output cells
 //! are ITS block's, not the input block's.
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map, BTreeMap};
 
 use anyhow::{anyhow, Result};
 use celeste_engine::runtime2::{Rt2, AV};
@@ -19,7 +19,7 @@ use crate::transpile::graph::{Graph, NodeId, Op, Ty};
 use crate::transpile::kernel::{Body, OutField, Roots};
 
 use super::frame::Frame;
-use super::walk::{LatticeWalk, ShapeKey, WalkNode};
+use super::walk::{ShapeKey, WalkNode};
 
 /// One output shape of a traced frame: its stored fields, and what it
 /// computes (`roots`, over the engine's cells; `roots.fields` parallel to
@@ -38,7 +38,7 @@ pub struct FrameOutcome<A: GraphArith> {
     pub berries: Vec<usize>,
 }
 
-/// A traced frame in the ENGINE's numbering: everything `lower_frame` needs.
+/// A traced frame in the ENGINE's numbering: everything `lower` needs.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(bound = "")]
 pub struct Bound<A: GraphArith> {
@@ -57,7 +57,9 @@ pub struct Bound<A: GraphArith> {
 pub struct Walked<A: GraphArith> {
     room: (i16, i16),
     pub start: ShapeKey,
-    /// The start's own intervals (`LatticeWalk::start_ivals`).
+    /// The start state's own intervals (its `rnd` draws) by cell, the literal
+    /// or `None`: its shape's representative holds a blanked point there, and
+    /// the start's value at every other cell.
     pub start_ivals: BTreeMap<u32, Option<(A::Lit, A::Lit)>>,
     /// The shapes a frame starts in.
     pub shapes: BTreeMap<ShapeKey, Input<A>>,
@@ -100,20 +102,21 @@ fn berries<A: GraphArith>(b: &Rt2<A>) -> Vec<usize> {
 }
 
 impl<A: GraphArith> Walked<A> {
-    /// A walk's; an error where a frame did not bind.
-    pub fn of(lw: LatticeWalk<A>) -> Result<Walked<A>> {
-        let mut w = Walked { room: lw.room, start: lw.start_key, start_ivals: lw.start_ivals, shapes: BTreeMap::new(), outcomes: BTreeMap::new(), frames: Vec::new() };
-        for (node, f) in lw.frames {
-            let bound = f.bound.map_err(|e| anyhow!("the walk's frame of shape {} region {:?} did not bind: {e}", node.0, node.1))?;
-            if !w.shapes.contains_key(&node.0) {
-                w.shapes.insert(node.0, Input::of(&lw.reps[&node.0], &f.frame.inputs)?);
-            }
-            for o in &f.frame.outs {
-                w.outcomes.entry(o.end.block.shape_hash()).or_insert_with(|| Outcome::of(&o.end.block));
-            }
-            w.frames.push((node, bound));
+    /// Of no frame yet (`add`).
+    pub(super) fn new(room: (i16, i16), start: ShapeKey, start_ivals: BTreeMap<u32, Option<(A::Lit, A::Lit)>>) -> Walked<A> {
+        Walked { room, start, start_ivals, shapes: BTreeMap::new(), outcomes: BTreeMap::new(), frames: Vec::new() }
+    }
+
+    /// Node `node`'s frame, traced from its shape's representative `rep`.
+    pub(super) fn add(&mut self, node: WalkNode, rep: &Rt2<A>, frame: &Frame<A>, bound: Bound<A>) -> Result<()> {
+        if let btree_map::Entry::Vacant(v) = self.shapes.entry(node.0) {
+            v.insert(Input::of(rep, &frame.inputs)?);
         }
-        Ok(w)
+        for o in &frame.outs {
+            self.outcomes.entry(o.end.block.shape_hash()).or_insert_with(|| Outcome::of(&o.end.block));
+        }
+        self.frames.push((node, bound));
+        Ok(())
     }
 
     /// The start room's tiles.
@@ -136,10 +139,6 @@ pub fn bind<A: GraphArith>(f: &Frame<A>, g: &Graph<A>) -> Result<Bound<A>> {
         Op::Cell(i) => Some(out.leaf(Op::Cell(f.inputs[i as usize]))),
         _ => None,
     });
-    graph.reset_forks();
-    for (d, w) in (0..).zip(&f.fork_ways) {
-        graph.set_fork_ways(d, *w);
-    }
     // THE UNKNOWN NUMBER never reaches a kernel: a field holding it is stored
     // as the uniform `AV::UNum` (its root gets a literal placeholder), and
     // any other root that reads one is refused.
@@ -154,9 +153,9 @@ pub fn bind<A: GraphArith>(f: &Frame<A>, g: &Graph<A>) -> Result<Bound<A>> {
         for (r, f) in roots.fields.iter_mut().zip(&mut fields) {
             if unknown(&graph, *r) {
                 *r = placeholder;
-                // Uniform, off the per-lane key fold (unknown BOOLEANS are stored
-                // uniform by `frame::out_fields`; a widening that stores a
-                // constant is the lowering's `konst_fields`).
+                // Uniform, off the per-lane key fold (unknown BOOLEANS are
+                // `End::unknown`; a widening that stores a constant is the
+                // lowering's `konst_fields`).
                 f.uniform = Some(AV::UNum);
             }
         }

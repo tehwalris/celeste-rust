@@ -4,8 +4,9 @@
 //!
 //! `OUT/CAT/LEVEL.json` (`Replay`); where a search's tree was there to read,
 //! `LEVEL.heat.json` and `LEVEL.field.gz` (`heat`) and `LEVEL.routes.json`
-//! (`routes`); and `OUT/site.json` (`Site`), made from them. OUT holds private runs and the game's graphics: never the
-//! repository. What of it the public may see: `publish`.
+//! (`routes`); and `OUT/site.json` (`Site`), made from them. OUT holds private
+//! runs and the game's graphics: never the repository. What of it the public may
+//! see: `publish`.
 
 mod heat;
 pub(crate) mod marks;

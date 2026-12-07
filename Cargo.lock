@@ -71,7 +71,7 @@ dependencies = [
  "anyhow",
  "celeste-core",
  "celeste-names",
- "rustc-hash 2.1.3",
+ "rustc-hash",
  "serde",
 ]
 
@@ -95,8 +95,7 @@ dependencies = [
  "libmimalloc-sys",
  "memmap2",
  "mimalloc",
- "rustc-hash 1.1.0",
- "rustc-hash 2.1.3",
+ "rustc-hash",
  "serde",
  "serde_json",
  "zstd",
@@ -114,8 +113,7 @@ dependencies = [
  "full_moon",
  "libc",
  "libmimalloc-sys",
- "rustc-hash 1.1.0",
- "rustc-hash 2.1.3",
+ "rustc-hash",
  "serde",
 ]
 
@@ -453,12 +451,6 @@ name = "regex-syntax"
 version = "0.6.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a3f87b73ce11b1619a3c6332f45341e0047173771e8b8b73f87bfeefb7b56244"
-
-[[package]]
-name = "rustc-hash"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"

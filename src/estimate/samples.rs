@@ -13,7 +13,8 @@ use crate::frame::{ForwardState, FrameStep};
 use crate::search::rem::Rem;
 use crate::search::tree::TreeDir;
 use crate::settings::{Run, Settings};
-use crate::storage::bench::{Counters, Scratch};
+use crate::storage::bench::ScratchDir;
+use crate::storage::counters::Counters;
 use crate::storage::stats::Stats;
 
 /// A FORWARD SAMPLE: the level 0 of one room's search, at a few PLACES.
@@ -123,7 +124,7 @@ impl Sample {
             crate::prune::MinusOne::of(&settings),
             None,
             &run,
-            || Ok(Box::new(Kernels::<N>::new(&run)?)),
+            || Ok(Box::new(Kernels::<N>::new(&run))),
             || Ok(vec![ReferenceEngine::<N>::new(&settings)?.initial()?]),
         )?;
         std::fs::write(tmp.join("manifest.txt"), format!("flags {}\nlevel {}\nhorizon {}\n{}\n", self.flags, self.level, self.horizon, self.places_line()))?;
@@ -140,17 +141,17 @@ impl Sample {
     pub fn forward<N: Rem + KernelLanes>(&self, t: &TreeDir, check: bool) -> Result<Forward> {
         let threads = t.run.settings.threads();
         let tk = Instant::now();
-        let engine = Kernels::<N>::new(&t.run)?;
+        let engine = Kernels::<N>::new(&t.run);
         engine.warm();
-        let mut out = Forward { kernels_s: tk.elapsed().as_secs_f64(), built: engine.cold_build_s().is_some(), frames: Vec::new(), lines: String::new(), wall_s: 0.0, instructions: Some(0), peak_gb: 0.0, stats: Stats::default() };
+        let mut out = Forward { kernels_s: tk.elapsed().as_secs_f64(), built: engine.built(), frames: Vec::new(), lines: String::new(), wall_s: 0.0, instructions: Some(0), peak_gb: 0.0, stats: Stats::default() };
         // The edge files into the page cache, as a forward's own are.
         for p in crate::storage::bench::files_under(&t.dir.join("edges"))? {
             std::io::copy(&mut std::fs::File::open(&p).with_context(|| p.display().to_string())?, &mut std::io::sink())?;
         }
         // Open before the frames' threads start (they inherit them).
-        let counters = Counters::open().map(crate::storage::bench::count_steps);
+        let counters = Counters::open().map(crate::storage::counters::count_steps);
         for &(from, steps) in self.places {
-            let scratch = Scratch::new("estimate")?;
+            let scratch = ScratchDir::new("estimate")?;
             let snap = snapshot_path(&t.dir, from - 1);
             let mut st = ForwardState::<N>::at_from(&t.dir, from, &t.run, Some((from - 1, snap.as_path())))?;
             for frame in from + 1..=from + steps {
@@ -164,9 +165,9 @@ impl Sample {
                 }
                 out.frames.push(frame);
                 out.wall_s += timed.wall_s;
-                out.instructions = out.instructions.zip(timed.rep.counts).map(|(n, c)| n + c[0]);
-                out.peak_gb = out.peak_gb.max(timed.peak_gb.0);
-                out.stats.merge(&timed.rep.stats);
+                out.instructions = out.instructions.zip(timed.counts).map(|(n, c)| n + c[0]);
+                out.peak_gb = out.peak_gb.max(timed.peak_gb);
+                out.stats.merge(&timed.stats);
             }
         }
         Ok(out)

@@ -52,7 +52,7 @@ byte-identical, or re-pins them on evidence.
 |---|---|---|
 | inner loop | `./safe-run.sh -- ./one-cargo.sh cargo check --all-targets`; `... cargo nextest run <filter>` (debug); `./check.sh --content t1:frame-r62h` (storage) | 1 s; 2-3 s + the tests after an edit; 3-12 s after an edit ("The build") |
 | `t0` | the unit tests (nextest, quick; the `#[ignore]`d aside): the pre-commit run | 2-3 s (+ the incremental test build after an edit) |
-| `t1` | single frames from the fixtures, fixed and float, in 5 lanes: THE REFACTOR GATE | 35-50 s |
+| `t1` | single frames from the fixtures, fixed and float, in 6 lanes: THE REFACTOR GATE | 35-50 s |
 | `t2` | end to end and the slow tests, in 4 lanes | 55-130 s (load) |
 | `big` | the reference frame (6,2) f56 -> f57, the platform frame | 38 s |
 | `real` | nine rooms searched to their real exits (any% and 100%; level -1, the objects ladder, a platform room): bounds, optimum, witness | 3 min (+ their kernels) |
@@ -60,11 +60,8 @@ byte-identical, or re-pins them on evidence.
 | `local` | the local goldens, the PICO-8 probe goldens | ~2 min (the probe build) |
 | `fixtures` | every fixture rebuilt from scratch against its pin | 3-4 min |
 | `all` | the pre-merge run: every tier above and the pre-merge tests (53 s), the kernel cache keyed on every source (`full-kernel-key`) | ~18 min after an edit (the release build and every kernel set in it) |
-| `kernels` | every room's generated code by digest (its settings the truth's, below): in `all` (the kernels are the strongest check on a tracer refactor) | ~2 min (16 before 2026-12-07) |
+| `kernels` | every room's generated code by digest (its settings the truth's, below): in `all` (the kernels are the strongest check on a tracer refactor) | ~2 min |
 | `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; `all` runs `estimate-check`, not `estimate` (a timing: it reads the machine-local truth and FAILS where there is none) | ~30 s warm (+ the release build; a commit's first run builds its samples' kernels, ~3.5 min), ~4 min |
-
-Develop's ladder before this one (2026-10-16, measured against this one
-back to back, twice): t0 123 s, t1 61 s, t2 81 s, big 7 s.
 
 Run the inner loop while editing, t0 before every commit, and t1 after any
 change to the forward, the kernels, the tracer or the storage. Run t2
@@ -102,8 +99,8 @@ So t0's "N skipped" is these, not a pass.
 
 ### t1: single frames (the refactor gate)
 
-The steps run in five lanes, one per fixture family: r10, r62h, r42 (r42n,
-r42x), f10 and f42 (f42n, f42x). A step names the fixture's tree (`--tree`)
+The steps run in six lanes, one per fixture family: r10, r62h, r42 (r42n,
+r42x), r60 (r60s), f10 and f42 (f42n, f42x). A step names the fixture's tree (`--tree`)
 and the frame, never its settings: the commands that read a tree take
 them from its records (and refuse them as flags).
 
@@ -111,7 +108,7 @@ them from its records (and refuse them as flags).
 |---|---|
 | frame-r10, -r62h, -r42n | `bench frame --edges --checkpoint --expect` of r10 f55, r62h f50, r42n f60: the f/h/e/b lines against their pins |
 | frame-f10, -f42n | the same in float |
-| keycheck-r10, -r42n, -f42n | `check keys`: every emitted row's key recomputed from its fields, and decoded back; every stored row's key the boundary's; the f/h/e lines against the frame pins |
+| keycheck-r10, -r42n, -r60s, -f42n | `check keys`: every emitted row's key recomputed from its fields, and decoded back; every stored row's key the boundary's; the f/h/e lines against the frame pins |
 | refcheck-r10, -r42x, -f10, -f42x | `check ref`: 32 rows through the kernels and the reference engine; the converters agree |
 | arccheck-, arcfault- (r10, f10; arccheck also r42x, f42x) | `check arcs`: 32 recorded transfers against the reference; with `--fault` it must fail |
 | widen-r10, -r62h, -r42n, -f10, -f42n | `check widen`: the widening table's two sides agree on every stored row and 64 rows' emissions |
@@ -150,8 +147,8 @@ files):
 
 | step | frame | covers |
 |---|---|---|
-| `t1:frame-r62h` | (6,2) f50 | the usual one: 305k states in, 2.1M visited, 8.3M edges re-pushed, 669k hulls grown |
-| `big:frame-r62h57` | (6,2) f56 | LARGE and RE-PUSH HEAVY: 705k in, 5.7M visited, 27M edges re-pushed, 1.3M hulls grown |
+| `t1:frame-r62h` | (6,2) f50 | the usual one: 305k states in, 2.2M visited, 3.4M edges re-pushed, 669k hulls grown |
+| `big:frame-r62h57` | (6,2) f56 | LARGE and RE-PUSH HEAVY: 705k in, 5.7M visited, 7.7M edges re-pushed, 1.3M hulls grown |
 | `t1:frame-r42n` | (4,2) f60 | an OBJECT ROOM, its objects widened, under level -1: 48k in, 370k visited |
 | `big:frame-r60s` | (6,0) step 70 | a PLATFORM ROOM, split frame, keys with a joint field, a key space that grows: 73k in, 430k visited, almost no re-push |
 | `t1:frame-r10` | (1,0) f55 | no objects: 85k in, 795k visited |
@@ -211,17 +208,12 @@ of `src/`):
   runs ~1.2x slower; warm, t1 41 -> 51 s and t2 104 -> 126 s (load ~20). The
   release build is the perf tier's and is not this profile: the crate cut
   moved its three frames by 0.01-0.02%.
-- DEBUG ASSERTIONS AND OVERFLOW CHECKS are on in it (2026-12-07; std's own
-  checks of unsafe code come with them), so every tier but `perf` runs with
-  them, the real searches too; a release build has neither. Before, no tier had:
-  from `55bc78f0` (2026-10-25) any forward died at its first decode where they
-  were on (the decoder made a block before its columns, against `Rt2::new`'s
-  own assertion; the block it returned was whole), so the storage's, the
-  hulls' and the arcs' assertions had checked nothing for six weeks. They all
-  hold. Cost: `--content t1:frame-r62h` after a storage edit 11.3 -> 12.8 s,
-  after a tracer edit 32.7 -> 36.3; t1 36 -> 45 s, t2 62 -> 71, real 92 ->
-  100, `kernels` 102 -> 165, `all` 10.0 -> 12.0 min. In the RELEASE build they
-  would cost 27-34% of a step's instructions (11-18% of its wall).
+- DEBUG ASSERTIONS AND OVERFLOW CHECKS are on in it (std's own checks of unsafe
+  code come with them), so every tier but `perf` runs with them, the real
+  searches too; a release build has neither (a `conventions` test holds the
+  profile to them: for six weeks none had, and a forward died where they were
+  on). They cost `all` 10 -> 12 min (2026-12-07), and would cost a release step
+  27-34% of its instructions.
 - Unit tests: `cargo nextest run <filter>` (debug, incremental) after a
   storage edit builds its test binary in ~2.5 s (`-p celeste-rust --lib`:
   2 s; `-p celeste-tracer` for the tracer's own tests: 4.6 s after a tracer
@@ -236,6 +228,7 @@ of `src/`):
   set 1.6x slower); thin LTO across 256 units (18 s a storage edit);
   line tables or no debug info for the debug tests (~0.5 s of ~2.5). The
   linker is rust-lld already (rustc 1.92's default).
+
 ### t2: end to end
 
 The steps run in four lanes:
@@ -271,7 +264,7 @@ The steps run in four lanes:
 ### big, real, perf, local, fixtures
 
 - **big**: frame-r62h57 (the reference frame (6,2) 100% f56 -> f57: 800,821
-  new states, 27M edges re-pushed) and frame-r60s (the platform frame step
+  new states, 7.7M edges re-pushed) and frame-r60s (the platform frame step
   70 -> 71), with their b lines.
 - **real** (`gates/real/`): `rewrite search --ceiling` of nine rooms as
   their profiles ran, the public community TAS the known route: any% (6,3),
@@ -284,15 +277,12 @@ The steps run in four lanes:
   belong here.
 - **perf, the instruction budget** (`gates/perf.txt`): one STEP's
   user-space instructions on three bench frames, of the RELEASE binary (fat
-  LTO, one codegen unit; the tier builds it): r62h f50 (13.85 G), r62h57
-  f56 (37.37 G) and float f42n f60 (4.38 G), pinned 2026-11-29 (`fwd-one-pass`).
-  - The count is `bench frame`'s own (`storage::bench::Counters`, every
+  LTO, one codegen unit; the tier builds it): r62h f50, r62h57 f56 and float
+  f42n f60.
+  - The count is `bench frame`'s own (`storage::counters::Counters`, every
     thread, around the step alone: no kernel build, no tree load, no
     fingerprint), each rep's on its `[bench] rep` line; the least of
-    `--reps 3`. Always 16 threads. Until 2026-11-29 it was `perf stat` of
-    a 3-rep run less a 1-rep run, over 2, which counted each rep's
-    fingerprint and copy too: 11-17% of the count (r62h57 43.70 G against
-    the step's 37.37 G).
+    `--reps 3`. Always 16 threads.
   - Not the quick binary: its codegen units re-partition on unrelated
     edits (the wave's generics are instantiated in the binary crate): a
     diagnostic's edit in `rewrite.rs` moved all three frames by +2.2-3.1%
@@ -304,10 +294,7 @@ The steps run in four lanes:
     cannot creep past it. One more than 0.5% under says to re-pin. One more
     than 20% off either way FAILS as implausible (another frame, or a broken
     count), never a re-pin.
-  - Run to run the step's count stays within 0.02-0.04%; the old count's
-    within 0.2% at load 30-190. A loop injected
-    into the wave, adding 0.73 G a rep, failed r62h (+3.7%) and f42n
-    (+11.9%); r62h57 passed at +1.5%.
+  - Run to run the step's count stays within 0.02-0.04%, whatever the load.
   - Re-pin (`./check.sh perf --pin`) only for an intended speedup, or a
     change that has to cost, and say which in the commit.
 - **local**: what needs the machine, not the checkout, so t0 does not run
@@ -384,11 +371,10 @@ For a profile, `perf record -g -m 8 -- rewrite bench frame ...`:
 A start room's kernel set at one `--level` under the run's flags, no tree:
 the walk and the lowering as a search builds them (no kernel cache), then
 per FUNCTION (a TSV line; `transpile::share`) the kernels it is, its first
-one's name and region, their fused nodes, bodies and roots, its IR bytes
+one's name and region, their fused nodes and bodies, its IR bytes
 and the parts it is cut into (`asm::llvm::parts`; `REFUSED` past the
 budget). `--llc` builds each ONE AT A TIME, so `llc`'s wall time is its
-own. `--ir DIR` keeps the IR, a cut function's also whole
-(`<sym>.whole.ll`), so `llc` can be studied on the files alone
+own. `--ir DIR` keeps the IR, so `llc` can be studied on the files alone
 (`-time-passes`, `perf stat -e instructions:u`: on a loaded machine count
 instructions; peak memory with `/usr/bin/time -f %M llc ...`, not from
 inside `rewrite`, whose own high-water mark a spawned child inherits).
@@ -456,10 +442,6 @@ night.
 - *A change that slows every stage unevenly* (8 threads for 16): the samples
   x1.30 to x1.62, the median x1.46; (1,2), without a sample, x1.58 (-7%), its
   peak x0.82 against x0.78 (-5%).
-- The cost model this replaced (18 stages as curves of their counts, 2,525
-  lines): 4370.9 s for a night that took 3314, its profiles a week old (+32%);
-  fed the night's own, +1.6%, rooms' forwards off by -29% to +79% (13% on
-  average); the peak 28.3 GB against 40.3 either way.
 - The wave's split: in four rooms timed with `--phases` the emission's,
   re-push's and regions' shares came within a factor 0.8 to 1.5, the kernels'
   within 0.5 to 2.4 (a third low over the four). Searches run with
@@ -536,7 +518,7 @@ never committed.
 | r42n, f42n | room (4,2) 2100m `r0sxn` to f61 (r42n under level -1 at h71; level -1 is 16.16's alone); frame 60 -> 61 | 15-25 s |
 | r42x, f42x | room (4,2) `r0sx` (objects exact) to f56: the reference checks' object room | 14-18 s |
 | r10arc, f10arc | `search --level r0sx --frames 56 --win-at 40,64`: the backward's tree | 4-5 s |
-| r60s | room (6,0) 700m `r0sxf` (ten exact platforms keyed by the first), split frame, to step 71 | 18-40 s |
+| r60s | room (6,0) 700m `r0sxf` (ten exact platforms, one joint key field), split frame, to step 71 | 18-40 s |
 | r62h57 (big) | room (6,2) 100% to f57, the reference frame | 57 s |
 
 ## Re-pinning

@@ -76,7 +76,7 @@ fn hash64(x: impl Hash) -> u64 {
 }
 
 /// The name of what `x` determines: 128 bits of its hash.
-fn name_of(x: impl Hash) -> String {
+pub(crate) fn name_of(x: impl Hash) -> String {
     format!("{:016x}{:016x}", hash64((1u8, &x)), hash64((2u8, &x)))
 }
 
@@ -108,14 +108,9 @@ pub(crate) fn walk<N: KernelLanes>(start: &Start<N>, threads: usize, store: &Sto
         return N::walk(start, threads);
     }
     let (t, file) = (std::time::Instant::now(), format!("{}.walk", key(start)?.name));
-    if let Some(bytes) = store.read(&file)? {
-        match bincode::deserialize::<Walked<N>>(&bytes) {
-            Ok(w) => {
-                eprintln!("[walk] {} frames, traced before: the kernel cache's {file}, {:.2} s", w.frames.len(), t.elapsed().as_secs_f64());
-                return Ok(w);
-            }
-            Err(_) => drop(store.damaged::<()>(&file)),
-        }
+    if let Some(w) = store.read_as::<Walked<N>>(&file, |_| true)? {
+        eprintln!("[walk] {} frames, traced before: the kernel cache's {file}, {:.2} s", w.frames.len(), t.elapsed().as_secs_f64());
+        return Ok(w);
     }
     let w = N::walk(start, threads)?;
     store.write(&file, &bincode::serialize(&w)?)?;
@@ -167,23 +162,14 @@ impl Store {
 
     /// `key`'s set, if one is stored.
     pub(crate) fn load(&self, key: &Key) -> Result<Option<Vec<Stored>>> {
-        let file = format!("{}.set", key.name);
-        let Some(bytes) = self.read(&file)? else { return Ok(None) };
-        match bincode::deserialize::<(String, Vec<Stored>)>(&bytes) {
-            Ok((text, kernels)) if text == key.text => Ok(Some(kernels)),
-            _ => Ok(self.damaged(&file)),
-        }
+        let set = self.read_as::<(String, Vec<Stored>)>(&format!("{}.set", key.name), |set| set.0 == key.text)?;
+        Ok(set.map(|set| set.1))
     }
 
     /// The recipe of a stored set's kernel, its code's text `text` (`None`:
     /// its file is gone).
     pub(crate) fn stored_recipe<N: KernelLanes>(&self, k: &Stored, text: u64) -> Result<Option<Recipe<N>>> {
-        let file = format!("{}.recipe", k.recipe);
-        let Some(recipe) = self.read(&file)? else { return Ok(None) };
-        match bincode::deserialize::<Recipe<N>>(&recipe) {
-            Ok(recipe) if recipe.compiled.text_digest == text => Ok(Some(recipe)),
-            _ => Ok(self.damaged(&file)),
-        }
+        self.read_as(&format!("{}.recipe", k.recipe), |r: &Recipe<N>| r.compiled.text_digest == text)
     }
 
     /// The bytes stored as `file`, used now; `None` where none are, or
@@ -201,6 +187,16 @@ impl Store {
         }
         self.used(file);
         Ok(Some(bytes))
+    }
+
+    /// What is stored as `file` (`read`); one that is no `T`, or not as it `is`
+    /// to be, is damaged.
+    fn read_as<T: serde::de::DeserializeOwned>(&self, file: &str, is: impl FnOnce(&T) -> bool) -> Result<Option<T>> {
+        let Some(bytes) = self.read(file)? else { return Ok(None) };
+        match bincode::deserialize(&bytes) {
+            Ok(x) if is(&x) => Ok(Some(x)),
+            _ => Ok(self.damaged(file)),
+        }
     }
 
     /// `file` marked used now (the eviction's order): is there one?
@@ -263,12 +259,12 @@ mod tests {
     /// A store of a test's own, removed when dropped.
     struct Scratch {
         store: Store,
-        _dir: crate::storage::bench::Scratch,
+        _dir: crate::storage::bench::ScratchDir,
     }
 
     impl Scratch {
         fn new(what: &str) -> Scratch {
-            let dir = crate::storage::bench::Scratch::new(&format!("kernels-{what}")).expect("a scratch dir");
+            let dir = crate::storage::bench::ScratchDir::new(&format!("kernels-{what}")).expect("a scratch dir");
             Scratch { store: Store::at(dir.path()), _dir: dir }
         }
 

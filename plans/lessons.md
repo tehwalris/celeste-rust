@@ -51,7 +51,7 @@ sounds like one of these. The full write-ups are in git history.
   (release, the perf tier's frames, 16 threads, back to back; every tree
   byte-identical): kernel instructions -24 / -16 / -9% and kernel time -17
   / -18 / -32% on r62h f50 / r62h57 f56 / f42n f60, the frames -0.05 /
-  -0.05 / -1.51% (BENCHMARK_DATA.md); static instructions -46% (r10's set
+  -0.05 / -1.51%; static instructions -46% (r10's set
   873k -> 470k, r60s's 3.21M -> 1.71M). The price is the build: `llc` is linear at ~45-50 us a fused node (to ~40k nodes: below)
   against codegen's 1-2 us and gcc's ~13 ms a kernel, so a cold set took
   3.6-5x the CPU (r10 2.1 -> 10.3, r62h 5.7 -> 28.5, r60s 14.8 -> 53.5
@@ -312,8 +312,9 @@ sounds like one of these. The full write-ups are in git history.
   interval wrap (shaking floors never fell). Out of memory since the fix.
 - **Exact speed at level 0 in spring rooms** (room (2,0)): OOM at 90 GB in
   f79, +18% a frame. Fixed by `h` + level -1.
-- **Level -1 for every room** (reverted `4b31c1b`): did not rescue room
-  (6,0), whose every frame is new with exact platforms (d 31 against 46).
+- **Level -1 for every room** (reverted `4b31c1b`; on in every room since
+  2026-12-06, the platforms' tuples enumerated): did not rescue room (6,0),
+  whose every frame is new with exact platforms (d 31 against 46).
 - **Coarser level 0 for platforms by buckets**: OOM building kernels past
   60 GB. Platforms needed `p` (until `p` itself went: below).
 - **Platforms widened by `p`, decided per "platform world"** (2026-09-29 ..
@@ -368,6 +369,25 @@ sounds like one of these. The full write-ups are in git history.
   `spr == 22` (room (4,2): 531,441 states at f9 before the player).
 - **Pins as `Restrict(c, c)`**: +0.15-1.25% dynamic instructions; pins
   stay their own kind.
+
+## Level -1
+
+- **The forks' table** (until 2026-12-05: 2,363 lines and a mode of the tracer:
+  uncapped move forks, selects kept, configurations counted, a declared bound on
+  the player's speed), from the lowered frames' bodies. The traced frames as they
+  are, evaluated once a (shape, cell) (plans/level-minus-one.md), lose 0.01-0.99
+  frames of it on average over 15 any% rooms (100%: -4.6 to +2.3, more where the
+  berry's ranges are tighter) and keep 0.3-1.8% more states; every room's tables
+  1,061 -> 186 s (`git show 12d621bc` has the study).
+
+## The estimate
+
+- **A cost model of the forward** (18 stages as curves of their counts, 2,525
+  lines, until 2026-12-06): 4370.9 s for a night that took 3314, its profiles a
+  week old (+32%); fed the night's own, +1.6%, rooms' forwards off by -29% to
+  +79% (13% on average); the peak 28.3 GB against 40.3 either way. Last night's
+  searches scaled by a few samples replaced it (plans/devloop.md "The
+  estimate").
 
 ## Measurements behind design rules
 

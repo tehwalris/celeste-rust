@@ -1,10 +1,10 @@
 //! THE WAVE: one frame of the hull forward (plans/architecture.md "The
 //! forward: hulls and storage"): NEW states through the kernels (`unit`),
-//! OLD ones re-pushed along their recorded edges (read by target: a unit a
-//! segment), region jobs (`route`) overlapping the units, the frame's end.
-//! A function of the frame (pushes merge order-free).
+//! OLD ones re-pushed along their recorded edges (`repush`), region jobs
+//! (`route`) overlapping the units, the frame's end. A function of the frame
+//! (pushes merge order-free).
 
-use crate::search::hull::{AccOf, HullOf};
+use crate::search::hull::HullOf;
 use anyhow::{anyhow, ensure, Context, Result};
 use celeste_engine::runtime2::Rt2;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,124 +14,19 @@ use rustc_hash::FxHashMap;
 use super::cells;
 use super::decode::Skeletons;
 use super::edges::XferTable;
-use super::hulls::Grown;
+use super::frontier::{ByLayer, Frontier, Old, OldLayer};
 use super::layer::{bits, Layer};
-use super::set::Table;
+use super::repush::{self, Olds};
 use super::route::{Chunk, RegionCtx, RouteState, Routes};
+use super::set::Table;
+use super::stats::{Lap, Stats, S};
 use super::unit::UnitSink;
 use super::visited::{Key, VisitedSet};
 use super::Sk;
-use super::stats::{Lap, Stats, S};
 use crate::frame::FrameStep;
 use crate::prune::Prunes;
 use crate::search::rem::{Pair, Rem};
 use celeste_engine::exact::{KeyAdditions, MissKey, Provisional};
-
-/// An OLD frontier state: its hull grown since its last push (`was`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Old<N: Rem> {
-    pub(crate) sk: Sk,
-    pub(crate) layer: u16,
-    pub(crate) hull: HullOf<N>,
-    pub(crate) was: HullOf<N>,
-}
-
-impl<N: Rem> From<Old<N>> for Grown<N> {
-    fn from(o: Old<N>) -> Grown<N> {
-        Grown { sk: o.sk, layer: o.layer, hull: o.hull }
-    }
-}
-
-/// OLD states by layer (ascending; no empty layer), each layer's sorted.
-pub(crate) type ByLayer<N> = Vec<OldLayer<N>>;
-
-/// The OLD states of one LAYER, sorted: per ENTRY (region, key) its cells
-/// and first state, per state its hull and `was` (32 B an entry, 16 a state).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OldLayer<N: Rem> {
-    pub(crate) layer: u16,
-    entries: Vec<OldEntry>,
-    hulls: Vec<[HullOf<N>; 2]>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OldEntry {
-    key: Key,
-    cells: u64,
-    region: u32,
-    first: u32,
-}
-
-impl<N: Rem> OldLayer<N> {
-    pub(crate) fn new(layer: u16, states: usize) -> Self {
-        OldLayer { layer, entries: Vec::new(), hulls: Vec::with_capacity(states) }
-    }
-
-    /// Append `o` (of this layer, past every state held).
-    pub(crate) fn push(&mut self, o: &Old<N>) {
-        debug_assert_eq!(o.layer, self.layer, "an old state of another layer");
-        let bit = 1u64 << o.sk.local;
-        match self.entries.last_mut() {
-            Some(e) if (e.region, e.key) == (o.sk.region, o.sk.key) => {
-                debug_assert!(e.cells < bit, "an old state before the last");
-                e.cells |= bit;
-            }
-            last => {
-                debug_assert!(last.is_none_or(|e| (e.region, e.key) < (o.sk.region, o.sk.key)), "an old state before the last");
-                let first = u32::try_from(self.hulls.len()).expect("a layer past u32 old states");
-                self.entries.push(OldEntry { key: o.sk.key, cells: bit, region: o.sk.region, first });
-            }
-        }
-        self.hulls.push([o.hull, o.was]);
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.hulls.len()
-    }
-
-    fn entry_olds(&self, e: usize) -> impl Iterator<Item = Old<N>> + '_ {
-        let x = self.entries[e];
-        super::layer::bits(x.cells).enumerate().map(move |(k, c)| {
-            let [hull, was] = self.hulls[x.first as usize + k];
-            Old { sk: Sk { region: x.region, key: x.key, local: c as u8 }, layer: self.layer, hull, was }
-        })
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = Old<N>> + '_ {
-        (0..self.entries.len()).flat_map(move |e| self.entry_olds(e))
-    }
-
-    /// States `r` (by place), in order.
-    pub(crate) fn range(&self, r: std::ops::Range<usize>) -> impl Iterator<Item = Old<N>> + '_ {
-        let e = self.entries.partition_point(|x| x.first as usize <= r.start).saturating_sub(1);
-        let skip = r.start - self.entries.get(e).map_or(0, |x| x.first as usize);
-        (e..self.entries.len()).flat_map(move |e| self.entry_olds(e)).skip(skip).take(r.len())
-    }
-}
-
-/// A FRONTIER: the states whose hull grew at a frame - the NEW ones (a
-/// layer, their hulls in its state order) and the OLD ones (expanded before).
-#[derive(Clone, Default)]
-pub struct Frontier<N: Rem> {
-    pub new: Layer<N>,
-    pub hulls: Vec<HullOf<N>>,
-    pub old: ByLayer<N>,
-}
-
-impl<N: Rem> Frontier<N> {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.new.is_empty() && self.old.is_empty()
-    }
-
-    pub fn old_states(&self) -> usize {
-        self.old.iter().map(OldLayer::len).sum()
-    }
-
-    /// Its states, layers, hulls, made at `frame`: the new, then the grown.
-    pub fn states(&self, frame: u32) -> impl Iterator<Item = Grown<N>> + '_ {
-        super::hulls::frontier_states(&self.new, &self.hulls, frame, self.old.iter().flat_map(OldLayer::<N>::iter).map(Grown::from))
-    }
-}
 
 /// A WAVE's outcome: the next frontier (its new states with their
 /// skeletons), the new states' wins, the frame's stats.
@@ -152,14 +47,15 @@ pub struct Wave<N: Rem> {
 const UNIT_LANES: usize = 1024;
 
 /// A KERNEL unit: whole entries of one shape of the new layer (at most
-/// `UNIT_LANES` + 63 states) and its first state's place; a RE-PUSH unit:
-/// for the `layer`th list of old states, whole segments `(target region,
-/// segment)` of the edge file of the layer's next frame (`frame`), about
-/// `REPUSH_UNIT` bundles.
+/// `UNIT_LANES` + 63 states) and its first state's place; or a RE-PUSH unit.
 enum UnitSpec {
     Kernel { entries: std::ops::Range<usize>, state: usize, lanes: u32 },
-    Repush { layer: usize, frame: u32, segs: Vec<(u32, u32)>, bundles: usize },
+    Repush(repush::Unit),
 }
+
+/// A re-push unit's bundles per slice lane: about what a kernel lane emits
+/// (26 at r62h57's f56), so a slice holds about as many records either way.
+const REPUSH_PER_LANE: usize = 32;
 
 impl UnitSpec {
     /// Its weight in a slice: the states it runs; a re-push unit's bundles
@@ -167,7 +63,7 @@ impl UnitSpec {
     fn lanes(&self) -> usize {
         match self {
             UnitSpec::Kernel { lanes, .. } => *lanes as usize,
-            UnitSpec::Repush { bundles, .. } => bundles.div_ceil(REPUSH_PER_LANE),
+            UnitSpec::Repush(r) => r.bundles.div_ceil(REPUSH_PER_LANE),
         }
     }
 }
@@ -198,99 +94,6 @@ fn units_of<N: Rem>(layer: &Layer<N>) -> Vec<UnitSpec> {
         out.push(UnitSpec::Kernel { entries: a..e, state: s0, lanes: l });
     }
     out
-}
-
-/// Bundles per RE-PUSH unit (whole segments: one more may pass it).
-const REPUSH_UNIT: usize = 1 << 16;
-
-/// A re-push unit's bundles per slice lane: about what a kernel lane emits
-/// (26 at r62h57's f56), so a slice holds about as many records either way.
-const REPUSH_PER_LANE: usize = 32;
-
-/// The RE-PUSH units: per layer of old states, the segments of every target
-/// region their source regions reach at the layer's next frame (the edge
-/// file's source index), in order, cut into units of whole segments.
-fn repush_units_of<N: Rem>(by: &ByLayer<N>, files: &super::edges::EdgeFiles) -> Vec<UnitSpec> {
-    let mut out = Vec::new();
-    for (layer, old) in by.iter().enumerate() {
-        let frame = old.layer as u32 + 1;
-        let mut sources: Vec<u32> = old.entries.iter().map(|e| e.region).collect();
-        sources.dedup();
-        let mut targets: Vec<u32> = sources.iter().flat_map(|&r| files.targets_of(frame, r)).copied().collect();
-        targets.sort_unstable();
-        targets.dedup();
-        let (mut segs, mut bundles) = (Vec::new(), 0usize);
-        for t in targets {
-            for (k, seg) in files.segments(frame, t).iter().enumerate() {
-                segs.push((t, k as u32));
-                bundles += seg.bundles as usize;
-                if bundles >= REPUSH_UNIT {
-                    out.push(UnitSpec::Repush { layer, frame, segs: std::mem::take(&mut segs), bundles });
-                    bundles = 0;
-                }
-            }
-        }
-        if !segs.is_empty() {
-            out.push(UnitSpec::Repush { layer, frame, segs, bundles });
-        }
-    }
-    out
-}
-
-/// A layer's old entries by region (both ascending).
-type ByRegion = Vec<(u32, std::ops::Range<u32>)>;
-
-fn by_region<N: Rem>(layer: &OldLayer<N>) -> ByRegion {
-    let mut out: ByRegion = Vec::new();
-    for (i, e) in layer.entries.iter().enumerate() {
-        match out.last_mut() {
-            Some((r, es)) if *r == e.region => es.end = i as u32 + 1,
-            _ => out.push((e.region, i as u32..i as u32 + 1)),
-        }
-    }
-    out
-}
-
-/// The old entries of `layer` (`by`: by region) that are `sources` of a block
-/// whose edges leave the regions `from`, into `out`: each one's place there,
-/// its own in the layer; sorted. Both sides are by key, and either may be the
-/// short one: each is searched from where the last find was.
-fn join<N: Rem>(layer: &OldLayer<N>, by: &ByRegion, from: &[u32], sources: &[(u32, Key)], out: &mut Vec<(u32, u32)>) {
-    out.clear();
-    // The last region's shape, and its sources (mostly every region's).
-    let (mut shape, mut of_shape) = (u32::MAX, 0usize);
-    for &r in from {
-        let Ok(i) = by.binary_search_by_key(&r, |x| x.0) else { continue };
-        if shape != r / cells::SLOTS {
-            shape = r / cells::SLOTS;
-            of_shape = sources.partition_point(|s| s.0 < shape);
-        }
-        let (mut s, mut e) = (of_shape, by[i].1.start as usize);
-        let entries = &layer.entries[..by[i].1.end as usize];
-        while let (Some(&source), Some(entry)) = (sources.get(s), entries.get(e)) {
-            match source.cmp(&(shape, entry.key)) {
-                std::cmp::Ordering::Less => s += 1 + ahead(&sources[s + 1..], |x| *x < (shape, entry.key)),
-                std::cmp::Ordering::Greater if source.0 != shape => break,
-                std::cmp::Ordering::Greater => e += 1 + ahead(&entries[e + 1..], |x| x.key < source.1),
-                std::cmp::Ordering::Equal => {
-                    out.push((s as u32, e as u32));
-                    (s, e) = (s + 1, e + 1);
-                }
-            }
-        }
-    }
-    out.sort_unstable();
-}
-
-/// How many of `v` are `before` (those first), found near its start: by
-/// doubling steps, then halving.
-#[inline]
-pub(crate) fn ahead<T>(v: &[T], before: impl Fn(&T) -> bool) -> usize {
-    let mut step = 1;
-    while step <= v.len() && before(&v[step - 1]) {
-        step *= 2;
-    }
-    step / 2 + v[step / 2..step.min(v.len())].partition_point(before)
 }
 
 /// Input lanes per SLICE (slices cut the segments): units run at most two
@@ -405,12 +208,9 @@ struct Plan {
 }
 
 impl Plan {
-    fn of<N: Rem>(front: &Frontier<N>, files: Option<&super::edges::EdgeFiles>) -> Plan {
-        let layer = &front.new;
+    fn of<N: Rem>(layer: &Layer<N>, olds: Option<&Olds<N>>) -> Plan {
         let mut units = units_of(layer);
-        if let Some(files) = files {
-            units.extend(repush_units_of(&front.old, files));
-        }
+        units.extend(olds.into_iter().flat_map(Olds::units).map(UnitSpec::Repush));
         let slices = slices_of(&units);
         let mut slice_of = vec![0u32; units.len()];
         for (k, r) in slices.iter().enumerate() {
@@ -426,10 +226,9 @@ struct Shared<'a, N: Rem> {
     cx: &'a WaveCtx<'a, N>,
     plan: &'a Plan,
     front: &'a Frontier<N>,
+    olds: Option<&'a Olds<'a, N>>,
     pipe: &'a Pipe<'a, N>,
     routes: &'a Routes,
-    /// The old layers' entries by region (the re-pushes').
-    index: &'a [ByRegion],
     spool: Option<&'a super::scratch::Scratch>,
 }
 
@@ -453,7 +252,7 @@ fn worker<N: Rem>(sh: &Shared<N>, sink: &mut UnitSink<N>, sc: &mut super::edges:
     let mut stop = Stop(&pipe.failed, false);
     let mut idle_spins = 0u32;
     let mut us = UnitScratch::default();
-    let mut rs = RepushScratch::default();
+    let mut rs = repush::Scratch::default();
     loop {
         if pipe.failed.load(Ordering::Acquire) {
             break;
@@ -463,11 +262,9 @@ fn worker<N: Rem>(sh: &Shared<N>, sink: &mut UnitSink<N>, sc: &mut super::edges:
             let t = Instant::now();
             let tp = sink.stats.tick_start();
             let rcx = RegionCtx { record: sh.cx.edges_dir.is_some(), remaps: &job.remaps, new_xfers: sh.cx.xfers.pairs.len() as u32, spool: sh.spool };
-            let cs: Vec<&Chunk<N>> = job.chunks.iter().collect();
             let mut route = job.state.lock().expect("a route");
-            let r = super::route::run_route(&mut route, job.slice, &cs, &rcx, sc);
+            let r = super::route::run_route(&mut route, job.slice, &job.chunks, &rcx, sc);
             drop(route);
-            drop(cs);
             drop(job);
             pipe.jobs_left.fetch_sub(1, Ordering::AcqRel);
             r?;
@@ -480,16 +277,15 @@ fn worker<N: Rem>(sh: &Shared<N>, sink: &mut UnitSink<N>, sc: &mut super::edges:
         let u = pipe.next_unit.load(Ordering::Acquire);
         if u < plan.units.len() {
             if plan.slice_of[u] as usize > pipe.gathered.load(Ordering::Acquire) + 1 || pipe.next_unit.compare_exchange(u, u + 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
-                pipe.wait(&mut idle_spins);
+                wait(&mut idle_spins);
                 continue;
             }
             let t = Instant::now();
             match &plan.units[u] {
                 UnitSpec::Kernel { entries, state, .. } => run_unit(sh, u as u32, entries.clone(), *state, sink, &mut us)?,
-                UnitSpec::Repush { layer, frame: f, segs, .. } => {
+                UnitSpec::Repush(r) => {
                     let tr = sink.stats.tick_start();
-                    let n = run_repush(sh, u as u32, *layer, *f, segs, sink, &mut rs)?;
-                    sink.stats.add(S::RepushEdges, n);
+                    repush::run(sh.olds.expect("a re-push unit's old states"), u as u32, r, visited, sh.cx.xfers, sink, &mut rs)?;
                     sink.stats.tick(S::PhRepush, tr);
                 }
             }
@@ -510,13 +306,22 @@ fn worker<N: Rem>(sh: &Shared<N>, sink: &mut UnitSink<N>, sc: &mut super::edges:
         if pipe.gathered.load(Ordering::Acquire) == plan.slices.len() && pipe.jobs_left.load(Ordering::Acquire) == 0 {
             break;
         }
-        pipe.wait(&mut idle_spins);
+        wait(&mut idle_spins);
     }
     stop.1 = true;
-    for (k, n) in [S::RepushSegments, S::RepushRaw, S::RepushRecords, S::RepushGrown].into_iter().zip(rs.read) {
-        sink.stats.add(k, n);
-    }
     Ok(())
+}
+
+/// Nothing to take now: spin a little, then sleep a little.
+fn wait(spins: &mut u32) {
+    *spins += 1;
+    if *spins < 64 {
+        std::hint::spin_loop();
+    } else if *spins < 256 {
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
 }
 
 /// What the workers freed back to the OS (`par::collect_freed`), where the
@@ -538,7 +343,7 @@ fn mem_phase(s: &crate::settings::Settings, frame: u32, what: &str) {
 /// one sink each (`UnitSink`), no barrier but its end. Per route its state
 /// (touched states, segments), the frame's new transfers (global ids from
 /// the table's length on), the workers' stats.
-fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier<N>, plan: &Plan, prov: &Provisional<N>, spool: Option<&super::scratch::Scratch>) -> Result<(Vec<RouteState<N>>, XferTable<N>, Stats)> {
+fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier<N>, olds: Option<&Olds<N>>, plan: &Plan, prov: &Provisional<N>, spool: Option<&super::scratch::Scratch>) -> Result<(Vec<RouteState<N>>, XferTable<N>, Stats)> {
     let s = &*engine.run().settings;
     let workers = s.threads();
     let routes = Routes::default();
@@ -559,8 +364,7 @@ fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier
         jobs_left: AtomicUsize::new(0),
         failed: std::sync::atomic::AtomicBool::new(false),
     };
-    let index = crate::par::map(&front.old, workers, by_region);
-    let sh = Shared { engine, cx, plan, front, pipe: &pipe, routes: &routes, index: &index, spool };
+    let sh = Shared { engine, cx, plan, front, olds, pipe: &pipe, routes: &routes, spool };
     std::thread::scope(|scope| -> Result<()> {
         let handles: Vec<_> = sinks
             .iter_mut()
@@ -628,12 +432,12 @@ fn seal<N: Rem>(states: &mut [RouteState<N>], regions: &[Option<u32>], finals: &
 /// transfers flushed, the `waited` segments (of their regions) made final
 /// after the others; its bytes.
 #[allow(clippy::too_many_arguments)]
-fn edge_file_writer(dir: std::path::PathBuf, frame: u32, flush: super::edges::Flush, mut segs: Vec<super::edges::Segment>, waited: Vec<(u32, super::edges::Segment)>, src_index: Vec<(u32, Vec<u32>)>, finals: std::sync::Arc<FxHashMap<Key, Key>>, spool: Option<std::sync::Arc<super::scratch::Scratch>>, threads: usize) -> Result<std::thread::JoinHandle<Result<u64>>> {
+fn edge_file_writer(dir: std::path::PathBuf, frame: u32, flush: super::edges::Flush, mut segs: Vec<super::edges::Segment>, waited: Vec<(u32, super::edges::Segment)>, src_index: Vec<(u32, Vec<u32>)>, finals: FxHashMap<Key, Key>, spool: Option<super::scratch::Scratch>, threads: usize) -> Result<std::thread::JoinHandle<Result<u64>>> {
     Ok(std::thread::Builder::new().name("edge file".into()).spawn(move || -> Result<u64> {
         flush.write(&dir)?;
         segs.extend(crate::par::Pool::new(threads).map(waited.len(), |k| super::route::reencode(&waited[k].1, waited[k].0, &finals))?);
         drop(waited);
-        super::edges::write_file(&super::edges::file_path(&dir, frame), frame, segs, src_index, spool.as_deref())
+        super::edges::write_file(&super::edges::file_path(&dir, frame), frame, segs, src_index, spool.as_ref())
     })?)
 }
 
@@ -684,10 +488,8 @@ fn next_layer<N: Rem>(new: Vec<super::route::Sealed<N>>, frame: u32, threads: us
     Ok(Frontier { new: next, hulls, old: by })
 }
 
-/// ONE FORWARD FRAME: frame `cx.frame` from `front` (grown the frame before):
-/// the pipeline (`pipeline`), then the frame's end - keys made final, new
-/// shapes numbered, the routes sealed, the edge file written beside, the
-/// ladder's filter, the visited set absorbing, the next layer and its wins.
+/// ONE FORWARD FRAME: frame `cx.frame` from `front` (grown the frame before),
+/// through the `pipeline`, then the `frame_end`.
 pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx: WaveCtx<N>) -> Result<Wave<N>> {
     use std::time::Instant;
     let frame = cx.frame;
@@ -712,47 +514,64 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     st.set(S::OldIn, front.old_states() as u64);
     st.set_gb(S::RssStart, crate::metrics::current_rss_gb());
     // The segments wait in the SPOOL, not in memory.
-    let spool: Option<std::sync::Arc<super::scratch::Scratch>> = match cx.edges_dir {
+    let spool = match cx.edges_dir {
         Some(dir) => {
             std::fs::create_dir_all(dir)?;
-            Some(std::sync::Arc::new(super::scratch::Scratch::create(&dir.join(format!("f{frame:03}.spool")))?))
+            Some(super::scratch::Scratch::create(&dir.join(format!("f{frame:03}.spool")))?)
         }
         None => None,
     };
-    let plan = Plan::of(&front, cx.edges);
+    let olds = cx.edges.map(|files| Olds::new(&front.old, files, workers));
+    let plan = Plan::of(&front.new, olds.as_ref());
     let prov = Provisional::default();
     mem_phase(s, frame, "start");
     let t_pipeline = Instant::now();
-    let (mut states, fresh, stats) = pipeline(engine, &cx, &front, &plan, &prov, spool.as_deref())?;
-    let WaveCtx { visited, xfers, prunes, edges_dir, skeletons, check, .. } = cx;
+    let (routes, fresh, stats) = pipeline(engine, &cx, &front, olds.as_ref(), &plan, &prov, spool.as_ref())?;
     st.add_time(S::Wave, t_pipeline.elapsed());
     st.merge(&stats);
     st.set_idle(workers);
     st.set(S::Units, plan.units.len() as u64);
     st.set(S::Slices, plan.slices.len() as u64);
     // The frontier is spent: dropped before the frame's end builds the next.
-    drop(plan);
+    drop((plan, olds));
     drop(front);
     st.set_gb(S::RssWave, crate::metrics::current_rss_gb());
-    xfers.extend(fresh.pairs);
+    cx.xfers.extend(fresh.pairs);
     // The exited workers' buffers back before the frame's end allocates.
     collect();
-
     let t = Instant::now();
     let tl = st.tick_start();
-    let mut adds = KeyAdditions::default();
+    let end = frame_end(cx, routes, prov, spool, s, &mut st)?;
+    st.tick(S::PhEnd, tl);
+    collect();
+    mem_phase(s, frame, "the frame's end");
+    st.add_time(S::Layer, t.elapsed());
+    st.set_gb(S::RssEnd, crate::metrics::current_rss_gb());
+    st.set_gb(S::RssFile, crate::metrics::current_file_rss_gb());
+    st.set(S::EntriesOut, end.frontier.new.entries() as u64);
+    st.set(S::LanesOut, end.frontier.new.states());
+    Ok(Wave { stats: st, ..end })
+}
+
+/// THE FRAME'S END (the wave's outcome but its stats, `st`): keys made final
+/// (`prov`'s), new shapes numbered, the `routes` sealed, the edge file written
+/// beside (its segments in the `spool`), the ladder's filter, the visited set
+/// absorbing, the next layer and its wins.
+fn frame_end<N: Rem>(cx: WaveCtx<N>, mut routes: Vec<RouteState<N>>, prov: Provisional<N>, spool: Option<super::scratch::Scratch>, s: &crate::settings::Settings, st: &mut Stats) -> Result<Wave<N>> {
+    let WaveCtx { visited, xfers, prunes, frame, edges_dir, skeletons, check, .. } = cx;
+    let mut keys = KeyAdditions::default();
     let mut lap = Lap::start();
-    let finals = std::sync::Arc::new(finalize_keys(visited, &states, &prov, &mut adds));
+    let finals = finalize_keys(visited, &routes, &prov, &mut keys);
     st.lap(S::EndKeys, &mut lap);
     drop(prov);
     st.set(S::KeyBits, visited.keys.max_bits() as u64);
     st.set(S::KeyCodes, visited.keys.codes() as u64);
-    st.set(S::NewCodes, adds.codes.len() as u64);
-    let shapes_numbered = number_new_shapes(visited, &states);
-    let regions: Vec<Option<u32>> = states.iter().map(|r| visited.region(r.shape, r.slot)).collect();
-    st.set(S::Pushes, states.iter().map(|r| r.pushes).sum());
-    st.set(S::Touched, states.iter().map(|r| r.touched.len() as u64).sum());
-    let mut new = seal(&mut states, &regions, &finals, visited, frame, workers)?;
+    st.set(S::NewCodes, keys.codes.len() as u64);
+    let shapes = number_new_shapes(visited, &routes);
+    let regions: Vec<Option<u32>> = routes.iter().map(|r| visited.region(r.shape, r.slot)).collect();
+    st.set(S::Pushes, routes.iter().map(|r| r.pushes).sum());
+    st.set(S::Touched, routes.iter().map(|r| r.touched.len() as u64).sum());
+    let mut new = seal(&mut routes, &regions, &finals, visited, frame, s.threads())?;
     // The routes' touched tables, freed off their (exited) threads: back now.
     collect();
     mem_phase(s, frame, "the routes sealed (keys final, new and grown states)");
@@ -768,7 +587,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     // waited (the file's order by region is stable).
     let (mut segs, mut waited) = (Vec::new(), Vec::new());
     let mut src_index: Vec<(u32, Vec<u32>)> = Vec::new();
-    for (mut r, region) in states.into_iter().zip(&regions) {
+    for (mut r, region) in routes.into_iter().zip(&regions) {
         let Some(region) = *region else { continue };
         for (_, seg) in r.segs.iter().chain(&r.prov) {
             st.add(S::Bundles, seg.bundles as u64);
@@ -784,7 +603,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
         waited.extend(r.prov.into_iter().map(|s| (region, s.1)));
     }
     let edge_file = match edges_dir {
-        Some(dir) => Some(edge_file_writer(dir.to_path_buf(), frame, xfers.take_flush(), segs, waited, src_index, finals.clone(), spool.clone(), s.threads())?),
+        Some(dir) => Some(edge_file_writer(dir.to_path_buf(), frame, xfers.take_flush(), segs, waited, src_index, finals, spool, s.threads())?),
         None => None,
     };
     if let Some(f) = prunes.ladder {
@@ -799,7 +618,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     drop(parts);
     ensure!(up.held_new == 0, "frame {frame}: {} of the next layer's states the visited set held already", up.held_new);
     for (k, n) in [(S::AbsorbAdded, up.added), (S::AbsorbKept, up.kept), (S::AbsorbDecoded, up.decoded), (S::AbsorbMade, up.made)] {
-        st.set(k, n as u64);
+        st.set(k, n);
     }
     collect();
     st.lap(S::EndAbsorb, &mut lap);
@@ -817,20 +636,12 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     mem_phase(s, frame, "the next layer's wins decoded");
     st.set(S::Kept, next.new.states());
     st.set(S::Grown, next.old_states() as u64);
-    // The writers joined: the files are whole when the wave returns.
+    // Its writer joined: the file is whole when the wave returns.
     if let Some(h) = edge_file {
         st.set(S::EdgeBytes, h.join().map_err(|_| anyhow!("frame {frame}: the edge file's writer panicked"))??);
         st.lap(S::EndEdgeFile, &mut lap);
     }
-    st.tick(S::PhEnd, tl);
-    collect();
-    mem_phase(s, frame, "the frame's end");
-    st.add_time(S::Layer, t.elapsed());
-    st.set_gb(S::RssEnd, crate::metrics::current_rss_gb());
-    st.set_gb(S::RssFile, crate::metrics::current_file_rss_gb());
-    st.set(S::EntriesOut, next.new.entries() as u64);
-    st.set(S::LanesOut, next.new.states());
-    Ok(Wave { frontier: next, wins, stats: st, shapes: shapes_numbered, keys: adds })
+    Ok(Wave { frontier: next, wins, stats: Stats::default(), shapes, keys })
 }
 
 /// THE OBJECTS LADDER's filter (`prune::MarkFilter`) on the new and grown
@@ -877,255 +688,6 @@ fn mark_filter<N: Rem>(sealed: &mut [super::route::Sealed<N>], f: &crate::prune:
         sl.grown.retain(|_| *grown.next().expect("a verdict a state"));
     }
     Ok(())
-}
-
-/// A re-push unit's pushes by target (route, key): its cells' merged hulls,
-/// a run of `slots` by cell (moved to the end, capacity doubled, when full).
-#[derive(Default)]
-struct CellAccs<N: Rem> {
-    idx: rustc_hash2::FxHashMap<(u32, Key), u32>,
-    /// Per target: (route, key, cells), (its run's start, its capacity).
-    targets: Vec<(u32, Key, u64)>,
-    runs: Vec<(u32, u32)>,
-    slots: Vec<AccOf<N>>,
-}
-
-impl<N: Rem> CellAccs<N> {
-    fn clear(&mut self) {
-        self.idx.clear();
-        self.targets.clear();
-        self.runs.clear();
-        self.slots.clear();
-    }
-
-    /// Target (route, key)'s index (new: no cell yet).
-    fn target(&mut self, route: u32, key: Key) -> u32 {
-        let n = self.targets.len() as u32;
-        let t = *self.idx.entry((route, key)).or_insert(n);
-        if t == n {
-            self.targets.push((route, key, 0));
-            self.runs.push((self.slots.len() as u32, 0));
-        }
-        t
-    }
-
-    #[inline]
-    fn merge(&mut self, t: u32, c: u32, a: &AccOf<N>) {
-        let m = self.targets[t as usize].2;
-        let (start, cap) = self.runs[t as usize];
-        let rank = (m & ((1u64 << c) - 1)).count_ones();
-        if m >> c & 1 != 0 {
-            self.slots[(start + rank) as usize].merge(a);
-            return;
-        }
-        let len = m.count_ones();
-        let start = if len < cap {
-            start
-        } else {
-            let at = self.slots.len() as u32;
-            let cap = (cap * 2).clamp(4, 64);
-            self.slots.extend_from_within(start as usize..(start + len) as usize);
-            self.slots.resize((at + cap) as usize, AccOf::<N>::default());
-            self.runs[t as usize] = (at, cap);
-            at
-        };
-        let (s, r, l) = (start as usize, rank as usize, len as usize);
-        self.slots.copy_within(s + r..s + l, s + r + 1);
-        self.slots[s + r] = *a;
-        self.targets[t as usize].2 = m | 1u64 << c;
-    }
-}
-
-#[derive(Default)]
-struct RepushScratch<N: Rem> {
-    dec: super::edges::Decoder,
-    accs: CellAccs<N>,
-    /// Per segment target its unit target (`u32::MAX`: none yet), its full
-    /// cells.
-    t_of: Vec<u32>,
-    full: Vec<u64>,
-    /// Pushes by (hull, last pushed hull, transfer).
-    cache: crate::search::hull::PushCache<N>,
-    /// The segment's `shifts_of`, per offset its own (from, how many); its
-    /// groups' of them, per group its own (`MAX`: not asked yet).
-    shifts: Vec<Shift>,
-    of_offset: rustc_hash2::FxHashMap<u32, (usize, usize)>,
-    leaves: Vec<Shift>,
-    of_group: Vec<std::ops::Range<u32>>,
-    /// The segment's sources that are old entries (`join`).
-    joined: Vec<(u32, u32)>,
-    /// Segments read, their raw bytes, their edge records, the records whose
-    /// source (shape, key) is an old state's (`S::RepushSegments` on).
-    read: [u64; 4],
-}
-
-/// ONE RE-PUSH UNIT: segments `segs` (target region, its segment) of the
-/// edge file of the old layer `li`'s next frame `frame`, each read whole;
-/// their edges from the layer's old states push the grown hulls
-/// (`Hull::push_grown`: only where an image grows), level -1 dropping as at
-/// an emission. The pushes merge order-free, so it pushes what a read by
-/// source would. Returns the edges re-pushed.
-#[inline(never)]
-fn run_repush<N: Rem>(sh: &Shared<N>, u: u32, li: usize, frame: u32, segs: &[(u32, u32)], sink: &mut UnitSink<'_, N>, sc: &mut RepushScratch<N>) -> Result<u64> {
-    use crate::storage::cells::{NO_CELL_SLOT, SLOTS};
-    let (layer, by) = (&sh.front.old[li], &sh.index[li]);
-    let (visited, base): (&VisitedSet<N>, &XferTable<N>) = (sh.cx.visited, sh.cx.xfers);
-    let files = sh.cx.edges.expect("re-push units without the tree's edge files");
-    sink.begin(u);
-    sc.accs.clear();
-    let mut edges = 0u64;
-    for &(region, k) in segs {
-        let seg = files.segments(frame, region)[k as usize];
-        let blk = sc.dec.open(&seg)?;
-        sc.read[0] += 1;
-        sc.read[1] += seg.raw as u64;
-        sc.read[2] += blk.records_len() as u64;
-        let (t_shape, t_slot) = (visited.shape_hash(region / SLOTS), region % SLOTS);
-        let RepushScratch { accs, cache, t_of, full, shifts, of_offset, leaves, of_group, joined, read, .. } = sc;
-        join(layer, by, files.sources_of(frame, region), &blk.sources, joined);
-        if joined.is_empty() {
-            continue;
-        }
-        t_of.clear();
-        t_of.resize(blk.t_keys.len(), u32::MAX);
-        shifts.clear();
-        of_offset.clear();
-        leaves.clear();
-        of_group.clear();
-        of_group.resize(blk.groups.len(), u32::MAX..u32::MAX);
-        // The route (asked at the first push: one is made where there are),
-        // the cells level -1 drops.
-        let mut route = None;
-        let dropped = (0..64u32).filter(|&c| (t_slot != NO_CELL_SLOT || c == 0) && sink.minus_one_drop(t_shape, cells::cell(t_slot, c))).fold(0u64, |a, c| a | 1u64 << c);
-        // Per target its FULL cells: pushed into, they grow no more.
-        full.clear();
-        if let Some(table) = visited.table(region) {
-            let mut c = table.full();
-            full.extend(blk.t_keys.iter().map(|&k| c.seek(k)));
-        }
-        full.resize(blk.t_keys.len(), 0);
-        for source in joined.chunk_by(|a, b| a.0 == b.0) {
-            let entries = source.iter().map(|&(_, e)| &layer.entries[e as usize]);
-            // Its entries in the nine regions around the target slot: their
-            // grown cells, their first state.
-            let mut near = [(0u64, 0u32); 9];
-            for e in entries.clone() {
-                if let Some(at) = around(t_slot, e.region % SLOTS) {
-                    near[at] = (e.cells, e.first);
-                }
-            }
-            let run = blk.run(source[0].0);
-            read[3] += run.len() as u64;
-            for (g, t) in run {
-                let group = blk.groups[g as usize];
-                let grows = !full[t as usize];
-                if group.mask & grows == 0 {
-                    continue;
-                }
-                let of = &mut of_group[g as usize];
-                if of.start == u32::MAX {
-                    let (at, n) = *of_offset.entry(group.o).or_insert_with(|| {
-                        let at = shifts.len();
-                        shifts_of(t_slot, group.o, |x| shifts.push(x));
-                        (at, shifts.len() - at)
-                    });
-                    of.start = leaves.len() as u32;
-                    for x in &shifts[at..at + n] {
-                        let cells = group.mask & !dropped & x.cells;
-                        if cells != 0 {
-                            leaves.push(Shift { cells: super::bundle::shift(cells, x.k), ..*x });
-                        }
-                    }
-                    of.end = leaves.len() as u32;
-                }
-                let mut unit_t = t_of[t as usize];
-                for x in &leaves[of.start as usize..of.end as usize] {
-                    let (grown, first) = match near.get(x.at as usize) {
-                        Some(&n) => n,
-                        None => entries.clone().find(|e| e.region % SLOTS == x.slot).map_or((0, 0), |e| (e.cells, e.first)),
-                    };
-                    // Each grown cell's hull along the transfer.
-                    for s_local in bits(x.cells & grown & super::bundle::shift(grows, x.k)) {
-                        edges += 1;
-                        let [hull, was] = layer.hulls[first as usize + (grown & ((1u64 << s_local) - 1)).count_ones() as usize];
-                        let acc = cache.get(hull, was, group.x, |a| {
-                            hull.push_grown(&was, &base.pairs[group.x as usize], a);
-                        });
-                        if acc.is_empty() {
-                            continue;
-                        }
-                        if unit_t == u32::MAX {
-                            let route = *route.get_or_insert_with(|| sink.routes.id(t_shape, t_slot));
-                            unit_t = accs.target(route, blk.t_keys[t as usize]);
-                            t_of[t as usize] = unit_t;
-                        }
-                        accs.merge(unit_t, (s_local as i32 - x.k) as u32, acc);
-                    }
-                }
-            }
-        }
-    }
-    sink.repush_chunks(&sc.accs.targets, &sc.accs.runs, &sc.accs.slots);
-    Ok(edges)
-}
-
-/// The edges at one offset that leave one source SLOT (its place among the
-/// nine regions around the target's: `around`, else 9): their target
-/// `cells`, each one's source cell `k` after it (a group's: its source cells).
-#[derive(Clone, Copy)]
-struct Shift {
-    slot: u32,
-    at: u8,
-    cells: u64,
-    k: i32,
-}
-
-/// Grid region slot `s`'s place among the nine around `t` (3 x 3, row by row).
-#[inline]
-fn around(t: u32, s: u32) -> Option<usize> {
-    use crate::storage::cells::{NO_CELL_SLOT, PER_ROW};
-    let (dx, dy) = ((s % PER_ROW) as i32 - (t % PER_ROW) as i32, (s / PER_ROW) as i32 - (t / PER_ROW) as i32);
-    (t != NO_CELL_SLOT && s != NO_CELL_SLOT && dx.abs() <= 1 && dy.abs() <= 1).then(|| (3 * (dy + 1) + dx + 1) as usize)
-}
-
-/// The edges into target slot `t_slot` at offset `o`, by the source slot
-/// they leave: between grid regions one shift of the grid a slot
-/// (`bundle::shift_into`), into or out of `NO_CELL` one an edge.
-fn shifts_of(t_slot: u32, o: u32, mut f: impl FnMut(Shift)) {
-    let none = t_slot == cells::NO_CELL_SLOT;
-    let mut shift = |slot: u32, cells: u64, k: i32| f(Shift { slot, at: around(t_slot, slot).map_or(9, |at| at as u8), cells, k });
-    if o < super::bundle::TO_NONE && !none {
-        source_slots(t_slot, o, shift);
-    } else {
-        super::bundle::edges(if none { 1 } else { !0 }, t_slot, o, |c, _, s_cell| {
-            let (slot, local) = cells::slot_local(s_cell);
-            shift(slot, 1 << c, local as i32 - c as i32);
-        });
-    }
-}
-
-/// The source slots (at most four, grid regions) that edges at the
-/// cell-to-cell offset code `o` into target slot `t_slot` leave:
-/// `f(slot, the target cells whose source is there, the shift to them)`
-/// (`bundle::shift_into`).
-fn source_slots(t_slot: u32, o: u32, mut f: impl FnMut(u32, u64, i32)) {
-    use crate::storage::cells::{PER_ROW, SIDE};
-    let (dx, dy) = ((o >> 11) as i32 - 1024, (o & 2047) as i32 - 1024);
-    let (side, per_row) = (SIDE as i32, PER_ROW as i32);
-    // A target cell's source is the cell less the offset: the target
-    // region's cells less it span one or two columns and rows of regions.
-    let (x0, y0) = ((t_slot % PER_ROW) as i32 * side - dx, (t_slot / PER_ROW) as i32 * side - dy);
-    for ry in y0.div_euclid(side)..=(y0 + side - 1).div_euclid(side) {
-        for rx in x0.div_euclid(side)..=(x0 + side - 1).div_euclid(side) {
-            if !(0..per_row).contains(&rx) || !(0..per_row).contains(&ry) {
-                continue;
-            }
-            let sl = (ry * per_row + rx) as u32;
-            if let Some((inside, k)) = super::bundle::shift_into(t_slot, sl, o) {
-                f(sl, inside, k);
-            }
-        }
-    }
 }
 
 /// States decoded at a time at the frame's end (a chunk of a region's).
@@ -1229,18 +791,6 @@ struct Pipe<'a, N: Rem> {
 }
 
 impl<N: Rem> Pipe<'_, N> {
-    /// Nothing to take now: spin a little, then sleep a little.
-    fn wait(&self, spins: &mut u32) {
-        *spins += 1;
-        if *spins < 64 {
-            std::hint::spin_loop();
-        } else if *spins < 256 {
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_micros(50));
-        }
-    }
-
     /// GATHER the complete slices in order, one thread at a time: global ids
     /// for the pairs first met in each (tables up to `upto`: a function of
     /// the slice), the new routes, its chunks by route as jobs.
@@ -1428,46 +978,6 @@ mod tests {
                 "room {:?}: frame 0 is not the start",
                 s.room
             );
-        }
-    }
-
-    /// `source_slots` partitions a target region's cells as `source_cell`
-    /// does: every cell whose source is in a grid region is in exactly one
-    /// slot's mask, its source there at its index plus the slot's shift.
-    #[test]
-    fn source_slots_are_the_cells_sources() {
-        use crate::storage::bundle::{offset, source_cell};
-        use crate::storage::cells::{cell, slot_local, NO_CELL_SLOT, PER_ROW};
-        let mut v = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = || {
-            v ^= v << 13;
-            v ^= v >> 7;
-            v ^= v << 17;
-            v
-        };
-        for _ in 0..20000 {
-            let t_slot = (next() % (PER_ROW as u64 * PER_ROW as u64)) as u32;
-            let (dx, dy) = ((next() % 41) as i32 - 20, (next() % 41) as i32 - 20);
-            // The offset code of (dx, dy), from a target cell whose source is
-            // on the grid.
-            let g = cells::GRID;
-            let Some((t, sx, sy)) = (0..64).map(|c| cell(t_slot, c)).map(|t| (t, (t % g as u32) as i32 - dx, (t / g as u32) as i32 - dy)).find(|&(_, x, y)| (0..g).contains(&x) && (0..g).contains(&y)) else { continue };
-            let o = offset((sy * g + sx) as u32, t);
-            let mut seen = 0u64;
-            source_slots(t_slot, o, |sl, inside, k| {
-                assert!(sl != NO_CELL_SLOT && inside & seen == 0, "slot {sl}: cells twice");
-                seen |= inside;
-                for c in bits(inside) {
-                    let (ss, sloc) = slot_local(source_cell(cell(t_slot, c), o));
-                    assert_eq!((ss, sloc as i32), (sl, c as i32 + k), "target slot {t_slot} offset ({dx}, {dy}) cell {c}");
-                }
-            });
-            // The cells left out have their source off the grid.
-            for c in bits(!seen) {
-                let tc = cell(t_slot, c);
-                let (x, y) = ((tc % g as u32) as i32 - dx, (tc / g as u32) as i32 - dy);
-                assert!(!(0..g).contains(&x) || !(0..g).contains(&y), "target slot {t_slot} offset ({dx}, {dy}) cell {c}: its source ({x}, {y}) in no slot");
-            }
         }
     }
 }

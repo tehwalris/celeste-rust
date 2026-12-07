@@ -19,6 +19,11 @@ pub const OPEN: u8 = u8::MAX;
 /// node 0 would quietly be some unrelated constant.
 pub const UNBUILT: NodeId = NodeId::MAX;
 
+/// A fork's fragments: a `move`'s value, exact speed plus a remainder within
+/// one grid cell, spans at most two cells, and a boolean takes two values (a
+/// lane that spans more declines: `Op::ForkOk`).
+pub const FORK_WAYS: u8 = 2;
+
 /// OR-ed into a `splits` fragment index: that fragment with validity TRUE, for
 /// a DEAD fork whose fragments all give the same row (the OR of their
 /// validities is the lane covered).
@@ -70,7 +75,7 @@ pub enum Op<A: Arithmetic> {
     /// `c`, so the node has no data output and exists for its check (an error
     /// of the whole frame). A shape's lattice constants enter a kernel this way,
     /// and so do inputs read as a literal range so that lanes merge across it (a
-    /// fly fruit's `spd.y`/`rem.y`, a platform's `rem.x`).
+    /// fly fruit's `spd.y`/`rem.y`).
     Pin(Pinned<A>),
     /// THE UNKNOWN NUMBER. Not the full-range interval (interval arithmetic at
     /// the extremes raises): it stays unknown under every operation, a
@@ -121,7 +126,7 @@ pub enum Op<A: Arithmetic> {
     /// Does the lane's operand reach grid cell `c` (`Frag`'s validity)?
     FragOk(Cut, u8),
     /// `ForkOk(grid, n)`: does this lane's operand span at most `n` cells of
-    /// the grid (the fork's arity)? Otherwise the lane declines.
+    /// the grid (`FORK_WAYS`)? Otherwise the lane declines.
     ForkOk(Cut, u8),
     /// `NoWrap(x)`: did `x`'s exact result stay inside the arithmetic's range on
     /// this lane (`GraphArith::range_error`'s operations, points and intervals)?
@@ -141,7 +146,7 @@ pub enum Op<A: Arithmetic> {
     Same,
 }
 
-/// How a fork partitions its value (`trace::domain::Partition`).
+/// How a fork partitions its value.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Cut {
     /// At the integer floors: `flr` of each fragment is one number
@@ -172,7 +177,7 @@ pub enum Unknown {
     /// order minted.
     Atom(u32),
     /// A countdown's comparison (`Symbolic::countdown_atom`): three-valued,
-    /// never a merge refusal or an escape fork. Numbered with the atoms.
+    /// never a merge refusal. Numbered with the atoms.
     Countdown(u32),
     /// THE unknown an output widening writes (`Symbolic::unknown_bool_output`),
     /// one node, stored as `AV::UBool`.
@@ -186,9 +191,10 @@ pub enum Ty {
     Num,
     /// An interval: its two ends.
     Ival,
-    /// A boolean: its `val` plane, and a `known` plane (all-ones for an input).
+    /// A boolean: where it MUST hold, and where it MAY (an input decided on
+    /// every lane: one plane).
     Bool,
-    /// A boolean INPUT a lane may hold unknown: its `known` plane is read.
+    /// A boolean INPUT a lane may hold unknown: both planes are read.
     UBool,
 }
 
@@ -243,12 +249,10 @@ pub struct Graph<A: GraphArith> {
     nodes: Vec<Node<A>>,
     /// Parallel to `nodes`: each node's lane type (`type_of`).
     tys: Vec<Ty>,
-    /// rustc-hash 2 (1.1's Fx made probing dominate). Never iterated. Not
-    /// stored: a graph read back is only read (`add` asserts it).
+    /// Never iterated, not stored: a graph read back is only read (`add`
+    /// asserts it).
     #[serde(skip)]
-    intern: rustc_hash2::FxHashMap<Node<A>, NodeId>,
-    /// Per fork `d`, its fragment count (absent = 2).
-    fork_ways: Vec<u8>,
+    intern: rustc_hash::FxHashMap<Node<A>, NodeId>,
     /// Each input cell's type, recorded where made and carried through every
     /// rebuild (undeclared: a number). A tracer's arena renumbers its cells
     /// every frame (`frame::symbolize`), so a kind may change: the nodes are
@@ -256,14 +260,10 @@ pub struct Graph<A: GraphArith> {
     cell_kinds: std::collections::BTreeMap<u32, Ty>,
 }
 
-/// The most fragments one fork can have (a byte names a fragment).
-pub const MAX_WAYS: usize = 255;
-
 impl<A: GraphArith> Graph<A> {
-    /// An empty graph on the same fork grid and cell kinds.
+    /// An empty graph of the same cell kinds.
     pub fn like(&self) -> Self {
         Graph {
-            fork_ways: self.fork_ways.clone(),
             cell_kinds: self.cell_kinds.clone(),
             ..Default::default()
         }
@@ -348,25 +348,6 @@ impl<A: GraphArith> Graph<A> {
             Op::Div => !pos(args[1]),
             _ => false,
         }
-    }
-
-    /// Forget every fork's arity: a new frame's forks restart at 0.
-    pub fn reset_forks(&mut self) {
-        self.fork_ways.clear();
-    }
-
-    pub fn fork_ways(&self, d: u8) -> u8 {
-        self.fork_ways.get(d as usize).copied().unwrap_or(2)
-    }
-
-    /// Give fork `d` at least `ways` fragments. Monotone: each site's own
-    /// `ForkOk` bounds the lanes it admits.
-    pub fn set_fork_ways(&mut self, d: u8, ways: u8) {
-        debug_assert!(ways >= 1, "fork arity {ways}");
-        if self.fork_ways.len() <= d as usize {
-            self.fork_ways.resize(d as usize + 1, 2);
-        }
-        self.fork_ways[d as usize] = self.fork_ways[d as usize].max(ways);
     }
 
     pub fn add(&mut self, op: Op<A>, args: impl Into<Args>) -> NodeId {
@@ -455,10 +436,6 @@ impl<A: GraphArith> Graph<A> {
         self.nodes.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
     /// REBUILD into `out` the nodes `need` holds (every node for `None`),
     /// in id order (an operand before its user): each one `special`'s image
     /// of it from its operands' images, else `out.fold`ed from them. Returns
@@ -497,8 +474,7 @@ impl<A: GraphArith> Graph<A> {
     /// exact concretely and REFINE in Kleene (at `c` unknown: decided, not
     /// unknown): the value no longer reads `c`, and depends on it on no lane,
     /// so no error `c` would owe is lost (errors are derived from the folded
-    /// graph, `trace::error`), and a lane is only ever more decided
-    /// (`a_complement_rule_only_refines`).
+    /// graph, `trace::error`), and a lane is only ever more decided.
     pub fn fold(&mut self, op: Op<A>, args: impl Into<Args>) -> NodeId {
         self.folded(op, args.into())
     }
@@ -682,7 +658,7 @@ struct Class {
     nodes: usize,
     /// Per reading of its forks, where its nodes' images start in `images`,
     /// and the last cone imaged there.
-    readings: rustc_hash2::FxHashMap<Vec<u8>, (usize, u32)>,
+    readings: rustc_hash::FxHashMap<Vec<u8>, (usize, u32)>,
     images: Vec<NodeId>,
     /// Where the images of the configuration asked for last start.
     now: usize,
@@ -697,7 +673,7 @@ pub struct Cone {
 impl<'g, A: GraphArith> Specialized<'g, A> {
     pub fn new(of: &'g Graph<A>) -> Self {
         let mut s = Specialized { of, out: of.like(), place: Vec::with_capacity(of.len()), classes: Vec::new(), cones: 0 };
-        let mut index: rustc_hash2::FxHashMap<[u64; 4], u32> = Default::default();
+        let mut index: rustc_hash::FxHashMap<[u64; 4], u32> = Default::default();
         let mut reads: Vec<[u64; 4]> = Vec::new();
         for node in &of.nodes {
             let mut r = [0; 4];
@@ -864,7 +840,7 @@ mod tests {
                 both(op, &[x]);
             }
             for y in bools {
-                for op in [Op::And, Op::Or, Op::Eq] {
+                for op in [Op::And, Op::Or] {
                     both(op, &[x, y]);
                 }
                 for z in bools {

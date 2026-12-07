@@ -70,11 +70,6 @@ pub trait GraphArith: Arithmetic {
         (whole(iv.lo), whole(iv.hi))
     }
 
-    /// The most cells of `grid` (the floors, the values of `flr(x + 1/2)`)
-    /// a value of `iv` spans, at least 1, at most `u8::MAX`: a fork's arity.
-    fn spanned(grid: Cut, iv: Interval<Self>) -> i64 {
-        Self::cells(grid, iv).saturating_add(1).clamp(1, u8::MAX as i64)
-    }
     /// The whole numbers `iv` spans.
     fn floor_hull(iv: Interval<Self>) -> (i64, i64) {
         (Self::flr(iv.lo).to_f64() as i64, Self::flr(iv.hi).to_f64() as i64)
@@ -85,8 +80,9 @@ pub trait GraphArith: Arithmetic {
     fn alone_in_its_value(v: Self) -> bool;
     /// The kernel computing `roots` of `g`: its layouts and its LLVM IR
     /// (`transpile::asm`: the arithmetic's lowering of each node and its
-    /// lane layout).
-    fn compile_kernel(g: &Graph<Self>, roots: &[super::asm::Root], sym: &str, cut: super::asm::PartSize) -> anyhow::Result<(super::asm::Compiled, String)>;
+    /// lane layout), cut into parts of `part` instructions (`asm::compile`: the
+    /// kernels'; the tests also cut every one into parts of one).
+    fn compile_kernel(g: &Graph<Self>, roots: &[super::asm::Root], sym: &str, part: usize) -> anyhow::Result<(super::asm::Compiled, String)>;
     /// Can `op` leave the arithmetic's range (`NoWrap`, its own error,
     /// `trace::error`)? 16.16: `+ - * /`, negation and `abs` wrap or
     /// saturate. Doubles: `+ - * /` and `%` can leave the finite doubles
@@ -145,8 +141,8 @@ impl GraphArith for Fixed {
     fn alone_in_its_value(_v: Pico8Num) -> bool {
         true
     }
-    fn compile_kernel(g: &Graph<Fixed>, roots: &[super::asm::Root], sym: &str, cut: super::asm::PartSize) -> anyhow::Result<(super::asm::Compiled, String)> {
-        super::asm::compile_fixed(g, roots, sym, cut)
+    fn compile_kernel(g: &Graph<Fixed>, roots: &[super::asm::Root], sym: &str, part: usize) -> anyhow::Result<(super::asm::Compiled, String)> {
+        super::asm::compile_fixed(g, roots, sym, part)
     }
     fn range_error(op: &Op<Fixed>) -> bool {
         matches!(op, Op::Add | Op::Sub | Op::Neg | Op::Abs | Op::Mul | Op::Div)
@@ -187,8 +183,8 @@ impl GraphArith for Float {
     fn alone_in_its_value(v: LuaF64) -> bool {
         v.value() != 0.0
     }
-    fn compile_kernel(g: &Graph<Float>, roots: &[super::asm::Root], sym: &str, cut: super::asm::PartSize) -> anyhow::Result<(super::asm::Compiled, String)> {
-        super::asm::compile_float(g, roots, sym, cut)
+    fn compile_kernel(g: &Graph<Float>, roots: &[super::asm::Root], sym: &str, part: usize) -> anyhow::Result<(super::asm::Compiled, String)> {
+        super::asm::compile_float(g, roots, sym, part)
     }
     fn range_error(op: &Op<Float>) -> bool {
         matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem)

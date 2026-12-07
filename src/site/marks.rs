@@ -230,7 +230,7 @@ mod tests {
         let dir = crate::testutil::TestDir::new("ui-marks");
         std::fs::create_dir_all(&dir).unwrap();
         let save = |name: &str, rows: &[((u64, u64), u32, u64, u16)]| {
-            let mut v = crate::frame::Visited::<celeste_core::arith::Fixed>::new(Default::default());
+            let mut v = crate::frame::Reached::<celeste_core::arith::Fixed>::new(Default::default());
             for &(key, cell, shape, deadline) in rows {
                 v.insert_until(shape, key, cell, deadline);
             }

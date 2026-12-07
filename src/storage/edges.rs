@@ -454,7 +454,7 @@ impl<N: Rem> EdgeStore<N> {
     /// 1`): `(k, target, transfer)` for `sources[k]`, read from the target
     /// regions the frame's source index names for the sources' regions.
     pub(crate) fn out_of(&self, frame: u32, sources: &[Sk], threads: usize) -> Result<Vec<(usize, Sk, u32)>> {
-        let mut wanted: rustc_hash2::FxHashMap<(u32, super::visited::Key), Vec<(u32, usize)>> = Default::default();
+        let mut wanted: rustc_hash::FxHashMap<(u32, super::visited::Key), Vec<(u32, usize)>> = Default::default();
         let mut regions: Vec<u32> = Vec::new();
         for (k, s) in sources.iter().enumerate() {
             wanted.entry((s.shape(), s.key)).or_default().push((s.cell(), k));
@@ -509,7 +509,7 @@ pub(crate) fn discard_after(dir: &Path, last: u32) -> Result<()> {
 /// segments of one frame and its source index.
 #[cfg(test)]
 pub(crate) fn segments_of(edges: &[(Sk, Sk, u32)]) -> Result<(Vec<Segment>, Vec<(u32, Vec<u32>)>)> {
-    let mut by: std::collections::BTreeMap<u32, rustc_hash2::FxHashMap<(u32, super::visited::Key, u32, u32, super::visited::Key), u64>> = Default::default();
+    let mut by: std::collections::BTreeMap<u32, rustc_hash::FxHashMap<(u32, super::visited::Key, u32, u32, super::visited::Key), u64>> = Default::default();
     let mut sources: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
     for &(s, t, x) in edges {
         let o = bundle::offset(s.cell(), t.cell());

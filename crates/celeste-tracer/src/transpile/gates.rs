@@ -42,14 +42,24 @@ pub struct Gates<L> {
     pub declines: Option<u32>,
 }
 
-impl Gate<u32> {
-    fn reads(self) -> impl Iterator<Item = u32> {
+impl<V: Copy> Gate<V> {
+    fn reads(self) -> impl Iterator<Item = V> {
         let (x, y) = match self {
             Gate::And(x, y) | Gate::Or(x, y) => (Some(x), Some(y)),
             Gate::Not(x) => (Some(x), None),
             Gate::Every => (None, None),
         };
         x.into_iter().chain(y)
+    }
+
+    /// The same gate of `f`'s operands.
+    fn map<W>(self, f: impl Fn(V) -> W) -> Gate<W> {
+        match self {
+            Gate::And(x, y) => Gate::And(f(x), f(y)),
+            Gate::Or(x, y) => Gate::Or(f(x), f(y)),
+            Gate::Not(x) => Gate::Not(f(x)),
+            Gate::Every => Gate::Every,
+        }
     }
 }
 
@@ -69,12 +79,7 @@ impl<L> Gates<L> {
         let mut placed = Vec::with_capacity(gates.len());
         for (k, g) in (0..).zip(&gates) {
             let at = |v: u32| slot[v as usize];
-            let of = match *g {
-                Gate::And(x, y) => Gate::And(at(x), at(y)),
-                Gate::Or(x, y) => Gate::Or(at(x), at(y)),
-                Gate::Not(x) => Gate::Not(at(x)),
-                Gate::Every => Gate::Every,
-            };
+            let of = g.map(at);
             // (An operand read twice is freed once.)
             let mut done: Vec<u32> = g.reads().filter(|v| last[v] == k).map(at).collect();
             done.dedup();
@@ -161,11 +166,7 @@ impl Gates<(NodeId, Plane)> {
         let mut stack: Vec<(NodeId, Plane)> = errors.keys().map(|e| (*e, Plane::May)).collect();
         while let Some(at) = stack.pop() {
             if need.insert(at) {
-                match logic(at) {
-                    Some(Gate::And(x, y) | Gate::Or(x, y)) => stack.extend([x, y]),
-                    Some(Gate::Not(x)) => stack.push(x),
-                    Some(Gate::Every) | None => {}
-                }
+                stack.extend(logic(at).into_iter().flat_map(Gate::reads));
             }
         }
         let mut m = Maker::default();
@@ -173,10 +174,8 @@ impl Gates<(NodeId, Plane)> {
         // (Ascending: a node after its operands.)
         for at in need {
             let value = match logic(at) {
-                Some(Gate::And(x, y)) => m.gate(Gate::And(v[&x], v[&y])),
-                Some(Gate::Or(x, y)) => m.gate(Gate::Or(v[&x], v[&y])),
-                Some(Gate::Not(x)) => m.gate(Gate::Not(v[&x])),
-                Some(Gate::Every) | None => m.leaf(g, at),
+                Some(gate) => m.gate(gate.map(|x| v[&x])),
+                None => m.leaf(g, at),
             };
             v.insert(at, value);
         }
@@ -195,13 +194,7 @@ impl Gates<(NodeId, Plane)> {
             V::Gate(i) => m.leaves.len() as u32 + i,
             V::Const(_) => unreachable!("a gate folds its constants"),
         };
-        let gates = m.gates.iter().map(|g| match *g {
-            Gate::And(x, y) => Gate::And(place(x), place(y)),
-            Gate::Or(x, y) => Gate::Or(place(x), place(y)),
-            Gate::Not(x) => Gate::Not(place(x)),
-            Gate::Every => Gate::Every,
-        });
-        let mut gates: Vec<Gate<u32>> = gates.collect();
+        let mut gates: Vec<Gate<u32>> = m.gates.iter().map(|g| g.map(place)).collect();
         let declines = match declines {
             V::Const(false) => None,
             V::Const(true) => {

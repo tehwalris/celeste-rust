@@ -77,9 +77,6 @@ impl<A: GraphArith> FrameOut<A> {
 
 pub struct Frame<A: GraphArith> {
     pub forks: u8,
-    /// The forks' arities AS TRACED (a later frame overwrites the arena's;
-    /// `lower::bind` installs these).
-    pub fork_ways: Vec<u8>,
     pub outs: Vec<FrameOut<A>>,
     /// THE RAISE ROW's liveness: the OR of the path guards at every
     /// `Interp::poison` site (`false` where nothing raises). Not in `outs`: a
@@ -204,7 +201,6 @@ fn trace<A: GraphArith>(it: &mut Interp<Symbolic<A>>, chunks: &Chunks<A>, base: 
     // A fresh frame: nothing an earlier trace (one that failed part-way
     // included) accumulated survives.
     it.d.frame = Default::default();
-    it.d.graph.reset_forks();
     it.raised.clear();
     it.arc_capture = widen;
     symbolize(&mut it.d, &mut st, &slots, spec)?;
@@ -255,12 +251,11 @@ fn trace<A: GraphArith>(it: &mut Interp<Symbolic<A>>, chunks: &Chunks<A>, base: 
     for (o, e) in outs.iter_mut().zip(derived) {
         o.error = it.d.graph.fold(Op::Or, vec![o.error, e]);
     }
-    let fork_ways: Vec<u8> = (0..it.d.frame.forks).map(|d| it.d.graph.fork_ways(d)).collect();
     let mut raise = it.d.boolean(false);
     for (g, _) in &it.raised {
         raise = it.d.or(&raise, g);
     }
-    Ok(Frame { forks: it.d.frame.forks, fork_ways, outs, raise, inputs: spec.inputs.to_vec() })
+    Ok(Frame { forks: it.d.frame.forks, outs, raise, inputs: spec.inputs.to_vec() })
 }
 
 /// A finished path of the frame as an outcome: its absent-as-zero fields
@@ -295,7 +290,10 @@ fn finish_outcome<A: GraphArith>(it: &mut Interp<Symbolic<A>>, mut s: State<Symb
             // The canonical output unknown: the same uniform `AV::UBool` in every
             // body, so no root.
             Some(Value::Bool(b)) if shapes::is_button(&block, c) || d.is_unknown_output(*b) => unknown.push(c),
-            Some(Value::Bool(b)) => fields.push((c, *b, Ty::Bool)),
+            Some(Value::Bool(b)) => {
+                ensure!(!d.reads_unknown_atom(b), "{}: stored undecided (it reads an unknown atom)", slots.name(c));
+                fields.push((c, *b, Ty::Bool))
+            }
             // The column's engine TYPE, asked of the graph: writing an interval as
             // a number would be an unchecked narrowing.
             Some(Value::Num(n)) => fields.push((c, *n, if d.is_interval(n) || ival_always.contains(&c) { Ty::Ival } else { Ty::Num })),

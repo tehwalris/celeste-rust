@@ -197,7 +197,7 @@ fn put_column(out: &mut Vec<u8>, v: &[u64], n: usize) {
 /// A bundle (24 B) naming its target and source by their index in lists: a
 /// `Part`'s, or a block's dictionaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Ub {
+pub(crate) struct Record {
     pub(crate) t: u32,
     pub(crate) s: u32,
     pub(crate) x: u32,
@@ -212,7 +212,7 @@ pub(crate) struct Ub {
 pub(crate) struct Part<'a> {
     pub(crate) targets: &'a [(Key, u64)],
     pub(crate) sources: &'a [(u32, Key)],
-    pub(crate) bundles: &'a [Ub],
+    pub(crate) bundles: &'a [Record],
     pub(crate) new_x: u32,
     pub(crate) x_ids: &'a [u32],
 }
@@ -222,10 +222,10 @@ pub(crate) struct Part<'a> {
 pub(crate) struct Encoder {
     /// The block's targets and sources numbered as met; per part's target
     /// its number, then its rank (`NONE`: not the block's).
-    t_id: rustc_hash2::FxHashMap<Key, u32>,
+    t_id: rustc_hash::FxHashMap<Key, u32>,
     t_keys: Vec<(Key, u32)>,
     t_of: Vec<u32>,
-    s_id: rustc_hash2::FxHashMap<(u32, Key), u32>,
+    s_id: rustc_hash::FxHashMap<(u32, Key), u32>,
     sources: Vec<((u32, Key), u32)>,
     /// The part's sources' numbers, each bundle's.
     s_of: Vec<u32>,
@@ -393,7 +393,7 @@ impl Encoder {
 /// `bundles` (distinct) as a part: its targets, sources and bundles.
 #[cfg(test)]
 #[allow(clippy::type_complexity)]
-pub(crate) fn part_of(bundles: &[Bundle]) -> (Vec<(Key, u64)>, Vec<(u32, Key)>, Vec<Ub>) {
+pub(crate) fn part_of(bundles: &[Bundle]) -> (Vec<(Key, u64)>, Vec<(u32, Key)>, Vec<Record>) {
     let (mut targets, mut sources): (Vec<(Key, u64)>, Vec<(u32, Key)>) = bundles.iter().map(|b| ((b.t_key, 0), (b.s_shape, b.s_key))).unzip();
     targets.sort_unstable();
     targets.dedup();
@@ -401,8 +401,8 @@ pub(crate) fn part_of(bundles: &[Bundle]) -> (Vec<(Key, u64)>, Vec<(u32, Key)>, 
     sources.sort_unstable();
     sources.dedup();
     sources.reverse();
-    let ubs = bundles.iter().map(|b| Ub { t: targets.binary_search_by(|x| (b.t_key, 0).cmp(x)).unwrap() as u32, s: sources.binary_search_by(|x| (b.s_shape, b.s_key).cmp(x)).unwrap() as u32, x: b.x, o: b.o, mask: b.mask }).collect();
-    (targets, sources, ubs)
+    let records = bundles.iter().map(|b| Record { t: targets.binary_search_by(|x| (b.t_key, 0).cmp(x)).unwrap() as u32, s: sources.binary_search_by(|x| (b.s_shape, b.s_key).cmp(x)).unwrap() as u32, x: b.x, o: b.o, mask: b.mask }).collect();
+    (targets, sources, records)
 }
 
 /// A block, its dictionaries and groups read; its records (a source's
@@ -468,11 +468,11 @@ impl<'a> Block<'a> {
     }
 
     /// Every record, by source.
-    pub(crate) fn records(&self, mut f: impl FnMut(&Ub)) {
+    pub(crate) fn records(&self, mut f: impl FnMut(&Record)) {
         for s in 0..self.sources.len() as u32 {
             for (g, t) in self.run(s) {
                 let Group { mask, o, x } = self.groups[g as usize];
-                f(&Ub { s, t, x, o, mask });
+                f(&Record { s, t, x, o, mask });
             }
         }
     }
@@ -555,10 +555,10 @@ mod tests {
             let mut shuffled = bundles.clone();
             shuffled.sort_unstable_by_key(|b| b.t_key.1.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b.s_key.1);
             let mut raw = Vec::new();
-            let (targets, sources, ubs) = part_of(&shuffled);
+            let (targets, sources, records) = part_of(&shuffled);
             // In two parts, of one list each.
             let part = |bundles| Part { targets: &targets, sources: &sources, bundles, new_x: u32::MAX, x_ids: &[] };
-            let parts = [part(&ubs[..n / 3]), part(&ubs[n / 3..])];
+            let parts = [part(&records[..n / 3]), part(&records[n / 3..])];
             assert_eq!(enc.encode(&parts, |_| true, &mut raw).unwrap(), (bundles.len() as u32, bundles.iter().map(|b| b.mask.count_ones() as u64).sum()));
             let blk = Block::open(&raw).unwrap();
             let mut got = Vec::new();

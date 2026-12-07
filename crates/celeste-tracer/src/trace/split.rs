@@ -94,10 +94,10 @@ fn settle_error<A: GraphArith>(d: &mut Symbolic<A>, mut o: Lite) -> Lite {
     o
 }
 
-/// Where a split of condition `c` cuts: the lowest comparison (or unknown
-/// atom) under it a lane can hold both ways; `c` itself if none.
+/// Where a split of condition `c`, which a lane can hold both ways, cuts: the
+/// lowest comparison (or unknown atom) under it a lane can.
 fn split_atom<A: GraphArith>(d: &Symbolic<A>, c: NodeId) -> NodeId {
-    d.first_undecided(c)[1].unwrap_or(c)
+    d.first_undecided(c)[1].expect("an undecidable condition reads an undecidable comparison or atom")
 }
 
 /// `MayErr::may`'s bound on the cases it opens under one error.

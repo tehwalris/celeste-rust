@@ -21,7 +21,7 @@ use celeste_core::pico8_num::Pico8Num as P8;
 use celeste_engine::runtime2::{Col, AV};
 
 use crate::compiled::asm_kernel::{pack_input, KernelLanes};
-use crate::transpile::asm::{compile, compile_and_load, AsmCtx, CollisionEnv, Compiled, Loaded, PartSize, Root};
+use crate::transpile::asm::{compile, AsmCtx, CollisionEnv, Compiled, Loaded, Root};
 use crate::transpile::graph::{Cut, Graph, NodeId, Op, Ty, Unknown};
 
 /// A tiny deterministic PRNG (splitmix64), so the tests need no `rand`.
@@ -288,10 +288,9 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
                 _ => tri(A::le(bh, al), A::lt(ah, bl)),
             }
         }
-        // Booleans: equal planes where both are known. Numbers: the cart's
-        // `==`. Intervals: decided on two points, or two boxes apart.
+        // Numbers: the cart's `==`. Intervals: decided on two points, or two
+        // boxes apart.
         Op::Eq => match (arg(0)?, arg(1)?) {
-            (V::B(p, pk), V::B(q, qk)) => V::B(p == q && pk && qk, pk && qk),
             (V::N(x), V::N(y)) => V::B(A::num_eq(x, y), true),
             (x, y) => {
                 let (x, y) = (as_ival(x), as_ival(y));
@@ -411,8 +410,16 @@ fn roots_of(nodes: &[NodeId]) -> Vec<Root> {
     nodes.iter().map(|n| Root::from(*n)).collect()
 }
 
+/// The kernel `sym`, compiled, from its IR.
+pub(super) fn load((mut compiled, ll): (Compiled, String), sym: &str) -> (Compiled, Loaded) {
+    let (code, _) = crate::transpile::asm::build(&ll, sym).expect("build");
+    compiled.built(&code);
+    (compiled, Loaded::of(&code, sym, sym).expect("load"))
+}
+
 fn build<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, Loaded) {
-    compile_and_load(g, &roots_of(roots), &format!("kernel_{tag}")).expect("compile and load")
+    let sym = format!("kernel_{tag}");
+    load(compile(g, &roots_of(roots), &sym).expect("compile"), &sym)
 }
 
 /// `build` with the body CUT into parts of one instruction (`llvm::parts`):
@@ -420,9 +427,9 @@ fn build<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, 
 /// buffer, in its own type.
 fn build_cut<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, Loaded) {
     let sym = format!("kernel_{tag}_cut");
-    let (compiled, ll) = crate::transpile::asm::compile_cut(g, &roots_of(roots), &sym, PartSize { part: 1, above: 0 }).expect("compile");
-    assert!(ll.contains(&format!("@{sym}.p1(")), "{tag}: the body is cut into parts");
-    crate::transpile::asm::load(compiled, &ll, &sym).expect("build and load")
+    let compiled = A::compile_kernel(g, &roots_of(roots), &sym, 1).expect("compile");
+    assert!(compiled.1.contains(&format!("@{sym}.p1(")), "{tag}: the body is cut into parts");
+    load(compiled, &sym)
 }
 
 /// Run up to sixteen lanes (`rows[j]`: lane `j`'s cells); the output buffer.
@@ -711,7 +718,7 @@ fn the_boolean_layer_is_bit_exact<A: TestArith>() {
         roots.push(g.add(Op::Known, vec![p]));
         roots.push(g.add(Op::Sel, vec![p, x, y]));
         for &q in &leaves {
-            for op in [Op::And, Op::Or, Op::Eq] {
+            for op in [Op::And, Op::Or] {
                 roots.push(g.add(op, vec![p, q]));
             }
             for &r in &leaves {

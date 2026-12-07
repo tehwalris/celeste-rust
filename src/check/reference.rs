@@ -60,7 +60,7 @@ mod tests {
         let run = Run::new(&s, crate::abstraction::Level::parse("r0sxf").expect("level"));
         let base = crate::testutil::TestDir::new("reference-fruit");
         let (kernels, to) = (base.join("kernels"), 6);
-        let engine = crate::compiled::FrameEngine::new(&run).expect("kernels");
+        let engine = crate::compiled::Kernels::<P8>::new(&run);
         crate::frame::forward_run(&engine, vec![ReferenceEngine::<P8>::new(&s).expect("engine").initial().expect("the start")], &kernels, to).expect("the kernels' forward");
         let (lines, bad) = compare::<P8>(&kernels, &run, to, &base.join("reference"), RefFrameStep::<P8>::new(&run).expect("engines")).expect("compare");
         // A step's lines: its states, hulls and edges (the start's no edges).

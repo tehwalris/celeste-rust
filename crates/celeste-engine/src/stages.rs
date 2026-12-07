@@ -109,8 +109,3 @@ pub fn flush() {
 pub fn take() -> ([u64; N], [u64; N]) {
     (std::array::from_fn(|k| NS[k].swap(0, Ordering::Relaxed)), std::array::from_fn(|k| CALLS[k].swap(0, Ordering::Relaxed)))
 }
-
-/// Every stage with time or calls: `name ms/calls` (a count: `name n`).
-pub fn line(t: &([u64; N], [u64; N])) -> String {
-    (0..N).filter(|&k| t.0[k] != 0 || t.1[k] != 0).map(|k| if t.0[k] == 0 { format!("{} {}", NAMES[k], t.1[k]) } else { format!("{} {:.1}ms/{}", NAMES[k], t.0[k] as f64 / 1e6, t.1[k]) }).collect::<Vec<_>>().join(" ")
-}

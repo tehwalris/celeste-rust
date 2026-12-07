@@ -51,9 +51,6 @@ impl Level {
         let mut rest = s
             .strip_prefix("r0sx")
             .ok_or_else(|| format!("level {spec:?}: expected r0sx[f][n][o] (the remainder is the arcs', the speed exact)"))?;
-        if rest.contains('h') {
-            return Err(format!("level {spec:?}: `h` was removed: held buttons are widened at every level (plans/correctness.md C7)"));
-        }
         let mut flag = |c: char| -> bool {
             match rest.strip_prefix(c) {
                 Some(t) => {
@@ -64,9 +61,6 @@ impl Level {
             }
         };
         let level = Level { fruit: flag('f'), floors_near: flag('n'), bob_exact: flag('o') };
-        if rest.contains('p') {
-            return Err(format!("level {spec:?}: `p` (widened platforms) was removed: platforms are exact (plans/correctness.md C13)"));
-        }
         if !rest.is_empty() {
             return Err(format!("level {spec:?}: unexpected {rest:?} (flags are f, n, o in that order)"));
         }
@@ -692,7 +686,8 @@ pub enum Lit<N> {
 /// interpreter decides what each `Stored` checks, owes and writes, and in
 /// which order (the tracer's node order follows it); a target says what a
 /// value, a check and an obligation are in its terms. `e` is the entry, `c` a
-/// slot's cell of the target's block. An `Err` is a modelling surprise (the tracer refuses; the block side panics).
+/// slot's cell of the target's block. An `Err` is a modelling surprise (the
+/// tracer refuses; the block side panics).
 pub trait Widener {
     type Val;
     type N: Arithmetic;
@@ -961,21 +956,10 @@ mod tests {
         // `o`: the bob alone exact, every other widening as in `r0sx`.
         let (exact, o) = (Level::EXACT, Level::parse("r0sxo").unwrap());
         assert_eq!(exact.entries().filter(|e| !o.has(e.flag)).map(|e| e.name).collect::<Vec<_>>(), ["strawberry bob"]);
-        // `h` is gone: the buttons are widened at every level.
-        for spec in ["r0sxh", "r0sxhn", "r0sxnh", "r0sxfhn"] {
-            let e = Level::parse(spec).expect_err("`h`");
-            assert!(e.contains("`h` was removed: held buttons are widened at every level (plans/correctness.md C7)"), "{e}");
-        }
-        // Only the `r0sx` prefix parses.
-        assert!(Level::parse("r1sx").is_err());
-        assert!(Level::parse("rxsx").is_err());
-        assert!(Level::parse("r0s16").is_err());
-        assert!(Level::parse("y2r0sx").is_err());
-        assert!(Level::parse("r0sxb").is_err(), "floors unknown `b` is gone");
-        assert!(Level::parse("r0sxnf").is_err(), "flags in order");
-        for spec in ["r0sxnp", "r0sxfp", "r0sxp"] {
-            let e = Level::parse(spec).expect_err("`p` is gone");
-            assert!(e.contains("`p` (widened platforms) was removed: platforms are exact"), "{spec}: {e}");
+        // Another prefix, a flag there is none of (`h`, `p` and `b` were),
+        // flags out of order.
+        for spec in ["r1sx", "rxsx", "r0s16", "y2r0sx", "r0sxh", "r0sxhn", "r0sxb", "r0sxnp", "r0sxnf"] {
+            assert!(Level::parse(spec).is_err(), "{spec}");
         }
     }
 

@@ -32,7 +32,7 @@ pub struct CheckArgs {
     frames: u32,
 }
 
-/// `rewrite l1` under the run's settings `cfg`, in its arithmetic.
+/// `rewrite l1` under the run's settings `cfg`.
 pub fn run(cfg: &Settings, c: Command) -> Result<()> {
     match c {
         Command::Table => {
@@ -43,8 +43,7 @@ pub fn run(cfg: &Settings, c: Command) -> Result<()> {
         }
         Command::Check(a) => {
             let bytes = celeste_rust::concrete::read_inputs(&a.inputs)?;
-            let rep = celeste_rust::with_arith!(cfg.arith, N => level_minus_one::check_route::<N>(&bytes, a.frames, cfg)?);
-            print!("{rep}");
+            print!("{}", level_minus_one::check_route(&bytes, a.frames, cfg)?);
             Ok(())
         }
     }

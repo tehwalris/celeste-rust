@@ -18,7 +18,7 @@ use crate::settings::Run;
 use crate::trace::lower::{LoweredFrame, Walked};
 use crate::trace::start::Start;
 use crate::trace::walk::Region;
-use crate::transpile::asm::{Compiled, PartSize, Read, Root, SYM};
+use crate::transpile::asm::{Compiled, Read, Root, SYM};
 use crate::transpile::garith::GraphArith;
 use crate::transpile::gates::{Gates, Plane};
 use crate::transpile::graph::{NodeId, Ty};
@@ -36,8 +36,8 @@ pub trait Traced: GraphArith {
     fn lower(walked: Walked<Self>, threads: usize) -> Result<Vec<LoweredFrame<Self>>>;
     /// The kernels of `frames` (with their places in the set) as ONE FUNCTION
     /// (`transpile::share`): their recipes, the code's fields still to come
-    /// (`Compiled::built`), and its IR, cut into parts by `cut`.
-    fn emit(frames: &[(usize, &LoweredFrame<Self>)], cut: PartSize) -> Result<(Vec<Recipe<Self>>, String)>;
+    /// (`Compiled::built`), and its IR.
+    fn emit(frames: &[(usize, &LoweredFrame<Self>)]) -> Result<(Vec<Recipe<Self>>, String)>;
 }
 
 macro_rules! traced {
@@ -47,13 +47,13 @@ macro_rules! traced {
                 Start::of(run)
             }
             fn walk(start: &Start<Self>, threads: usize) -> Result<Walked<Self>> {
-                Walked::of(crate::trace::walk::room_constant_lattice(start, threads)?)
+                crate::trace::walk::room_constant_lattice(start, threads)
             }
             fn lower(walked: Walked<Self>, threads: usize) -> Result<Vec<LoweredFrame<Self>>> {
                 crate::trace::lower::lower(walked, threads)
             }
-            fn emit(frames: &[(usize, &LoweredFrame<Self>)], cut: PartSize) -> Result<(Vec<Recipe<Self>>, String)> {
-                emit_function(frames, cut)
+            fn emit(frames: &[(usize, &LoweredFrame<Self>)]) -> Result<(Vec<Recipe<Self>>, String)> {
+                emit_function(frames)
             }
         }
     )*};
@@ -184,7 +184,7 @@ pub fn kernel_name(shape: u64, si: usize) -> String {
 /// THE KERNELS OF `frames` AS ONE FUNCTION: their recipes and its IR. It
 /// stores every root any of them has; each recipe's slots are its own roots',
 /// where the function puts them.
-fn emit_function<N: GraphArith>(frames: &[(usize, &LoweredFrame<N>)], cut: PartSize) -> Result<(Vec<Recipe<N>>, String)> {
+fn emit_function<N: GraphArith>(frames: &[(usize, &LoweredFrame<N>)]) -> Result<(Vec<Recipe<N>>, String)> {
     let (graph, maps) = crate::transpile::share::one_graph(&frames.iter().map(|f| f.1).collect::<Vec<_>>())?;
     let slots: Vec<_> = frames.iter().map(|(_, f)| root_slots(&f.bodies)).collect();
     let mut roots = Roots::default();
@@ -194,7 +194,7 @@ fn emit_function<N: GraphArith>(frames: &[(usize, &LoweredFrame<N>)], cut: PartS
             roots.add(Root { node: map[*n as usize], read: if *plane == Plane::May { Read::May } else { Read::Logic } });
         }
     }
-    let (compiled, ll) = crate::transpile::asm::compile_cut(&graph, &roots.roots, SYM, cut).with_context(|| {
+    let (compiled, ll) = crate::transpile::asm::compile(&graph, &roots.roots, SYM).with_context(|| {
         let whose: Vec<String> = frames.iter().map(|(si, f)| format!("{si} (hash {:#x}, region {:?}: {} fused nodes, {} bodies)", f.node.0, f.node.1, f.fused.len(), f.bodies.len())).collect();
         format!("assembling shape {}", whose.join(" and shape "))
     })?;

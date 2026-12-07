@@ -56,7 +56,7 @@ checks that they agree. The table below is GENERATED
   undecided select survives folding (`split::split_undecided_selects`).
 - **The reference engine as a frame step** reads a row as the level's
   kernels do, through the same input side (`widen::read_inputs` over its
-  domain: `Domain::read_both_ways` ..., each case on the path's cursor):
+  domain: `Domain::read_known_else_both` ..., each case on the path's cursor):
   the buttons' memory, `f` and `n` forked per path. The concrete search's
   own steps read no level: the buttons and the jump buffer as the cart
   keeps them.
@@ -178,7 +178,7 @@ input, never a stored value); the concrete search's seeded view
   states. A constant factor. With `jbuffer` exact instead, +224% to +344%
   states (the cart-fidelity prototype). The countdown splits a frame's
   bodies (+47%); its successors repeat across the jump button's classes,
-  dropped at the kernel build (`asm_kernel::dup_refs`, alike outcomes
+  dropped at the kernel build (`asm_kernel::dups`, alike outcomes
   from the same slots): the release budget +0.9..+1.5% against the cart
   without the buffer.
 
@@ -212,8 +212,8 @@ input, never a stored value); the concrete search's seeded view
   decides stays two successors (`Interp::joins_independent`); a literal's
   `__split_by_flr` fragments rejoin at the call's return.
 - **With `n`** (`r0sxfn`): a comparison reading a countdown field mints a
-  COUNTDOWN atom, three-valued as at `n` alone (merges select on it, no
-  escape fork); the fruit's atoms keep refusing merges. Equality reads its
+  COUNTDOWN atom, three-valued as at `n` alone (merges select on it);
+  the fruit's atoms keep refusing merges. Equality reads its
   ends unless an operand reads an unknown. Refuted by the ladder
   (`r0sxfn,r0sxn,r0sx`) and the concrete search.
 - **`check arcs` at `f`** steps the reference at the level with the

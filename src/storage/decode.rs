@@ -3,7 +3,7 @@
 //! exact key and its cell (plans/architecture.md "Keys"), so the storage
 //! holds keys and cells only:
 //!
-//!   * every value cell is a key field (`exact::ShapeKeys::value_cells`);
+//!   * every value cell is a key field (`shape::Layout::value_cells`);
 //!   * the position's `x`/`y` keep only their fraction in the key
 //!     (`Code::of_pos`); the whole pixels are the cell's, less the room offset
 //!     (`cells::room_offset` of the row's own `room.x/y`);
@@ -194,7 +194,7 @@ fn values<T: Copy + PartialEq>(runs: usize, end: impl Fn(usize) -> usize, value:
 }
 
 /// THE SHAPES' SKELETONS: per shape the first registered (a kernel's union
-/// template, `asm_kernel::unify`, or a `reference_skeleton`), as its
+/// template, `registry::unify`, or a `reference_skeleton`), as its
 /// `SkelRecord` decodes. Another under one
 /// shape (it would decode otherwise) is FATAL.
 #[derive(Default)]

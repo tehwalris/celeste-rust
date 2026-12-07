@@ -414,7 +414,7 @@ hull10() {
     ./safe-run.sh --memory "$MEM" -- "$B" check replay --tree "$C/t2/reference10${1:+-float}-kernels" --steps 36
 }
 
-# A platform room (ten exact platforms keyed by the first one's, split
+# A platform room (ten exact platforms, one joint key field, split
 # frame) to step 71: the tree's fingerprint is the r60s fixture's pin, which
 # only `tools/fixtures.sh pin r60s` writes (so not `same`: t2 --pin leaves
 # it).
@@ -585,9 +585,9 @@ estimatecheck() {
 }
 
 # THE KERNELS' DIGESTS (gates/estimate/kernels.txt): the code the tracer and
-# the emitter make of every room's every level (as the truth ran it), traced and emitted but
-# not built. The strongest evidence that a tracer refactor changed nothing;
-# too slow for `all`.
+# the emitter make of every room's every level (as the truth ran it), traced
+# and emitted but not built. The strongest evidence that a tracer refactor
+# changed nothing.
 kernels() {
     build
     step kernel-digests ./safe-run.sh --memory 40G -- "$B" estimate kernels --threads "$TH" $PIN

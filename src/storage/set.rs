@@ -90,13 +90,18 @@ impl Block {
 
 /// A packed block DECODED: per entry its key, cells, bare cells and its
 /// first info's place (`at`, one more at the end); the infos by entry, cell.
-#[derive(Default)]
 pub(crate) struct Rows<N: Rem> {
     keys: Vec<u128>,
     masks: Vec<u64>,
     bare: Vec<u64>,
     at: Vec<u32>,
     infos: Vec<StateInfo<N>>,
+}
+
+impl<N: Rem> Default for Rows<N> {
+    fn default() -> Self {
+        Rows { keys: Vec::new(), masks: Vec::new(), bare: Vec::new(), at: vec![0], infos: Vec::new() }
+    }
 }
 
 impl<N: Rem> Rows<N> {
@@ -193,18 +198,19 @@ impl<N: Rem> Rows<N> {
     }
 }
 
-/// One change of a packed table (`upsert`): state `(key, cell)`, its info
-/// (`None`: a full hull, bare), and whether it is NEW (held already: an
-/// error the caller counts, `Upserted::held_new`).
+/// One change of a packed table (`upsert_blocks`): state `(key, cell)`, its
+/// info now, and whether it is NEW (held already: an error the caller counts,
+/// `Upserted::held_new`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Change<N: Rem> {
     pub(crate) key: Key,
     pub(crate) cell: u8,
-    pub(crate) info: Option<StateInfo<N>>,
+    pub(crate) info: StateInfo<N>,
     pub(crate) new: bool,
 }
 
-/// What an `upsert` did: the states it added, the NEW changes held already.
+/// What an `upsert_blocks` did: the states it added, the NEW changes held
+/// already.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Upserted {
     pub(crate) added: u64,
@@ -270,6 +276,17 @@ impl<'a, N: Rem> Cursor<'a, N> {
     }
 }
 
+/// How many of `v` are `before` (those first), found near its start: by
+/// doubling steps, then halving.
+#[inline]
+pub(crate) fn ahead<T>(v: &[T], before: impl Fn(&T) -> bool) -> usize {
+    let mut step = 1;
+    while step <= v.len() && before(&v[step - 1]) {
+        step *= 2;
+    }
+    step / 2 + v[step / 2..step.min(v.len())].partition_point(before)
+}
+
 /// A packed table's FULL states walked by ascending keys.
 pub(crate) struct FullCursor<'a> {
     blocks: &'a [Block],
@@ -287,7 +304,7 @@ impl FullCursor<'_> {
         }
         let Some(b) = self.blocks.first().filter(|b| b.head.first <= w) else { return 0 };
         let Ok(k) = u64::try_from(w - b.head.first) else { return 0 };
-        self.i += super::wave::ahead(&b.full[self.i..], |x| x.0 < k);
+        self.i += ahead(&b.full[self.i..], |x| x.0 < k);
         b.full.get(self.i).filter(|x| x.0 == k).map_or(0, |x| x.1)
     }
 }
@@ -400,16 +417,10 @@ pub(crate) fn upsert_blocks<N: Rem>(blocks: Vec<Block>, changes: &[Change<N>]) -
     let mut n = Upserted::default();
     for block in blocks {
         let hi = ci + changes[ci..].partition_point(|c| wide(c.key) <= block.head.last);
-        if ci == hi {
-            if w.rows.len() == 0 || w.rows.len() >= PACK_ENTRIES / 2 {
-                w.flush(true)?;
-                w.out.push(block);
-                n.kept += 1;
-            } else {
-                rows.decode(&block, &mut raw)?;
-                n.decoded += 1;
-                n += merge_rows(&rows, &[], &mut w)?;
-            }
+        if ci == hi && (w.rows.len() == 0 || w.rows.len() >= PACK_ENTRIES / 2) {
+            w.flush(true)?;
+            w.out.push(block);
+            n.kept += 1;
             continue;
         }
         rows.decode(&block, &mut raw)?;
@@ -435,9 +446,6 @@ struct Writer<N: Rem> {
 impl<N: Rem> Writer<N> {
     /// Blocks of `PACK_ENTRIES` from the entries made (`all`: the rest too).
     fn flush(&mut self, all: bool) -> Result<()> {
-        if self.rows.at.is_empty() {
-            self.rows.clear();
-        }
         let n = self.rows.len();
         let mut a = 0usize;
         while n - a >= PACK_ENTRIES || (all && a < n) {
@@ -463,65 +471,57 @@ impl<N: Rem> Writer<N> {
 /// Entries `rows` merged with `changes` (by key and cell; keys at most the
 /// rows' last unless `rows` is empty) into the writer, in key order.
 fn merge_rows<N: Rem>(rows: &Rows<N>, changes: &[Change<N>], w: &mut Writer<N>) -> Result<Upserted> {
-    if w.rows.at.is_empty() {
-        w.rows.clear();
-    }
     let mut n = Upserted::default();
     let (mut r, mut c) = (0usize, 0usize);
     let mut infos: Vec<StateInfo<N>> = Vec::with_capacity(64);
-    while r < rows.len() || c < changes.len() {
-        let rk = rows.keys.get(r).copied();
-        let ck = changes.get(c).map(|x| wide(x.key));
-        match (rk, ck) {
-            (Some(rk), ck) if ck.is_none_or(|ck| rk < ck) => {
-                w.rows.push(rk, rows.masks[r], rows.bare[r], rows.infos_of(r));
-                r += 1;
-            }
-            (rk, Some(ck)) => {
-                let d = c + changes[c..].iter().take_while(|x| wide(x.key) == ck).count();
-                let (mask, bare, old) = if rk == Some(ck) {
-                    r += 1;
-                    (rows.masks[r - 1], rows.bare[r - 1], rows.infos_of(r - 1))
-                } else {
-                    (0, 0, &[][..])
-                };
-                let (mut mask2, mut bare2) = (mask, bare);
-                for x in &changes[c..d] {
-                    let bit = 1u64 << x.cell;
-                    if mask & bit == 0 {
-                        n.added += 1;
-                    } else if x.new {
-                        n.held_new += 1;
-                    }
-                    mask2 |= bit;
-                    match x.info {
-                        Some(i) if !i.is_full() => bare2 &= !bit,
-                        _ => bare2 |= bit,
-                    }
-                }
-                // The infos by cell: a change's, else the entry's.
-                infos.clear();
-                let with_old = mask & !bare;
-                let mut k = c;
-                for cell in super::layer::bits(mask2 & !bare2) {
-                    while k < d && (changes[k].cell as u32) < cell {
-                        k += 1;
-                    }
-                    let i = match changes.get(k) {
-                        Some(x) if k < d && x.cell as u32 == cell => x.info.expect("a cell with an info"),
-                        _ => {
-                            ensure!(with_old >> cell & 1 == 1, "a packed entry's cell {cell} without an info");
-                            old[(with_old & ((1u64 << cell) - 1)).count_ones() as usize]
-                        }
-                    };
-                    infos.push(i);
-                }
-                w.rows.push(ck, mask2, bare2, &infos);
-                c = d;
-            }
-            (None, None) => unreachable!("the loop's condition"),
-            (Some(_), None) => unreachable!("matched above"),
+    loop {
+        let (rk, ck) = (rows.keys.get(r).copied(), changes.get(c).map(|x| wide(x.key)));
+        // An entry no change falls in.
+        if let Some(rk) = rk.filter(|rk| ck.is_none_or(|ck| *rk < ck)) {
+            w.rows.push(rk, rows.masks[r], rows.bare[r], rows.infos_of(r));
+            r += 1;
+            continue;
         }
+        let Some(ck) = ck else { break };
+        let d = c + changes[c..].iter().take_while(|x| wide(x.key) == ck).count();
+        let (mask, bare, old) = if rk == Some(ck) {
+            r += 1;
+            (rows.masks[r - 1], rows.bare[r - 1], rows.infos_of(r - 1))
+        } else {
+            (0, 0, &[][..])
+        };
+        let (mut mask2, mut bare2) = (mask, bare);
+        for x in &changes[c..d] {
+            let bit = 1u64 << x.cell;
+            if mask & bit == 0 {
+                n.added += 1;
+            } else if x.new {
+                n.held_new += 1;
+            }
+            mask2 |= bit;
+            if x.info.is_full() {
+                bare2 |= bit;
+            } else {
+                bare2 &= !bit;
+            }
+        }
+        // The infos by cell: a change's, else the entry's.
+        infos.clear();
+        let with_old = mask & !bare;
+        for cell in super::layer::bits(mask2 & !bare2) {
+            while c < d && (changes[c].cell as u32) < cell {
+                c += 1;
+            }
+            infos.push(match changes[c..d].first() {
+                Some(x) if x.cell as u32 == cell => x.info,
+                _ => {
+                    ensure!(with_old >> cell & 1 == 1, "a packed entry's cell {cell} without an info");
+                    old[(with_old & ((1u64 << cell) - 1)).count_ones() as usize]
+                }
+            });
+        }
+        w.rows.push(ck, mask2, bare2, &infos);
+        c = d;
     }
     w.flush(false)?;
     Ok(n)
@@ -680,7 +680,8 @@ mod tests {
                 let info = StateInfo { hull: Hull::from_bytes(&(next() & 0x7fff_7fff_7fff_7fff).to_le_bytes()), layer: (next() % 300) as u16 };
                 changes.insert((key, (next() % 64) as u8), (next() % 8 > 0).then_some(info));
             }
-            let list: Vec<Change<Fixed>> = changes.iter().map(|(&(k, cell), &info)| Change { key: narrow(k), cell, info, new: true }).collect();
+            let full = StateInfo { hull: Hull::full(), layer: 0 };
+            let list: Vec<Change<Fixed>> = changes.iter().map(|(&(k, cell), &info)| Change { key: narrow(k), cell, info: info.unwrap_or(full), new: true }).collect();
             let (blocks, n) = upsert_blocks(t.take_blocks(), &list).unwrap();
             t = PackedTable::of_blocks(blocks).unwrap();
             let held_new = changes.into_iter().filter(|&((k, c), info)| model.entry(k).or_default().insert(c, info.filter(|i| !i.is_full())).is_some()).count();
@@ -706,7 +707,7 @@ mod tests {
         }
         // A change in the first block: every other kept (the same allocation).
         let kept: Vec<*const u8> = t.blocks.iter().map(|b| b.bytes.as_ptr()).collect();
-        let (blocks, n) = upsert_blocks(t.take_blocks(), &[Change::<Fixed> { key: narrow(*model.keys().next().unwrap()), cell: 0, info: None, new: false }]).unwrap();
+        let (blocks, n) = upsert_blocks(t.take_blocks(), &[Change::<Fixed> { key: narrow(*model.keys().next().unwrap()), cell: 0, info: StateInfo { hull: Hull::full(), layer: 0 }, new: false }]).unwrap();
         assert!(blocks.len() > 3 && n.decoded == 1 && blocks[1..].iter().all(|b| kept.contains(&b.bytes.as_ptr())));
     }
 }

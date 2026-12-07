@@ -365,7 +365,7 @@ macro_rules! ins {
 
 mod float;
 mod parts;
-pub use parts::{OverBudget, PartSize};
+pub use parts::{OverBudget, PART};
 
 impl<A: LlArith> Emit<'_, A> {
     /// Node `id`'s value, a call-out's result loaded from the buffer (again
@@ -499,16 +499,6 @@ impl<A: LlArith> Emit<'_, A> {
         self.m_and(np, q)
     }
 
-    fn m_xor(&mut self, p: Mask, q: Mask) -> Mask {
-        match (p, q) {
-            (Mask::Const(a), Mask::Const(b)) => Mask::Const(a != b),
-            (Mask::Const(false), x) | (x, Mask::Const(false)) => x,
-            (Mask::Const(true), x) | (x, Mask::Const(true)) => self.m_not(x),
-            (Mask::Reg(a), Mask::Reg(b)) if a == b => Mask::Const(false),
-            (Mask::Reg(a), Mask::Reg(b)) => self.mbin("xor", a, b),
-        }
-    }
-
     /// A boolean plane by plane, a decided one (`decided`: every operand is)
     /// once.
     fn planes(&mut self, decided: bool, mut f: impl FnMut(&mut Self, usize) -> Mask) -> Value {
@@ -624,19 +614,6 @@ impl<A: LlArith> Emit<'_, A> {
                         Value::Ival([lo, self.load(off + 64)])
                     }
                 }
-            }
-            Op::Eq if self.g.ty(a[0]).is_bool() => {
-                let (p, q) = (self.as_bool(a[0])?, self.as_bool(a[1])?);
-                let x = self.m_xor(p[0], q[0]);
-                let same = self.m_not(x);
-                if p[0] == p[1] && q[0] == q[1] {
-                    return Ok(Some(exact(same)));
-                }
-                let (kp, kq) = (self.known(p), self.known(q));
-                let known = self.m_and(kp, kq);
-                let must = self.m_and(same, known);
-                let unknown = self.m_not(known);
-                Value::Bool([must, self.m_or(same, unknown)])
             }
             Op::Known if self.g.ty(a[0]).is_bool() => {
                 let b = self.as_bool(a[0])?;
@@ -825,7 +802,7 @@ impl Emit<'_, Fixed> {
         self.m_and(lo, hi)
     }
 
-    /// `zi_abs`: non-negative / non-positive / straddling.
+    /// `abs` of an interval: non-negative, non-positive or straddling 0.
     fn ival_abs(&mut self, a: [Num; 2]) -> [Num; 2] {
         let pos = self.cmp("sge", a[0], Num::I32(0));
         let neg = self.cmp("sle", a[1], Num::I32(0));
@@ -837,7 +814,7 @@ impl Emit<'_, Fixed> {
         [self.n_sel(pos, a[0], lo), self.n_sel(pos, a[1], hi)]
     }
 
-    /// `zi_fork_flr`: the `c`-th floor from the low end's, clipped, and
+    /// The fork's fragment `c`: the `c`-th floor from the low end's, clipped, and
     /// whether the interval reaches it.
     fn fork_flr(&mut self, a: [Num; 2], c: u8) -> ([Num; 2], Mask) {
         let fl = self.flr(a[0]);
@@ -853,7 +830,7 @@ impl Emit<'_, Fixed> {
         }
     }
 
-    /// `zi_cmp`: the compare `pred` of two intervals.
+    /// The compare `pred` of two intervals.
     fn ival_cmp(&mut self, op: &Op<Fixed>, pred: &str, a: [Num; 2], b: [Num; 2]) -> [Mask; 2] {
         let [must, may] = ival_ends(op, a, b);
         [self.cmp(pred, must.0, must.1), self.cmp(pred, may.0, may.1)]
@@ -961,7 +938,7 @@ impl Emit<'_, Fixed> {
             }
             Op::Eq => {
                 if self.wide(a[0]) || self.wide(a[1]) {
-                    // As `Graph::compare`: it holds on two points alike, and
+                    // As `eval` decides it: it holds on two points alike, and
                     // may unless they are disjoint.
                     let (x, y) = (self.as_ival(a[0])?, self.as_ival(a[1])?);
                     let xs = self.cmp("eq", x[0], x[1]);
@@ -1061,32 +1038,25 @@ impl Emit<'_, Fixed> {
     }
 }
 
-/// 16.16's kernel: its layouts and its IR (`GraphArith::compile_kernel`).
-pub fn compile_fixed(g: &Graph<Fixed>, roots: &[Root], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
-    compile_with(g, roots, sym, false, cut, |e, id| e.lower_node(id))
-}
-
-/// The doubles' kernel, its body over two halves of eight lanes.
-pub fn compile_float(g: &Graph<Float>, roots: &[Root], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
-    compile_with(g, roots, sym, true, cut, |e, id| e.lower_node_f64(id))
-}
-
 /// The kernel computing `roots` of `g` as the function `sym`, its layouts
 /// and its IR (the text digest and frame are `jit::build`'s, unset here).
 pub fn compile<A: GraphArith>(g: &Graph<A>, roots: &[Root], sym: &str) -> Result<(Compiled, String)> {
-    A::compile_kernel(g, roots, sym, PartSize::KERNELS)
+    A::compile_kernel(g, roots, sym, PART)
 }
 
-/// `compile`, the body cut into parts by `cut` (`PartSize::KERNELS`: the
-/// kernels'; `WHOLE`: never, `bench kernels`' comparison; the tests cut
-/// every kernel into parts of one instruction).
-pub fn compile_cut<A: GraphArith>(g: &Graph<A>, roots: &[Root], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
-    A::compile_kernel(g, roots, sym, cut)
+/// 16.16's `GraphArith::compile_kernel`.
+pub fn compile_fixed(g: &Graph<Fixed>, roots: &[Root], sym: &str, part: usize) -> Result<(Compiled, String)> {
+    compile_with(g, roots, sym, false, part, |e, id| e.lower_node(id))
 }
 
-/// `compile` with the arithmetic's lowering (`lower`, one node), lane
-/// layout (`halves`) and cut into parts (`size`).
-fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: bool, size: PartSize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<()>) -> Result<(Compiled, String)> {
+/// The doubles', its body over two halves of eight lanes.
+pub fn compile_float(g: &Graph<Float>, roots: &[Root], sym: &str, part: usize) -> Result<(Compiled, String)> {
+    compile_with(g, roots, sym, true, part, |e, id| e.lower_node_f64(id))
+}
+
+/// `compile_kernel` with the arithmetic's lowering (`lower`, one node) and
+/// lane layout (`halves`).
+fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: bool, part: usize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<()>) -> Result<(Compiled, String)> {
     let nodes: Vec<NodeId> = roots.iter().map(|r| r.node).collect();
     let live = g.reachable(&nodes);
     let (cells, input_types, input_offsets, input_bytes) = input_layout(g, &live);
@@ -1126,10 +1096,8 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: boo
         }
     }
     // A large body in parts (`parts`), its crossing values past the roots.
-    let (ll, out_bytes) = match parts::cut(sym, &e.body, out_bytes, size)? {
-        parts::Body::Whole(body) => (module(sym, &body, e.buf, halves.then_some((input_bytes, out_bytes)), ""), out_bytes),
-        parts::Body::Parts(c) => (module(sym, &c.calls, e.buf, halves.then_some((input_bytes, c.out_bytes)), &c.parts), c.out_bytes),
-    };
+    let parts::Text { body, parts, out_bytes } = parts::cut(sym, &e.body, out_bytes, part)?;
+    let ll = module(sym, &body, e.buf, halves.then_some((input_bytes, out_bytes)), &parts);
     let compiled = Compiled {
         text_digest: 0,
         input_cells: cells,

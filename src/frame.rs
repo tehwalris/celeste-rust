@@ -20,7 +20,7 @@ use crate::storage::decode::Skeletons;
 use crate::storage::hulls::Grown;
 use crate::storage::stats::{Lap, Stats, S};
 use crate::storage::visited::VisitedSet;
-use crate::storage::wave::Frontier;
+use crate::storage::frontier::Frontier;
 use crate::storage::{edges, layer, record};
 
 /// The summit's level index: no exit, it ends at the flag (`summit_flag`).
@@ -346,10 +346,6 @@ impl<N: Rem> ForwardState<N> {
 
     pub fn frontier(&self) -> &Frontier<N> {
         &self.frontier
-    }
-
-    pub fn xfers(&self) -> &edges::XferTable<N> {
-        &self.xfers
     }
 
     /// ONE FRAME, `frames + 1`, under the tree's level -1 filter and the
@@ -706,8 +702,8 @@ pub(crate) fn restore_visited<N: Rem>(dir: &Path, last: u32, room: (i16, i16), t
 /// A frame's grown states (`grown`, by layer and state) as a frontier's old
 /// states, each with the hull it held before the frame (`visited`'s, which
 /// holds every frame before it): `was`.
-fn old_layers<N: Rem>(visited: &VisitedSet<N>, grown: &[Grown<N>]) -> Result<crate::storage::wave::ByLayer<N>> {
-    use crate::storage::wave::{Old, OldLayer};
+fn old_layers<N: Rem>(visited: &VisitedSet<N>, grown: &[Grown<N>]) -> Result<crate::storage::frontier::ByLayer<N>> {
+    use crate::storage::frontier::{Old, OldLayer};
     // Read by region, each region's walked with its states sorted.
     let mut by: Vec<(u32, crate::storage::visited::Key, u8, usize)> = grown.iter().enumerate().map(|(i, g)| (g.sk.region, g.sk.key, g.sk.local, i)).collect();
     by.sort_unstable();
@@ -719,7 +715,7 @@ fn old_layers<N: Rem>(visited: &VisitedSet<N>, grown: &[Grown<N>]) -> Result<cra
             was[i] = c.seek(key)?.and_then(|e| e.info(local as u32));
         }
     }
-    let mut old: crate::storage::wave::ByLayer<N> = Vec::new();
+    let mut old: crate::storage::frontier::ByLayer<N> = Vec::new();
     for (g, was) in grown.iter().zip(was) {
         let i = was.ok_or_else(|| anyhow!("an old state without a hull before"))?;
         ensure!(i.layer == g.layer, "an old state's layer {} in the hulls, {} before", g.layer, i.layer);
@@ -749,19 +745,20 @@ pub(crate) fn save_marks<N: Arithmetic>(path: &Path, mut rows: Vec<MarkRow>, hor
     crate::storage::file::save_value::<N, _>(path, &(rows, horizon, keys.to_additions()))
 }
 
-/// A level's MARKED states `(shape, cell, key)`, in memory, their keys in the
-/// key space of its tree: what filters the next level (`prune::MarkFilter`).
-pub(crate) struct Visited<N: Arithmetic> {
+/// A level's nodes REACHED inside W (`reach::inside_w`), `(shape, cell, key)`,
+/// their keys in the key space of its tree: what filters the next level
+/// (`prune::MarkFilter`).
+pub(crate) struct Reached<N: Arithmetic> {
     /// By (shape, cell); each key maps to its DEADLINE, the last frame
     /// from which it still wins by the horizon.
     shards: rustc_hash::FxHashMap<(u64, u32), rustc_hash::FxHashMap<(u64, u64), u16>>,
     keys: KeySpace<N>,
 }
 
-impl<N: Arithmetic> Visited<N> {
+impl<N: Arithmetic> Reached<N> {
     /// An empty set over the key space `keys`.
     pub(crate) fn new(keys: KeySpace<N>) -> Self {
-        Visited { shards: Default::default(), keys }
+        Reached { shards: Default::default(), keys }
     }
     pub(crate) fn keys(&self) -> &KeySpace<N> {
         &self.keys
@@ -888,7 +885,7 @@ mod tests {
         let base = crate::testutil::TestDir::new("hull-between");
         let level = Level::parse("r0sx").expect("level");
         let run = Run::new(&s, level);
-        let e = crate::compiled::FrameEngine::new(&run).expect("kernels");
+        let e = crate::compiled::Kernels::<P8>::new(&run);
         let init = || start_blocks(&s);
         let to = 34;
         // Per frame, its states by content.
@@ -951,7 +948,7 @@ mod tests {
         let dir = crate::testutil::TestDir::new("resume-frontier");
         let init = start_blocks(&s);
         let e = RefFrameStep::<P8>::new(&Run::new(&s, Level::EXACT)).expect("engines");
-        let frontier = |st: &ForwardState<P8>| -> (Vec<(u32, (u64, u64), u64)>, Vec<Hull<Fixed16>>, crate::storage::wave::ByLayer<P8>) { (st.frontier.new.iter().collect(), st.frontier.hulls.clone(), st.frontier.old.clone()) };
+        let frontier = |st: &ForwardState<P8>| -> (Vec<(u32, (u64, u64), u64)>, Vec<Hull<Fixed16>>, crate::storage::frontier::ByLayer<P8>) { (st.frontier.new.iter().collect(), st.frontier.hulls.clone(), st.frontier.old.clone()) };
         let mut st = ForwardState::start(init, &dir, 3, None, &Run::new(&s, Level::EXACT)).expect("start");
         for b in crate::storage::layer::decode_states(&st.frontier.new, &st.visited.keys, st.visited.shapes(), usize::MAX, &|_| true).expect("decode") {
             assert!(crate::prune::Prunes::of(&s, Default::default(), None).not_expanded(&b.1, 0).expect("not expanded").iter().all(|&x| x), "frame 0: the berry is lost");
@@ -977,7 +974,7 @@ mod tests {
         // The kernels (they record transfers), past the spawn.
         let level = Level::parse("r0sx").expect("level");
         let run = Run::new(&s, level);
-        let e = crate::compiled::FrameEngine::new(&run).expect("kernels");
+        let e = crate::compiled::Kernels::<P8>::new(&run);
         let init = || start_blocks(&s);
         let ends = 30;
         ForwardState::start(init(), &a, ends, None, &run).expect("start").extend(&e, &a, ends, None).expect("extend");
@@ -1078,7 +1075,7 @@ mod tests {
             let run = Run::new(&s, level);
             let dir = base.join(if split_frame { "split" } else { "unsplit" });
             let per = s.clock().per_frame;
-            let engine = crate::compiled::FrameEngine::new(&run).expect("engine");
+            let engine = crate::compiled::Kernels::<P8>::new(&run);
             forward_run(&engine, start_blocks(&s), &dir, per * last).expect("forward");
             let tree = crate::storage::layer::Tree::<P8>::open(&dir, per * last).expect("the tree");
             let h = tree.space.content_hash();

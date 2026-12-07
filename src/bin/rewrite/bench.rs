@@ -41,13 +41,11 @@ pub enum Command {
     /// walk and the lowering as the search's build runs them (no kernel
     /// cache), then each kernel emitted and, with `--llc`, built ONE AT A
     /// TIME (`llc`'s wall time its own). Prints (stdout) a TSV line per
-    /// kernel: its symbol, region, fused and live nodes, bodies, roots, IR
-    /// bytes, the parts it is cut into and `llc`'s seconds; then the total
-    /// and the largest. A kernel over the budget (refused by the build) is
-    /// reported, not built. `--ir DIR` keeps each kernel's IR
-    /// (`DIR/<symbol>.ll`; a kernel cut into parts also whole,
-    /// `<symbol>.whole.ll`, for the cut's comparison; one over the budget
-    /// only whole).
+    /// FUNCTION (near-alike kernels are one): its first kernel's symbol and
+    /// region, its kernels, their fused nodes and bodies, its IR bytes, the
+    /// parts it is cut into and `llc`'s seconds; then the total and the
+    /// largest. One over the budget (refused by the build) is reported, not
+    /// built. `--ir DIR` keeps each one's IR (`DIR/<symbol>.ll`).
     Kernels(KernelsArgs),
 }
 
@@ -62,7 +60,7 @@ pub struct FrameArgs {
     /// agree).
     #[arg(long, default_value_t = 1)]
     reps: usize,
-    /// Record the frame's edges (into the run's scratch dir, `Scratch`,
+    /// Record the frame's edges (into the run's scratch dir, `ScratchDir`,
     /// cleared per rep), as the search's forward does.
     #[arg(long)]
     edges: bool,
@@ -90,7 +88,7 @@ pub struct FrameArgs {
     /// and ack fifos, `CTL,ACK`.
     #[arg(long, value_name = "CTL,ACK")]
     perf_control: Option<String>,
-    /// Each phase's instructions and cycles (`bench::count_phases`: every
+    /// Each phase's instructions and cycles (`counters::count_phases`: every
     /// thread's counters read at the phase timers, ~0.2-0.5% of the step's
     /// instructions; off, the step counts as the perf tier pins it).
     #[arg(long)]
@@ -147,20 +145,23 @@ pub fn run(run: &Settings, c: Command) -> Result<()> {
 
 /// `bench kernels` in the arithmetic of `N`.
 fn bench_kernels<N: celeste_rust::compiled::KernelLanes>(run: &celeste_rust::settings::Run, a: &KernelsArgs) -> Result<()> {
-    println!("sym\tregion\tkernels\tfused\tbodies\troots\tir_bytes\tparts\tllc_s");
+    println!("sym\tregion\tkernels\tfused\tbodies\tir_bytes\tparts\tllc_s");
     let (mut n, mut ir, mut secs, mut refused) = (0usize, 0usize, 0f64, 0usize);
     let mut largest: Option<(usize, String)> = None;
     let mut slowest: Option<(f64, String)> = None;
     celeste_rust::compiled::bench_build::<N>(run, a.ir.as_deref(), a.llc, |k| {
         let region = k.region.map_or("-".to_string(), |r| format!("{},{}", r.ix, r.iy));
         let s = k.llc.map_or("-".to_string(), |s| format!("{s:.3}"));
-        let parts = k.refused.map_or(k.parts.to_string(), |live| format!("REFUSED ({live} live)"));
-        println!("{}\t{region}\t{}\t{}\t{}\t{}\t{}\t{parts}\t{s}", k.sym, k.kernels, k.fused_nodes, k.bodies, k.roots, k.ir_bytes);
+        let (bytes, parts) = match k.emitted {
+            Ok((bytes, parts)) => (bytes, parts.to_string()),
+            Err(live) => (0, format!("REFUSED ({live} live)")),
+        };
+        println!("{}\t{region}\t{}\t{}\t{}\t{bytes}\t{parts}\t{s}", k.sym, k.kernels, k.fused_nodes, k.bodies);
         n += 1;
-        refused += k.refused.is_some() as usize;
-        ir += k.ir_bytes;
-        if largest.as_ref().is_none_or(|(b, _)| k.ir_bytes > *b) {
-            largest = Some((k.ir_bytes, k.sym.clone()));
+        refused += k.emitted.is_err() as usize;
+        ir += bytes;
+        if largest.as_ref().is_none_or(|(b, _)| bytes > *b) {
+            largest = Some((bytes, k.sym.clone()));
         }
         if let Some(s) = k.llc {
             secs += s;
@@ -175,7 +176,6 @@ fn bench_kernels<N: celeste_rust::compiled::KernelLanes>(run: &celeste_rust::set
     match slowest {
         Some((t, s)) => println!("; llc {secs:.1} s, slowest {t:.1} s ({s})"),
         None => println!(),
-
     }
     Ok(())
 }
@@ -189,7 +189,7 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
     anyhow::ensure!(!a.pin || a.expect.is_some(), "--pin writes --expect: give it");
     anyhow::ensure!(!a.pin || a.expect.is_none() || checkpoint, "--pin --expect: a pin holds every line (--edges --checkpoint)");
     let frame = t.frame(a.step)?;
-    let engine = celeste_rust::compiled::Kernels::<N>::new(run)?;
+    let engine = celeste_rust::compiled::Kernels::<N>::new(run);
     let t = std::time::Instant::now();
     engine.warm();
     let t_kernels = t.elapsed().as_secs_f64();
@@ -211,13 +211,13 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
         cfg.threads(),
         celeste_rust::metrics::current_rss_gb()
     );
-    let scratch_dir = celeste_rust::storage::bench::Scratch::new("bench-frame")?;
+    let scratch_dir = celeste_rust::storage::bench::ScratchDir::new("bench-frame")?;
     let scratch = scratch_dir.path();
     let mut lines: Option<String> = None;
-    let mut costs: Vec<celeste_rust::storage::bench::Rep> = Vec::new();
-    let counters = celeste_rust::storage::bench::Counters::open().map(celeste_rust::storage::bench::count_steps);
+    let mut costs: Vec<celeste_rust::storage::bench::Timed> = Vec::new();
+    let counters = celeste_rust::storage::counters::Counters::open().map(celeste_rust::storage::counters::count_steps);
     if counters.is_some() && a.phase_counts {
-        celeste_rust::storage::bench::count_phases();
+        celeste_rust::storage::counters::count_phases();
     }
     let mut perf = a.perf_control.as_deref().map(PerfControl::open).transpose()?;
     for rep in 0..reps {
@@ -236,9 +236,9 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
         let timed = celeste_rust::storage::bench::timed_step(counters, cfg.threads(), || s.step(&engine, edges.then_some(edges_dir.as_path()), checkpoint.then_some(ckpt.as_path()), None))?;
         perf.as_mut().map(|p| p.send("disable")).transpose()?;
         // The step's own user instructions (every thread; the perf tier's).
-        let counted = timed.rep.counts.map_or(String::new(), |c| format!(" | {} instructions", c[0]));
-        eprintln!("[bench] rep {rep}: {} | rep {:.0} ms{counted}", timed.rep.stats.line(), timed.wall_s * 1e3);
-        costs.push(timed.rep);
+        let counted = timed.counts.map_or(String::new(), |c| format!(" | {} instructions", c[0]));
+        eprintln!("[bench] rep {rep}: {} | rep {:.0} ms{counted}", timed.stats.line(), timed.wall_s * 1e3);
+        costs.push(timed);
         let out = s.lines(edges.then_some(scratch), checkpoint.then_some(scratch), cfg.threads())?;
         match &lines {
             None => print!("{out}"),

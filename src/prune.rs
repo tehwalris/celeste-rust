@@ -20,7 +20,7 @@ use celeste_core::arith::Arithmetic;
 use celeste_engine::runtime2::{Rt2, AV};
 use celeste_names::{field, global};
 
-use crate::frame::Visited;
+use crate::frame::Reached;
 use crate::settings::Settings;
 
 /// ONE PRUNING STEP of the forward, decided on the level's rows as the tree
@@ -251,13 +251,6 @@ impl MinusOne {
         s.level_minus_one.map(|h| MinusOne { h: s.clock().steps(h) })
     }
 
-    /// Its table as this binary builds it under `s` (a new tree's; a tree's
-    /// own is `TreeL1::read`): an error where the table cannot be built
-    /// (the search records the refusal before anything else needs it).
-    pub(crate) fn table(&self, s: &Settings) -> Result<&'static crate::search::level_minus_one::CostToGo> {
-        crate::search::level_minus_one::table(s)
-    }
-
     /// As a record names it: `off`, or `h H`.
     fn text(this: Option<MinusOne>) -> String {
         this.map_or("off".to_string(), |m| format!("h {}", m.h))
@@ -284,7 +277,7 @@ impl TreeL1 {
         let l1 = match want {
             None => None,
             Some(m) => {
-                let table = m.table(s)?;
+                let table = crate::search::level_minus_one::table(s)?;
                 table.save_in(dir)?;
                 Some(TreeL1 { h: m.h, table })
             }
@@ -331,7 +324,7 @@ impl TreeL1 {
 /// The projection is keyed in the COARSE tree's key space (the marks'): a
 /// code it lacks is a state the coarse tree never reached.
 pub struct MarkFilter<'a, N: Arithmetic> {
-    marked: &'a Visited<N>,
+    marked: &'a Reached<N>,
     coarser: crate::abstraction::Level,
     clock: crate::settings::Clock,
     /// The horizon the marks are for, in steps (the search's).
@@ -342,7 +335,7 @@ impl<'a, N: Arithmetic> MarkFilter<'a, N> {
     /// The record's key: a ladder level's tree says what it was filtered for.
     pub(crate) const KEY: &'static str = "filtered_for";
 
-    pub(crate) fn new(marked: &'a Visited<N>, coarser: crate::abstraction::Level, clock: crate::settings::Clock, horizon: u32) -> Self {
+    pub(crate) fn new(marked: &'a Reached<N>, coarser: crate::abstraction::Level, clock: crate::settings::Clock, horizon: u32) -> Self {
         MarkFilter { marked, coarser, clock, horizon }
     }
 
@@ -362,7 +355,7 @@ impl<'a, N: Arithmetic> MarkFilter<'a, N> {
     }
 
     /// Its record line's value under `s`: the horizon, the run's level -1
-    /// and the marks (their count and `Visited::filter_fingerprint`). A
+    /// and the marks (their count and `Reached::filter_fingerprint`). A
     /// ladder level's tree is kept only for the same (`search::driver`).
     pub(crate) fn record_line(&self, s: &Settings) -> String {
         format!("steps {} level-1 {} marks {} {:016x}", self.horizon, MinusOne::text(MinusOne::of(s)), self.marked.len(), self.marked.filter_fingerprint())

@@ -1,5 +1,5 @@
 //! A FINISHED TREE as the commands that read one open it: its run (settings
-//! and level) from its record (`Run::of_tree`, never the command line), its
+//! and level) from its record (`settings::of_tree`, never the command line), its
 //! last finished frame (the record's trust marker, `record::done`).
 
 use std::path::{Path, PathBuf};

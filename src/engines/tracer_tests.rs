@@ -222,7 +222,7 @@ mod walk {
             let run = crate::settings::Run::new(&s, crate::abstraction::Level::parse("r0sx").expect("level"));
             let start = crate::trace::start::Start::<celeste_core::arith::Fixed>::of(&run).expect("the start");
             let walked = celeste_tracer::recipe::Traced::walk(&start, threads).unwrap_or_else(|e| panic!("{e:#}"));
-            let scratch = crate::storage::bench::Scratch::new(&format!("walk-{threads}")).expect("a scratch dir");
+            let scratch = crate::storage::bench::ScratchDir::new(&format!("walk-{threads}")).expect("a scratch dir");
             let kernels = crate::compiled::asm_kernel::Registry::<celeste_core::arith::Fixed>::build_with(&run, &crate::compiled::cache::Store::at(scratch.path())).unwrap_or_else(|e| panic!("{e:#}"));
             (walked.frames.len(), bincode::serialize(&walked).expect("bytes"), (kernels.len(), kernels.text_digest()))
         };

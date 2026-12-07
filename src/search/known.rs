@@ -5,11 +5,11 @@
 //! * EVERY PRUNE of the level's forward (`prune::Prunes::each`), by its
 //!   projection of the level's row (the state widened as the tree holds it):
 //!   every FILTER keeps it at every step past the start, its winning leaf
-//!   too; every CUT expands it at every step before its exit. (A mid-frame row also carries the split frame's
-//!   cut widening, which `Rt2::widen_to` does not: of the floors' `state`
-//!   and `collideable`, which no cut reads; the ladder admits mid-frame
-//!   rows by construction, and level -1 decides by the shape and the cell,
-//!   which no widening moves);
+//!   too; every CUT expands it at every step before its exit. (A mid-frame
+//!   row also carries the split frame's cut widening, which `Rt2::widen_to`
+//!   does not: of the floors' `state` and `collideable`, which no cut reads;
+//!   the ladder admits mid-frame rows by construction, and level -1 decides by
+//!   the shape and the cell, which no widening moves);
 //! * at a frame boundary: its projection is a node of W's support whose
 //!   `W_s` holds its exact remainder (the concrete search's admission test)
 //!   and, where the level filters the next, it is REACHED
@@ -31,7 +31,7 @@ use super::driver::Arcs;
 use super::rem::Rem;
 use super::replay::Replay;
 use crate::compiled::KernelLanes;
-use crate::frame::Visited;
+use crate::frame::Reached;
 use crate::prune::{MarkFilter, Prunes, Recorded};
 use crate::storage::Sk;
 
@@ -70,7 +70,7 @@ struct Pruning<'a, N: Rem> {
     side: Side<'a, N>,
     arcs: &'a Arcs<N>,
     /// This level's reached nodes (the next level's filter), if it has one.
-    reached: Option<&'a Visited<N>>,
+    reached: Option<&'a Reached<N>>,
     /// THE FORWARD'S PRUNES: the tree's (`Recorded::read`), the ladder's
     /// filter (`Route::filter`), the cuts its settings imply.
     prunes: Prunes<'a, N>,
@@ -108,7 +108,7 @@ type Held<N> = (Sk, Option<(N, N)>);
 /// `Route::hulls` (whole frames only), against the hull forward's claim.
 /// `Ok(None)`: no win by the horizon; `Ok(Some(f))`: it wins in frame `f` and
 /// survives; an error: PRUNED.
-pub(super) fn check_level<N: KernelLanes>(route: &Route<N>, arcs: &Arcs<N>, reached: Option<&Visited<N>>, dir: &Path) -> Result<Option<u32>> {
+pub(super) fn check_level<N: KernelLanes>(route: &Route<N>, arcs: &Arcs<N>, reached: Option<&Reached<N>>, dir: &Path) -> Result<Option<u32>> {
     let t0 = std::time::Instant::now();
     let (s, level, horizon) = (&*arcs.run.settings, arcs.run.level, arcs.horizon);
     let clock = s.clock();
@@ -253,7 +253,7 @@ impl<N: KernelLanes> Pruning<'_, N> {
             let sk = key.and_then(|k| tree.sk(shape, k, cell)).ok_or_else(|| anyhow!("its state at step {s0} is not in the tree either"))?;
             (sk, tree.layer_of(sk, s0 as u32)?.ok_or_else(|| anyhow!("its state at step {s0} is not in the tree by then"))?)
         };
-        let kernels = crate::compiled::Kernels::<N>::new(self.side.run)?;
+        let kernels = crate::compiled::Kernels::<N>::new(self.side.run);
         let mut blocks = vec![tree.row(layer, sk, settings.room)?];
         for k in 0..per_frame {
             blocks = crate::storage::wave::one_frame(&kernels, blocks, layer + 1 + k as u32)?.0;

@@ -36,7 +36,7 @@ pub enum Command {
     /// fields. A reference successor the kernels miss is a SOUNDNESS gap; a
     /// kernel successor the reference never makes is a PRECISION gap. Every
     /// row, kernel successor and reference leaf must also convert alike on
-    /// the tracer's side and the reference's (`block::check_agreement`).
+    /// the tracer's side and the reference's (`ReferenceEngine::check_agreement`).
     /// With `--row`, the row's named fields and every kernel successor (its
     /// position and the fields that differ from the row) are printed too.
     Ref(RefArgs),
@@ -288,7 +288,7 @@ where
     A: celeste_rust::transpile::garith::GraphArith + Rem + KernelLanes,
 {
     let (cfg, level) = (&*t.run.settings, t.run.level);
-    let kernels = Kernels::<A>::new(&t.run)?;
+    let kernels = Kernels::<A>::new(&t.run);
     kernels.warm();
     // Every candidate state, then `samples` evenly spaced.
     let (tree, frame, all) = a.rows.states::<A>(t)?;
@@ -434,7 +434,7 @@ fn widen_check<N: Rem + KernelLanes>(t: &TreeDir, frame: u32, emitted: usize) ->
         moved += check(rt2, "stored", moved);
     }
     if emitted > 0 {
-        let kernels = Kernels::<N>::new(&t.run)?;
+        let kernels = Kernels::<N>::new(&t.run);
         kernels.warm();
         let all: Vec<(usize, u32)> = blocks.iter().enumerate().flat_map(|(bi, (_, rt2))| (0..rt2.width as u32).map(move |r| (bi, r))).collect();
         for k in differential::spread(all.len(), emitted) {

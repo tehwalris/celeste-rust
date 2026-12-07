@@ -145,8 +145,7 @@ pub fn check_job(job: Job) -> Result<Job> {
     bad.sort();
     if !bad.is_empty() {
         let s = |k: &str| job.0.get(k).and_then(Value::as_str).map_or("None".to_string(), str::to_string);
-        let l1 = if bad.iter().any(|k| k == "l1") { "; `l1` was removed: every search runs level -1 where its table can be built" } else { "" };
-        bail!("job {}/{}: unknown keys {bad:?} (the module's doc lists them){l1}", s("cat"), s("name"));
+        bail!("job {}/{}: unknown keys {bad:?} (the module's doc lists them)", s("cat"), s("name"));
     }
     Ok(job)
 }
@@ -751,8 +750,6 @@ mod tests {
         let job: serde_json::Map<String, Value> = serde_json::from_str(r#"{"cat": "100", "room": "4,0", "name": "500m", "offset": 25, "levels": "r0sx", "flgs": []}"#).expect("json");
         let e = check_job(Job(job)).expect_err("a typo").to_string();
         assert_eq!(e, "job 100/500m: unknown keys [\"flgs\"] (the module's doc lists them)");
-        let job: serde_json::Map<String, Value> = serde_json::from_str(r#"{"cat": "100", "room": "4,0", "name": "500m", "l1": false}"#).expect("json");
-        assert!(check_job(Job(job)).expect_err("the removed key").to_string().contains("`l1` was removed"));
     }
 
     /// A row is one JSON line, its keys in the order they were first set.

@@ -2,8 +2,8 @@
 //! value (`Known`) from what is known of its inputs, one rule per operator
 //! (`rule`). Every decision and fold made on a graph reads it: the TRACER's
 //! static ranges (`Symbolic::range_of`), the LITERAL operands of `Graph::fold`
-//! and the tracer (`literal`), the LOWERING's `fold`, and ONE LANE (`eval`: a
-//! row, as level -1 and `explain` read it).
+//! and the tracer (`literal`), the LOWERING's `fold`, and whoever asks for every
+//! node at given inputs (`eval`: level -1, `explain`).
 //!
 //! **What a value covers**: what the CONSOLE computes, on every lane the
 //! inputs stand for (16.16 wraps a sum that leaves the range and saturates
@@ -31,8 +31,8 @@ use celeste_core::room::Room;
 use super::garith::GraphArith;
 use super::graph::{Cut, Graph, NodeId, Op, Ty};
 
-/// An abstract value for ONE lane (an input of `eval`, and what it gives):
-/// an exact number is a singleton interval, a known boolean is `Some`.
+/// An input of `eval`, and what it gives: an exact number is a singleton
+/// interval, a known boolean is `Some`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Val<A: Arithmetic> {
     Num(Interval<A>),
@@ -106,46 +106,26 @@ pub enum Lanes {
     One,
 }
 
-/// What the inputs are known to be.
-#[derive(Clone, Copy)]
-pub enum Inputs<'c, A: Arithmetic> {
-    /// Nothing (the tracer: a number has a range only through its
-    /// restriction).
-    Unknown,
-    /// Any of their type's values (the lowering's fold).
-    Weakest,
-    /// These values; a cell not given is any of its type's.
-    Cells(&'c HashMap<u32, Val<A>>),
-}
-
-/// THE EVALUATION of one graph: what is known of each node it was asked
-/// about (and of their cones), computed once. The graph may grow between
-/// questions (the tracer's arena): a node's knowledge depends on its cone
-/// only.
+/// What is known of each node of one graph it was asked about (and of their
+/// cones) OVER THE LANES, computed once. The graph may grow between questions
+/// (the tracer's arena): a node's knowledge depends on its cone only.
 #[derive(Clone)]
 pub struct Facts<'a, A: GraphArith> {
-    lanes: Lanes,
-    inputs: Inputs<'a, A>,
+    /// A number input is any of its type's values (the lowering's fold), not
+    /// nothing (the tracer: it has a range only through its restriction).
+    ranged: bool,
     room: Option<&'a Room>,
     known: Vec<Option<Known<A>>>,
-    /// `within`'s branch facts: a node narrowed to an interval; the nodes no
-    /// lane reaches under them (contradicting facts, or an operand that is).
-    narrowed: Vec<(NodeId, Interval<A>)>,
-    unreached: rustc_hash::FxHashSet<NodeId>,
 }
 
-/// The tracer's: over the lanes, nothing known of the inputs, no map.
+/// The tracer's: nothing known of the inputs, no map.
 impl<A: GraphArith> Default for Facts<'_, A> {
     fn default() -> Self {
-        Facts::new(Lanes::Over, Inputs::Unknown, None)
+        Facts { ranged: false, room: None, known: Vec::new() }
     }
 }
 
-impl<'a, A: GraphArith> Facts<'a, A> {
-    pub fn new(lanes: Lanes, inputs: Inputs<'a, A>, room: Option<&'a Room>) -> Self {
-        Facts { lanes, inputs, room, known: Vec::new(), narrowed: Vec::new(), unreached: Default::default() }
-    }
-
+impl<A: GraphArith> Facts<'_, A> {
     /// What is known of node `n` of `g`.
     pub fn of(&mut self, g: &Graph<A>, n: NodeId) -> Known<A> {
         if let Some(Some(k)) = self.known.get(n as usize) {
@@ -182,7 +162,7 @@ impl<'a, A: GraphArith> Facts<'a, A> {
         let known = &self.known;
         let arg = |i: usize| known[args[i] as usize].expect("an operand is known");
         let deep = |m: NodeId| known[m as usize].expect("an operand's operand is known");
-        rule(self.lanes, self.room, g, op, args, arg, deep)
+        rule(Lanes::Over, self.room, g, op, args, arg, deep)
     }
 
     /// The interval `n` is known to lie in.
@@ -202,70 +182,18 @@ impl<'a, A: GraphArith> Facts<'a, A> {
     pub fn fits(&mut self, g: &Graph<A>, n: NodeId) -> bool {
         let node = g.get(n);
         let k: Vec<Known<A>> = node.args.iter().map(|a| self.of(g, *a)).collect();
-        no_wrap(self.lanes, &node.op, |i| k[i]) == Some(true)
+        no_wrap(Lanes::Over, &node.op, |i| k[i]) == Some(true)
     }
 
-    /// Node `n`, its operands known: `rule`, a cell its input's, and
-    /// `within`'s facts.
-    fn step(&mut self, g: &Graph<A>, n: NodeId) -> Known<A> {
+    /// Node `n`, its operands known: `rule`, a cell its input's.
+    fn step(&self, g: &Graph<A>, n: NodeId) -> Known<A> {
         let node = g.get(n);
-        let facts = !self.narrowed.is_empty();
-        if facts && node.op != Op::Sel && node.args.iter().any(|a| self.unreached.contains(a)) {
-            self.unreached.insert(n);
-            return Known::Num(None);
+        let of = |m: NodeId| self.known[m as usize].expect("an operand is known before its reader");
+        match node.op {
+            Op::Cell(_) if self.ranged || g.ty(n).is_bool() => Known::weakest(g.ty(n)),
+            Op::Cell(_) => Known::Num(None),
+            _ => rule(Lanes::Over, self.room, g, &node.op, &node.args, |i| of(node.args[i]), of),
         }
-        let known = &self.known;
-        let arg = |i: usize| known[node.args[i] as usize].expect("an operand is known before its reader");
-        let deep = |m: NodeId| known[m as usize].expect("an operand's operand is known");
-        let k = match node.op {
-            Op::Cell(c) => match self.inputs {
-                Inputs::Cells(cells) if cells.contains_key(&c) => cells[&c].into(),
-                Inputs::Unknown if !g.ty(n).is_bool() => Known::Num(None),
-                _ => Known::weakest(g.ty(n)),
-            },
-            // An arm no lane reaches is no arm.
-            Op::Sel if facts => {
-                let unreached = |i: usize| self.unreached.contains(&node.args[i]);
-                match (arg(0).boolean(), unreached(1), unreached(2)) {
-                    (Some(true), true, _) | (Some(false), _, true) | (None, true, true) => {
-                        self.unreached.insert(n);
-                        return Known::Num(None);
-                    }
-                    (None, true, false) => arg(2),
-                    (None, false, true) => arg(1),
-                    _ => rule(self.lanes, self.room, g, &node.op, &node.args, arg, deep),
-                }
-            }
-            _ => rule(self.lanes, self.room, g, &node.op, &node.args, arg, deep),
-        };
-        // One lane: a number nothing is known of is the whole range (as the
-        // lane holds one of the arithmetic's).
-        let k = match k {
-            Known::Num(None) if self.lanes == Lanes::One => Known::Num(Some(A::unknown())),
-            k => k,
-        };
-        if facts {
-            return self.narrow(n, k);
-        }
-        k
-    }
-
-    /// `k` under `within`'s facts on `n`: narrowed (nothing known: the
-    /// fact's interval); disjoint, no lane reaches `n`.
-    fn narrow(&mut self, n: NodeId, mut k: Known<A>) -> Known<A> {
-        for &(_, f) in self.narrowed.iter().filter(|(m, _)| *m == n) {
-            k = match k.num() {
-                None => Known::Num(Some(f)),
-                Some(v) => match intersect(v, f) {
-                    Some(i) => Known::Num(Some(i)),
-                    None => {
-                        self.unreached.insert(n);
-                        return Known::Num(None);
-                    }
-                },
-            };
-        }
-        k
     }
 }
 
@@ -359,7 +287,7 @@ fn rule<A: GraphArith>(
         Op::Frag(Cut::Ints, c) => N(num(0).and_then(|iv| A::fragment(Cut::Ints, iv, *c, over).ok())),
         // Fragment 0 is never empty.
         Op::FragOk(_, 0) => B(Some(true)),
-        // The RESOLVED fork (the floors': the kernel's `zi_fork_flr`).
+        // The RESOLVED fork.
         Op::Frag(cut, c) | Op::FragOk(cut, c) => {
             let frag = matches!(op, Op::Frag(..));
             let Some(iv) = num(0) else { return if frag { N(None) } else { B(None) } };
@@ -470,15 +398,9 @@ fn rule<A: GraphArith>(
     }
 }
 
-/// The comparison `op` of two values: decided iff the answer is the same
-/// for every pair in the boxes; booleans compare with `==` only.
+/// The comparison `op` of two numbers: decided iff the answer is the same
+/// for every pair in the boxes.
 fn compare<A: Arithmetic>(op: &Op<A>, x: Known<A>, y: Known<A>) -> Known<A> {
-    if let (Known::Bool(p), Known::Bool(q)) = (x, y) {
-        return Known::Bool(match (op, p, q) {
-            (Op::Eq, Some(a), Some(b)) => Some(a == b),
-            _ => None,
-        });
-    }
     let (Some(a), Some(b)) = (x.num(), y.num()) else { return Known::Bool(None) };
     // Order comparisons: the corners bound the box (`a.hi < b.lo` decides `a < b`).
     let order = |yes: bool, no: bool| if yes { Some(true) } else if no { Some(false) } else { None };
@@ -540,7 +462,7 @@ pub fn eval_forcing<A: GraphArith>(g: &Graph<A>, cells: &HashMap<u32, Val<A>>, f
 pub fn fold<A: GraphArith>(g: &Graph<A>, roots: &[NodeId], room: Option<&Room>) -> (Graph<A>, Vec<NodeId>) {
     let need = g.reachable(roots);
     let mut out = g.like();
-    let mut facts = Facts::new(Lanes::Over, Inputs::Weakest, room);
+    let mut facts = Facts { ranged: true, room, ..Facts::default() };
     // A constant for what is known to be one, a node built for nothing.
     let konst = |k: Known<A>, out: &mut Graph<A>| match (k.boolean(), k.point()) {
         (Some(b), _) => Some(out.leaf(Op::ConstBool(b))),
@@ -586,63 +508,6 @@ pub fn literal<A: GraphArith>(g: &Graph<A>, op: &Op<A>, args: &[NodeId]) -> Know
         return Known::Num(None);
     }
     rule(lanes, None, g, op, args, arg, known)
-}
-
-/// Does `v` provably lie in `bound`? Its range by `f`, and through select arms
-/// on `x op k` (`k` a literal) with what each answer says about `x` (so a
-/// wrap `x < -16 ? 128 : ...` is bounded). `false` if unsure.
-pub fn within<A: GraphArith>(f: &mut Facts<A>, g: &Graph<A>, v: NodeId, bound: Interval<A>) -> bool {
-    let k = f.of(g, v);
-    if f.unreached.contains(&v) || k.num().is_some_and(|iv| A::le(bound.lo, iv.lo) && A::le(iv.hi, bound.hi)) {
-        return true;
-    }
-    let node = g.get(v);
-    if node.op != Op::Sel {
-        return false;
-    }
-    let (c, t, e) = (node.args[0], node.args[1], node.args[2]);
-    let Some((x, yes, no)) = comparison_facts(g, c) else {
-        return within(f, g, t, bound) && within(f, g, e, bound);
-    };
-    let arm = |n: NodeId, fact: Interval<A>| {
-        let narrowed = [&f.narrowed[..], &[(x, fact)]].concat();
-        within(&mut Facts { narrowed, ..Facts::default() }, g, n, bound)
-    };
-    arm(t, yes) && arm(e, no)
-}
-
-/// `c` as `x op k` (`k` a literal point, either side): `x` and where it lies
-/// `(when true, when false)`; `k`'s neighbours are the arithmetic's
-/// (`Arithmetic::below`, and above as `-below(-k)`).
-fn comparison_facts<A: GraphArith>(g: &Graph<A>, c: NodeId) -> Option<(NodeId, Interval<A>, Interval<A>)> {
-    let node = g.get(c);
-    if !matches!(node.op, Op::Lt | Op::Le | Op::Gt | Op::Ge) {
-        return None;
-    }
-    // `k op x` is `x op' k` with the operator mirrored.
-    let (x, k, op) = match (g.point(node.args[0]), g.point(node.args[1])) {
-        (None, Some(k)) => (node.args[0], k, node.op.clone()),
-        (Some(k), None) => (
-            node.args[1],
-            k,
-            match node.op {
-                Op::Lt => Op::Gt,
-                Op::Le => Op::Ge,
-                Op::Gt => Op::Lt,
-                _ => Op::Le,
-            },
-        ),
-        _ => return None,
-    };
-    let pred = A::below(k)?;
-    let succ = A::below(A::neg(k)?).and_then(A::neg)?;
-    let (min, max) = A::unknown().ends();
-    Some(match op {
-        Op::Lt => (x, Interval::new(min, pred), Interval::new(k, max)),
-        Op::Le => (x, Interval::new(min, k), Interval::new(succ, max)),
-        Op::Gt => (x, Interval::new(succ, max), Interval::new(min, k)),
-        _ => (x, Interval::new(k, max), Interval::new(min, pred)),
-    })
 }
 
 /// `tile_flag_at` over INTERVALS: FALSE if the UNION of the rectangles holds
@@ -750,7 +615,7 @@ mod tests {
     /// On one lane, false AND unknown is false; an operation a kernel computes
     /// on exact operands only is unknown on a set, never approximated (over
     /// the lanes the product of two hulls bounds every lane's). No kernel's
-    /// code depends on either: level -1 and `explain` read them.
+    /// code depends on either: `explain` reads them.
     #[test]
     fn one_lane_is_evaluated_exactly_or_unknown() {
         let mut g = Graph::<Fixed>::default();

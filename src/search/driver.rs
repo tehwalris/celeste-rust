@@ -18,7 +18,7 @@ use super::rem::{start_point, Rem};
 use super::result::{DualResult, LevelResult, Marks, SearchResult, Verdict};
 use crate::abstraction::Level;
 use crate::compiled::KernelLanes;
-use crate::frame::Visited;
+use crate::frame::Reached;
 use crate::prune::MarkFilter;
 use crate::settings::{Clock, Run, Settings};
 
@@ -83,12 +83,13 @@ pub fn run(spec: &SearchSpec) -> Result<SearchResult> {
 /// is a recorded refusal, not a panic somewhere in the forward.
 fn tables(halves: &[&Settings], res: &mut SearchResult) -> bool {
     for s in halves {
-        if let Some(m) = crate::prune::MinusOne::of(s) {
-            if let Err(e) = m.table(s) {
-                let half = if halves.len() > 1 { format!("{}: ", s.arith) } else { String::new() };
-                res.error = Some(format!("{half}{e:#}"));
-                return false;
-            }
+        if s.level_minus_one.is_none() {
+            continue;
+        }
+        if let Err(e) = super::level_minus_one::table(s) {
+            let half = if halves.len() > 1 { format!("{}: ", s.arith) } else { String::new() };
+            res.error = Some(format!("{half}{e:#}"));
+            return false;
         }
     }
     true
@@ -180,8 +181,8 @@ fn dual(spec: &SearchSpec, float: &Settings, levels: &[Level], res: &mut SearchR
 /// first) `step(li, last, filter)`, `filter` the previous level's arc marks
 /// (`MarkFilter`, to the horizon `steps`); a level's marks (`Some`) go to the
 /// next, `None` ends the loop.
-fn for_levels<N: Rem>(levels: &[Level], clock: Clock, steps: u32, mut step: impl FnMut(usize, bool, Option<&MarkFilter<N>>) -> Result<Option<Visited<N>>>) -> Result<()> {
-    let mut prev: Option<Visited<N>> = None;
+fn for_levels<N: Rem>(levels: &[Level], clock: Clock, steps: u32, mut step: impl FnMut(usize, bool, Option<&MarkFilter<N>>) -> Result<Option<Reached<N>>>) -> Result<()> {
+    let mut prev: Option<Reached<N>> = None;
     for li in 0..levels.len() {
         let filter = prev.as_ref().map(|m| MarkFilter::new(m, levels[li - 1], clock, steps));
         match step(li, li + 1 == levels.len(), filter.as_ref())? {
@@ -237,7 +238,7 @@ fn run_levels<N: KernelLanes>(
             }
         }
         let run = Run::new(cfg, lvl);
-        let engine = || -> Result<Box<dyn crate::frame::FrameStep<N>>> { Ok(Box::new(crate::compiled::Kernels::<N>::new(&run)?)) };
+        let engine = || -> Result<Box<dyn crate::frame::FrameStep<N>>> { Ok(Box::new(crate::compiled::Kernels::<N>::new(&run))) };
         let initial = || -> Result<Vec<Rt2<N>>> { Ok(vec![crate::engines::reference::ReferenceEngine::<N>::new(cfg)?.initial()?]) };
         let first_win = crate::frame::grow_tree(&dir, crate::frame::Grow::to(steps), want, filter, &run, engine, initial)?.win_frame;
         let forward_s = t.elapsed().as_secs_f64();
@@ -375,7 +376,7 @@ impl<N: Rem> ArcPhase<N> {
 /// route checked against every pruning step (an error if one drops it;
 /// `Some(f)`: it exits in frame `f` and survives). The edge files closed.
 #[allow(clippy::type_complexity)]
-fn arc_level<N: KernelLanes>(dir: &Path, run: &Run, horizon: u32, next: bool, record: Option<&Path>, known: Option<&super::known::Route<N>>) -> Result<(Arcs<N>, Option<Visited<N>>, Option<u32>)> {
+fn arc_level<N: KernelLanes>(dir: &Path, run: &Run, horizon: u32, next: bool, record: Option<&Path>, known: Option<&super::known::Route<N>>) -> Result<(Arcs<N>, Option<Reached<N>>, Option<u32>)> {
     use super::result::marks_path;
     use crate::frame::{mark_row, save_marks};
     let s = &*run.settings;
@@ -392,7 +393,7 @@ fn arc_level<N: KernelLanes>(dir: &Path, run: &Run, horizon: u32, next: bool, re
     if next || reached.is_some() {
         let last = ap.reach(s.threads())?;
         if next {
-            let mut m = Visited::new(space.clone());
+            let mut m = Reached::new(space.clone());
             for (shape, key, cell, d) in ap.reached(&last) {
                 m.insert_until(shape, key, cell, d);
             }

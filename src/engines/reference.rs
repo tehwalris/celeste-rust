@@ -222,8 +222,8 @@ where
     /// buttons, and the row read as the level's kernels read it per path:
     /// `widen::read_inputs`), each with
     /// its remainder TRANSFER - the interpreter's arc capture, as the tracer
-    /// captures it for the kernels, decoded by the arithmetic's decoder
-    /// (`Rem::transfer`; a refusal is fatal, as theirs).
+    /// captures it for the kernels, decoded as theirs (`transfer_of`; a refusal
+    /// is fatal, as theirs).
     pub fn run_lane(&mut self, block: &Rt2<A>, lane: usize) -> Result<Vec<(Rt2<A>, Pair<A>)>> {
         let (mut st, slots) = self.base.load(&mut self.it.d, block, lane)?;
         st.arc = Some(Box::new([ArcAxis::none(&mut self.it.d), ArcAxis::none(&mut self.it.d)]));

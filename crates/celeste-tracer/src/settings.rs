@@ -253,12 +253,6 @@ impl Settings {
         ]
     }
 
-    /// Setting `key`'s text, as the record holds it (`rows`; a prune's
-    /// record line, `prune::Prune::record`).
-    pub fn row(&self, key: &str) -> String {
-        self.rows().into_iter().find(|r| r.key == key).unwrap_or_else(|| panic!("no setting {key:?}")).text
-    }
-
     /// The settings the flags give, validated and resolved: Celia's loading
     /// jank by default its IL load's.
     pub fn resolved(mut self) -> Result<Settings> {
@@ -445,11 +439,8 @@ fn parse_threads(s: &str) -> std::result::Result<usize, String> {
     }
 }
 
-/// "H" (H < 2^32 - 1). The forks' table's "H,S" is refused with a hint.
+/// "H" (H < 2^32 - 1).
 fn parse_minus_one(s: &str) -> std::result::Result<u32, String> {
-    if s.contains(',') {
-        return Err(format!("--level-minus-one {s}: the table has no speed bound any more: --level-minus-one H"));
-    }
     match s.parse::<u32>() {
         Ok(h) if h != u32::MAX => Ok(h),
         _ => Err(format!("--level-minus-one {s}: not a horizon in frames")),
@@ -472,16 +463,13 @@ pub fn from_logged(flags: &str) -> Result<Settings> {
             args.push(w.to_string());
             i += 1;
         } else {
-            let value = words.get(i + 1).filter(|v| !v.starts_with("--")).copied();
-            // A log of the forks' table names its speed bound (`H,S`): its H.
-            let value = if w == "--level-minus-one" { value.map(|v| v.split(',').next().unwrap_or(v)) } else { value };
-            args.push(format!("{w}={}", value.unwrap_or("")));
+            let value = words.get(i + 1).filter(|v| !v.starts_with("--"));
+            args.push(format!("{w}={}", value.unwrap_or(&"")));
             i += if value.is_some() { 2 } else { 1 };
         }
     }
     Flags::try_parse_from(args)?.s.resolved()
 }
-
 
 /// FRAMES AND SEARCH STEPS (plans/architecture.md "The split frame"): a
 /// game frame is `per_frame` search steps - 2 under `--split-frame` (part a
@@ -532,7 +520,6 @@ impl Clock {
 mod tests {
     use super::*;
 
-
     /// A `[settings]` line reads back as the settings it logged: a valued
     /// flag with an empty value, a switch, values.
     #[test]
@@ -542,9 +529,9 @@ mod tests {
         let back = from_logged(&line.join(" ")).unwrap();
         assert_eq!(back.rows().iter().map(|r| r.text.clone()).collect::<Vec<_>>(), s.rows().iter().map(|r| r.text.clone()).collect::<Vec<_>>());
         assert_eq!(from_logged("--loading-jank 2 --concrete-balloon-seeds ").unwrap().concrete_balloon_seeds.as_deref(), Some(""));
-        assert_eq!(from_logged("--room 5,3 --level-minus-one 79,5").unwrap().level_minus_one, Some(79), "a log of the forks' table: its H");
         assert!(from_logged("2").is_err());
     }
+
     fn parse(args: &[&str]) -> Result<Settings> {
         let mut v = vec!["x"];
         v.extend(args);
@@ -557,7 +544,6 @@ mod tests {
         assert_eq!(parse(&[]).expect("defaults"), Settings::default());
         let s = parse(&["--room", "6,2", "--category", "100", "--loading-jank", "2", "--level-minus-one", "94", "--win-at", "8..10,64"]).expect("flags");
         assert_eq!((s.room, s.category, s.loading_jank, s.level_minus_one, s.win_at), ((6, 2), Category::Hundred, Some(2), Some(94), Some((8, 10, 64, 64))));
-        assert!(parse(&["--level-minus-one", "94,5"]).unwrap_err().to_string().contains("no speed bound"), "the forks' table's flag");
         // Every category by its tasdatabase name, and what it means.
         let rules = |c: &str| {
             let c = parse(&["--category", c]).expect("a category").category;

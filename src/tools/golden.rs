@@ -285,7 +285,7 @@ pub fn run(tool: Tool, args: &[String]) -> Result<()> {
     let manifest = out.join("manifest.txt");
     let mut lines: Vec<String> = std::fs::read_to_string(&manifest).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default();
     for job in jobs(args)? {
-        let tmp = tempdir_in("/var/tmp")?;
+        let tmp = super::scratch_dir("celeste-golden")?;
         let res = one(tool, &job, &tmp, &out);
         let _ = std::fs::remove_dir_all(&tmp);
         let (key, level) = (&job.0, job.1.to_string());
@@ -305,15 +305,6 @@ pub fn run(tool: Tool, args: &[String]) -> Result<()> {
     lines.sort_by_key(sort_key);
     std::fs::write(&manifest, lines.join("\n") + "\n")?;
     Ok(())
-}
-
-/// A fresh directory under `dir`.
-fn tempdir_in(dir: &str) -> Result<PathBuf> {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let d = Path::new(dir).join(format!("celeste-golden-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d)?;
-    Ok(d)
 }
 
 #[cfg(test)]
