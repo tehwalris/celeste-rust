@@ -264,7 +264,8 @@ mod walk {
         let at = |threads: usize| {
             let s = crate::settings::Settings { threads: Some(threads), ..Default::default() };
             let run = crate::settings::Run::new(&s, crate::abstraction::Level::parse("r0sx").expect("level"));
-            let lw = crate::trace::walk::room_constant_lattice::<celeste_core::arith::Fixed>(&crate::trace::walk::Walk { run: &run, only: None }).unwrap_or_else(|e| panic!("{e:#}"));
+            let start = crate::trace::start::Start::<celeste_core::arith::Fixed>::of(&run).expect("the start");
+            let lw = crate::trace::walk::room_constant_lattice(&crate::trace::walk::Walk { start: &start, threads, only: None }).unwrap_or_else(|e| panic!("{e:#}"));
             let reps: std::collections::BTreeMap<_, _> = lw.reps.iter().map(|(k, st)| (*k, crate::trace::shapes::field_constants(st, &lw.tracer.it.d, &run.level).expect("constants"))).collect();
             let nodes: Vec<_> = lw
                 .frames

@@ -28,6 +28,7 @@ pub mod walk;
 pub mod interp;
 pub mod name;
 pub mod shapes;
+pub mod start;
 pub mod state;
 pub mod frame;
 pub mod game;

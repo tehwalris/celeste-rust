@@ -438,8 +438,7 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
 }
 
 fn build<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, Loaded) {
-    let (compiled, loaded, _) = compile_and_load(g, roots, &format!("kernel_{tag}")).expect("compile and load");
-    (compiled, loaded)
+    compile_and_load(g, roots, &format!("kernel_{tag}")).expect("compile and load")
 }
 
 /// `build` with the body CUT into parts of one instruction (`llvm::parts`):
@@ -449,8 +448,7 @@ fn build_cut<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compil
     let sym = format!("kernel_{tag}_cut");
     let (compiled, ll) = crate::transpile::asm::compile_cut(g, roots, &sym, PartSize { part: 1, above: 0 }).expect("compile");
     assert!(ll.contains(&format!("@{sym}.p1(")), "{tag}: the body is cut into parts");
-    let (compiled, loaded, _) = crate::transpile::asm::load(compiled, &ll, &sym).expect("build and load");
-    (compiled, loaded)
+    crate::transpile::asm::load(compiled, &ll, &sym).expect("build and load")
 }
 
 /// Run up to sixteen lanes (`rows[j]`: lane `j`'s cells; unused lanes repeat

@@ -337,14 +337,14 @@ impl Settings {
         if self.arith != Arith::Fixed {
             lines.push(("arith", self.arith.to_string()));
             // A float tree's balloons: the phase an interval unless seeded
-            // (`trace::cart::sources`).
+            // (`trace::cart::program`).
             lines.push(("float_balloon_phase", (if self.balloon_seeds.is_some() { "seeded" } else { "interval" }).to_string()));
         }
         lines
     }
 
-    /// What the cart (so the kernels and the level -1 table) is a function
-    /// of, besides the sources: the cache key of a level -1 table.
+    /// What the cart (so the level -1 table) is a function of, besides the
+    /// sources: the cache key of a level -1 table.
     pub fn cart_key(&self) -> String {
         let s: Vec<String> = self.recorded("").into_iter().filter(|(k, _)| *k != "level").map(|(k, v)| format!("{k}={v}")).collect();
         s.join(" ")

@@ -25,9 +25,8 @@
 -- THE ANCHORS, each patched where its text is found exactly once (so
 -- this header names them, never quotes them):
 -- - `_init`'s `load_room` call: the start room (`game_runner::
---   apply_start_room`; `max_djump=2` past the orb), its loading frame
---   (`trace::cart::apply_loading_frame`, `--loading-jank`) and the PICO-8
---   replay's start (`tools::pico8::cart`);
+--   apply_start_room`; `max_djump=2` past the orb) and the PICO-8 replay's
+--   start (`tools::pico8::cart`);
 -- - the definitions of `_update` and `_draw`: `trace::cart::split_frame`;
 -- - the balloon's phase (`offset`) at its init: its seed
 --   (`trace::cart::fix_balloon_seeds`, `tools::pico8::cart`); the chest's

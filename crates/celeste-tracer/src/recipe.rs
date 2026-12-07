@@ -4,8 +4,8 @@
 //! makes the rest, alike for a fresh build and a cached one.
 //!
 //! This crate and those it depends on are all a recipe is a function of
-//! (with `lua/`, `cart/` and the run): the kernel cache's key
-//! (`celeste-rust`'s build.rs).
+//! (with `lua/`, `cart/` and the walk's start, `trace::start`): the kernel
+//! cache's key (`celeste-rust`'s build.rs, `compiled::cache`).
 
 use std::collections::HashMap;
 
@@ -16,29 +16,36 @@ use celeste_engine::runtime2::{Col, ColRepr, Template, AV};
 
 use crate::settings::Run;
 use crate::trace::lower::LoweredFrame;
+use crate::trace::start::Start;
 use crate::trace::walk::Region;
-use crate::transpile::asm::{Compiled, Loaded};
+use crate::transpile::asm::{Compiled, SYM};
 use crate::transpile::garith::GraphArith;
 use crate::transpile::graph::Ty;
 
 /// An arithmetic whose kernels this crate builds: the generic build
 /// compiled here, once for each (a storage edit does not compile it again).
 pub trait Traced: GraphArith {
-    /// `run`'s start room's frames, traced, bound and lowered
-    /// (`trace::lower::lattice_kernel_refs`).
-    fn frames(run: &Run) -> Result<Vec<(Option<Region>, LoweredFrame<Self>)>>;
-    /// Build the set's `si`-th frame (`build_one_shape`).
-    fn build(r: &LoweredFrame<Self>, key: (u64, Option<Region>), si: usize) -> Result<(Recipe<Self>, Loaded, f64)>;
+    /// `run`'s start (`trace::start`): all that its kernels are a function of.
+    fn start(run: &Run) -> Result<Start<Self>>;
+    /// The frames from `start`, traced, bound and lowered
+    /// (`trace::lower::lattice_kernel_refs`) on `threads` workers.
+    fn frames(start: &Start<Self>, threads: usize) -> Result<Vec<(Option<Region>, LoweredFrame<Self>)>>;
+    /// The set's `si`-th frame as kernel `key`: its recipe, its code's fields
+    /// still to come (`Compiled::built`), and its IR (`emit_one_shape`).
+    fn emit(r: &LoweredFrame<Self>, key: (u64, Option<Region>), si: usize) -> Result<(Recipe<Self>, String)>;
 }
 
 macro_rules! traced {
     ($($N:ty),*) => {$(
         impl Traced for $N {
-            fn frames(run: &Run) -> Result<Vec<(Option<Region>, LoweredFrame<Self>)>> {
-                crate::trace::lower::lattice_kernel_refs(run)
+            fn start(run: &Run) -> Result<Start<Self>> {
+                Start::of(run)
             }
-            fn build(r: &LoweredFrame<Self>, key: (u64, Option<Region>), si: usize) -> Result<(Recipe<Self>, Loaded, f64)> {
-                build_one_shape(r, key, si)
+            fn frames(start: &Start<Self>, threads: usize) -> Result<Vec<(Option<Region>, LoweredFrame<Self>)>> {
+                crate::trace::lower::lattice_kernel_refs(start, threads)
+            }
+            fn emit(r: &LoweredFrame<Self>, key: (u64, Option<Region>), si: usize) -> Result<(Recipe<Self>, String)> {
+                emit_one_shape(r, key, si)
             }
         }
     )*};
@@ -141,25 +148,25 @@ pub fn root_slots(bodies: &[crate::transpile::kernel::Body]) -> (Vec<crate::tran
     (flat_roots, slot_of)
 }
 
-/// The symbol of the kernel of shape `shape` built from the set's `si`-th
+/// The name of the kernel of shape `shape` built from the set's `si`-th
 /// lowered frame (a shape's region kernels are several frames).
-pub fn kernel_sym(shape: u64, si: usize) -> String {
+pub fn kernel_name(shape: u64, si: usize) -> String {
     format!("kernel_k{shape:016x}_{si}")
 }
 
-/// Build ONE lowered frame (the set's `si`-th; `llc` + dlopen) as kernel
-/// `key`'s recipe, its loaded code and `llc`'s seconds.
-fn build_one_shape<N: GraphArith>(
+/// ONE lowered frame (the set's `si`-th) as kernel `key`'s recipe and IR.
+fn emit_one_shape<N: GraphArith>(
     r: &LoweredFrame<N>,
     key: (u64, Option<Region>),
     si: usize,
-) -> Result<(Recipe<N>, Loaded, f64)> {
+) -> Result<(Recipe<N>, String)> {
     use crate::transpile::graph::NodeId;
     let shape = key.0;
     let (fused, bodies) = (&r.lowered.fused, &r.lowered.bodies);
     let (flat_roots, slot_of) = root_slots(bodies);
     let slot = |n: NodeId| slot_of[&n];
-    let (compiled, loaded, llc) = crate::transpile::asm::compile_and_load(fused, &flat_roots, &kernel_sym(shape, si)).with_context(|| format!("assembling shape {si} (hash {shape:#x}, region {:?}: {} fused nodes, {} bodies)", key.1, fused.len(), bodies.len()))?;
+    let (mut compiled, ll) = crate::transpile::asm::compile(fused, &flat_roots, SYM).with_context(|| format!("assembling shape {si} (hash {shape:#x}, region {:?}: {} fused nodes, {} bodies)", key.1, fused.len(), bodies.len()))?;
+    compiled.name = kernel_name(shape, si);
     // Which fused nodes read the canonical output unknown (`may_unknown`).
     let reads_unknown_output: Vec<bool> = {
         let mut out = vec![false; fused.len()];
@@ -200,5 +207,5 @@ fn build_one_shape<N: GraphArith>(
         bodies: slots,
         outcomes: (0..r.bound.outcomes.len()).map(|oi| Outcome::<N>::of(r, oi)).collect(),
     };
-    Ok((recipe, loaded, llc))
+    Ok((recipe, ll))
 }

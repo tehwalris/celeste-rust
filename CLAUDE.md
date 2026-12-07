@@ -260,11 +260,14 @@ There is NO checked-in kernel artifact: the registry retraces the start
 room's shapes at startup, specializes them for the level, emits them as
 LLVM IR and builds them with `llc -O2` (exactly `transpile::asm::jit::LLC_FLAGS`;
 no opt passes), `as` and `ld -shared`, loaded with dlopen. What runs is what the tracer makes of this
-checkout's Lua. A set built before from the same kernel sources (`crates/`, `lua/`, `cart/`
-and the manifests; `./check.sh all` keys on every source file),
-profile, toolchain (llc's version and flags, as, ld), cart and settings loads from `/var/tmp/celeste-kernels`
-instead (`compiled::cache`; files hash-checked); the `[asm build]` line says
-HIT or MISS.
+checkout's Lua. The kernel cache (`compiled::cache`, `/var/tmp/celeste-kernels`; files hash-checked) builds
+nothing twice: a kernel's CODE is kept by its IR and the
+toolchain (llc's version and flags, as, ld), whatever traced it, and a SET by what its
+trace is a function of: the kernel sources (`crates/`, `lua/`, `cart/` and the
+manifests; `./check.sh all` keys on every source file), the profile, and the walk's start
+(`trace::start`: the program, the start state, the level, the region grid - no other
+setting, so 100% loads any%'s set). The `[asm build]` line says HIT or MISS,
+and how many kernels it compiled.
 
 ## The commands
 

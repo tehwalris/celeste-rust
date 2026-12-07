@@ -52,7 +52,7 @@ pub enum LoadingMove {
     /// does (celeste.lua:1195): this replay's, always.
     Unguarded,
     /// Only with a nonzero speed, as the traced cart moves every object but
-    /// the player (`trace::cart::apply_loading_frame` and every frame of the
+    /// the player (`trace::cart::loading_frame` and every frame of the
     /// minimal cart; a loading frame holds no player).
     Guarded,
 }

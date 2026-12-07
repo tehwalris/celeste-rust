@@ -119,10 +119,10 @@ pub struct LoweredFrame<A: GraphArith> {
     pub lowered: Lowered<A>,
 }
 
-/// The constant-lattice walk's frames for the start room, lowered, in walk
-/// order. A frame that fails to bind or lower is FATAL.
-pub fn lattice_kernel_refs<A: GraphArith>(run: &crate::settings::Run) -> Result<Vec<(Option<Region>, LoweredFrame<A>)>> {
-    let mut lw = room_constant_lattice(&Walk { run, only: None })?;
+/// The constant-lattice walk's frames from `start`, lowered, in walk order.
+/// A frame that fails to bind or lower is FATAL.
+pub fn lattice_kernel_refs<A: GraphArith>(start: &super::start::Start<A>, threads: usize) -> Result<Vec<(Option<Region>, LoweredFrame<A>)>> {
+    let mut lw = room_constant_lattice(&Walk { start, threads, only: None })?;
     let room = lw.room;
     // Each frame was bound by the walk in the worker arena it was traced in.
     let mut frames: Vec<Option<(Option<Region>, super::frame::Frame<A>, Bound<A>)>> = std::mem::take(&mut lw.frames)
@@ -135,7 +135,7 @@ pub fn lattice_kernel_refs<A: GraphArith>(run: &crate::settings::Run) -> Result<
     // Lower (the expensive half of a build), on the run's `--threads`
     // workers, the largest graphs first (the tail). Each frame is taken by
     // exactly one worker (a `Frame` is not cloned).
-    let refs = crate::par::Pool::new(run.settings.threads()).stack(128 << 20).map_mut(&mut frames, |x| x.as_ref().map_or(0, |(_, _, b)| b.graph.len() as u64), |_, x| {
+    let refs = crate::par::Pool::new(threads).stack(128 << 20).map_mut(&mut frames, |x| x.as_ref().map_or(0, |(_, _, b)| b.graph.len() as u64), |_, x| {
         let (key, f, mut bound) = x.take().expect("each frame is lowered once");
         let lowered = super::lower::lower_frame(&mut bound, Some(room));
         Ok((key, LoweredFrame { frame: f, bound, lowered }))

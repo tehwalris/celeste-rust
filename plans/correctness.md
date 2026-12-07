@@ -146,7 +146,7 @@ settled here. Evidence is file:line at develop 19869c5d.
 - To decide: (1) document the proof plus a loud check outside the cart, or
   (2) unguard the player only (identical hashes on all routes; gates must hold).
 - DECIDED (2026-10-25): (2), `24188cfc`. The player moves unconditionally
-  (the minimal cart, split-frame.lua, `trace::cart::apply_loading_frame`);
+  (the minimal cart, split-frame.lua, `trace::cart::loading_frame`);
   every other object keeps the guard (fully unguarded, the balloon rooms
   fail kernel assembly on fractional object coordinates). Measured: every
   16.16 tree byte-identical (r10 r42x r42n r10arc r60s, the room (1,0)
@@ -464,7 +464,7 @@ settled here. Evidence is file:line at develop 19869c5d.
 - CAUSE (confirmed on the cart and the engine's start): `CLOCKS` declared
   every platform a function of the updates since the room loaded, the
   FIRST platform's `spd.x` and `rem.x` leading all ten. Real play's loading
-  frame (`trace::cart::apply_loading_frame`) updates the objects from the
+  frame (`trace::cart::loading_frame`) updates the objects from the
   minimal cart's index J on - an update without a move, which sets
   `spd.x` - and room (6,0)'s first object is a platform, J 2's first
   updated object the spawn: `rewrite run --dump-start --loading-jank 2`

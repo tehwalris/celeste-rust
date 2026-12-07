@@ -163,7 +163,10 @@ THE KERNELS' KEY. The workspace is cut where the kernels end:
 run's settings and a kernel's recipe (`recipe::Traced`, built there for both
 arithmetics). A kernel is a function of that crate, the crates below it, the
 Lua and the cart, so the kernel cache keys on those alone (build.rs), and an
-edit to `src/` loads every kernel set as it was. Two things hold the key:
+edit to `src/` loads every kernel set as it was. (And on the walk's start,
+`trace::start`: plans/architecture.md "The three interfaces".) An edit to the
+tracer traces a set again; a kernel whose IR it left as it was is not compiled
+again (its code is kept by its IR). Two things hold the key:
 
 - the compiler: `src/` is above the tracer's crate, so nothing in it can
   reach a recipe;
@@ -174,7 +177,7 @@ edit to `src/` loads every kernel set as it was. Two things hold the key:
   fails it.
 
 `./check.sh all` builds with the feature `full-kernel-key` (every source
-file in the key, as before this cut), so the pre-merge run builds every
+file in the key, as before this cut), so the pre-merge run traces every
 kernel set fresh. Proven on 2026-12-05 (room (1,0)'s fresh IR, fixed and
 float, by digest): edits to seven files outside the key (storage, search,
 frame, compiled, engines, tools) left the key and the IR as they were; an
@@ -454,9 +457,11 @@ a key: the counts are last night's), but for a sampled room's own; a change
 to the kernel builds without `--startup`, or to level -1, the arc phase or
 the concrete search (47% of the total is as it was); a change that small
 frames or ladder levels feel differently from the samples' big frames. The
-next night corrects all of them. A night whose kernel sets were already in
-the kernel cache has a small `kernel builds` (the TOTAL line counts the sets
-it loaded): compare totals of nights alike.
+next night corrects all of them. The night's kernel cache starts empty and
+its searches share it, so `kernel builds` is what the kernels of every room
+cost, each built once: a set any% built 100% loads (the TOTAL line counts the
+sets loaded). A night over a cache of an earlier run's has a smaller one:
+compare totals of nights alike.
 
 The correctness pass (`rewrite estimate check [--pin]`, outside every
 timer; it reads the fixtures alone): each sample's

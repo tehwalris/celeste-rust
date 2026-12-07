@@ -113,12 +113,22 @@ reference for semantics only.
 3. **The kernel set** (`compiled::asm_kernel::Registry`): one assembled
    kernel per (shape, region), built at startup (LLVM IR, `llc`, `as`,
    `ld`) and loaded with dlopen. Nothing is checked in; what runs is what
-   the tracer makes of this checkout's Lua. A set built once is kept in the
-   KERNEL CACHE (`compiled::cache`, `/var/tmp/celeste-kernels`), keyed on
-   the tracer's crate and those below it (build.rs), the build profile, the
-   toolchain (`llc`'s version and flags, `as`, `ld`) and glibc, the program,
-   the arithmetic, the level and the settings: an edit to `src/` loads it
-   again, one to the tracer builds it (the `[asm build]` line says HIT or MISS).
+   the tracer makes of this checkout's Lua. Nothing is built twice: the
+   KERNEL CACHE (`compiled::cache`, `/var/tmp/celeste-kernels`) keeps
+   - a kernel's CODE by its IR's text and the toolchain (`llc`'s version and
+     flags, `as`, `ld`), so one IR is compiled once, whatever traced it;
+   - a SET (its kernels' recipes and code) by what its trace is a function
+     of: the tracer's crate and those below it (build.rs), the build profile,
+     the toolchain and glibc, the arithmetic, and the walk's START
+     (`trace::start::Start`: the program's code, the start state as a block,
+     the room, the level, the region grid). The walk takes a `Start` and no
+     settings, so the compiler holds that no other setting can change a
+     kernel: any% and 100% share a set, and so do two loading frames that
+     leave the room alike.
+
+   An edit to `src/` loads the set again; one to the tracer traces it and
+   compiles the kernels whose IR changed (the `[asm build]` line says HIT or
+   MISS, and how many it compiled).
 
 To the outer loop a state is opaque: `(shape, key, cell)`.
 
@@ -330,8 +340,8 @@ The search starts from `_init()` and `load_room(x, y)`. Real play enters a
 room differently: the leaving player calls `next_room()` inside `_update`'s
 `foreach`, and PICO-8's `all` resumes at the same index in the new list, so
 the new room's objects from index J on get one update on the loading frame
-(the "loading jank"). `--loading-jank J` patches that into the Lua
-(`trace::cart::apply_loading_frame`; J counts the original cart's objects).
+(the "loading jank"). `--loading-jank J` runs that after `_init()`
+(`trace::cart::loading_frame`; J counts the original cart's objects).
 J depends on how the previous room was played: `rewrite room` computes
 the feasible J's grouped by the exact start state they give, and the
 category runner searches each class. The boot chain on a real PICO-8 is the

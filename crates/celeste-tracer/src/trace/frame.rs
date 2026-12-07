@@ -604,7 +604,7 @@ end
         let st = cart::run_one(&mut it, chunks.top, st).expect("toplevel");
         let mut st = cart::run_one(&mut it, keep, st).expect("keep the Lua tile_flag_at");
         cart::inject_tile_flag_at(&mut st);
-        let st = cart::run_one(&mut it, chunks.init, st).expect("_init");
+        let st = cart::run_one(&mut it, chunks.start, st).expect("the start");
         let rooms: Vec<(i16, i16)> = (0..8i16).flat_map(|rx| (0..4i16).map(move |ry| (rx, ry))).collect();
         let base = std::sync::Mutex::new((it, st));
         let hits: u64 = crate::par::Pool::new(16)

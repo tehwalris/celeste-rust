@@ -89,8 +89,10 @@ fn unique_stem(tag: &str) -> String {
 /// refused before `llc` runs.
 pub const LLC_FLAGS: &[&str] = &["-O2", "-mattr=+avx512f,+avx512bw,+avx512dq,+avx512vl", "-relocation-model=pic", "-x86-use-vzeroupper=false", "-no-integrated-as"];
 
-/// The toolchain the kernels are built by, for the kernel cache's key:
-/// `llc`'s version and flags, `as`'s and `ld`'s versions; read once.
+/// The toolchain the kernels' code is built by, for the kernel cache: `llc`'s
+/// version and flags, `as`'s and `ld`'s versions, and this file (how they are
+/// run, and what is read off `llc`'s text); read once. With a kernel's IR
+/// (which names the target) it is all that its `Code` is a function of.
 pub fn toolchain() -> &'static str {
     static T: OnceLock<String> = OnceLock::new();
     T.get_or_init(|| {
@@ -104,7 +106,7 @@ pub fn toolchain() -> &'static str {
         let llc = version("llc", "--version", |l| l.contains("LLVM version"));
         let gas = version("as", "--version", |_| true);
         let ld = version("ld", "--version", |_| true);
-        format!("{llc}, llc {}; {gas}; {ld}", LLC_FLAGS.join(" "))
+        format!("{llc}, llc {}; {gas}; {ld}; jit.rs {:016x}", LLC_FLAGS.join(" "), text_digest(include_str!("jit.rs")))
     })
 }
 
@@ -123,15 +125,22 @@ pub fn refuse_forbidden(asm: &str) -> Result<()> {
     Ok(())
 }
 
-/// A built kernel: its shared object, the digest of `llc`'s text, its
-/// stack frame's bytes, and `llc`'s wall time. (Not its peak memory: a
-/// child spawned from a large process inherits that process's high-water
-/// mark at exec, so `wait4`'s `ru_maxrss` reported the spawner's.)
-pub(super) struct Built {
-    pub so: PathBuf,
+/// A KERNEL'S CODE, as its IR built: the shared object's bytes, the digest of
+/// `llc`'s text and the stack frame's bytes read off it.
+pub struct Code {
+    pub so: Vec<u8>,
     pub text_digest: u64,
     pub frame_bytes: u32,
-    pub llc_secs: f64,
+}
+
+/// A build's wall time in seconds: `llc`'s, and `as`'s and `ld`'s. (Not
+/// `llc`'s peak memory: a child spawned from a large process inherits that
+/// process's high-water mark at exec, so `wait4`'s `ru_maxrss` reported the
+/// spawner's.)
+#[derive(Clone, Copy, Default)]
+pub struct BuildSecs {
+    pub llc: f64,
+    pub link: f64,
 }
 
 /// Run `cmd`; its stderr in the error.
@@ -143,31 +152,33 @@ fn run(tool: &str, cmd: &mut std::process::Command) -> Result<()> {
     Ok(())
 }
 
-/// Build the IR `ll` (the kernel `sym`) into a shared object: `llc` with
-/// `LLC_FLAGS`, its text scanned (`refuse_forbidden`), GNU `as`, `ld
-/// -shared` (no C runtime: a kernel calls only through `AsmCtx`). The
-/// scratch files are removed once built, kept on a failure for its error.
-pub(super) fn build(ll: &str, sym: &str) -> Result<Built> {
+/// Build the IR `ll` into a shared object: `llc` with `LLC_FLAGS`, its text
+/// scanned (`refuse_forbidden`), GNU `as`, `ld -shared` (no C runtime: a
+/// kernel calls only through `AsmCtx`). The scratch files (named by `tag`)
+/// are removed once built, kept on a failure for its error.
+pub fn build(ll: &str, tag: &str) -> Result<(Code, BuildSecs)> {
     use std::process::Command;
     let dir = scratch_dir();
-    let stem = unique_stem(sym);
+    let stem = unique_stem(tag);
     let [src, asm, obj, so] = ["ll", "s", "o", "so"].map(|e| dir.join(format!("{stem}.{e}")));
     std::fs::write(&src, ll)?;
     let t = std::time::Instant::now();
     run("llc", Command::new("llc").args(LLC_FLAGS).arg("-o").arg(&asm).arg(&src))?;
-    let llc_secs = t.elapsed().as_secs_f64();
+    let llc = t.elapsed().as_secs_f64();
     let text = std::fs::read_to_string(&asm)?;
     refuse_forbidden(&text)?;
+    let t = std::time::Instant::now();
     run("as", Command::new("as").arg("-o").arg(&obj).arg(&asm))?;
     run("ld", Command::new("ld").args(["-shared", "-o"]).arg(&so).arg(&obj))?;
-    for f in [&src, &asm, &obj] {
+    let link = t.elapsed().as_secs_f64();
+    let code = Code { so: std::fs::read(&so)?, text_digest: text_digest(&text), frame_bytes: frame_of(&text) };
+    for f in [&src, &asm, &obj, &so] {
         let _ = std::fs::remove_file(f);
     }
-    Ok(Built { so, text_digest: text_digest(&text), frame_bytes: frame_of(&text), llc_secs })
+    Ok((code, BuildSecs { llc, link }))
 }
 
-/// A text's digest (`Compiled::text_digest`; the module names its source
-/// by the kernel's symbol, so the text is a function of the kernel).
+/// A text's digest (`Code::text_digest`).
 fn text_digest(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -228,21 +239,16 @@ unsafe impl Send for Loaded {}
 unsafe impl Sync for Loaded {}
 
 impl Loaded {
-    /// The shared object's bytes (a kernel cache entry's).
-    pub fn bytes(&self) -> Result<Vec<u8>> {
-        Ok(std::fs::read(&self.path)?)
-    }
-
-    /// A shared object's `bytes` (a kernel cache entry's), written to this
-    /// process's scratch and loaded (`open`).
-    pub fn from_bytes(bytes: &[u8], tag: &str, sym: &str) -> Result<Loaded> {
+    /// `code`, written to this process's scratch (named by `tag`: what a
+    /// profile shows) and loaded, its function `sym`.
+    pub fn of(code: &Code, tag: &str, sym: &str) -> Result<Loaded> {
         let path = scratch_dir().join(format!("{}.so", unique_stem(tag)));
-        std::fs::write(&path, bytes)?;
+        std::fs::write(&path, &code.so)?;
         Loaded::open(&path, sym)
     }
 
     /// `dlopen` `path` and resolve `sym` to a `KernelFn`.
-    pub fn open(path: &Path, sym: &str) -> Result<Loaded> {
+    fn open(path: &Path, sym: &str) -> Result<Loaded> {
         let cpath = CString::new(path.to_str().unwrap())?;
         let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW) };
         if handle.is_null() {
