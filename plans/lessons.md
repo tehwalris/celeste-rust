@@ -51,7 +51,7 @@ sounds like one of these. The full write-ups are in git history.
   (release, the perf tier's frames, 16 threads, back to back; every tree
   byte-identical): kernel instructions -24 / -16 / -9% and kernel time -17
   / -18 / -32% on r62h f50 / r62h57 f56 / f42n f60, the frames -0.05 /
-  -0.05 / -1.51% (BENCHMARK_DATA.md); static instructions -46% (r10's set
+  -0.05 / -1.51%; static instructions -46% (r10's set
   873k -> 470k, r60s's 3.21M -> 1.71M). The price is the build: `llc` is linear at ~45-50 us a fused node (to ~40k nodes: below)
   against codegen's 1-2 us and gcc's ~13 ms a kernel, so a cold set took
   3.6-5x the CPU (r10 2.1 -> 10.3, r62h 5.7 -> 28.5, r60s 14.8 -> 53.5

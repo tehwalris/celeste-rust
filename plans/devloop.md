@@ -147,8 +147,8 @@ files):
 
 | step | frame | covers |
 |---|---|---|
-| `t1:frame-r62h` | (6,2) f50 | the usual one: 305k states in, 2.1M visited, 8.3M edges re-pushed, 669k hulls grown |
-| `big:frame-r62h57` | (6,2) f56 | LARGE and RE-PUSH HEAVY: 705k in, 5.7M visited, 27M edges re-pushed, 1.3M hulls grown |
+| `t1:frame-r62h` | (6,2) f50 | the usual one: 305k states in, 2.2M visited, 3.4M edges re-pushed, 669k hulls grown |
+| `big:frame-r62h57` | (6,2) f56 | LARGE and RE-PUSH HEAVY: 705k in, 5.7M visited, 7.7M edges re-pushed, 1.3M hulls grown |
 | `t1:frame-r42n` | (4,2) f60 | an OBJECT ROOM, its objects widened, under level -1: 48k in, 370k visited |
 | `big:frame-r60s` | (6,0) step 70 | a PLATFORM ROOM, split frame, keys with a joint field, a key space that grows: 73k in, 430k visited, almost no re-push |
 | `t1:frame-r10` | (1,0) f55 | no objects: 85k in, 795k visited |
@@ -264,7 +264,7 @@ The steps run in four lanes:
 ### big, real, perf, local, fixtures
 
 - **big**: frame-r62h57 (the reference frame (6,2) 100% f56 -> f57: 800,821
-  new states, 27M edges re-pushed) and frame-r60s (the platform frame step
+  new states, 7.7M edges re-pushed) and frame-r60s (the platform frame step
   70 -> 71), with their b lines.
 - **real** (`gates/real/`): `rewrite search --ceiling` of nine rooms as
   their profiles ran, the public community TAS the known route: any% (6,3),
