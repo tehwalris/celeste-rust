@@ -15,7 +15,7 @@ use crate::tools::tasdb::{self, Cat};
 use crate::tools::{chain, draws, pico8};
 
 /// The states of a frame followed, and the runs kept.
-const STATES: usize = 4_000;
+const STATES: usize = 20_000;
 const RUNS: usize = 300;
 
 /// A room's `routes.json`.
@@ -198,9 +198,10 @@ pub(super) fn routes(dir: &Path, out: &Path, cfg: &Settings, jobs: usize) -> Res
     let tree = dir.join(&res.levels.last().context("a search without a level")?.dir);
     let (cat, level) = (Cat::try_from(crate::settings::of_tree(&tree, cfg)?.settings.category)?, tasdb::level_of(res.room));
     let replay = super::read(&super::path(out, cat.name(), level, "json"))?.context("a room without its replay (`rewrite site replay`)")?;
-    // Chance as our own run has it.
+    // Chance as our own run has it: its file's balloons and chests, as the
+    // replays below seed them.
     let seeds = crate::concrete::parse_tas(replay["ours"]["tas"].as_str().context("its file")?)?.0.unwrap_or_default();
-    let run = &crate::settings::of_tree(&tree, &Settings { concrete_balloon_seeds: Some(seeds.join(",")), ..cfg.clone() })?;
+    let run = &crate::settings::of_tree(&tree, &Settings { concrete_balloon_seeds: Some(seeds.join(",")), seed_chests: true, ..cfg.clone() })?;
     let s = &*run.settings;
     let (start, length) = (replay["start"].as_u64().context("start")? as usize, replay["ours"]["frames"].as_u64().context("frames")? as usize);
     let runs = crate::with_arith!(s.arith, N => {

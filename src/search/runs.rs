@@ -101,8 +101,8 @@ pub(crate) fn optimal<N: Rem>(arcs: &Arcs<N>, frames: u32, most: usize) -> Resul
         let (cells, left): (Vec<u32>, Vec<_>) = next.into_iter().zip(kept).filter(|n| n.1).map(|n| n.0).unzip();
         let stops = cells.into_iter().map(|cell| Stop { cell, ways: Vec::new() }).collect();
         states = left;
-        if k % 16 == 0 {
-            eprintln!("[runs] frame {k}: {} states", states.len());
+        if k % 16 == 0 || found.len() > most {
+            eprintln!("[runs] frame {k}: {} states, {} followed", found.len(), states.len());
         }
         if k < frames {
             out.push(stops);

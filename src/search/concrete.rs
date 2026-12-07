@@ -8,7 +8,7 @@
 //! breadth-first layers: the first with a win is the optimum, its path the
 //! witness, the same at any thread count (chunks merge in order).
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use celeste_core::arith::Arithmetic;
 use celeste_engine::exact::{ExactRow, KeySpace};
 use celeste_engine::runtime2::Rt2;
@@ -340,13 +340,13 @@ impl<N: Rem> Side<'_, N> {
 
     /// `b` as the tree holds it before the level's widening.
     pub(crate) fn view(&self, b: &Rt2<N>) -> Result<Rt2<N>> {
-        if self.seeded { lookup_view(b) } else { Ok(b.clone()) }
+        if self.seeded { lookup_view(b, &self.run.settings) } else { Ok(b.clone()) }
     }
 
     /// `b`'s node: its shape, its key in the tree's key space (`None`: a code
     /// the tree never stored - no node), its cell.
     pub(crate) fn key(&self, b: &Rt2<N>) -> Result<(u64, Option<(u64, u64)>, u32)> {
-        let (shape, keys, cells) = if self.seeded { crate::frame::widened_keys(&lookup_view(b)?, self.run.level, self.keys)? } else { crate::frame::widened_keys(b, self.run.level, self.keys)? };
+        let (shape, keys, cells) = if self.seeded { crate::frame::widened_keys(&lookup_view(b, &self.run.settings)?, self.run.level, self.keys)? } else { crate::frame::widened_keys(b, self.run.level, self.keys)? };
         Ok((shape, keys[0], cells[0]))
     }
 
@@ -475,11 +475,12 @@ pub(crate) fn exact_state<N: Arithmetic>(b: &Rt2<N>, cell: u32) -> ExactRow {
     v.into_boxed_slice()
 }
 
-/// A concrete state with SEEDED balloons as the tree holds it before the
-/// level's widening: each balloon's phase (a number) and `y` (a point) mapped
-/// to the tree's phase `[0, 1)` and bob `y` `[start - 2, start + 2]`, so its
-/// key is the node that over-approximates the state.
-pub(super) fn lookup_view<N: Arithmetic>(row: &Rt2<N>) -> Result<Rt2<N>> {
+/// A SEEDED concrete state as the tree holds it before the level's widening,
+/// so its key is the node that over-approximates it: each balloon's phase (a
+/// number) and `y` (a point) the tree's phase `[0, 1)` and bob `y` `[start -
+/// 2, start + 2]`; where the chests are seeded too (`Settings::seed_chests`),
+/// the `x` of a chest's berry the tree's whole draw.
+pub(super) fn lookup_view<N: Arithmetic>(row: &Rt2<N>, s: &Settings) -> Result<Rt2<N>> {
     use celeste_engine::runtime2::{Col, AV};
     use celeste_engine::widening::{BALLOON_BOB_RAW, BALLOON_PERIOD_RAW};
     let mut rt2 = row.clone();
@@ -495,6 +496,23 @@ pub(super) fn lookup_view<N: Arithmetic>(row: &Rt2<N>) -> Result<Rt2<N>> {
         let bob = |f: fn(N, N) -> Option<N>| f(start, num(BALLOON_BOB_RAW)).ok_or_else(|| anyhow::anyhow!("a balloon's bob out of range"));
         rt2.cols[oc as usize] = Col::U(AV::Ival(num(0), num(BALLOON_PERIOD_RAW)));
         rt2.cols[yc as usize] = Col::U(AV::Ival(bob(N::sub)?, bob(N::add)?));
+    }
+    let objects = if s.seed_chests { crate::trace::cart::room_objects(s.room) } else { Vec::new() };
+    for chest in objects.iter().filter(|o| o.kind == "chest") {
+        // Its berry appears 4 px over it, at `start - 1 + rnd(3)` (no berry
+        // of the map is off its tile).
+        let (lo, y) = (N::from_i16(chest.tx * 8 - 5), N::from_i16(chest.ty * 8 - 4));
+        let hi = N::rnd_top(N::from_i16(3)).and_then(|r| N::add(lo, r)).context("a chest's draw out of range")?;
+        for obj in rt2.objects_of_type(celeste_names::global("fruit")) {
+            let [Some(xc), Some(sc)] = ["x", "start"].map(|f| rt2.slot(Some(obj), &[f])) else { continue };
+            match (rt2.cols[xc as usize].at(0), rt2.cols[sc as usize].at(0)) {
+                (AV::Num(x), AV::Num(start)) if N::num_eq(start, y) => {
+                    ensure!(N::le(lo, x) && N::le(x, hi), "a chest's seed has its berry at x = {x:?}, where no draw has it");
+                    rt2.cols[xc as usize] = Col::U(AV::Ival(lo, hi));
+                }
+                _ => {}
+            }
+        }
     }
     Ok(rt2)
 }
