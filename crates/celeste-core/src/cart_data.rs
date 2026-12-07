@@ -64,6 +64,26 @@ impl CartData {
         }
     }
 
+    /// `mget` of sixteen coordinates.
+    #[inline]
+    pub fn mget16(&self, x: &[i32; 16], y: &[i32; 16]) -> [i32; 16] {
+        use core::arch::x86_64::*;
+        let mut out = [0; 16];
+        // SAFETY: AVX-512F is in every build (celeste-engine and celeste-rust
+        // refuse one without); every column is 64 bytes; a lane gathered is on
+        // the map (its mask), its four-byte word one of the map's.
+        unsafe {
+            let (x, y) = (_mm512_loadu_si512(x.as_ptr().cast()), _mm512_loadu_si512(y.as_ptr().cast()));
+            let on = _mm512_cmplt_epu32_mask(x, _mm512_set1_epi32(128)) & _mm512_cmplt_epu32_mask(y, _mm512_set1_epi32(64));
+            let i = _mm512_add_epi32(x, _mm512_slli_epi32::<7>(y));
+            let words = _mm512_mask_i32gather_epi32::<4>(_mm512_setzero_si512(), on, _mm512_srli_epi32::<2>(i), self.map_data.as_ptr().cast());
+            let byte = _mm512_slli_epi32::<3>(_mm512_and_si512(i, _mm512_set1_epi32(3)));
+            let tile = _mm512_and_si512(_mm512_srlv_epi32(words, byte), _mm512_set1_epi32(0xff));
+            _mm512_storeu_si512(out.as_mut_ptr().cast(), tile);
+        }
+        out
+    }
+
     /// PICO-8's `fget`: tile `i`'s flag `b` (0..8).
     pub fn fget(&self, i: u8, b: i16) -> Result<bool> {
         let b = usize::try_from(b).ok().filter(|&b| b < 8).ok_or_else(|| anyhow!("fget: flag {b} is out of range"))?;
@@ -91,6 +111,18 @@ mod tests {
                     .filter(|&(tx, ty)| cart.mget(rx * 16 + tx, ry * 16 + ty) == 1)
                     .count();
                 assert_eq!(n, 1, "room ({rx},{ry}) has {n} player spawn tiles");
+            }
+        }
+    }
+
+    /// Sixteen coordinates' tiles are each one's, on the map and off it.
+    #[test]
+    fn sixteen_coordinates_tiles_are_each_ones() {
+        for y in -4..70 {
+            for x in -4..130 {
+                let (xs, ys): ([i32; 16], [i32; 16]) = (std::array::from_fn(|l| x + l as i32), std::array::from_fn(|l| y + l as i32 % 3));
+                let each: [i32; 16] = std::array::from_fn(|l| CART.mget(xs[l] as i16, ys[l] as i16) as i32);
+                assert_eq!(CART.mget16(&xs, &ys), each, "({x}, {y})");
             }
         }
     }

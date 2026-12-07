@@ -36,6 +36,28 @@ impl BoolMap {
         let i = x + y * SIDE;
         Some(self.0[i >> 6] >> (i & 63) & 1 != 0)
     }
+
+    /// The bits at sixteen positions, as a mask; `None` with one outside the
+    /// map.
+    #[inline]
+    pub fn get16(&self, x: &[i32; 16], y: &[i32; 16]) -> Option<u16> {
+        use core::arch::x86_64::*;
+        // SAFETY: AVX-512F is in every build (celeste-engine and celeste-rust
+        // refuse one without); both columns are 64 readable bytes; a position
+        // gathered is on the map (checked), its word one of the map's.
+        unsafe {
+            let side = _mm512_set1_epi32(SIDE as i32);
+            let at = |v: &[i32; 16]| _mm512_sub_epi32(_mm512_loadu_si512(v.as_ptr().cast()), _mm512_set1_epi32(MIN as i32));
+            let (x, y) = (at(x), at(y));
+            // (Below `MIN` wraps, past `SIDE`.)
+            if _mm512_cmplt_epu32_mask(x, side) & _mm512_cmplt_epu32_mask(y, side) != u16::MAX {
+                return None;
+            }
+            let i = _mm512_add_epi32(x, _mm512_mullo_epi32(y, side));
+            let words = _mm512_i32gather_epi32::<4>(_mm512_srli_epi32::<5>(i), self.0.as_ptr().cast());
+            Some(_mm512_test_epi32_mask(words, _mm512_sllv_epi32(_mm512_set1_epi32(1), _mm512_and_si512(i, _mm512_set1_epi32(31)))))
+        }
+    }
 }
 
 /// The boxes the cart asks `tile_flag_at` with a constant `(w, h, flag)`
@@ -113,6 +135,24 @@ fn scan(rx: i16, ry: i16, x: i16, y: i16, w: i16, h: i16, flag: i16) -> Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sixteen positions at once answer as each does, the map's edges and one
+    /// past them included.
+    #[test]
+    fn sixteen_positions_answer_as_each_does() {
+        let map = &Room::new(1, 0).maps[0];
+        let (lo, hi) = (MIN as i32, MIN as i32 + SIDE as i32 - 1);
+        let mut on = 0;
+        for k in 0..20_000i32 {
+            let at = |l: i32, m: i32| lo - (k % 50 == 0) as i32 + (k * m + l * 37) % (hi - lo + 1 + 2 * (k % 50 == 0) as i32);
+            let (x, y): ([i32; 16], [i32; 16]) = (std::array::from_fn(|l| at(l as i32, 7)), std::array::from_fn(|l| at(l as i32, 13)));
+            let each: Option<Vec<bool>> = x.iter().zip(&y).map(|(x, y)| map.get(*x as i16, *y as i16)).collect();
+            let want = each.map(|e| e.iter().enumerate().fold(0u16, |m, (l, b)| m | (*b as u16) << l));
+            assert_eq!(map.get16(&x, &y), want, "{x:?} {y:?}");
+            on += want.is_some() as usize;
+        }
+        assert!((10_000..20_000).contains(&on), "{on} on the map");
+    }
 
     /// Every `MAPPED` box answers the scan at every query position, in the
     /// maps' range and past it (the scan's), in an ice room and two others;
