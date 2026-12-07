@@ -651,8 +651,8 @@ impl<D: Domain> Interp<D> {
             return Ok(*v);
         }
         let cart = &celeste_core::cart_data::CART;
-        let tiles = (0..256).map(|k| cart.mget_whole(rx * 16 + k % 16, ry * 16 + k / 16));
-        let found = tiles.map(|t| cart.fget_whole(t, flag)).collect::<Result<Vec<bool>>>()?.contains(&true);
+        let tiles = (0..256).map(|k| cart.mget(rx * 16 + k % 16, ry * 16 + k / 16));
+        let found = tiles.map(|t| cart.fget(t, flag)).collect::<Result<Vec<bool>>>()?.contains(&true);
         self.room_flags.insert((rx, ry, flag), found);
         Ok(found)
     }
@@ -886,11 +886,11 @@ impl<D: Domain> Interp<D> {
                     (Some(x), Some(y)) => {
                         let (x, y) = (int(x, "the first argument")?, int(y, "the second argument")?);
                         if name == "mget" {
-                            let t = cart.mget_whole(x, y);
+                            let t = cart.mget(x, y);
                             (st, Value::Num(self.d.int(t as i16)))
                         } else {
                             let t = u8::try_from(x).map_err(|_| anyhow!("fget: i is out of range"))?;
-                            let r = cart.fget_whole(t, y)?;
+                            let r = cart.fget(t, y)?;
                             (st, Value::Bool(self.d.boolean(r)))
                         }
                     }

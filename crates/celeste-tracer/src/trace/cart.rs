@@ -250,7 +250,7 @@ pub fn room_objects((rx, ry): (i16, i16)) -> Vec<RoomObject> {
     let mut out = Vec::new();
     for tx in 0..16i16 {
         for ty in 0..16i16 {
-            let tile = celeste_core::cart_data::CART.mget_whole(rx * 16 + tx, ry * 16 + ty);
+            let tile = celeste_core::cart_data::CART.mget(rx * 16 + tx, ry * 16 + ty);
             if let Some(&(_, kind, minimal)) = OBJECT_TILES.iter().find(|(t, _, _)| *t == tile) {
                 out.push(RoomObject { tile, tx, ty, kind, minimal, seeded: tile == BALLOON || tile == CHEST });
             }

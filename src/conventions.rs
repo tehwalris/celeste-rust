@@ -1,8 +1,9 @@
 //! The repository's own conventions, checked: check.sh finds its tiers'
 //! ignored tests (every `#[ignore]` names its tier), every function is
-//! called, the core names no tool, and no type parameter defaults to an
-//! arithmetic. (That every run is under a memory cap is checked at run
-//! time: `settings::refuse_uncapped`, one-cargo.sh.)
+//! called, the core names no tool, no type parameter defaults to an
+//! arithmetic, and the tests run with every check a release build leaves out.
+//! (That every run is under a memory cap is checked at run time:
+//! `settings::refuse_uncapped`, one-cargo.sh.)
 
 /// The `.rs` files under `dir` (`target/` aside).
 fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -44,6 +45,16 @@ fn every_ignored_test_names_the_tier_that_runs_it() {
     }
     assert!(named > 0, "the scan found the ignored tests");
     assert!(bad.is_empty(), "an #[ignore] reason starts with its tier (`slow, `, `pre-merge, ` or `local, `: plans/devloop.md):\n{}", bad.join("\n"));
+}
+
+/// The tests run with DEBUG ASSERTIONS and OVERFLOW CHECKS on, as the tiers'
+/// binary does (Cargo.toml's `quick` profile builds both): a release build has
+/// neither, so without them here nothing would (plans/devloop.md "The build").
+#[test]
+fn the_tests_check_what_release_does_not() {
+    assert!(cfg!(debug_assertions), "a test build without debug assertions");
+    let max = std::hint::black_box(u8::MAX);
+    assert!(std::panic::catch_unwind(|| max + 1).is_err(), "a test build without overflow checks");
 }
 
 /// A line's code: `None` for a comment line, else the line less a trailing

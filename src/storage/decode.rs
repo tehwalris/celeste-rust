@@ -55,8 +55,7 @@ pub(crate) fn decode_cells<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>
         Ok(i)
     };
     let code_in = |f: &FieldDict<N>, c: usize, k: Key| index_in(f, c, k).map(|i| f.code(i));
-    let mut out = Rt2::new(n, skel.shape.clone(), Vec::with_capacity(skel.cols.len()), skel.strings.clone(), skel.room);
-    out.row_keys = rows.iter().map(|r| r.0).collect();
+    let mut cols = Vec::with_capacity(skel.cols.len());
     // The runs' tuples of the joint field, looked up once for its members.
     let mut tuples: Vec<u32> = Vec::new();
     let end = |r: usize| runs[r].2;
@@ -95,8 +94,10 @@ pub(crate) fn decode_cells<N: Arithmetic>(keys: &KeySpace<N>, skel: &Template<N>
                 }
             }
         };
-        out.cols.push(col.with_context(|| format!("decode: shape {shape:016x} cell {c}"))?);
+        cols.push(col.with_context(|| format!("decode: shape {shape:016x} cell {c}"))?);
     }
+    let mut out = Rt2::new(n, skel.shape.clone(), cols, skel.strings.clone(), skel.room);
+    out.row_keys = rows.iter().map(|r| r.0).collect();
     let Some((px, py)) = layout.pos() else {
         ensure!(rows.iter().all(|r| r.1 == NO_CELL), "decode: shape {shape:016x} has no position object, a row has a cell");
         return Ok(out);

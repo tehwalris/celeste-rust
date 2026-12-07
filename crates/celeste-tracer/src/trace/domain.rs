@@ -7,7 +7,7 @@ use std::fmt::Debug;
 
 use anyhow::{bail, Result};
 
-use celeste_core::arith::Arithmetic;
+use celeste_core::arith::{Arithmetic, Interval};
 use crate::transpile::garith::GraphArith;
 use crate::transpile::eval::Known;
 use crate::transpile::graph::{Args, Cut, Graph, Node, NodeId, Op, Ty, Unknown, UNBUILT};
@@ -403,13 +403,13 @@ impl<A: GraphArith> Symbolic<A> {
     }
 
     /// The static range of `n`, from the restrictions (`transpile::eval`).
-    pub fn range_of(&mut self, n: NodeId) -> Option<A::Ival> {
+    pub fn range_of(&mut self, n: NodeId) -> Option<Interval<A>> {
         self.frame.facts.range(&self.graph, n)
     }
 
     /// Does `n` provably lie in `[lo, hi]` (`eval::within`)?
     pub fn within(&mut self, n: NodeId, lo: A, hi: A) -> bool {
-        crate::transpile::eval::within(&mut self.frame.facts, &self.graph, n, A::ival(lo, hi))
+        crate::transpile::eval::within(&mut self.frame.facts, &self.graph, n, Interval::new(lo, hi))
     }
 
     /// Do the static ranges put every value of `n`'s EXACT result inside the
@@ -772,8 +772,8 @@ impl<A: GraphArith> Symbolic<A> {
 
     /// `eval_literal`'s number, where known, as a literal node.
     fn literal_num(&mut self, op: Op<A>, args: &[NodeId]) -> Option<NodeId> {
-        let (lo, hi) = A::bounds(self.eval_literal(&op, args)?.num()?);
-        Some(self.graph.leaf(Op::Const(A::lit(lo), A::lit(hi))))
+        let iv = self.eval_literal(&op, args)?.num()?;
+        Some(self.graph.leaf(Op::Const(A::lit(iv.lo), A::lit(iv.hi))))
     }
 
     /// The steps every operation on `args` takes first, in order: constants
@@ -1111,10 +1111,10 @@ impl<A: GraphArith> Domain for Symbolic<A> {
         // On the INTEGERS: a fragment need only make `flr` (`flr(v + 1/2)`)
         // exact, and they rejoin into one hull (`move` reads it only via its floor
         // and a linear `rem - 0.5 - amount`).
-        let iv = A::ival(A::from_lit(lo), A::from_lit(hi));
+        let iv = Interval::new(A::from_lit(lo), A::from_lit(hi));
         let what = if round { "__split_by_round" } else { "__split_by_flr" };
         let show = || format!("[{}, {}]", A::show(A::from_lit(lo)), A::show(A::from_lit(hi)));
-        let n = if round { A::rounds(iv)? } else { A::floors(iv) };
+        let n = if round { iv.rounds() } else { iv.floors() };
         let n = n.ok_or_else(|| anyhow::anyhow!("{what} of the literal {}: past 65536 integers", show()))?;
         // Too many is refused at trace time (else a body erroring on every lane).
         anyhow::ensure!(
@@ -1126,8 +1126,7 @@ impl<A: GraphArith> Domain for Symbolic<A> {
         let mut out = Vec::new();
         for k in 0..n {
             let frag = if round { A::round_fragment(iv, k)? } else { A::floor_fragment(iv, k) };
-            let (a, b) = A::bounds(frag);
-            out.push(self.graph.leaf(Op::Const(A::lit(a), A::lit(b))));
+            out.push(self.graph.leaf(Op::Const(A::lit(frag.lo), A::lit(frag.hi))));
         }
         Ok(Some(out))
     }
@@ -1206,7 +1205,7 @@ mod tests {
         use crate::transpile::eval::Val;
         use crate::transpile::graph::OPEN;
         use celeste_core::arith::Float;
-        use celeste_core::lua_f64::{LuaF64, LuaF64Interval};
+        use celeste_core::lua_f64::LuaF64;
         let f = |v: f64| LuaF64::new(v).expect("finite");
         let ways = 3u8;
         for ox in [0.0, 0.3, 1.0, -1.7, 2.5, 0.5f64.next_down()] {
@@ -1220,10 +1219,10 @@ mod tests {
             let fork = d.frame.forks - 1;
             let covered = d.graph.fold(Op::ForkOk(Cut::Rounds, ways), vec![y]);
             for (lo, hi) in [(-0.5, 0.5f64.next_down()), (-0.5, -0.5), (0.2, 0.4), (0.5f64.next_down(), 0.5), (-2.25, 1.75), (0.0, 0.0)] {
-                let iv = LuaF64Interval::new(f(lo), f(hi));
+                let iv = Interval::new(f(lo), f(hi));
                 let cells = std::collections::HashMap::from([(0u32, Val::<Float>::Num(iv))]);
-                let yv = iv.checked_add(LuaF64Interval::point(f(ox))).expect("finite");
-                let n = yv.rounds().expect("rounds").expect("few");
+                let yv = iv.add(Interval::point(f(ox))).expect("finite");
+                let n = yv.rounds().expect("few");
                 for c in 0..ways {
                     let mut splits = vec![OPEN; d.frame.forks as usize];
                     splits[fork as usize] = c;
@@ -1241,7 +1240,7 @@ mod tests {
                     let ok = (c as u32) < n;
                     assert_eq!(vals[g.image(valid) as usize], Val::Bool(Some(ok)), "ox {ox} [{lo}, {hi}] c {c}: validity");
                     if ok {
-                        let want = yv.round_fragment(c as u32).expect("a fragment");
+                        let want = Float::round_fragment(yv, c as u32).expect("a fragment");
                         let Val::Num(got) = vals[g.image(v) as usize] else { panic!("a number") };
                         assert_eq!((got.lo.to_bits(), got.hi.to_bits()), (want.lo.to_bits(), want.hi.to_bits()), "ox {ox} [{lo}, {hi}] c {c}: the fragment");
                     }
@@ -1256,18 +1255,18 @@ mod tests {
     #[test]
     fn a_literal_round_split_takes_the_arithmetics_round_fragments() {
         use celeste_core::arith::{Arithmetic, Float};
-        use celeste_core::lua_f64::{LuaF64, LuaF64Interval};
+        use celeste_core::lua_f64::LuaF64;
         let f = |v: f64| LuaF64::new(v).expect("finite");
         let mut d = Symbolic::<Float>::default();
         d.level.fruit = true;
         // The literal rem [-1/2, pred(1/2)] plus a speed -0.65.
-        let iv = LuaF64Interval::new(f(-0.5), f(0.5f64.next_down())).checked_add(LuaF64Interval::point(f(-0.65))).expect("finite");
+        let iv = Interval::new(f(-0.5), f(0.5f64.next_down())).add(Interval::point(f(-0.65))).expect("finite");
         let lit = d.graph.leaf(Op::Const(Float::lit(iv.lo), Float::lit(iv.hi)));
         let frags = d.literal_fragments(&lit, true).expect("in range").expect("a split");
-        let n = iv.rounds().expect("rounds").expect("few");
+        let n = iv.rounds().expect("few");
         assert_eq!((frags.len(), n), (2, 2), "flr(x + 1/2) is -1 or 0 over [{:?}, {:?}]", iv.lo, iv.hi);
         for (k, v) in frags.iter().enumerate() {
-            let want = iv.round_fragment(k as u32).expect("a fragment");
+            let want = Float::round_fragment(iv, k as u32).expect("a fragment");
             assert_eq!(d.graph.get(*v).op, Op::Const(Float::lit(want.lo), Float::lit(want.hi)), "fragment {k}");
         }
         let point = d.graph.leaf(Op::Const(Float::lit(f(0.25)), Float::lit(f(0.25))));

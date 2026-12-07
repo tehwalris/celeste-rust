@@ -1,6 +1,6 @@
 //! THE DOUBLES' LOWERING (plans/float.md, "The kernels' safety"): a graph in
 //! `Float` to 8 `f64` lanes a zmm, each operation the reference engine's
-//! (`refdomain` over `LuaF64`/`LuaF64Interval`), bit for bit:
+//! (`refdomain` over `LuaF64` and its `Interval`s), bit for bit:
 //! - IEEE `fadd`..`fdiv` without fast-math flags, one rounding each, in the
 //!   cart's order. No fused multiply-add: no instruction carries the
 //!   `contract` flag the X86 backend fuses by, and `jit::build` refuses a
@@ -11,7 +11,7 @@
 //!   a tie (`-0` against `0` included; `llc` may select `vminpd`, whose x86
 //!   semantics are exactly that);
 //! - negation and `abs` on the sign bit;
-//! - `sin` a per-lane call-out to `LuaF64::lua_sin` (glibc's `sin`);
+//! - `sin` a per-lane call-out to `LuaF64::sin` (glibc's `sin`);
 //! - an interval's ends as the reference takes them: sums and differences
 //!   end by end, products and quotients the least and most corner in the
 //!   total order (`-0` below `0`), the forks' fragments operation by
@@ -147,7 +147,7 @@ impl Emit<'_, Float> {
         self.floor(h)
     }
 
-    /// `LuaF64Interval::round_cut(t)`: the first double `c` with
+    /// `lua_f64::round_cut(t)`: the first double `c` with
     /// `round_of(c) >= t`, from `t - 1/2`, at most four moves; the lanes it
     /// settles on.
     fn round_cut(&mut self, t: Num) -> (Num, Mask) {
@@ -170,7 +170,7 @@ impl Emit<'_, Float> {
         (c, done)
     }
 
-    /// `LuaF64Interval::floor_fragment(c)`, and whether `a` reaches it.
+    /// `LuaF64::floor_fragment(a, c)`, and whether `a` reaches it.
     fn floor_fragment(&mut self, a: [Num; 2], c: u8) -> ([Num; 2], Mask) {
         let fl = self.floor(a[0]);
         let base = self.fbin("fadd", fl, k(c as f64));
@@ -197,7 +197,7 @@ impl Emit<'_, Float> {
         self.fbin("fsub", rh, rl)
     }
 
-    /// `LuaF64Interval::round_fragment(c)`, whether `a` reaches it, and
+    /// `LuaF64::round_fragment(a, c)`, whether `a` reaches it, and
     /// whether both cuts settled.
     fn round_fragment(&mut self, a: [Num; 2], c: u8) -> ([Num; 2], Mask, Mask) {
         let rl = self.round_of(a[0]);

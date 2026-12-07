@@ -472,8 +472,8 @@ fn three_valued<A: GraphArith>(d: &mut Symbolic<A>, root: NodeId) -> NodeId {
                     d.unknown_bool_atom()
                 }
                 None => {
-                    let (lo, hi) = A::bounds(A::unknown());
-                    d.graph.leaf(Op::Const(A::lit(lo), A::lit(hi)))
+                    let all = A::unknown();
+                    d.graph.leaf(Op::Const(A::lit(all.lo), A::lit(all.hi)))
                 }
             }
         } else if a == args {

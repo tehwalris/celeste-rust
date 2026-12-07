@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 
-use celeste_core::arith::Arithmetic;
+use celeste_core::arith::{Arithmetic, Interval};
 use celeste_core::cart_data::CART;
 use celeste_core::room::Room;
 
@@ -35,14 +35,14 @@ use super::graph::{Cut, Graph, NodeId, Op, Ty};
 /// an exact number is a singleton interval, a known boolean is `Some`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Val<A: Arithmetic> {
-    Num(A::Ival),
+    Num(Interval<A>),
     /// `None` = unknown, the abstract interpreter's third boolean.
     Bool(Option<bool>),
 }
 
 impl<A: Arithmetic> Val<A> {
     pub fn exact_num(n: A) -> Self {
-        Val::Num(A::point(n))
+        Val::Num(Interval::point(n))
     }
 }
 
@@ -51,13 +51,13 @@ impl<A: Arithmetic> Val<A> {
 /// can read (the rectangle's), a boolean's three values.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Known<A: Arithmetic> {
-    Num(Option<A::Ival>),
+    Num(Option<Interval<A>>),
     Tiles(TileSet),
     Bool(Option<bool>),
 }
 
 impl<A: Arithmetic> Known<A> {
-    pub fn num(self) -> Option<A::Ival> {
+    pub fn num(self) -> Option<Interval<A>> {
         match self {
             Known::Num(v) => v,
             Known::Tiles(t) => Some(t.hull::<A>()),
@@ -71,7 +71,7 @@ impl<A: Arithmetic> Known<A> {
         }
     }
     pub fn point(self) -> Option<A> {
-        self.num().and_then(A::as_point)
+        self.num().and_then(Interval::as_point)
     }
     /// What any value of type `ty` is known to be: a boolean nothing, a
     /// number one of the arithmetic's (a stored number is).
@@ -130,7 +130,7 @@ pub struct Facts<'a, A: GraphArith> {
     known: Vec<Option<Known<A>>>,
     /// `within`'s branch facts: a node narrowed to an interval; the nodes no
     /// lane reaches under them (contradicting facts, or an operand that is).
-    narrowed: Vec<(NodeId, A::Ival)>,
+    narrowed: Vec<(NodeId, Interval<A>)>,
     unreached: rustc_hash::FxHashSet<NodeId>,
 }
 
@@ -186,7 +186,7 @@ impl<'a, A: GraphArith> Facts<'a, A> {
     }
 
     /// The interval `n` is known to lie in.
-    pub fn range(&mut self, g: &Graph<A>, n: NodeId) -> Option<A::Ival> {
+    pub fn range(&mut self, g: &Graph<A>, n: NodeId) -> Option<Interval<A>> {
         self.of(g, n).num()
     }
 
@@ -256,7 +256,7 @@ impl<'a, A: GraphArith> Facts<'a, A> {
         for &(_, f) in self.narrowed.iter().filter(|(m, _)| *m == n) {
             k = match k.num() {
                 None => Known::Num(Some(f)),
-                Some(v) => match intersect::<A>(v, f) {
+                Some(v) => match intersect(v, f) {
                     Some(i) => Known::Num(Some(i)),
                     None => {
                         self.unreached.insert(n);
@@ -270,10 +270,9 @@ impl<'a, A: GraphArith> Facts<'a, A> {
 }
 
 /// Two intervals' common part.
-fn intersect<A: Arithmetic>(x: A::Ival, y: A::Ival) -> Option<A::Ival> {
-    let ((xl, xh), (yl, yh)) = (A::bounds(x), A::bounds(y));
-    let (l, h) = (A::max(xl, yl), A::min(xh, yh));
-    A::le(l, h).then(|| A::ival(l, h))
+fn intersect<A: Arithmetic>(x: Interval<A>, y: Interval<A>) -> Option<Interval<A>> {
+    let (l, h) = (A::max(x.lo, y.lo), A::min(x.hi, y.hi));
+    A::le(l, h).then(|| Interval::new(l, h))
 }
 
 /// `NoWrap(x)`, `x` being `op` of operands `k`: the operation's checked
@@ -285,12 +284,12 @@ fn no_wrap<A: GraphArith>(lanes: Lanes, op: &Op<A>, k: impl Fn(usize) -> Known<A
     let fits = match op {
         // A divisor 0 on every lane fits on none.
         Op::Div if k(1).point().is_some_and(|q| A::num_eq(q, A::from_i16(0))) => return Some(false),
-        Op::Add => A::ival_add(arg(0)?, arg(1)?).is_some(),
-        Op::Sub => A::ival_sub(arg(0)?, arg(1)?).is_some(),
-        Op::Mul => A::ival_mul(arg(0)?, arg(1)?).is_some(),
-        Op::Div => A::ival_div(arg(0)?, arg(1)?).is_some(),
-        Op::Neg => A::ival_neg(arg(0)?).is_some(),
-        Op::Abs => A::ival_abs(arg(0)?).is_some(),
+        Op::Add => arg(0)?.add(arg(1)?).is_some(),
+        Op::Sub => arg(0)?.sub(arg(1)?).is_some(),
+        Op::Mul => arg(0)?.mul(arg(1)?).is_some(),
+        Op::Div => arg(0)?.div(arg(1)?).is_some(),
+        Op::Neg => arg(0)?.neg().is_some(),
+        Op::Abs => arg(0)?.abs().is_some(),
         // `%` (a double's own error): on points only.
         Op::Rem => A::rem(k(0).point()?, k(1).point()?).is_some(),
         _ => true,
@@ -317,7 +316,7 @@ fn rule<A: GraphArith>(
     // of 16.16's numbers (`GraphArith::CLOSED`); a double's may not be finite.
     let wrapped = || A::CLOSED.then(A::unknown);
     match op {
-        Op::Const(lo, hi) => N(Some(A::ival(A::from_lit(*lo), A::from_lit(*hi)))),
+        Op::Const(lo, hi) => N(Some(Interval::new(A::from_lit(*lo), A::from_lit(*hi)))),
         Op::ConstBool(b) => B(Some(*b)),
         Op::UnknownBool(_) => B(None),
         // No interval holds it; a pin has no value (its uses read the
@@ -325,21 +324,21 @@ fn rule<A: GraphArith>(
         Op::UnknownNum { .. } | Op::Pin(_) | Op::Cell(_) => N(None),
         // The hull, tolerant of `lo > hi` (an unreached table-fork fragment).
         Op::Span => N(num(0).zip(num(1)).map(|(a, b)| {
-            let (lo, hi) = (A::bounds(a).0, A::bounds(b).1);
+            let (lo, hi) = (a.lo, b.hi);
             if A::lt(hi, lo) {
-                A::ival(hi, lo)
+                Interval::new(hi, lo)
             } else {
-                A::ival(lo, hi)
+                Interval::new(lo, hi)
             }
         })),
         // The operand inside the assumed range (a lane outside is in error,
         // the node's own); disjoint, every lane is in error: the operand, as
         // the kernel.
         Op::Restrict(lo, hi) => {
-            let r = A::ival(A::from_lit(*lo), A::from_lit(*hi));
+            let r = Interval::new(A::from_lit(*lo), A::from_lit(*hi));
             N(Some(match num(0) {
                 None => r,
-                Some(x) => intersect::<A>(x, r).unwrap_or(x),
+                Some(x) => intersect(x, r).unwrap_or(x),
             }))
         }
         // A fork RESTRICTS its operand: over the lanes, the operand covers
@@ -378,12 +377,9 @@ fn rule<A: GraphArith>(
             }
         }
         // Bits: decided on two points, or two values apart.
-        Op::Same => B(num(0).zip(num(1)).and_then(|(x, y)| match (A::as_point(x), A::as_point(y)) {
-            (Some(p), Some(q)) => Some(A::bits(p) == A::bits(q)),
-            _ => {
-                let ((xl, xh), (yl, yh)) = (A::bounds(x), A::bounds(y));
-                (A::lt(xh, yl) || A::lt(yh, xl)).then_some(false)
-            }
+        Op::Same => B(num(0).zip(num(1)).and_then(|(x, y)| match (x.as_point(), y.as_point()) {
+            (Some(p), Some(q)) => Some(p == q),
+            _ => (A::lt(x.hi, y.lo) || A::lt(y.hi, x.lo)).then_some(false),
         })),
         // ONE lane's end, over the lanes: anywhere in the hull (except a
         // span's or a literal's), never the hull's end as a point, or a fold
@@ -393,7 +389,7 @@ fn rule<A: GraphArith>(
             let a = g.get(args[0]);
             match a.op {
                 Op::Span => N(deep(a.args[if low { 0 } else { 1 }]).num()),
-                Op::Const(l, h) => N(Some(A::point(A::from_lit(if low { l } else { h })))),
+                Op::Const(l, h) => N(Some(Interval::point(A::from_lit(if low { l } else { h })))),
                 _ => N(num(0)),
             }
         }
@@ -401,34 +397,30 @@ fn rule<A: GraphArith>(
             let x = g.get(args[0]);
             B(no_wrap(lanes, &x.op, |i| deep(x.args[i])))
         }
-        Op::Add => N(num(0).zip(num(1)).and_then(|(x, y)| A::ival_add(x, y).or_else(wrapped))),
-        Op::Sub => N(num(0).zip(num(1)).and_then(|(x, y)| A::ival_sub(x, y).or_else(wrapped))),
-        Op::Neg => N(num(0).and_then(|x| A::ival_neg(x).or_else(wrapped))),
+        Op::Add => N(num(0).zip(num(1)).and_then(|(x, y)| x.add(y).or_else(wrapped))),
+        Op::Sub => N(num(0).zip(num(1)).and_then(|(x, y)| x.sub(y).or_else(wrapped))),
+        Op::Neg => N(num(0).and_then(|x| x.neg().or_else(wrapped))),
         // The console's: 16.16's `abs(-32768)` saturates.
         Op::Abs => N(num(0).and_then(A::console_abs)),
         // One lane, an operation its kernel computes on exact operands only
         // (an interval times or over a positive literal aside) is unknown on
         // a set.
         Op::Mul | Op::Div | Op::Rem | Op::Sin if !over && g.exact_operands_only(op, args) && (0..args.len()).any(|i| point(i).is_none()) => N(None),
-        Op::Mul => N(num(0).zip(num(1)).and_then(|(x, y)| A::ival_mul(x, y).or_else(wrapped))),
-        Op::Div => N(num(0).zip(num(1)).and_then(|(x, y)| A::ival_div(x, y).or_else(wrapped))),
-        Op::Rem => N(point(0).zip(point(1)).and_then(|(p, q)| A::rem(p, q)).map(A::point)),
+        Op::Mul => N(num(0).zip(num(1)).and_then(|(x, y)| x.mul(y).or_else(wrapped))),
+        Op::Div => N(num(0).zip(num(1)).and_then(|(x, y)| x.div(y).or_else(wrapped))),
+        Op::Rem => N(point(0).zip(point(1)).and_then(|(p, q)| A::rem(p, q)).map(Interval::point)),
         // Over the lanes, of a set: the console's `sin` lies in [-1, 1].
         Op::Sin => N(match point(0) {
-            Some(p) => A::sin(p).map(A::point),
-            None => Some(A::ival(A::from_i16(-1), A::from_i16(1))),
+            Some(p) => A::sin(p).map(Interval::point),
+            None => Some(Interval::new(A::from_i16(-1), A::from_i16(1))),
         }),
         // flr is monotone, so endpoints suffice.
-        Op::Flr => N(num(0).map(|x| {
-            let (lo, hi) = A::bounds(x);
-            A::ival(A::flr(lo), A::flr(hi))
-        })),
+        Op::Flr => N(num(0).map(|x| Interval::new(A::flr(x.lo), A::flr(x.hi)))),
         // Monotone in each operand: the ends' (the arithmetic's own
         // `min`/`max`, its tie rule included).
         Op::Min | Op::Max => N(num(0).zip(num(1)).map(|(x, y)| {
-            let ((xl, xh), (yl, yh)) = (A::bounds(x), A::bounds(y));
             let pick = |p: A, q: A| if *op == Op::Min { A::min(p, q) } else { A::max(p, q) };
-            A::ival(pick(xl, yl), pick(xh, yh))
+            Interval::new(pick(x.lo, y.lo), pick(x.hi, y.hi))
         })),
         // A tile against a literal, decided by the SET of tiles.
         Op::Eq => match (arg(0), arg(1)) {
@@ -468,8 +460,8 @@ fn rule<A: GraphArith>(
         // `mget` on EXACT coordinates, as in the kernels; over the lanes, of
         // intervals, the tiles the rectangle holds.
         Op::Mget => match (room, num(0), num(1)) {
-            (Some(_), Some(x), Some(y)) => match (A::as_point(x), A::as_point(y)) {
-                (Some(xp), Some(yp)) => N(A::as_i16(xp).zip(A::as_i16(yp)).map(|(xi, yi)| A::point(A::from_i16(CART.mget_whole(xi, yi) as i16)))),
+            (Some(_), Some(x), Some(y)) => match (x.as_point(), y.as_point()) {
+                (Some(xp), Some(yp)) => N(A::as_i16(xp).zip(A::as_i16(yp)).map(|(xi, yi)| Interval::point(A::from_i16(CART.mget(xi, yi) as i16)))),
                 _ if over => Known::Tiles(TileSet::over::<A>(x, y)),
                 _ => N(None),
             },
@@ -488,20 +480,19 @@ fn compare<A: Arithmetic>(op: &Op<A>, x: Known<A>, y: Known<A>) -> Known<A> {
         });
     }
     let (Some(a), Some(b)) = (x.num(), y.num()) else { return Known::Bool(None) };
-    let ((al, ah), (bl, bh)) = (A::bounds(a), A::bounds(b));
-    // Order comparisons: the corners bound the box (`ah < bl` decides `a < b`).
+    // Order comparisons: the corners bound the box (`a.hi < b.lo` decides `a < b`).
     let order = |yes: bool, no: bool| if yes { Some(true) } else if no { Some(false) } else { None };
     Known::Bool(match op {
-        Op::Lt => order(A::lt(ah, bl), A::le(bh, al)),
-        Op::Le => order(A::le(ah, bl), A::lt(bh, al)),
-        Op::Gt => order(A::lt(bh, al), A::le(ah, bl)),
-        Op::Ge => order(A::le(bh, al), A::lt(ah, bl)),
+        Op::Lt => order(A::lt(a.hi, b.lo), A::le(b.hi, a.lo)),
+        Op::Le => order(A::le(a.hi, b.lo), A::lt(b.hi, a.lo)),
+        Op::Gt => order(A::lt(b.hi, a.lo), A::le(a.hi, b.lo)),
+        Op::Ge => order(A::le(b.hi, a.lo), A::lt(a.hi, b.lo)),
         // Equality needs disjointness or two points.
         _ => {
-            if A::lt(bh, al) || A::lt(ah, bl) {
+            if A::lt(b.hi, a.lo) || A::lt(a.hi, b.lo) {
                 Some(false)
             } else {
-                A::as_point(a).zip(A::as_point(b)).map(|(p, q)| A::num_eq(p, q))
+                a.as_point().zip(b.as_point()).map(|(p, q)| A::num_eq(p, q))
             }
         }
     })
@@ -512,10 +503,7 @@ fn join<A: Arithmetic>(x: Known<A>, y: Known<A>) -> Known<A> {
     match (x, y) {
         (Known::Bool(a), Known::Bool(b)) => Known::Bool(if a == b { a } else { None }),
         (Known::Bool(_), _) | (_, Known::Bool(_)) => Known::Bool(None),
-        _ => Known::Num(x.num().zip(y.num()).map(|(a, b)| {
-            let ((al, ah), (bl, bh)) = (A::bounds(a), A::bounds(b));
-            A::ival(A::min(al, bl), A::max(ah, bh))
-        })),
+        _ => Known::Num(x.num().zip(y.num()).map(|(a, b)| a.hull(b))),
     }
 }
 
@@ -579,7 +567,7 @@ pub fn fold<A: GraphArith>(g: &Graph<A>, roots: &[NodeId], room: Option<&Room>) 
 /// the tracer's literal folding.
 pub fn literal<A: GraphArith>(g: &Graph<A>, op: &Op<A>, args: &[NodeId]) -> Known<A> {
     let known = |a: NodeId| match g.get(a).op {
-        Op::Const(lo, hi) => Known::Num(Some(A::ival(A::from_lit(lo), A::from_lit(hi)))),
+        Op::Const(lo, hi) => Known::Num(Some(Interval::new(A::from_lit(lo), A::from_lit(hi)))),
         Op::ConstBool(b) => Known::Bool(Some(b)),
         _ => Known::weakest(g.ty(a)),
     };
@@ -603,9 +591,9 @@ pub fn literal<A: GraphArith>(g: &Graph<A>, op: &Op<A>, args: &[NodeId]) -> Know
 /// Does `v` provably lie in `bound`? Its range by `f`, and through select arms
 /// on `x op k` (`k` a literal) with what each answer says about `x` (so a
 /// wrap `x < -16 ? 128 : ...` is bounded). `false` if unsure.
-pub fn within<A: GraphArith>(f: &mut Facts<A>, g: &Graph<A>, v: NodeId, bound: A::Ival) -> bool {
-    let (k, (lo, hi)) = (f.of(g, v), A::bounds(bound));
-    if f.unreached.contains(&v) || k.num().is_some_and(|iv| A::le(lo, A::bounds(iv).0) && A::le(A::bounds(iv).1, hi)) {
+pub fn within<A: GraphArith>(f: &mut Facts<A>, g: &Graph<A>, v: NodeId, bound: Interval<A>) -> bool {
+    let k = f.of(g, v);
+    if f.unreached.contains(&v) || k.num().is_some_and(|iv| A::le(bound.lo, iv.lo) && A::le(iv.hi, bound.hi)) {
         return true;
     }
     let node = g.get(v);
@@ -616,7 +604,7 @@ pub fn within<A: GraphArith>(f: &mut Facts<A>, g: &Graph<A>, v: NodeId, bound: A
     let Some((x, yes, no)) = comparison_facts(g, c) else {
         return within(f, g, t, bound) && within(f, g, e, bound);
     };
-    let arm = |n: NodeId, fact: A::Ival| {
+    let arm = |n: NodeId, fact: Interval<A>| {
         let narrowed = [&f.narrowed[..], &[(x, fact)]].concat();
         within(&mut Facts { narrowed, ..Facts::default() }, g, n, bound)
     };
@@ -626,7 +614,7 @@ pub fn within<A: GraphArith>(f: &mut Facts<A>, g: &Graph<A>, v: NodeId, bound: A
 /// `c` as `x op k` (`k` a literal point, either side): `x` and where it lies
 /// `(when true, when false)`; `k`'s neighbours are the arithmetic's
 /// (`Arithmetic::below`, and above as `-below(-k)`).
-fn comparison_facts<A: GraphArith>(g: &Graph<A>, c: NodeId) -> Option<(NodeId, A::Ival, A::Ival)> {
+fn comparison_facts<A: GraphArith>(g: &Graph<A>, c: NodeId) -> Option<(NodeId, Interval<A>, Interval<A>)> {
     let node = g.get(c);
     if !matches!(node.op, Op::Lt | Op::Le | Op::Gt | Op::Ge) {
         return None;
@@ -648,26 +636,26 @@ fn comparison_facts<A: GraphArith>(g: &Graph<A>, c: NodeId) -> Option<(NodeId, A
     };
     let pred = A::below(k)?;
     let succ = A::below(A::neg(k)?).and_then(A::neg)?;
-    let (min, max) = A::bounds(A::unknown());
+    let (min, max) = A::unknown().ends();
     Some(match op {
-        Op::Lt => (x, A::ival(min, pred), A::ival(k, max)),
-        Op::Le => (x, A::ival(min, k), A::ival(succ, max)),
-        Op::Gt => (x, A::ival(succ, max), A::ival(min, k)),
-        _ => (x, A::ival(k, max), A::ival(min, pred)),
+        Op::Lt => (x, Interval::new(min, pred), Interval::new(k, max)),
+        Op::Le => (x, Interval::new(min, k), Interval::new(succ, max)),
+        Op::Gt => (x, Interval::new(succ, max), Interval::new(min, k)),
+        _ => (x, Interval::new(k, max), Interval::new(min, pred)),
     })
 }
 
 /// `tile_flag_at` over INTERVALS: FALSE if the UNION of the rectangles holds
 /// no flagged tile, TRUE if their INTERSECTION holds one, unknown between.
-fn tile_flag_over<A: GraphArith>(room: &Room, [x, y, w, h, flag]: [Option<A::Ival>; 5]) -> Option<bool> {
+fn tile_flag_over<A: GraphArith>(room: &Room, [x, y, w, h, flag]: [Option<Interval<A>>; 5]) -> Option<bool> {
     // The size and flag must be exact.
-    let ex = |v: Option<A::Ival>| v.and_then(A::as_point).and_then(A::as_i16).map(|n| n as i32);
+    let ex = |v: Option<Interval<A>>| v.and_then(Interval::as_point).and_then(A::as_i16).map(|n| n as i32);
     let (w, h, flag) = (ex(w)?, ex(h)?, ex(flag)? as i16);
     // Every integer from floor(low) to floor(high); non-integers fail
     // concretely, so covering them is conservative.
-    let span = |v: Option<A::Ival>| -> Option<(i32, i32)> {
-        let (lo, hi) = A::bounds(v?);
-        Some((A::as_i16(A::flr(lo))? as i32, A::as_i16(A::flr(hi))? as i32))
+    let span = |v: Option<Interval<A>>| -> Option<(i32, i32)> {
+        let v = v?;
+        Some((A::as_i16(A::flr(v.lo))? as i32, A::as_i16(A::flr(v.hi))? as i32))
     };
     let ((xlo, xhi), (ylo, yhi)) = (span(x)?, span(y)?);
     // Clamp the rectangle's EDGES to the 16-tile room, never corner and
@@ -701,12 +689,12 @@ impl TileSet {
     /// coordinate is an integer inside its hull (`mget` of a fraction raises),
     /// and outside the map `mget` is 0, so the rectangle is clipped to the map
     /// plus one row of "outside" on each side.
-    fn over<A: GraphArith>(xs: A::Ival, ys: A::Ival) -> TileSet {
+    fn over<A: GraphArith>(xs: Interval<A>, ys: Interval<A>) -> TileSet {
         let ((x0, x1), (y0, y1)) = (A::tile_span(xs, 128), A::tile_span(ys, 64));
         let mut set = TileSet([0; 4]);
         for x in x0..=x1 {
             for y in y0..=y1 {
-                let t = CART.mget_whole(x as i16, y as i16) as usize;
+                let t = CART.mget(x as i16, y as i16) as usize;
                 set.0[t / 64] |= 1 << (t % 64);
             }
         }
@@ -717,11 +705,11 @@ impl TileSet {
         t < 256 && self.0[t / 64] & (1 << (t % 64)) != 0
     }
 
-    fn hull<A: Arithmetic>(&self) -> A::Ival {
+    fn hull<A: Arithmetic>(&self) -> Interval<A> {
         let mut it = (0..256).filter(|t| self.contains(*t));
         let lo = it.next().expect("a rectangle holds a tile") as i16;
         let hi = it.last().map_or(lo, |t| t as i16);
-        A::ival(A::from_i16(lo), A::from_i16(hi))
+        Interval::new(A::from_i16(lo), A::from_i16(hi))
     }
 
     /// `mget == k` over the set: false if no tile is `k`, true if every one is.
@@ -770,7 +758,7 @@ mod tests {
         let (and, mul) = (g.add(Op::And, [a, b]), g.add(Op::Mul, [a, b]));
         let bools = std::collections::HashMap::from([(1u32, Val::Bool(Some(false))), (2u32, Val::Bool(None))]);
         assert_eq!(eval(&g, &bools, Lanes::One, None)[and as usize], Val::Bool(Some(false)));
-        let num = |lo, hi| Val::Num(Fixed::ival(Fixed::from_i16(lo), Fixed::from_i16(hi)));
+        let num = |lo, hi| Val::Num(Interval::new(Fixed::from_i16(lo), Fixed::from_i16(hi)));
         let nums = std::collections::HashMap::from([(1u32, num(0, 10)), (2u32, num(2, 3))]);
         assert_eq!(eval(&g, &nums, Lanes::One, None)[mul as usize], Val::Num(<Fixed as Arithmetic>::unknown()));
         assert_eq!(eval(&g, &nums, Lanes::Over, None)[mul as usize], num(0, 30));

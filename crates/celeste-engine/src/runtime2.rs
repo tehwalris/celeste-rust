@@ -259,7 +259,7 @@ pub fn static_strings() -> Arc<[String]> {
 
 impl<N: Arithmetic> Rt2<N> {
     pub fn new(width: usize, shape: Arc<Shape>, cols: Vec<Col<N>>, strings: Arc<[String]>, room: &'static Room) -> Rt2<N> {
-        debug_assert_eq!(cols.len(), shape.cells().len(), "a block's columns are its shape's cells");
+        assert_eq!(cols.len(), shape.cells().len(), "a block's columns are its shape's cells");
         Rt2 { width, shape, cols, strings, room, row_keys: Vec::new() }
     }
 
@@ -397,6 +397,13 @@ impl<N: Arithmetic> Rt2<N> {
     /// keys cleared: what a key space keys (`exact::KeySpace::row_keys`,
     /// `exact::exact_rows`).
     pub fn canonical(&mut self) {
+        let full = |c: &Col<N>| match c {
+            Col::U(_) => true,
+            Col::V(v) => v.len() == self.width,
+            Col::N(v) => v.len() == self.width,
+            Col::I(v) => v.len() == self.width,
+        };
+        debug_assert!(self.cols.iter().all(full), "a column not at the block's width (a block decoded for some of its cells?)");
         let (cells, cols, globals, _) = canonical_ids(self.cells().to_vec(), &self.cols, self.shape.globals());
         self.shape = Shape::intern(cells, globals);
         self.cols = cols;

@@ -3,79 +3,38 @@
 //! tile scan as the fallback.
 
 use crate::cart_data::CART;
-use crate::pico8_num::Pico8Num;
 use anyhow::Result;
-use std::cmp;
 
-/// The position range a `BoolMap` covers (inclusive).
-#[derive(Clone)]
-struct PosMapRange {
-    min_x: i16,
-    max_x: i16,
-    min_y: i16,
-    max_y: i16,
-}
+/// The query positions a `BoolMap` covers, on both axes: the room and 32 more
+/// on each side.
+const MIN: isize = -32;
+const SIDE: usize = 193;
 
-impl PosMapRange {
-    fn contains(&self, x: i16, y: i16) -> bool {
-        x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
-    }
-}
-
-/// 2D bitmap indexed by (x, y) position. Bits, not bytes, so the maps
-/// (probed at random from lane coordinates) stay cache-resident.
-pub struct BoolMap {
-    words: Vec<u64>,
-    range: PosMapRange,
-    width: usize,
-}
+/// A bit per query position. Bits, not bytes, so the maps (probed at random
+/// from lane coordinates) stay cache-resident.
+pub struct BoolMap([u64; (SIDE * SIDE).div_ceil(64)]);
 
 impl BoolMap {
-    fn new(range: PosMapRange) -> Self {
-        let width = (range.max_x - range.min_x + 1) as usize;
-        let height = (range.max_y - range.min_y + 1) as usize;
-        Self {
-            words: vec![0u64; (width * height).div_ceil(64)],
-            range,
-            width,
+    /// The bits `f` says.
+    fn of(f: impl Fn(i16, i16) -> bool) -> BoolMap {
+        let mut map = BoolMap([0; (SIDE * SIDE).div_ceil(64)]);
+        let at = |k: usize| (k as isize + MIN) as i16;
+        for i in (0..SIDE * SIDE).filter(|i| f(at(i % SIDE), at(i / SIDE))) {
+            map.0[i >> 6] |= 1 << (i & 63);
         }
+        map
     }
 
-    #[inline]
-    fn index(&self, x: i16, y: i16) -> Option<usize> {
-        if self.range.contains(x, y) {
-            Some(((x - self.range.min_x) as usize) + ((y - self.range.min_y) as usize) * self.width)
-        } else {
-            None
-        }
-    }
-
+    /// The bit at `(x, y)`; `None` outside the map.
     #[inline]
     pub fn get(&self, x: i16, y: i16) -> Option<bool> {
-        let i = self.index(x, y)?;
-        Some((self.words[i >> 6] >> (i & 63)) & 1 != 0)
-    }
-
-    fn set(&mut self, x: i16, y: i16, v: bool) {
-        if let Some(i) = self.index(x, y) {
-            if v {
-                self.words[i >> 6] |= 1u64 << (i & 63);
-            } else {
-                self.words[i >> 6] &= !(1u64 << (i & 63));
-            }
+        // (Below `MIN` wraps, past `SIDE`.)
+        let (x, y) = ((x as isize - MIN) as usize, (y as isize - MIN) as usize);
+        if x >= SIDE || y >= SIDE {
+            return None;
         }
-    }
-
-    fn fill<F>(&mut self, mut f: F)
-    where
-        F: FnMut(i16, i16) -> bool,
-    {
-        for y in self.range.min_y..=self.range.max_y {
-            for x in self.range.min_x..=self.range.max_x {
-                let v = f(x, y);
-                self.set(x, y, v);
-            }
-        }
+        let i = x + y * SIDE;
+        Some(self.0[i >> 6] >> (i & 63) & 1 != 0)
     }
 }
 
@@ -113,13 +72,7 @@ impl Room {
     }
 
     fn new(x: i16, y: i16) -> Room {
-        // The room plus a margin.
-        let range = PosMapRange { min_x: -32, max_x: 160, min_y: -32, max_y: 160 };
-        let maps = MAPPED.map(|(w, h, flag)| {
-            let mut map = BoolMap::new(range.clone());
-            map.fill(|qx, qy| scan(x, y, qx, qy, w, h, flag).unwrap_or_else(|e| panic!("room ({x}, {y}): the tile scan at ({qx}, {qy}): {e}")));
-            map
-        });
+        let maps = MAPPED.map(|(w, h, flag)| BoolMap::of(|qx, qy| scan(x, y, qx, qy, w, h, flag).expect("a mapped box's flag is one")));
         Room { x, y, maps }
     }
 
@@ -147,14 +100,9 @@ impl Room {
 /// scans nothing, not column 0 (rows likewise). The first column truncates
 /// or floors alike under the `max`.
 fn scan(rx: i16, ry: i16, x: i16, y: i16, w: i16, h: i16, flag: i16) -> Result<bool> {
-    let tile_min_x = cmp::max(0, x / 8);
-    let tile_max_x = cmp::min(15, (x + w - 1).div_euclid(8));
-    let tile_min_y = cmp::max(0, y / 8);
-    let tile_max_y = cmp::min(15, (y + h - 1).div_euclid(8));
-    for ty in tile_min_y..=tile_max_y {
-        for tx in tile_min_x..=tile_max_x {
-            let tile = CART.mget(Pico8Num::from_i16(rx * 16 + tx), Pico8Num::from_i16(ry * 16 + ty))?;
-            if CART.fget(Pico8Num::from_i16(tile as i16), Pico8Num::from_i16(flag))? {
+    for ty in (y / 8).max(0)..=(y + h - 1).div_euclid(8).min(15) {
+        for tx in (x / 8).max(0)..=(x + w - 1).div_euclid(8).min(15) {
+            if CART.fget(CART.mget(rx * 16 + tx, ry * 16 + ty), flag)? {
                 return Ok(true);
             }
         }
@@ -180,59 +128,14 @@ mod tests {
                     for x in -40..=170 {
                         let want = scan(rx, ry, x, y, w, h, flag).expect("the scan");
                         assert_eq!(room.flag_at(x, y, w, h, flag).expect("flag_at"), want, "room ({rx},{ry}) {w}x{h} flag {flag} at ({x}, {y})");
-                        assert!(map.get(x, y).is_none_or(|v| v == want));
+                        let covered = (-32..=160).contains(&x) && (-32..=160).contains(&y);
+                        assert_eq!(map.get(x, y), covered.then_some(want));
                         hits += want as usize;
                     }
                 }
                 assert!(hits > 0 || (flag == ICE_FLAG && (rx, ry) != (3, 1)), "room ({rx},{ry}) {w}x{h} flag {flag}: no hit");
             }
             assert!(room.map(1, 1, 0).is_none() && room.map(8, 8, ICE_FLAG).is_none(), "only the MAPPED boxes have a map");
-        }
-    }
-
-    #[test]
-    fn bool_map_indexes_and_bounds_check() {
-        let range = PosMapRange {
-            min_x: -10,
-            max_x: 10,
-            min_y: -10,
-            max_y: 10,
-        };
-        let mut map = BoolMap::new(range);
-
-        map.set(0, 0, true);
-        // A neighbour in the same 64-bit word must be unaffected.
-        assert_eq!(map.get(0, 0), Some(true));
-        assert_eq!(map.get(1, 0), Some(false));
-        assert_eq!(map.get(-1, 0), Some(false));
-        assert_eq!(map.get(-10, -10), Some(false));
-        assert_eq!(map.get(10, 10), Some(false));
-        assert_eq!(map.get(100, 100), None);
-        assert_eq!(map.get(-11, 0), None);
-
-        // Clearing a bit must leave its word's other bits alone.
-        map.set(1, 0, true);
-        map.set(0, 0, false);
-        assert_eq!(map.get(0, 0), Some(false));
-        assert_eq!(map.get(1, 0), Some(true));
-
-        // Every position round-trips, including across word boundaries.
-        let mut map = BoolMap::new(PosMapRange { min_x: -10, max_x: 10, min_y: -10, max_y: 10 });
-        for y in -10..=10i16 {
-            for x in -10..=10i16 {
-                map.set(x, y, (x as i32 + 3 * y as i32).rem_euclid(7) == 0);
-            }
-        }
-        for y in -10..=10i16 {
-            for x in -10..=10i16 {
-                assert_eq!(
-                    map.get(x, y),
-                    Some((x as i32 + 3 * y as i32).rem_euclid(7) == 0),
-                    "at ({}, {})",
-                    x,
-                    y
-                );
-            }
         }
     }
 }

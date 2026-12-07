@@ -11,7 +11,7 @@
 
 use anyhow::{bail, Result};
 
-use celeste_core::arith::Arithmetic;
+use celeste_core::arith::{Arithmetic, Interval};
 
 use crate::trace::domain::{Arith, Cmp, Domain, Fun1};
 use crate::transpile::graph::Cut;
@@ -88,103 +88,98 @@ impl<A: Arithmetic> RefDomain<A> {
     }
 }
 
-fn is_unknown<A: Arithmetic>(v: &A::Ival) -> bool {
+fn is_unknown<A: Arithmetic>(v: &Interval<A>) -> bool {
     *v == A::unknown()
 }
 
-/// How many distinct integer floors `v` spans (`Arithmetic::floors`).
-fn floor_span<A: Arithmetic>(v: &A::Ival) -> Result<u32> {
-    A::floors(*v).ok_or_else(|| anyhow::anyhow!("{} spans more than 65536 floors", show::<A>(v)))
+/// How many distinct integer floors `v` spans (`Interval::floors`).
+fn floor_span<A: Arithmetic>(v: &Interval<A>) -> Result<u32> {
+    v.floors().ok_or_else(|| anyhow::anyhow!("{} spans more than 65536 floors", show(v)))
 }
 
-pub fn show<A: Arithmetic>(v: &A::Ival) -> String {
-    match A::as_point(*v) {
+pub fn show<A: Arithmetic>(v: &Interval<A>) -> String {
+    match v.as_point() {
         Some(n) => A::show(n),
-        None => {
-            let (lo, hi) = A::bounds(*v);
-            format!("[{}, {}]", A::show(lo), A::show(hi))
-        }
+        None => format!("[{}, {}]", A::show(v.lo), A::show(v.hi)),
     }
 }
 
 /// `r`, or the overflow error naming the operation and its operands.
-fn exact<A: Arithmetic>(r: Option<A::Ival>, op: impl FnOnce() -> String) -> Result<A::Ival> {
+fn exact<A: Arithmetic>(r: Option<Interval<A>>, op: impl FnOnce() -> String) -> Result<Interval<A>> {
     r.ok_or_else(|| anyhow::anyhow!("reference arithmetic overflow: {} leaves {}", op(), A::RANGE_NOTE))
 }
 
 impl<A: Arithmetic> Domain for RefDomain<A> {
     type A = A;
-    type Num = A::Ival;
+    type Num = Interval<A>;
     type Bool = bool;
 
-    fn num(&mut self, v: A) -> A::Ival {
-        A::point(v)
+    fn num(&mut self, v: A) -> Interval<A> {
+        Interval::point(v)
     }
     fn boolean(&mut self, b: bool) -> bool {
         b
     }
 
-    fn arith(&mut self, op: Arith, a: &A::Ival, b: &A::Ival) -> Result<A::Ival> {
-        let ((al, ah), (bl, bh)) = (A::bounds(*a), A::bounds(*b));
+    fn arith(&mut self, op: Arith, a: &Interval<A>, b: &Interval<A>) -> Result<Interval<A>> {
         match op {
-            Arith::Min => return Ok(A::ival(A::min(al, bl), A::min(ah, bh))),
-            Arith::Max => return Ok(A::ival(A::max(al, bl), A::max(ah, bh))),
+            Arith::Min => return Ok(Interval::new(A::min(a.lo, b.lo), A::min(a.hi, b.hi))),
+            Arith::Max => return Ok(Interval::new(A::max(a.lo, b.lo), A::max(a.hi, b.hi))),
             _ => {}
         }
         // An unknown number (the whole range) stays unknown, as the
         // kernels' `UnknownNum` folds: it stands for any value, not for a
         // range every value of which must fit.
-        if is_unknown::<A>(a) || is_unknown::<A>(b) {
+        if is_unknown(a) || is_unknown(b) {
             return Ok(A::unknown());
         }
         // Points and intervals alike: the exact result, or the overflow error.
-        let said = |sym: &str| format!("{} {sym} {}", show::<A>(a), show::<A>(b));
+        let said = |sym: &str| format!("{} {sym} {}", show(a), show(b));
         match op {
-            Arith::Add => exact::<A>(A::ival_add(*a, *b), || said("+")),
-            Arith::Sub => exact::<A>(A::ival_sub(*a, *b), || said("-")),
-            Arith::Mul => exact::<A>(A::ival_mul(*a, *b), || said("*")),
-            Arith::Div => exact::<A>(A::ival_div(*a, *b), || said("/") + " (or divides by zero)"),
-            _ => match (A::as_point(*a), A::as_point(*b)) {
-                (Some(x), Some(y)) => exact::<A>(A::rem(x, y).map(A::point), || said("%")),
+            Arith::Add => exact(a.add(*b), || said("+")),
+            Arith::Sub => exact(a.sub(*b), || said("-")),
+            Arith::Mul => exact(a.mul(*b), || said("*")),
+            Arith::Div => exact(a.div(*b), || said("/") + " (or divides by zero)"),
+            _ => match (a.as_point(), b.as_point()) {
+                (Some(x), Some(y)) => exact(A::rem(x, y).map(Interval::point), || said("%")),
                 _ => bail!("interval rem {}: points only", said("%")),
             },
         }
     }
 
-    fn fun1(&mut self, f: Fun1, a: &A::Ival) -> Result<A::Ival> {
+    fn fun1(&mut self, f: Fun1, a: &Interval<A>) -> Result<Interval<A>> {
         Ok(match f {
-            Fun1::Neg => exact::<A>(A::ival_neg(*a), || format!("-{}", show::<A>(a)))?,
-            Fun1::Abs => exact::<A>(A::ival_abs(*a), || format!("abs({})", show::<A>(a)))?,
+            Fun1::Neg => exact(a.neg(), || format!("-{}", show(a)))?,
+            Fun1::Abs => exact(a.abs(), || format!("abs({})", show(a)))?,
             Fun1::Flr => {
-                if floor_span::<A>(a)? > 1 {
+                if floor_span(a)? > 1 {
                     bail!("flr of an interval spanning >1 floor - call __split_by_flr first");
                 }
-                A::point(A::flr(A::bounds(*a).0))
+                Interval::point(A::flr(a.lo))
             }
-            Fun1::Sin => match A::as_point(*a) {
-                Some(x) => A::point(A::sin(x).ok_or_else(|| anyhow::anyhow!("sin({}) is not finite", A::show(x)))?),
-                None => A::ival(A::from_i16(-1), A::from_i16(1)),
+            Fun1::Sin => match a.as_point() {
+                Some(x) => Interval::point(A::sin(x).ok_or_else(|| anyhow::anyhow!("sin({}) is not finite", A::show(x)))?),
+                None => Interval::new(A::from_i16(-1), A::from_i16(1)),
             },
         })
     }
 
-    fn compare(&mut self, op: Cmp, a: &A::Ival, b: &A::Ival) -> Result<bool> {
-        let ((al, ah), (bl, bh)) = (A::bounds(*a), A::bounds(*b));
+    fn compare(&mut self, op: Cmp, a: &Interval<A>, b: &Interval<A>) -> Result<bool> {
         // Eq: two points compare directly; disjoint intervals are unequal;
         // overlapping ones may be either (fork, as the orderings below).
         if op == Cmp::Eq {
-            return Ok(match (A::as_point(*a), A::as_point(*b)) {
+            return Ok(match (a.as_point(), b.as_point()) {
                 (Some(x), Some(y)) => A::num_eq(x, y),
-                _ if A::lt(ah, bl) || A::lt(bh, al) => false,
+                _ if A::lt(a.hi, b.lo) || A::lt(b.hi, a.lo) => false,
                 _ => self.cursor.choose(2) == 0,
             });
         }
         // Definite when the intervals are separated, else fork.
         let (yes, no) = match op {
-            Cmp::Lt => (A::lt(ah, bl), A::le(bh, al)),
-            Cmp::Le => (A::le(ah, bl), A::lt(bh, al)),
-            Cmp::Gt => (A::lt(bh, al), A::le(ah, bl)),
-            _ => (A::le(bh, al), A::lt(ah, bl)),
+            Cmp::Lt => (A::lt(a.hi, b.lo), A::le(b.hi, a.lo)),
+            Cmp::Le => (A::le(a.hi, b.lo), A::lt(b.hi, a.lo)),
+            Cmp::Gt => (A::lt(b.hi, a.lo), A::le(a.hi, b.lo)),
+            _ => (A::le(b.hi, a.lo), A::lt(a.hi, b.lo)),
         };
         Ok(yes || (!no && self.cursor.choose(2) == 0))
     }
@@ -203,20 +198,20 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
         Some(*c)
     }
 
-    fn sel_num(&mut self, _c: &bool, _t: &A::Ival, _f: &A::Ival) -> A::Ival {
+    fn sel_num(&mut self, _c: &bool, _t: &Interval<A>, _f: &Interval<A>) -> Interval<A> {
         unreachable!("RefDomain never merges: decide is always Some");
     }
     fn sel_bool(&mut self, _c: &bool, _t: &bool, _f: &bool) -> bool {
         unreachable!("RefDomain never merges: decide is always Some");
     }
 
-    fn mget(&mut self, _x: &A::Ival, _y: &A::Ival) -> Result<A::Ival> {
+    fn mget(&mut self, _x: &Interval<A>, _y: &Interval<A>) -> Result<Interval<A>> {
         // The caller folds constant coordinates; the cart splits an interval
         // one before any map read.
         bail!("the reference domain's mget of coordinates that are not points is not modelled");
     }
 
-    fn tile_flag_at(&mut self, _at: [&A::Ival; 5]) -> Result<bool> {
+    fn tile_flag_at(&mut self, _at: [&Interval<A>; 5]) -> Result<bool> {
         bail!("the reference domain's tile_flag_at of coordinates that are not points is not modelled");
     }
 
@@ -226,54 +221,52 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
     fn undecided_atom(&mut self) -> bool {
         self.cursor.choose(2) == 1
     }
-    fn range_num(&mut self, lo: A, hi: A) -> A::Ival {
-        A::ival(lo, hi)
+    fn range_num(&mut self, lo: A, hi: A) -> Interval<A> {
+        Interval::new(lo, hi)
     }
     /// As a block's `UNum` reads (`block::from_block`).
-    fn read_unknown(&mut self, _countdown: bool) -> A::Ival {
+    fn read_unknown(&mut self, _countdown: bool) -> Interval<A> {
         A::unknown()
     }
     /// Outside it, the kernels' pin fails the whole frame.
-    fn read_literal(&mut self, v: &A::Ival, lo: A, hi: A) -> Result<A::Ival> {
-        let (a, b) = A::bounds(*v);
-        anyhow::ensure!(A::le(lo, a) && A::le(b, hi), "{} read as the literal [{}, {}], outside it", show::<A>(v), A::show(lo), A::show(hi));
-        Ok(A::ival(lo, hi))
+    fn read_literal(&mut self, v: &Interval<A>, lo: A, hi: A) -> Result<Interval<A>> {
+        anyhow::ensure!(A::le(lo, v.lo) && A::le(v.hi, hi), "{} read as the literal [{}, {}], outside it", show(v), A::show(lo), A::show(hi));
+        Ok(Interval::new(lo, hi))
     }
     /// Each whole number in `v`, on the cursor.
-    fn read_by_cases(&mut self, v: &A::Ival) -> Result<A::Ival> {
-        let (lo, hi) = A::bounds(*v);
+    fn read_by_cases(&mut self, v: &Interval<A>) -> Result<Interval<A>> {
         let int = |n: A| A::as_i16(n).ok_or_else(|| anyhow::anyhow!("{} read by cases is not an integer", A::show(n)));
-        let (lo, hi) = (int(lo)?, int(hi)?);
+        let (lo, hi) = (int(v.lo)?, int(v.hi)?);
         let k = lo + self.cursor.choose((hi - lo + 1) as u32) as i16;
-        Ok(A::point(A::from_i16(k)))
+        Ok(Interval::point(A::from_i16(k)))
     }
     /// A block's unknown boolean reads here as a placeholder `false`.
     fn read_known_else_both(&mut self, _c: &bool) -> Result<bool> {
         bail!("mid split frame at a near level a floor's `collideable` may be unknown on a lane, which the reference reads as a placeholder: not modelled (`Hook::NearFloor`)")
     }
 
-    fn as_const(&self, v: &A::Ival) -> Option<A> {
-        A::as_point(*v)
+    fn as_const(&self, v: &Interval<A>) -> Option<A> {
+        v.as_point()
     }
 
-    fn is_interval(&self, v: &A::Ival) -> bool {
-        A::as_point(*v).is_none()
+    fn is_interval(&self, v: &Interval<A>) -> bool {
+        v.as_point().is_none()
     }
 
-    fn describe(&self, v: &A::Ival) -> String {
-        show::<A>(v)
+    fn describe(&self, v: &Interval<A>) -> String {
+        show(v)
     }
 
     /// The cursor's fragment of the cut, every lane of it valid.
-    fn split(&mut self, cut: Cut, v: &A::Ival) -> Result<(A::Ival, bool)> {
+    fn split(&mut self, cut: Cut, v: &Interval<A>) -> Result<(Interval<A>, bool)> {
         match cut {
             Cut::Floors => {
-                let n = floor_span::<A>(v).expect("a fork of more than 65536 floors");
+                let n = floor_span(v).expect("a fork of more than 65536 floors");
                 let k = self.cursor.choose(n);
                 Ok((A::floor_fragment(*v, k), true))
             }
             Cut::Rounds => {
-                let n = A::rounds(*v)?.ok_or_else(|| anyhow::anyhow!("__split_by_round of {}: more than 65536 values", show::<A>(v)))?;
+                let n = v.rounds().ok_or_else(|| anyhow::anyhow!("__split_by_round of {}: more than 65536 values", show(v)))?;
                 let k = self.cursor.choose(n);
                 Ok((A::round_fragment(*v, k)?, true))
             }
@@ -286,7 +279,8 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
 mod tests {
     use super::*;
     use celeste_core::arith::Fixed;
-    use crate::pico8_num::{Pico8Num as P8, Pico8NumInterval as Iv};
+    use crate::pico8_num::Pico8Num as P8;
+    type Iv = Interval<P8>;
 
     /// Every leaf of a path-dependent choice tree, depth first, each once: a
     /// one-way fork is no choice.
@@ -311,7 +305,7 @@ mod tests {
             x => vec![x],
         });
         assert_eq!(dependent, [vec![0, 0], vec![0, 1], vec![1]]);
-        let less = |lo: i16, hi: i16| leaves(|d| vec![d.compare(Cmp::Lt, &Iv::new(P8::from_i16(lo), P8::from_i16(hi)), &Iv::from_number(P8::from_i16(5))).unwrap() as u32]);
+        let less = |lo: i16, hi: i16| leaves(|d| vec![d.compare(Cmp::Lt, &Iv::new(P8::from_i16(lo), P8::from_i16(hi)), &Iv::point(P8::from_i16(5))).unwrap() as u32]);
         assert_eq!((less(3, 7), less(1, 2)), (vec![vec![1], vec![0]], vec![vec![1]]));
     }
 
@@ -321,7 +315,7 @@ mod tests {
     fn an_intervals_overflow_raises() {
         let mut d = RefDomain::<Fixed>::new();
         let iv = |lo: i16, hi: i16| Iv::new(P8::from_i16(lo), P8::from_i16(hi));
-        let half = Iv::from_number(P8::from_raw(0x8000));
+        let half = Iv::point(P8::from_raw(0x8000));
         for (op, a, b) in [
             (Arith::Add, iv(30000, 32767), iv(1000, 1000)),
             (Arith::Sub, iv(0, 0), iv(-32768, -30000)),
@@ -345,8 +339,8 @@ mod tests {
     #[test]
     fn a_range_of_many_floors_is_not_one_floor() {
         let mut d = RefDomain::<Fixed>::new();
-        assert_eq!(floor_span::<Fixed>(&Fixed::unknown()).unwrap(), 65536);
-        assert_eq!(floor_span::<Fixed>(&Iv::new(P8::from_i16(-20000), P8::from_i16(20000))).unwrap(), 40001);
+        assert_eq!(floor_span(&Fixed::unknown()).unwrap(), 65536);
+        assert_eq!(floor_span(&Iv::new(P8::from_i16(-20000), P8::from_i16(20000))).unwrap(), 40001);
         assert!(d.fun1(Fun1::Flr, &Fixed::unknown()).is_err(), "flr of the unknown number is no point");
         assert_eq!(Fixed::floor_fragment(Fixed::unknown(), 0), Iv::new(P8::from_raw(i32::MIN), P8::from_raw(i32::MIN | 0xffff)));
         assert_eq!(Fixed::floor_fragment(Fixed::unknown(), 65535), Iv::new(P8::from_i16(32767), P8::from_raw(i32::MAX)));

@@ -37,7 +37,7 @@ pub(crate) fn win_rect(s: &Settings) -> Option<(i16, i16, i16, i16)> {
     let (rx, ry) = s.room;
     (crate::game_runner::level_index(rx, ry) == SUMMIT_LEVEL).then(|| {
         // The original cart's flag, tile 118.
-        let tile = |tx: i16, ty: i16| celeste_core::cart_data::CART.mget_whole(rx * 16 + tx, ry * 16 + ty);
+        let tile = |tx: i16, ty: i16| celeste_core::cart_data::CART.mget(rx * 16 + tx, ry * 16 + ty);
         let (tx, ty) = (0..16).flat_map(|ty| (0..16).map(move |tx| (tx, ty))).find(|&(tx, ty)| tile(tx, ty) == 118).expect("the summit's flag");
         let (fx, fy) = (tx * 8 + 5, ty * 8);
         (fx - 6, fx + 6, fy - 7, fy + 4)
