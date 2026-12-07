@@ -45,6 +45,23 @@ pub(crate) trait Flow: Sync {
     }
 }
 
+/// The out-edges `(target, transfer)` of `sources`, each with the frame its
+/// edges are recorded at (its layer + 1, once: a later visit has the same
+/// successors), in any order.
+pub(crate) fn out_edges<N: Rem>(store: &EdgeStore<N>, mut sources: Vec<(u32, Sk)>, threads: usize) -> Result<Vec<((u32, Sk), Vec<(Sk, u32)>)>> {
+    sources.sort_unstable();
+    let mut out: Vec<((u32, Sk), Vec<(Sk, u32)>)> = Vec::with_capacity(sources.len());
+    for at in sources.chunk_by(|a, b| a.0 == b.0) {
+        let first = out.len();
+        out.extend(at.iter().map(|&s| (s, Vec::new())));
+        let ids: Vec<Sk> = at.iter().map(|s| s.1).collect();
+        for (k, dst, x) in store.out_of(at[0].0, &ids, threads)? {
+            out[first + k].1.push((dst, x));
+        }
+    }
+    Ok(out)
+}
+
 /// Nodes a pushing task takes; targets a closing task takes.
 const PUSH_CHUNK: usize = 64;
 const CLOSE_CHUNK: usize = 256;
@@ -131,26 +148,15 @@ impl<N: Rem> Flow for InsideW<'_, N> {
     type Scratch = (Vec<Piece<Point<N>>>, Vec<Seg<Point<N>>>);
 
     fn load(&mut self, _t: u32, nodes: &[u32]) -> Result<()> {
-        // By the frame they are recorded at (the source's layer + 1).
-        let mut todo: Vec<(u32, Sk, u32)> = nodes.iter().filter(|i| !self.out.contains_key(i)).map(|&i| (self.w.node(i), i)).map(|(n, i)| (n.layer + 1, n.id, i)).collect();
-        todo.sort_unstable();
-        for at in todo.chunk_by(|a, b| a.0 == b.0) {
-            let f = at[0].0;
-            let ids: Vec<Sk> = at.iter().map(|x| x.1).collect();
-            let mut lists: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ids.len()];
-            for (k, dst, x) in self.store.out_of(f, &ids, self.threads)? {
-                if self.wins.binary_search(&ids[k]).is_ok() {
-                    continue;
-                }
-                if let Some(m) = self.w.index(dst).filter(|&m| self.w.node(m).last() >= f) {
-                    lists[k].push((m, x));
-                }
+        let new = nodes.iter().filter(|i| !self.out.contains_key(i)).map(|&i| self.w.node(i)).map(|n| (n.layer + 1, n.id)).collect();
+        for ((f, s), edges) in out_edges(self.store, new, self.threads)? {
+            let mut l: Vec<(u32, u32)> = Vec::new();
+            if self.wins.binary_search(&s).is_err() {
+                l.extend(edges.into_iter().filter_map(|(dst, x)| Some((self.w.index(dst).filter(|&m| self.w.node(m).last() >= f)?, x))));
             }
-            for (&(_, _, i), mut l) in at.iter().zip(lists) {
-                l.sort_unstable();
-                l.dedup();
-                self.out.insert(i, l.into_boxed_slice());
-            }
+            l.sort_unstable();
+            l.dedup();
+            self.out.insert(self.w.index(s).expect("a reached node"), l.into_boxed_slice());
         }
         Ok(())
     }
@@ -237,9 +243,6 @@ pub(crate) mod exact {
     use crate::storage::Sk;
     use celeste_core::pico8_num::Pico8Num as P8;
 
-    /// Sources per batch of out-edges read.
-    const BATCH: usize = 1 << 20;
-
     /// The most x segments a reached set holds.
     const MAX_SEGS: usize = 1 << 10;
 
@@ -261,33 +264,18 @@ pub(crate) mod exact {
         type Scratch = Vec<Seg>;
 
         fn load(&mut self, t: u32, nodes: &[Sk]) -> Result<()> {
-            // Out-edges are recorded once, at a state's LAYER + 1 (a later
-            // visit has the same successors): read at its first reach, by layer.
             while self.layers.len() <= t as usize {
                 self.layers.push(self.tree.layer(self.layers.len() as u32, None, self.threads)?);
             }
-            let mut by_layer: Vec<Vec<Sk>> = vec![Vec::new(); t as usize + 1];
-            for &s in nodes {
-                if self.wins.binary_search(&s).is_ok() || self.out.contains_key(&s) {
-                    continue;
-                }
+            let mut new = Vec::new();
+            for &s in nodes.iter().filter(|s| self.wins.binary_search(s).is_err() && !self.out.contains_key(s)) {
                 match (0..=t as usize).rev().find(|&f| self.layers[f].contains(s)) {
-                    Some(f) => by_layer[f].push(s),
+                    Some(f) => new.push((f as u32 + 1, s)),
                     None => anyhow::bail!("f{t}: state {} is reached with an EXACT remainder set but is in no layer of the tree: the hull forward lost it", s.show()),
                 }
             }
-            for (f, ids) in by_layer.iter().enumerate() {
-                for batch in ids.chunks(BATCH) {
-                    let mut lists: Vec<Vec<(Sk, u32)>> = vec![Vec::new(); batch.len()];
-                    for (k, dst, x) in self.seeds.store.out_of(f as u32 + 1, batch, self.threads)? {
-                        lists[k].push((dst, x));
-                    }
-                    for (s, mut l) in batch.iter().zip(lists) {
-                        l.sort_unstable();
-                        l.dedup();
-                        self.out.insert(*s, l.into_boxed_slice());
-                    }
-                }
+            for ((_, s), edges) in super::out_edges(&self.seeds.store, new, self.threads)? {
+                self.out.insert(s, edges.into_boxed_slice());
             }
             Ok(())
         }

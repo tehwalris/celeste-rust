@@ -70,12 +70,8 @@ impl<N: Rem> Flow for Replay<'_, N> {
 
     /// A state first reached at `t` (its layer): its edges recorded at `t + 1`.
     fn load(&mut self, t: u32, nodes: &[Sk]) -> Result<()> {
-        let new: Vec<Sk> = nodes.iter().copied().filter(|s| !self.out.contains_key(s)).collect();
-        let mut lists: Vec<Vec<(Sk, u32)>> = vec![Vec::new(); new.len()];
-        for (k, dst, x) in self.store.out_of(t + 1, &new, self.threads)? {
-            lists[k].push((dst, x));
-        }
-        for (s, l) in new.into_iter().zip(lists) {
+        let new = nodes.iter().filter(|s| !self.out.contains_key(s)).map(|&s| (t + 1, s)).collect();
+        for ((_, s), l) in crate::search::reach::out_edges(self.store, new, self.threads)? {
             self.edges[t as usize + 1] += l.len() as u64;
             self.out.insert(s, l.into_boxed_slice());
         }
