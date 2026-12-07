@@ -51,3 +51,22 @@ pub fn apply_start_room(game_lua: &str, s: &crate::settings::Settings) -> Result
     let orb = if level_index(x, y) > ORB_LEVEL && !s.category.gemskip() { "max_djump=2 " } else { "" };
     Ok(game_lua.replacen(PAT, &format!("{}load_room({}, {})", orb, x, y), 1))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rooms_follow_each_other_and_the_start_is_put_in_once() {
+        assert_eq!((win_room((1, 0)), win_room((7, 1)), previous_room((0, 0))), ((2, 0), (0, 2), None));
+        for (x, y) in (0..4).flat_map(|y| (0..8).map(move |x| (x, y))) {
+            assert_eq!(previous_room(win_room((x, y))), Some((x, y)));
+        }
+        let start = |src: &str, room| apply_start_room(src, &crate::settings::Settings { room, ..Default::default() });
+        assert_eq!(start("load_room(1, 0)", (1, 0)).unwrap(), "load_room(1, 0)");
+        // Past the orb's room, the second dash.
+        assert_eq!(start("load_room(1, 0)", (5, 2)).unwrap(), "load_room(5, 2)");
+        assert_eq!(start("load_room(1, 0)", (6, 2)).unwrap(), "max_djump=2 load_room(6, 2)");
+        assert!(start("load_room(7,3)", (1, 0)).is_err() && start("load_room(1, 0) load_room(1, 0)", (1, 0)).is_err());
+    }
+}

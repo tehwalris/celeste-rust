@@ -288,6 +288,33 @@ mod tests {
     use celeste_core::arith::Fixed;
     use crate::pico8_num::{Pico8Num as P8, Pico8NumInterval as Iv};
 
+    /// Every leaf of a path-dependent choice tree, depth first, each once: a
+    /// one-way fork is no choice.
+    fn leaves(mut path: impl FnMut(&mut RefDomain<Fixed>) -> Vec<u32>) -> Vec<Vec<u32>> {
+        let (mut d, mut out) = (RefDomain::<Fixed>::new(), Vec::new());
+        loop {
+            d.cursor.reset();
+            out.push(path(&mut d));
+            if !d.cursor.advance() {
+                return out;
+            }
+        }
+    }
+
+    #[test]
+    fn the_cursor_takes_every_path_once_and_a_straddling_comparison_both_ways() {
+        let two_by_three = leaves(|d| vec![d.cursor.choose(2), d.cursor.choose(1), d.cursor.choose(3)]);
+        assert_eq!(two_by_three, [[0, 0, 0], [0, 0, 1], [0, 0, 2], [1, 0, 0], [1, 0, 1], [1, 0, 2]]);
+        // The second choice only where the first took 0.
+        let dependent = leaves(|d| match d.cursor.choose(2) {
+            0 => vec![0, d.cursor.choose(2)],
+            x => vec![x],
+        });
+        assert_eq!(dependent, [vec![0, 0], vec![0, 1], vec![1]]);
+        let less = |lo: i16, hi: i16| leaves(|d| vec![d.compare(Cmp::Lt, &Iv::new(P8::from_i16(lo), P8::from_i16(hi)), &Iv::from_number(P8::from_i16(5))).unwrap() as u32]);
+        assert_eq!((less(3, 7), less(1, 2)), (vec![vec![1], vec![0]], vec![vec![1]]));
+    }
+
     /// An INTERVAL that can leave the 16.16 range RAISES (a point:
     /// `interp::tests`), and forks nothing; just inside it is exact.
     #[test]

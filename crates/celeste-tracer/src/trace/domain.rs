@@ -1196,6 +1196,60 @@ pub fn refuse_unknown(what: &str) -> anyhow::Error {
 mod tests {
     use super::*;
 
+    /// THE ROUND FORK (doubles): `rem + ox` of an interval remainder, forked
+    /// at `flr(x + 1/2)`, resolves per configuration to the reference engine's
+    /// fragment bit for bit, valid exactly where the reference has that many,
+    /// and `ForkOk(Rounds)` says whether a lane takes at most `ways` values. Around
+    /// the cut below 1, where `0.5 - 2^-54 + 0.5` rounds up.
+    #[test]
+    fn a_round_fork_resolves_to_the_reference_fragments() {
+        use crate::transpile::eval::Val;
+        use crate::transpile::graph::OPEN;
+        use celeste_core::arith::Float;
+        use celeste_core::lua_f64::{LuaF64, LuaF64Interval};
+        let f = |v: f64| LuaF64::new(v).expect("finite");
+        let ways = 3u8;
+        for ox in [0.0, 0.3, 1.0, -1.7, 2.5, 0.5f64.next_down()] {
+            let mut d = Symbolic::<Float>::default();
+            d.graph.set_cell_kind(0, Ty::Ival);
+            d.forget_intervals();
+            let x = d.graph.leaf(Op::Cell(0));
+            let k = d.num(f(ox));
+            let y = d.arith(Arith::Add, &x, &k).expect("add");
+            let (v, valid) = d.fork(y, Cut::Rounds, ways, true);
+            let fork = d.frame.forks - 1;
+            let covered = d.graph.fold(Op::ForkOk(Cut::Rounds, ways), vec![y]);
+            for (lo, hi) in [(-0.5, 0.5f64.next_down()), (-0.5, -0.5), (0.2, 0.4), (0.5f64.next_down(), 0.5), (-2.25, 1.75), (0.0, 0.0)] {
+                let iv = LuaF64Interval::new(f(lo), f(hi));
+                let cells = std::collections::HashMap::from([(0u32, Val::<Float>::Num(iv))]);
+                let yv = iv.checked_add(LuaF64Interval::point(f(ox))).expect("finite");
+                let n = yv.rounds().expect("rounds").expect("few");
+                for c in 0..ways {
+                    let mut splits = vec![OPEN; d.frame.forks as usize];
+                    splits[fork as usize] = c;
+                    let mut g = crate::transpile::graph::Specialized::new(&d.graph);
+                    let cone = g.cone(&[covered, valid, v]);
+                    g.under(&splits, &cone);
+                    // A lane spanning more values than the fork's arity is not
+                    // covered (`ForkOk`).
+                    let vals = crate::transpile::eval::eval(&g.out, &cells, crate::transpile::eval::Lanes::One, None);
+                    if vals[g.image(covered) as usize] != Val::Bool(Some(true)) {
+                        assert!(n > ways as u32, "ox {ox} [{lo}, {hi}] c {c}: {n} values, not covered by {ways}");
+                        continue;
+                    }
+                    assert!(n <= ways as u32, "ox {ox} [{lo}, {hi}]: {n} values covered by {ways}");
+                    let ok = (c as u32) < n;
+                    assert_eq!(vals[g.image(valid) as usize], Val::Bool(Some(ok)), "ox {ox} [{lo}, {hi}] c {c}: validity");
+                    if ok {
+                        let want = yv.round_fragment(c as u32).expect("a fragment");
+                        let Val::Num(got) = vals[g.image(v) as usize] else { panic!("a number") };
+                        assert_eq!((got.lo.to_bits(), got.hi.to_bits()), (want.lo.to_bits(), want.hi.to_bits()), "ox {ox} [{lo}, {hi}] c {c}: the fragment");
+                    }
+                }
+            }
+        }
+    }
+
     /// `__split_by_round` of a LITERAL (a literal remainder plus a speed, in
     /// float) splits into the arithmetic's round fragments, as a literal
     /// `__split_by_flr` into its floors; a point is no split.
@@ -1218,5 +1272,51 @@ mod tests {
         }
         let point = d.graph.leaf(Op::Const(Float::lit(f(0.25)), Float::lit(f(0.25))));
         assert!(d.literal_fragments(&point, true).expect("in range").is_none(), "a point is no split");
+    }
+
+    /// The FORK TRIGGER's contract on hand-built graphs.
+    #[test]
+    fn the_fork_trigger_excludes_what_a_lane_decides_for_itself() {
+        let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
+        let ival = d.graph.leaf(Op::Cell(0));
+        let exact = d.graph.leaf(Op::Cell(1));
+        d.graph.set_cell_kind(0, Ty::Ival);
+        d.forget_intervals();
+        let zero = d.graph.leaf(Op::Const(0, 0));
+
+        // A comparison on an interval operand IS the source of forking.
+        let cmp = d.graph.fold(Op::Gt, vec![ival, zero]);
+        assert!(d.lane_undecidable(cmp), "a comparison on an interval must fork");
+        // On an exact operand it is not.
+        let exact_cmp = d.graph.fold(Op::Gt, vec![exact, zero]);
+        assert!(!d.lane_undecidable(exact_cmp));
+
+        // `Flr` is lane-decidable BY ASSERTION, not a fork trigger.
+        let flr = d.graph.fold(Op::Flr, vec![ival]);
+        let flr_cmp = d.graph.fold(Op::Gt, vec![flr, zero]);
+        assert!(!d.lane_undecidable(flr_cmp), "Flr is decided per lane by its assertion");
+
+        // `TileFlagAt` is lane-decidable BY INSTRUCTION.
+        let w = d.graph.leaf(Op::Const(8 << 16, 8 << 16));
+        let tile = d.graph.fold(Op::TileFlagAt, vec![ival, ival, w, w, zero]);
+        assert!(!d.lane_undecidable(tile), "TileFlagAt is decided per lane");
+        // And a boolean tree over it stays decidable.
+        let not_tile = d.graph.fold(Op::Not, vec![tile]);
+        assert!(!d.lane_undecidable(not_tile));
+
+        // THE `Sel` ASYMMETRY: a NUMERIC select ignores the condition.
+        let five = d.graph.leaf(Op::Const(5 << 16, 5 << 16));
+        let seven = d.graph.leaf(Op::Const(7 << 16, 7 << 16));
+        let num_sel = d.graph.fold(Op::Sel, vec![cmp, five, seven]);
+        let sel_cmp = d.graph.fold(Op::Gt, vec![num_sel, zero]);
+        assert!(
+            !d.lane_undecidable(sel_cmp),
+            "a select's condition does not make its numeric result span values"
+        );
+        // A BOOLEAN select straddles exactly when its condition does.
+        let t = d.graph.leaf(Op::ConstBool(true));
+        let f = d.graph.leaf(Op::ConstBool(false));
+        let bool_sel = d.graph.fold(Op::Sel, vec![cmp, t, f]);
+        assert!(d.lane_undecidable(bool_sel), "a boolean select straddles with its condition");
     }
 }

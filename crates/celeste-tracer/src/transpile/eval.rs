@@ -758,4 +758,21 @@ mod tests {
         assert!(min_of_zero_and::<Fixed>(Fixed::from_i16(0), Fixed::from_i16(5)), "16.16 folds it");
         assert!(!min_of_zero_and::<Float>(Float::from_i16(0), Float::from_i16(5)), "the doubles keep it");
     }
+
+    /// On one lane, false AND unknown is false; an operation a kernel computes
+    /// on exact operands only is unknown on a set, never approximated (over
+    /// the lanes the product of two hulls bounds every lane's). No kernel's
+    /// code depends on either: level -1 and `explain` read them.
+    #[test]
+    fn one_lane_is_evaluated_exactly_or_unknown() {
+        let mut g = Graph::<Fixed>::default();
+        let (a, b) = (g.leaf(Op::Cell(1)), g.leaf(Op::Cell(2)));
+        let (and, mul) = (g.add(Op::And, [a, b]), g.add(Op::Mul, [a, b]));
+        let bools = std::collections::HashMap::from([(1u32, Val::Bool(Some(false))), (2u32, Val::Bool(None))]);
+        assert_eq!(eval(&g, &bools, Lanes::One, None)[and as usize], Val::Bool(Some(false)));
+        let num = |lo, hi| Val::Num(Fixed::ival(Fixed::from_i16(lo), Fixed::from_i16(hi)));
+        let nums = std::collections::HashMap::from([(1u32, num(0, 10)), (2u32, num(2, 3))]);
+        assert_eq!(eval(&g, &nums, Lanes::One, None)[mul as usize], Val::Num(<Fixed as Arithmetic>::unknown()));
+        assert_eq!(eval(&g, &nums, Lanes::Over, None)[mul as usize], num(0, 30));
+    }
 }
