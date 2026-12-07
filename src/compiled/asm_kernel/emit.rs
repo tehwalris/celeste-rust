@@ -23,6 +23,7 @@ use super::{AsmKernel, KernelLanes};
 use crate::transpile::graph::Ty;
 use crate::transpile::kernel::AxisRoots;
 use crate::search::rem::Capture;
+use crate::storage::index::Index;
 use crate::storage::unit::lanes_of;
 use crate::storage::visited::Key;
 
@@ -722,61 +723,25 @@ fn set_lanes(a: &mut [u32; 16], m: u16, b: &[u32; 16]) {
 #[derive(Default)]
 struct Merged {
     of: Vec<(Key, u32, u16)>,
-    /// Open addressing, at most half full: `base` + an entry + 1 (others
-    /// are past slices': empty).
-    index: Vec<u32>,
-    base: u32,
+    index: Index,
 }
 
 impl Merged {
-    fn clear(&mut self) {
-        self.base += self.of.len() as u32;
+    /// Empty, with room for `n`.
+    fn reset(&mut self, n: usize) {
         self.of.clear();
-        if self.base > 1 << 31 {
-            self.index.fill(0);
-            self.base = 0;
-        }
-    }
-
-    #[inline]
-    fn slot(&self, k: Key, pair: u32) -> usize {
-        let h = (k.1 ^ k.0.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pair as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
-        (h >> (64 - self.index.len().trailing_zeros())) as usize
-    }
-
-    #[cold]
-    fn grow(&mut self) {
-        let n = (self.index.len() * 2).max(1 << 10);
-        self.index.clear();
-        self.index.resize(n, 0);
-        for e in 0..self.of.len() {
-            let (k, pair, _) = self.of[e];
-            let mut i = self.slot(k, pair);
-            while self.index[i] > self.base {
-                i = (i + 1) & (n - 1);
-            }
-            self.index[i] = self.base + e as u32 + 1;
-        }
+        self.index.reset(n);
     }
 
     /// `lanes` reach key `k` in pair `pair`.
     #[inline]
     fn or(&mut self, k: Key, pair: u32, lanes: u16) {
-        if (self.of.len() + 1) * 2 > self.index.len() {
-            self.grow();
+        let h = (k.1 ^ k.0.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pair as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        let at = self.index.place(h, |e| (self.of[e as usize].0, self.of[e as usize].1) == (k, pair));
+        match self.of.get_mut(at as usize) {
+            Some(x) => x.2 |= lanes,
+            None => self.of.push((k, pair, lanes)),
         }
-        let m = self.index.len() - 1;
-        let mut i = self.slot(k, pair);
-        while let Some(e) = self.index[i].checked_sub(self.base + 1) {
-            let x = &mut self.of[e as usize];
-            if x.0 == k && x.1 == pair {
-                x.2 |= lanes;
-                return;
-            }
-            i = (i + 1) & m;
-        }
-        self.of.push((k, pair, lanes));
-        self.index[i] = self.base + self.of.len() as u32;
     }
 }
 
@@ -947,6 +912,7 @@ impl<N: KernelLanes> AsmKernel<N> {
                 }
             }
         }
+        c.merged.reset(takes.iter().map(|t| t.1.count_ones() as usize).sum());
         // Each body's emissions: its keys assembled, into the sink.
         let generation = keys.generation();
         // Any key past 64 bits? (Asked of the columns, just stored by lanes,
@@ -997,7 +963,6 @@ impl<N: KernelLanes> AsmKernel<N> {
         for &(key, pair, lanes) in &c.merged.of {
             sink.bundle(lanes, key, &c.targets[pair as usize & 0xffff], &c.arc_ids[pair as usize >> 16]);
         }
-        c.merged.clear();
     }
 
     /// Body `bi`'s lane `i`'s exact content where a code is missing, into
