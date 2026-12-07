@@ -57,7 +57,7 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
   const first = Math.max(0, start - LEAD);
 
   const canvas = h("canvas.card", { role: "img", "aria-label": `Replay of ${nameOf(level)}, ${cat.label}` });
-  const stage = new Stage(canvas, papers, (level - 1) / (LEVELS.length - 1), tick, tap);
+  const stage = new Stage(canvas, papers, (level - 1) / (LEVELS.length - 1), tick, tap, () => setTimeout(plain));
   const clock = h("output.clock", { "aria-hidden": true });
   const playing = h("button.mark", { click: () => setPlaying(!runs) });
   const ring = postmark(`Celeste Classic  ·  ${nameOf(level)}  ·  ${cat.label}  ·  `.toUpperCase());
@@ -166,6 +166,11 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
     setSlow(on);
     setPlaying(true);
   }
+  /** Flat, there is nowhere to lay a tissue. */
+  function plain() {
+    if (!strip.hidden) void open();
+    every.hidden = true;
+  }
   function goHome() {
     put(ours, record);
     home.hidden = true;
@@ -214,7 +219,7 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
         at = first + i;
         show();
         stage.draw();
-        return { game: canvas, title: nameOf(level), category: cat.label, clock: String(Math.min(run.frames, Math.max(0, first + i - start))), lines: rows, colour: look("--table"), ink: look("--ink") };
+        return { game: stage.canvas, title: nameOf(level), category: cat.label, clock: String(Math.min(run.frames, Math.max(0, first + i - start))), lines: rows, colour: look("--table"), ink: look("--ink") };
       };
       const blob = await makeVideo(picture.end - first + 1, still, isSlow ? SLOW : 1, (p) => (label.textContent = `Making the video: ${Math.round(100 * p)}%`));
       const file = new File([blob], `celeste-${nameOf(level).replace(" ", "")}-${c}.mp4`, { type: blob.type });
@@ -239,22 +244,25 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
   root.replaceChildren(
     header,
     h("main.room", {},
-      h("section.stage", {}, title, canvas),
+      h("section.stage", {}, title, stage.canvas),
       h("section.desk", {},
         strip,
         h("div.post", {}, playing, meter),
-        // (Flat, there is nowhere to lay a tissue.)
-        entry.tried && stage.card && every,
+        entry.tried && every,
         h("article.back", {}, h("div.words", {}, ...story(c, level, found, entry).map((s) => h("p", {}, s))), h("div.side", {}, stamp, share, save, h("a.more", { href: "#how" }, "How it works, and what it can't show"))),
         video,
       ),
     ),
   );
   put(ours, record);
+  // (At once: there is a card before anything moves.)
+  stage.fit();
+  show();
+  stage.draw();
   // The name as wide as the card.
   const fit = () => {
     title.style.fontSize = "100px";
-    title.style.fontSize = `${Math.min(220, (90 * canvas.clientWidth) / (title.firstElementChild as HTMLElement).offsetWidth)}px`;
+    title.style.fontSize = `${Math.min(220, (90 * stage.canvas.clientWidth) / (title.firstElementChild as HTMLElement).offsetWidth)}px`;
   };
   fit();
   addEventListener("resize", fit);

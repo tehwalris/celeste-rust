@@ -1,6 +1,6 @@
 // THE CARD ON THE TABLE: it unfolds, leans towards the pointer or as the phone
-// is held, and its tissues go in and out. Flat where it cannot be 3D, and
-// still for whoever asked for less motion.
+// is held, and its tissues go in and out. Flat where it cannot be 3D (or no
+// longer can), and still for whoever asked for less motion.
 
 import { Diorama, type Pose, type Sheet } from "./diorama.ts";
 import type { Papers } from "./paper.ts";
@@ -12,17 +12,20 @@ const near = (v: number, most: number) => Math.max(-most, Math.min(most, v));
 const REST = { yaw: -0.05, pitch: 0.13 };
 
 export class Stage {
-  readonly card: Diorama | null = null;
+  /** None: the card is flat. */
+  card: Diorama | null = null;
+  canvas: HTMLCanvasElement;
   /** The tissue on top; -1: none is in; 3: all are out, every run is shown. */
   top = -1;
   /** The tissues' frame. */
   frame = 0;
-  private readonly canvas: HTMLCanvasElement;
   private readonly tick: (dt: number) => boolean;
   private readonly sheets = new Map<string, Sheet>();
   private readonly pose: Pose = { open: calm ? 1 : 0, ...REST, pulled: [1, 1, 1], thread: 1, many: 0, frame: 0, time: 0 };
   private readonly lean = { ...REST };
   private readonly off = new AbortController();
+  private readonly sizes = new ResizeObserver(() => this.fit());
+  private readonly flattened: () => void;
   /** Whether it is to be open: 1, or 0. */
   private opened = 1;
   /** Its pixels a CSS pixel; how many frames of late came late. */
@@ -32,25 +35,25 @@ export class Stage {
   private last = 0;
 
   /** `tick(seconds)` before each picture, true to be called again; `tap` a
-   *  pixel of the room. */
-  constructor(canvas: HTMLCanvasElement, papers: Papers, night: number, tick: (dt: number) => boolean, tap: (x: number, y: number) => void) {
-    [this.canvas, this.tick] = [canvas, tick];
+   *  pixel of the room; `flattened`: there is no 3D. */
+  constructor(canvas: HTMLCanvasElement, papers: Papers, night: number, tick: (dt: number) => boolean, tap: (x: number, y: number) => void, flattened: () => void) {
+    [this.canvas, this.tick, this.flattened] = [canvas, tick, flattened];
+    this.sizes.observe(canvas);
+    const { signal } = this.off;
+    signal.addEventListener("abort", () => this.sizes.disconnect());
     try {
       this.card = new Diorama(canvas, papers, night);
+      canvas.addEventListener("webglcontextlost", () => !signal.aborted && this.flatten());
     } catch (e) {
       console.warn(e);
-      canvas.classList.add("flat");
+      this.flatten();
     }
-    const sizes = new ResizeObserver(() => this.fit());
-    sizes.observe(canvas);
-    const { signal } = this.off;
-    signal.addEventListener("abort", () => sizes.disconnect());
     let down: { x: number; y: number } | null = null;
     canvas.addEventListener("pointerdown", (e) => (down = { x: e.clientX, y: e.clientY }));
     canvas.addEventListener("pointerup", (e) => {
       const r = canvas.getBoundingClientRect();
       const [x, y] = [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height];
-      if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 10) tap(...(this.card?.pick(x, y) ?? [x * SIDE, y * SIDE]));
+      if (down && this.card && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 10) tap(...this.card.pick(x, y));
     });
     if (calm) return;
     const lean = (yaw: number, pitch: number) => {
@@ -72,14 +75,27 @@ export class Stage {
     }, { signal });
   }
 
-  private fit() {
+  /** Flat from now on, on a canvas of its own: the old one is WebGL's. */
+  private flatten() {
+    const flat = this.canvas.cloneNode() as HTMLCanvasElement;
+    flat.classList.add("flat");
+    this.canvas.replaceWith(flat);
+    this.sizes.observe(flat);
+    [this.canvas, this.card, this.top] = [flat, null, -1];
+    this.flattened();
+    this.wake();
+  }
+
+  /** As large as it is shown. */
+  fit() {
     const d = this.card ? this.sharp : SIDE / this.canvas.clientWidth;
     [this.canvas.width, this.canvas.height] = [this.canvas.clientWidth, this.canvas.clientHeight].map((v) => Math.round(v * d));
     this.wake();
   }
 
   sheet(name: string, px: Sheet) {
-    this.card ? this.card.sheet(name, px) : this.sheets.set(name, px);
+    this.sheets.set(name, px);
+    this.card?.sheet(name, px);
   }
 
   /** Something changed, or goes on changing. */
