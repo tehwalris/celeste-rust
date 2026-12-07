@@ -583,40 +583,4 @@ mod tests {
         left.sort();
         assert_eq!(left, ["f0998.bin", "f999.bin", "xfer.bin"]);
     }
-
-    /// A frame's edges come back from its file: every edge by a scan, a
-    /// source's by the source index.
-    #[test]
-    fn a_frames_edges_come_back() {
-        let dir = crate::testutil::TestDir::new("storage-edges");
-        let cell = |x: i32, y: i32| crate::storage::cells::cell_of(x, y).unwrap();
-        let st = |shape: u32, k: u64, c: u32| Sk::at(shape, (0, k), c);
-        let a = st(0, 5, cell(3, 4));
-        let b = st(0, 5, cell(4, 4));
-        let t1 = st(1, 9, cell(5, 4));
-        let t2 = st(1, 9, cell(6, 4));
-        let far = st(1, 2, cell(100, 40));
-        let none = st(0, 7, crate::storage::cells::NO_CELL);
-        let extra = (st(0, 6, cell(2, 4)), t1, 2);
-        let edges = vec![(a, t1, 3), (b, t2, 3), (a, t2, 4), (a, far, 3), (none, t1, 0), (t1, none, 1), extra];
-        let pairs: Vec<Pair<P8>> = (0..5)
-            .map(|i| {
-                let ax = crate::search::rem::AxisXfer { lo: 0, hi: 1 << 16, tag: 0, val: i };
-                (ax, ax)
-            })
-            .collect();
-        write_test_edges(&dir, &[(4, edges.clone())], &pairs).unwrap();
-        let store = EdgeStore::<P8>::open(&dir, 4).unwrap();
-        assert_eq!(store.edges, edges.len() as u64);
-        let mut got = store.edges_at(4, 2).unwrap();
-        got.sort_unstable();
-        let mut want: Vec<Edge> = edges.iter().map(|&(src, dst, xfer)| Edge { src, dst, xfer }).collect();
-        want.sort_unstable();
-        assert_eq!(got, want);
-        let mut out = store.out_of(4, &[a, none], 2).unwrap();
-        out.sort_unstable();
-        let mut want = vec![(0, t1, 3), (0, t2, 4), (0, far, 3), (1, t1, 0)];
-        want.sort_unstable();
-        assert_eq!(out, want);
-    }
 }

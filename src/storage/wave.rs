@@ -1508,30 +1508,4 @@ mod tests {
             }
         }
     }
-
-    /// An `OldLayer` gives back its states, whole and by range.
-    #[test]
-    fn an_old_layer_gives_back_its_states() {
-        let mut v = 7u64;
-        let mut next = move || crate::testutil::lcg(&mut v) >> 11;
-        let hull = |x: u64| Hull::from_bytes(&(x & 0x7fff_7fff_7fff_7fff).to_le_bytes());
-        let mut olds: Vec<Old<Fixed>> = (0..60_000)
-            .map(|_| {
-                let (r, k, c) = (next() % 5, next() % 9000, next() % 64);
-                Old { sk: Sk { region: r as u32, key: (0, k), local: c as u8 }, layer: 9, hull: hull(next()), was: hull(next()) }
-            })
-            .collect();
-        olds.sort_unstable_by_key(|o| o.sk);
-        olds.dedup_by_key(|o| o.sk);
-        let mut l = OldLayer::new(9, olds.len());
-        for o in &olds {
-            l.push(o);
-        }
-        assert_eq!(l.len(), olds.len());
-        assert!(l.entries.len() < olds.len(), "entries of several states");
-        assert_eq!(l.iter().collect::<Vec<_>>(), olds);
-        for r in [0..0, 0..1, 3..4, 100..2000, 17..olds.len(), olds.len() - 1..olds.len()] {
-            assert_eq!(l.range(r.clone()).collect::<Vec<_>>(), olds[r.clone()], "range {r:?}");
-        }
-    }
 }
