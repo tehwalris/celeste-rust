@@ -76,7 +76,7 @@ fn hash64(x: impl Hash) -> u64 {
 }
 
 /// The name of what `x` determines: 128 bits of its hash.
-fn name_of(x: impl Hash) -> String {
+pub(crate) fn name_of(x: impl Hash) -> String {
     format!("{:016x}{:016x}", hash64((1u8, &x)), hash64((2u8, &x)))
 }
 

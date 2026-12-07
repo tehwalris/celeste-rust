@@ -3,8 +3,8 @@
 A sound LOWER BOUND `d` on the frames to a win from every (heap shape,
 player cell) of the start room, used as a FILTER on the forward under a
 horizon H: a push into a cell at step t is dropped when `t + d > H`. Code:
-`src/search/level_minus_one.rs` (its one builder, `table`), `prune::TreeL1`,
-`UnitSink`'s level -1 drop.
+`src/search/level_minus_one.rs` (the table, `table`), its `build.rs` (the one
+builder), `prune::TreeL1`, `UnitSink`'s level -1 drop.
 
 ```bash
 # as a filter inside a search (H the horizon, frames)
@@ -36,7 +36,7 @@ evaluator (`transpile::eval`, over the lanes, nothing forked):
 2. **The tuples**, in a room with moving platforms: per shape, the values
    its CLOCK can hold by the filter's horizon H, as WHOLE TUPLES - the
    platforms' JOINT cells (`shape::JOINT`: `x`, `last`, `spd.x`, `rem.x`) and
-   `freeze`, which stops them (`GATE`) - each with where its states' player
+   `freeze`, which stops them (`clocks`) - each with where its states' player
    can be. From the start's, to a fixpoint: each (shape, tuple) through
    every frame of its shape, the tuple exact, the player in its hull and
    every other input at its range. Every live outcome's clock must come out
