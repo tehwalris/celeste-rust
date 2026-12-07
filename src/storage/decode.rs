@@ -194,7 +194,7 @@ fn values<T: Copy + PartialEq>(runs: usize, end: impl Fn(usize) -> usize, value:
 }
 
 /// THE SHAPES' SKELETONS: per shape the first registered (a kernel's union
-/// template, `asm_kernel::unify`, or a `reference_skeleton`), as its
+/// template, `registry::unify`, or a `reference_skeleton`), as its
 /// `SkelRecord` decodes. Another under one
 /// shape (it would decode otherwise) is FATAL.
 #[derive(Default)]

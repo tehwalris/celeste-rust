@@ -1,5 +1,5 @@
 //! THE EMISSION of a kernel slice (plans/architecture.md, "The forward"): what
-//! a body's `live & !error` lanes become - per lane its state's cell, key and
+//! a body's `live` lanes become - per lane its state's cell, key and
 //! transfer - computed COLUMN-WISE, then merged over the slice's bodies
 //! (`Merged`) and handed to the sink.
 //!
@@ -824,8 +824,8 @@ pub(super) struct Slice<'a, N: Arithmetic> {
     pub buf: &'a [u8],
     /// The output buffer's halves' distance (`KernelLanes`).
     pub half: usize,
-    /// The bodies that emit, each the lanes it does (`live & !error`, the dup
-    /// masks applied; level -1's drops go, here).
+    /// The bodies that emit, each the lanes it does (`live`, but those an
+    /// earlier one emits alike; level -1's drops go, here).
     pub takes: &'a mut Vec<(u32, u16)>,
     /// Per outcome, its uniform fields keyed (`PartKey`, by key space
     /// generation).

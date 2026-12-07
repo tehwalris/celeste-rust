@@ -142,7 +142,7 @@ impl Sample {
         let tk = Instant::now();
         let engine = Kernels::<N>::new(&t.run);
         engine.warm();
-        let mut out = Forward { kernels_s: tk.elapsed().as_secs_f64(), built: engine.cold_build_s().is_some(), frames: Vec::new(), lines: String::new(), wall_s: 0.0, instructions: Some(0), peak_gb: 0.0, stats: Stats::default() };
+        let mut out = Forward { kernels_s: tk.elapsed().as_secs_f64(), built: engine.built(), frames: Vec::new(), lines: String::new(), wall_s: 0.0, instructions: Some(0), peak_gb: 0.0, stats: Stats::default() };
         // The edge files into the page cache, as a forward's own are.
         for p in crate::storage::bench::files_under(&t.dir.join("edges"))? {
             std::io::copy(&mut std::fs::File::open(&p).with_context(|| p.display().to_string())?, &mut std::io::sink())?;

@@ -5,13 +5,12 @@ use anyhow::Result;
 use celeste_engine::runtime2;
 
 pub(crate) mod asm_kernel;
-pub use asm_kernel::KernelSet;
 pub(crate) mod cache;
 #[cfg(test)]
 mod asm_tests;
 
 pub(crate) use asm_kernel::ir_digest;
-pub use asm_kernel::{bench_build, KernelCost, KernelLanes, Registry, Scratch};
+pub use asm_kernel::{bench_build, KernelCost, KernelLanes, KernelSet, Registry, Scratch};
 
 /// `mi_option_purge_delay` (unbound in libmimalloc-sys 0.1.44).
 const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
@@ -31,7 +30,7 @@ pub fn set_purge_delay(ms: std::os::raw::c_long) {
 }
 
 /// The kernels of one LEVEL under the run's settings
-/// (`asm_kernel::registry`, built on first use), in the arithmetic of `N`.
+/// (`Registry`, built on first use), in the arithmetic of `N`.
 pub struct Kernels<N: KernelLanes> {
     run: crate::settings::Run,
     registry: std::sync::OnceLock<Registry<N>>,
@@ -44,14 +43,12 @@ impl<N: KernelLanes> Kernels<N> {
     }
 
     fn registry(&self) -> &Registry<N> {
-        self.registry.get_or_init(|| asm_kernel::registry::<N>(&self.run))
+        self.registry.get_or_init(|| Registry::of(&self.run))
     }
 
-    /// The set's cold build (tracing and assembly, seconds), where this
-    /// process built it; none where the kernel cache held it.
-    pub(crate) fn cold_build_s(&self) -> Option<f64> {
-        let s = self.registry().set();
-        (!s.hit).then_some(s.trace_s + s.assemble_s)
+    /// Did this process build the set (the kernel cache did not hold it)?
+    pub(crate) fn built(&self) -> bool {
+        !self.registry().set().hit
     }
 
     /// Kernel `k`'s text digest: a rebuilding tool's identity check.
