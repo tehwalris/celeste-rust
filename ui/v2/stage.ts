@@ -1,0 +1,121 @@
+// THE CARD ON THE TABLE: it unfolds, leans towards the pointer or as the phone
+// is held, and its tissues go in and out. Flat where it cannot be 3D, and
+// still for whoever asked for less motion.
+
+import { Diorama, type Pose, type Sheet } from "./diorama.ts";
+import type { Papers } from "./paper.ts";
+import { SIDE } from "./screen.ts";
+
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const near = (v: number, most: number) => Math.max(-most, Math.min(most, v));
+/** How it is looked at when nothing moves it. */
+const REST = { yaw: -0.05, pitch: 0.13 };
+
+export class Stage {
+  readonly card: Diorama | null = null;
+  /** The tissue on top; -1: none is in; 3: all are out, every run is shown. */
+  top = -1;
+  /** The tissues' frame. */
+  frame = 0;
+  private readonly canvas: HTMLCanvasElement;
+  private readonly tick: (dt: number) => boolean;
+  private readonly sheets = new Map<string, Sheet>();
+  private readonly pose: Pose = { open: calm ? 1 : 0, ...REST, pulled: [1, 1, 1], frame: 0, time: 0 };
+  private readonly lean = { ...REST };
+  private readonly off = new AbortController();
+  private many = 0;
+  private asked = 0;
+  private last = 0;
+
+  /** `tick(seconds)` before each picture, true to be called again; `tap` a
+   *  pixel of the room. */
+  constructor(canvas: HTMLCanvasElement, papers: Papers, night: number, tick: (dt: number) => boolean, tap: (x: number, y: number) => void) {
+    [this.canvas, this.tick] = [canvas, tick];
+    try {
+      this.card = new Diorama(canvas, papers, night);
+    } catch (e) {
+      console.warn(e);
+    }
+    const sizes = new ResizeObserver(() => {
+      const d = this.card ? Math.min(2.5, devicePixelRatio) : SIDE / canvas.clientWidth;
+      [canvas.width, canvas.height] = [canvas.clientWidth, this.card ? canvas.clientHeight : canvas.clientWidth].map((v) => Math.round(v * d));
+      this.wake();
+    });
+    sizes.observe(canvas);
+    const { signal } = this.off;
+    signal.addEventListener("abort", () => sizes.disconnect());
+    let down: { x: number; y: number } | null = null;
+    canvas.addEventListener("pointerdown", (e) => (down = { x: e.clientX, y: e.clientY }));
+    canvas.addEventListener("pointerup", (e) => {
+      const r = canvas.getBoundingClientRect();
+      const [x, y] = [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height];
+      if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 10) tap(...(this.card?.pick(x, y) ?? [x * SIDE, y * SIDE]));
+    });
+    if (calm) return;
+    const lean = (yaw: number, pitch: number) => {
+      Object.assign(this.lean, { yaw, pitch });
+      this.wake();
+    };
+    addEventListener("pointermove", (e) => {
+      const r = canvas.getBoundingClientRect();
+      if (e.pointerType === "mouse") lean(-0.28 * near((2 * (e.clientX - r.left)) / r.width - 1, 1), 0.12 + 0.12 * near((2 * (e.clientY - r.top)) / r.height - 1, 1));
+      else if (e.target === canvas && down) lean(near(REST.yaw + (e.clientX - down.x) * 0.006, 0.6), this.lean.pitch);
+    }, { signal });
+    for (const e of ["pointerup", "pointercancel"]) addEventListener(e, () => ((down = null), lean(REST.yaw, REST.pitch)), { signal });
+    // As the phone is held; how it is held for long is how it is at rest.
+    let held: [number, number] | null = null;
+    addEventListener("deviceorientation", ({ gamma, beta }) => {
+      if (gamma == null || beta == null || down) return;
+      held = held ? [held[0] + (gamma - held[0]) * 0.01, held[1] + (beta - held[1]) * 0.01] : [gamma, beta];
+      lean(REST.yaw - near((gamma - held[0]) * 0.012, 0.25), REST.pitch - near((beta - held[1]) * 0.008, 0.12));
+    }, { signal });
+  }
+
+  sheet(name: string, px: Sheet) {
+    this.card ? this.card.sheet(name, px) : this.sheets.set(name, px);
+  }
+
+  /** Something changed, or goes on changing. */
+  wake() {
+    if (this.asked || this.off.signal.aborted) return;
+    this.last = performance.now();
+    this.asked = requestAnimationFrame((t) => this.go(t));
+  }
+
+  stop() {
+    this.off.abort();
+    cancelAnimationFrame(this.asked);
+    this.card?.end();
+  }
+
+  private go(now: number) {
+    // (A frame's time can be before `wake`'s.)
+    const dt = Math.max(0, Math.min(0.1, (now - this.last) / 1000));
+    [this.last, this.asked] = [now, 0];
+    const { pose, lean, top } = this;
+    let moving = pose.open > 0.6 ? this.tick(dt) : true;
+    const ease = (v: number, to: number, rate: number) => {
+      if (calm || Math.abs(to - v) < 0.002) return to;
+      moving = true;
+      return v + (to - v) * (1 - Math.exp(-dt * rate));
+    };
+    pose.time += calm ? 0 : dt;
+    pose.open = ease(pose.open, 1, 3.2);
+    // Faced while there is a tissue to read.
+    const face = top >= 0 && top < 3 ? 0.35 : 1;
+    pose.yaw = ease(pose.yaw, lean.yaw * face, 5);
+    pose.pitch = ease(pose.pitch, lean.pitch * face, 5);
+    pose.pulled = pose.pulled.map((p, i) => ease(p, top >= 0 && i >= top ? 0 : 1, 4));
+    this.many = ease(this.many, top === 3 ? 1 : 0, 4);
+    this.draw();
+    if (moving) this.asked = requestAnimationFrame((t) => this.go(t));
+  }
+
+  /** The card as it is now. */
+  draw() {
+    if (this.card) return this.card.draw({ ...this.pose, frame: this.frame }, this.many);
+    const image = new ImageData(SIDE, SIDE);
+    for (const name of ["far", "ground", "objects", "ghost", "player"]) this.sheets.get(name)?.forEach((v, i, px) => px[i | 3] && (image.data[i] = v));
+    this.canvas.getContext("2d")!.putImageData(image, 0, 0);
+  }
+}

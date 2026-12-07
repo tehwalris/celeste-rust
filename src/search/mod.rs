@@ -15,6 +15,7 @@ pub(crate) mod reach;
 pub(crate) mod replay;
 pub mod rem;
 pub mod result;
+pub(crate) mod runs;
 pub mod tree;
 
 pub use driver::{check_known, run, SearchSpec};

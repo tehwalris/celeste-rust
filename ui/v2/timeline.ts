@@ -1,15 +1,15 @@
-// The one time axis: what each run presses on every frame, under a slider that
-// moves through them. The bars are our run's, the thin gray ones the
-// database's.
+// The one time axis: what a run presses on every frame, as the lines of a
+// postmark, under a slider that moves through them; under each line, what the
+// other run presses.
 
-import { inputsOf, type Replay } from "./data.ts";
+import { inputsOf, type Run } from "./data.ts";
 import { h, sharp } from "./dom.ts";
 
 /** The buttons, by their bit in an input byte. */
 export const BUTTONS = ["left", "right", "up", "down", "jump", "dash"];
 /** The lanes, from the top. */
 const ORDER = [2, 3, 0, 1, 4, 5];
-const LANE = 12;
+const LANE = 13;
 /** The exits' frames, under the lanes. */
 const AXIS = 14;
 
@@ -19,28 +19,38 @@ export interface Timeline {
   at(f: number): void;
 }
 
-/** Frames `first` to `end`, from the room's load; `seek` a frame. */
-export function timeline(replay: Replay, first: number, end: number, seek: (f: number) => void): Timeline {
-  const { start, ours, record } = replay;
-  const runs = [ours, record?.draws.length ? record : null].map((r) => (r ? { inputs: inputsOf(r.tas).slice(0, r.frames + 1), exit: start + r.frames } : null));
+/** Frames `first` to `end`, from the room's load, of `run` and `other`, whose
+ *  clocks are 0 at `start`; `seek` a frame. */
+export function timeline(run: Run, other: Run | null, start: number, first: number, end: number, seek: (f: number) => void): Timeline {
+  const runs = [run, other].map((r) => (r ? { inputs: inputsOf(r.tas).slice(0, r.frames + 1), exit: start + r.frames } : null));
   const keys = ORDER.map((b) => h("span", {}, BUTTONS[b]));
   const canvas = h("canvas", { style: `height:${LANE * ORDER.length + AXIS}px`, "aria-hidden": true });
   sharp(canvas, (ctx, w, height) => {
     const x = (f: number) => ((f - first) / (end - first)) * w;
+    const ink = getComputedStyle(canvas).color;
+    ctx.strokeStyle = ctx.fillStyle = ink;
+    ctx.lineCap = "round";
+    // A postmark's lines: thin, thick while the button is held.
+    const wave = (lane: number, from: number, to: number, y: number, thick: number) => {
+      ctx.lineWidth = thick;
+      ctx.beginPath();
+      for (let u = from; u <= to; u += 2) ctx.lineTo(u, lane * LANE + y + 1.6 * Math.sin(u / 17));
+      ctx.lineTo(to, lane * LANE + y + 1.6 * Math.sin(to / 17));
+      ctx.stroke();
+    };
     ORDER.forEach((_, lane) => {
-      ctx.fillStyle = "#1a1c2e";
-      ctx.fillRect(0, lane * LANE + 1, w, LANE - 2);
+      ctx.globalAlpha = 0.45;
+      wave(lane, 1, w - 1, LANE / 2, 1.2);
     });
     runs.forEach((run, ghost) =>
       ORDER.forEach((bit, lane) => {
-        ctx.fillStyle = ghost ? "#7d8099" : "#fff1e8";
-        const [y, tall] = ghost ? [LANE - 4, 2] : [2, LANE - 6];
+        ctx.globalAlpha = ghost ? 0.55 : 1;
         // A press is one bar, however long it is held.
         for (let i = 0, from = -1; run && i <= run.inputs.length; i++) {
           const on = ((run.inputs[i] ?? 0) >> bit) & 1;
           if (on && from < 0) from = i;
           if (!on && from >= 0) {
-            ctx.fillRect(x(start + from) + 0.5, lane * LANE + y, x(start + i) - x(start + from) - 1, tall);
+            wave(lane, x(start + from) + 2, Math.max(x(start + i) - 2, x(start + from) + 2.5), ghost ? LANE - 3 : LANE / 2, ghost ? 2 : 7);
             from = -1;
           }
         }
@@ -50,9 +60,9 @@ export function timeline(replay: Replay, first: number, end: number, seek: (f: n
     [1, 0].forEach((ghost) => {
       const run = runs[ghost];
       if (!run) return;
-      ctx.fillStyle = ghost ? "#a3a6bf" : "#ffa300";
+      ctx.globalAlpha = ghost ? 0.6 : 1;
       ctx.fillRect(Math.min(x(run.exit), w - 2), 0, 2, height - AXIS);
-      ctx.font = "600 11px system-ui, sans-serif";
+      ctx.font = "600 12px Jost, sans-serif";
       ctx.textAlign = "right";
       // Two exits close together: the database's is told by the page's text.
       const near = ghost && x(run.exit) - x(runs[0]!.exit) < 20;

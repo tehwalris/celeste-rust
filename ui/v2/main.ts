@@ -2,12 +2,15 @@
 
 import { CATEGORIES, loadReplay, loadSite, nameOf } from "./data.ts";
 import { h, icon } from "./dom.ts";
+import { loadFont } from "./font.ts";
 import how from "./how.html?raw";
 import { mapPage } from "./map.ts";
+import { lay, papersOf } from "./paper.ts";
 import { roomPage } from "./room.ts";
 
 const root = document.getElementById("app")!;
 const site = loadSite();
+const font = loadFont();
 let leave = () => {};
 /** Where the map was scrolled to. */
 let scroll = 0;
@@ -17,7 +20,8 @@ let asked = 0;
 function howPage() {
   const text = h("main.how");
   text.innerHTML = how;
-  root.replaceChildren(h("header.bar", {}, h("a.home", { href: "#any" }, icon("back"), "All rooms"), h("h1", {}, "How it works"), h("span")), text);
+  lay(papersOf(11));
+  root.replaceChildren(h("header.bar", {}, h("a.home", { href: "#any" }, icon("back"), "All rooms")), h("h1.peak.long", {}, "How it works"), text);
 }
 
 async function go() {
@@ -29,6 +33,7 @@ async function go() {
   if (map()) scroll = scrollY;
   try {
     const data = await site;
+    await font;
     const replay = data.runs[category]?.[level] ? await loadReplay(category, level) : null;
     if (turn !== asked) return;
     leave();
