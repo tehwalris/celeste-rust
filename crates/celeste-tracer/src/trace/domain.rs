@@ -191,7 +191,7 @@ pub trait Domain: Clone + Default {
     }
 
     /// Does undecided `c` read an input this trace REFUSES MERGES on
-    /// (`frame::trace_frame`'s `merge_refused_on`)? A merge that would
+    /// (`TraceSpec::merge_refused_on`)? A merge that would
     /// select on `c` is two successors instead, as on an unknown atom.
     fn reads_merge_refused(&mut self, _c: &Self::Bool) -> bool {
         false
@@ -330,7 +330,7 @@ pub struct FrameScratch<A: GraphArith> {
     /// static ranges.
     facts: crate::transpile::eval::Facts<'static, A>,
     /// The input cells this trace refuses merges on, sorted
-    /// (`frame::trace_frame`'s `merge_refused_on`, `set_merge_refused`).
+    /// (`TraceSpec::merge_refused_on`).
     merge_refused: Vec<u32>,
     merge_refused_memo: rustc_hash::FxHashMap<NodeId, bool>,
 }

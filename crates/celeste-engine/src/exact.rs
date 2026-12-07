@@ -70,11 +70,10 @@ const K_NUM: u8 = 0;
 const K_BOOL: u8 = 1;
 const K_UBOOL: u8 = 2;
 const K_UNUM: u8 = 3;
-const K_STR: u8 = 4;
 const K_NIL: u8 = 5;
 const K_PTR: u8 = 6;
 
-/// A non-number code's `u32` (a string, a pointer, a boolean).
+/// A non-number code's `u32` (a pointer, a boolean).
 #[inline]
 fn small<N: Arithmetic>(r: N::Raw) -> u32 {
     r.try_into().ok().expect("a non-number code's word is a u32")
@@ -107,7 +106,6 @@ impl<N: Arithmetic> Code<N> {
             AV::Bool(b) => Code::boolean(Some(b)),
             AV::UBool => Code::boolean(None),
             AV::UNum => Code::other(K_UNUM, 0),
-            AV::Str(x) => Code::other(K_STR, x),
             AV::Nil => Code::other(K_NIL, 0),
             AV::Ptr(p) => Code::other(K_PTR, p),
         }
@@ -141,7 +139,6 @@ impl<N: Arithmetic> Code<N> {
             K_BOOL => AV::Bool(small::<N>(self.a) != 0),
             K_UBOOL => AV::UBool,
             K_UNUM => AV::UNum,
-            K_STR => AV::Str(small::<N>(self.a)),
             K_NIL => AV::Nil,
             K_PTR => AV::Ptr(small::<N>(self.a)),
             k => panic!("exact keys: a code of no kind ({k})"),
@@ -871,7 +868,7 @@ impl<N: Arithmetic> KeySpace<N> {
         Ok(k)
     }
 
-    /// Every row's key of a CANONICAL block: packed where every code is in the
+    /// Every row's key of a block: packed where every code is in the
     /// dictionaries, else its exact content.
     pub fn row_keys(&self, rt2: &Rt2<N>) -> Vec<RowKey<N>> {
         let unknown;
@@ -904,7 +901,7 @@ impl<N: Arithmetic> KeySpace<N> {
             .collect()
     }
 
-    /// Every row's key of a CANONICAL block, `None` where a code is missing
+    /// Every row's key of a block, `None` where a code is missing
     /// (no state of the tree is that row).
     pub fn lookup_keys(&self, rt2: &Rt2<N>) -> Vec<Option<Key>> {
         self.row_keys(rt2)
@@ -916,7 +913,7 @@ impl<N: Arithmetic> KeySpace<N> {
             .collect()
     }
 
-    /// Add every code of the rows of `blocks` (CANONICAL) the dictionaries
+    /// Add every code of the rows of `blocks` the dictionaries
     /// lack - per field SORTED - and their shapes: frame 0's seeding.
     pub fn absorb(&mut self, blocks: &[&Rt2<N>]) -> KeyAdditions<N> {
         let mut adds = KeyAdditions::default();
@@ -1050,7 +1047,7 @@ pub fn exact_rows<N: Arithmetic>(rt2: &Rt2<N>) -> Vec<ExactRow> {
                         N::push_raw(code.a, &mut out);
                         N::push_raw(code.b, &mut out);
                     }
-                    K_STR | K_PTR => {
+                    K_PTR => {
                         out.push(2 + code.kind);
                         out.extend_from_slice(&small::<N>(code.a).to_le_bytes());
                     }

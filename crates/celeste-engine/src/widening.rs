@@ -20,7 +20,7 @@
 
 use celeste_core::arith::Arithmetic;
 
-use crate::runtime2::{collapse_uniform, names, Col, Rt2, AV, NONE};
+use crate::runtime2::{collapse_uniform, Col, Rt2, AV, NONE, X, Y};
 
 /// A LEVEL: which objects the forward widens (plans/abstractions.md), on
 /// top of what every level widens (`Flag::Always`: the remainder, and the
@@ -119,7 +119,7 @@ pub enum Flag {
 pub enum Target {
     /// Every instance in `objects` whose `type` is this global's table; a
     /// slot's field path is below the instance.
-    Objects(&'static str),
+    Objects(u32),
     /// Globals: a slot's field path starts at a global.
     Globals,
 }
@@ -208,6 +208,8 @@ pub enum Hook {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Slot {
     pub field: &'static [&'static str],
+    /// The field's names as ids (a global's first for `Target::Globals`).
+    ids: [u32; 2],
     pub stored: Stored,
     pub input: Input,
     /// The field may be absent (written by a later update only; see the
@@ -229,8 +231,24 @@ pub struct Entry {
     pub why: &'static str,
 }
 
+/// A slot of an object.
 const fn slot(field: &'static [&'static str], stored: Stored, input: Input) -> Slot {
-    Slot { field, stored, input, optional: false }
+    let below = if field.len() == 2 { celeste_names::field(field[1]) } else { NONE };
+    Slot { field, ids: [celeste_names::field(field[0]), below], stored, input, optional: false }
+}
+
+/// A slot of an object that may lack it.
+const fn maybe(field: &'static [&'static str], stored: Stored, input: Input) -> Slot {
+    Slot { optional: true, ..slot(field, stored, input) }
+}
+
+/// A global's.
+const fn global(field: &'static [&'static str], stored: Stored) -> Slot {
+    Slot { field, ids: [celeste_names::global(field[0]), NONE], stored, input: Input::Stored, optional: false }
+}
+
+const fn objects(ty: &str) -> Target {
+    Target::Objects(celeste_names::global(ty))
 }
 
 /// The whole remainder `[-0.5, 0.5)`, raw.
@@ -291,7 +309,7 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "held buttons",
         flag: Flag::Always,
-        target: Target::Objects("player"),
+        target: objects("player"),
         slots: &[
             slot(&["p_jump"], Stored::UnknownBool, Input::BothWays),
             slot(&["p_dash"], Stored::UnknownBool, Input::BothWays),
@@ -309,7 +327,7 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "player remainder",
         flag: Flag::Always,
-        target: Target::Objects("player"),
+        target: objects("player"),
         slots: &[
             slot(&["rem", "x"], Stored::Range { lo: REM.0, hi: REM.1 }, Input::Stored),
             slot(&["rem", "y"], Stored::Range { lo: REM.0, hi: REM.1 }, Input::Stored),
@@ -323,7 +341,7 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "dash effect",
         flag: Flag::Always,
-        target: Target::Objects("player"),
+        target: objects("player"),
         slots: &[slot(&["dash_effect_time"], Stored::AtLeast(0), Input::Stored)],
         kind: Kind::Exact,
         hook: None,
@@ -334,7 +352,7 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "strawberry bob",
         flag: Flag::Bob,
-        target: Target::Objects("fruit"),
+        target: objects("fruit"),
         slots: &[
             slot(&["y"], Stored::Band { around: "start", radius: FRUIT_BOB_RAW }, Input::Stored),
             slot(&["off"], Stored::Phase { lo: FRUIT_OFF.0, hi: FRUIT_OFF.1 }, Input::Stored),
@@ -355,10 +373,10 @@ pub static TABLE: &[Entry] = &[
         flag: Flag::Always,
         target: Target::Globals,
         slots: &[
-            slot(&["frames"], Stored::Num(0), Input::Stored),
-            slot(&["seconds"], Stored::Num(0), Input::Stored),
-            slot(&["minutes"], Stored::Num(0), Input::Stored),
-            slot(&["deaths"], Stored::Num(0), Input::Stored),
+            global(&["frames"], Stored::Num(0)),
+            global(&["seconds"], Stored::Num(0)),
+            global(&["minutes"], Stored::Num(0)),
+            global(&["deaths"], Stored::Num(0)),
         ],
         kind: Kind::Exact,
         hook: None,
@@ -372,7 +390,7 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "key sprite",
         flag: Flag::Always,
-        target: Target::Objects("key"),
+        target: objects("key"),
         slots: &[slot(&["spr"], Stored::Num(8 << 16), Input::Stored), slot(&["flip", "x"], Stored::Bool(false), Input::Stored)],
         kind: Kind::Exact,
         hook: None,
@@ -383,7 +401,7 @@ pub static TABLE: &[Entry] = &[
         name: "sound timers",
         flag: Flag::Always,
         target: Target::Globals,
-        slots: &[slot(&["sfx_timer"], Stored::Num(0), Input::Stored), slot(&["music_timer"], Stored::Num(0), Input::Stored)],
+        slots: &[global(&["sfx_timer"], Stored::Num(0)), global(&["music_timer"], Stored::Num(0))],
         kind: Kind::Exact,
         hook: None,
         why: "DEAD fields: each read only to count itself down and to decide a call of the no-op \
@@ -392,7 +410,7 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "fly fruit sound delay",
         flag: Flag::Always,
-        target: Target::Objects("fly_fruit"),
+        target: objects("fly_fruit"),
         slots: &[slot(&["sfx_delay"], Stored::Num(0), Input::Stored)],
         kind: Kind::Exact,
         hook: None,
@@ -403,7 +421,7 @@ pub static TABLE: &[Entry] = &[
         name: "screen shake",
         flag: Flag::Always,
         target: Target::Globals,
-        slots: &[slot(&["shake"], Stored::Num(0), Input::Stored)],
+        slots: &[global(&["shake"], Stored::Num(0))],
         kind: Kind::Exact,
         hook: None,
         why: "DEAD field: read only to count itself down and to call the no-op `camera` (with `rnd` \
@@ -412,7 +430,7 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "fly fruit",
         flag: Flag::Fruit,
-        target: Target::Objects("fly_fruit"),
+        target: objects("fly_fruit"),
         slots: &[
             slot(&["step"], Stored::UnknownNum { countdown: false }, Input::Unknown),
             slot(&["y"], Stored::UnknownNum { countdown: false }, Input::Unknown),
@@ -430,8 +448,8 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "fall floor countdown",
         flag: Flag::Near,
-        target: Target::Objects("fall_floor"),
-        slots: &[Slot { field: &["delay"], stored: Stored::UnknownNum { countdown: true }, input: Input::Unknown, optional: true }],
+        target: objects("fall_floor"),
+        slots: &[maybe(&["delay"], Stored::UnknownNum { countdown: true }, Input::Unknown)],
         kind: Kind::Over,
         hook: None,
         why: "The countdown, the unknown number (never the interval [MIN, MAX]: `delay - 1` of it \
@@ -441,7 +459,7 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "balloon countdown",
         flag: Flag::Near,
-        target: Target::Objects("balloon"),
+        target: objects("balloon"),
         slots: &[slot(&["timer"], Stored::UnknownNum { countdown: true }, Input::Unknown)],
         kind: Kind::Over,
         hook: None,
@@ -450,10 +468,10 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "spring phase",
         flag: Flag::Near,
-        target: Target::Objects("spring"),
+        target: objects("spring"),
         slots: &[
             slot(&["spr"], Stored::Range { lo: SPRING_SPR_RANGE.0, hi: SPRING_SPR_RANGE.1 }, Input::Stored),
-            Slot { field: &["delay"], stored: Stored::UnknownNum { countdown: true }, input: Input::Unknown, optional: true },
+            maybe(&["delay"], Stored::UnknownNum { countdown: true }, Input::Unknown),
             slot(&["hide_in"], Stored::UnknownNum { countdown: true }, Input::Unknown),
             slot(&["hide_for"], Stored::UnknownNum { countdown: true }, Input::Unknown),
         ],
@@ -466,7 +484,7 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "balloon phase",
         flag: Flag::Near,
-        target: Target::Objects("balloon"),
+        target: objects("balloon"),
         slots: &[
             slot(&["spr"], Stored::Range { lo: BALLOON_SPR_RANGE.0, hi: BALLOON_SPR_RANGE.1 }, Input::Stored),
             slot(&["y"], Stored::Band { around: "start", radius: BALLOON_BOB_RAW }, Input::Stored),
@@ -485,7 +503,7 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "near fall floor",
         flag: Flag::Near,
-        target: Target::Objects("fall_floor"),
+        target: objects("fall_floor"),
         slots: &[
             slot(&["state"], Stored::Range { lo: FLOOR_STATE_RANGE.0, hi: FLOOR_STATE_RANGE.1 }, Input::Hook),
             slot(&["collideable"], Stored::UnknownBool, Input::Hook),
@@ -501,8 +519,8 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "balloon offset",
         flag: Flag::Always,
-        target: Target::Objects("balloon"),
-        slots: &[Slot { field: &["offset"], stored: Stored::FullPeriod(BALLOON_PERIOD_RAW), input: Input::Stored, optional: true }],
+        target: objects("balloon"),
+        slots: &[maybe(&["offset"], Stored::FullPeriod(BALLOON_PERIOD_RAW), Input::Stored)],
         kind: Kind::Exact,
         hook: None,
         why: "The balloon's `rnd` phase is read only through `sin(offset)`, and `sin` of a full period \
@@ -513,8 +531,8 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "absent fall floor delay",
         flag: Flag::Always,
-        target: Target::Objects("fall_floor"),
-        slots: &[Slot { field: &["delay"], stored: Stored::AbsentAsZero, input: Input::Stored, optional: true }],
+        target: objects("fall_floor"),
+        slots: &[maybe(&["delay"], Stored::AbsentAsZero, Input::Stored)],
         kind: Kind::Exact,
         hook: None,
         why: "A fall floor gains `delay` only when it first breaks, which made \"which floors ever \
@@ -526,8 +544,8 @@ pub static TABLE: &[Entry] = &[
     Entry {
         name: "absent spring delay",
         flag: Flag::Always,
-        target: Target::Objects("spring"),
-        slots: &[Slot { field: &["delay"], stored: Stored::AbsentAsZero, input: Input::Stored, optional: true }],
+        target: objects("spring"),
+        slots: &[maybe(&["delay"], Stored::AbsentAsZero, Input::Stored)],
         kind: Kind::Exact,
         hook: None,
         why: "As the fall floor's: a spring gains `delay` when it first breaks.",
@@ -537,7 +555,7 @@ pub static TABLE: &[Entry] = &[
 /// The `AbsentAsZero` slots: `(type global, field)`.
 pub fn absent_as_zero() -> impl Iterator<Item = (&'static str, &'static str)> {
     TABLE.iter().filter_map(|e| match (e.target, e.slots) {
-        (Target::Objects(ty), [Slot { field: [f], stored: Stored::AbsentAsZero, .. }]) => Some((ty, *f)),
+        (Target::Objects(ty), [s]) if s.stored == Stored::AbsentAsZero => Some((celeste_names::GLOBAL_NAMES[ty as usize], s.field[0])),
         _ => None,
     })
 }
@@ -595,7 +613,7 @@ pub fn render_markdown() -> String {
             Flag::Bob => "all but `o`",
         };
         let target = match e.target {
-            Target::Objects(t) => format!("`{t}`"),
+            Target::Objects(t) => format!("`{}`", celeste_names::GLOBAL_NAMES[t as usize]),
             Target::Globals => "globals".to_string(),
         };
         let kind = match (e.kind, e.hook) {
@@ -618,51 +636,6 @@ pub fn render_markdown() -> String {
         out += &format!("- **{}** ({kind}). {}\n", e.name, e.why.split_whitespace().collect::<Vec<_>>().join(" "));
     }
     out
-}
-
-/// An entry's names resolved to the engine's ids (`celeste_names`).
-struct Resolved {
-    /// The type global (`Target::Objects`).
-    ty: Option<u32>,
-    /// Per slot, its field path as ids (a global's id first for `Globals`).
-    fields: Vec<Vec<u32>>,
-    /// Per slot, a `Band`'s `around` field id.
-    around: Vec<Option<u32>>,
-}
-
-fn resolved() -> &'static [Resolved] {
-    static R: std::sync::OnceLock<Vec<Resolved>> = std::sync::OnceLock::new();
-    R.get_or_init(|| {
-        let (g, f) = (celeste_names::global, celeste_names::field);
-        TABLE
-            .iter()
-            .map(|e| Resolved {
-                ty: match e.target {
-                    Target::Objects(t) => Some(g(t)),
-                    Target::Globals => None,
-                },
-                fields: e
-                    .slots
-                    .iter()
-                    .map(|s| {
-                        s.field
-                            .iter()
-                            .enumerate()
-                            .map(|(i, n)| if i == 0 && e.target == Target::Globals { g(n) } else { f(n) })
-                            .collect()
-                    })
-                    .collect(),
-                around: e
-                    .slots
-                    .iter()
-                    .map(|s| match s.stored {
-                        Stored::Band { around, .. } => Some(f(around)),
-                        _ => None,
-                    })
-                    .collect(),
-            })
-            .collect()
-    })
 }
 
 /// `(lo, hi)` of a numeric lane value, else `None`.
@@ -718,82 +691,78 @@ pub enum Lit<N> {
 /// (`Rt2`, below) or the tracer's state and graph (`trace::widen`). The
 /// interpreter decides what each `Stored` checks, owes and writes, and in
 /// which order (the tracer's node order follows it); a target says what a
-/// value, a check and an obligation are in its terms. `ei` is the entry's
-/// index in `TABLE`. An `Err` is a modelling surprise (the tracer refuses;
-/// the block side panics).
+/// value, a check and an obligation are in its terms. `e` is the entry, `c` a
+/// slot's cell of the target's block. An `Err` is a modelling surprise (the tracer refuses; the block side panics).
 pub trait Widener {
-    /// An instance of an entry's target (an object; the globals).
-    type Instance;
-    /// Where a slot lives.
-    type Place;
     type Val;
     type N: Arithmetic;
 
-    fn instances(&mut self, ei: usize) -> anyhow::Result<Vec<Self::Instance>>;
-    /// Slot `k` of the instance (`None`: absent).
-    fn slot(&mut self, ei: usize, at: &Self::Instance, k: usize) -> anyhow::Result<Option<Self::Place>>;
-    fn write(&mut self, p: &Self::Place, v: Self::Val) -> anyhow::Result<()>;
-    fn check(&mut self, ei: usize, p: &Self::Place, holds: Holds) -> anyhow::Result<()>;
+    /// The block whose slots are widened.
+    fn block(&self) -> &Rt2<Self::N>;
+    fn write(&mut self, c: u32, v: Self::Val);
+    fn check(&mut self, e: &Entry, c: u32, holds: Holds) -> anyhow::Result<()>;
     fn value(&mut self, v: Lit<Self::N>) -> Self::Val;
     /// `max(v, m)` of the slot's number, the cart's (a double's tie, `-0`
     /// against `0`, gives `m`).
-    fn at_least(&mut self, ei: usize, p: &Self::Place, m: Self::N) -> anyhow::Result<Self::Val>;
+    fn at_least(&mut self, e: &Entry, c: u32, m: Self::N) -> anyhow::Result<Self::Val>;
     /// Owe the slot's number inside `[lo, hi]` (nothing where proved).
-    fn owe_inside(&mut self, ei: usize, p: &Self::Place, lo: Self::N, hi: Self::N) -> anyhow::Result<()>;
-    /// Slot `k`'s `Band` (`radius` around the instance's constant field
-    /// `around`), owed as `owe_inside`; the band.
-    fn band(&mut self, ei: usize, k: usize, at: &Self::Instance, p: &Self::Place, radius: Self::N) -> anyhow::Result<Self::Val>;
+    fn owe_inside(&mut self, e: &Entry, c: u32, lo: Self::N, hi: Self::N) -> anyhow::Result<()>;
+    /// The slot's `Band` (`radius` around the constant at the cell
+    /// `around`), owed as `owe_inside`.
+    fn band(&mut self, e: &Entry, c: u32, around: u32, radius: Self::N) -> anyhow::Result<Self::Val>;
     /// Is the slot's number a point on every lane?
-    fn exact(&mut self, ei: usize, p: &Self::Place) -> anyhow::Result<bool>;
+    fn exact(&mut self, e: &Entry, c: u32) -> anyhow::Result<bool>;
     /// Owe the slot's width at least `period`.
-    fn owe_width(&mut self, ei: usize, p: &Self::Place, period: Self::N) -> anyhow::Result<()>;
+    fn owe_width(&mut self, e: &Entry, c: u32, period: Self::N) -> anyhow::Result<()>;
     /// `Hook::NearFloor`, per side (they differ mid split frame; their
     /// comments).
-    fn near_floors(&mut self, ei: usize) -> anyhow::Result<()>;
+    fn near_floors(&mut self, e: &Entry) -> anyhow::Result<()>;
 }
 
 /// THE OUTPUT SIDE, both targets: `level`'s entries (`TABLE`, in order)
 /// applied to `w`, per instance, per slot in order.
 pub fn widen_level<W: Widener>(w: &mut W, level: Level) -> anyhow::Result<()> {
     /// A slot checked, then overwritten by a literal.
-    fn checked<W: Widener>(w: &mut W, ei: usize, p: &W::Place, holds: Holds, v: Lit<W::N>) -> anyhow::Result<Option<W::Val>> {
-        w.check(ei, p, holds)?;
+    fn checked<W: Widener>(w: &mut W, e: &Entry, c: u32, holds: Holds, v: Lit<W::N>) -> anyhow::Result<Option<W::Val>> {
+        w.check(e, c, holds)?;
         Ok(Some(w.value(v)))
     }
-    for (ei, e) in TABLE.iter().enumerate().filter(|(_, e)| level.has(e.flag)) {
+    for e in level.entries() {
         if e.hook == Some(Hook::NearFloor) {
-            w.near_floors(ei)?;
+            w.near_floors(e)?;
             continue;
         }
-        for at in w.instances(ei)? {
-            let places: Vec<Option<W::Place>> = (0..e.slots.len()).map(|k| w.slot(ei, &at, k)).collect::<anyhow::Result<_>>()?;
-            for (k, s) in e.slots.iter().enumerate() {
-                let Some(p) = &places[k] else {
+        for (at, cells) in w.block().entry_cells(e) {
+            for (s, c) in e.slots.iter().zip(cells) {
+                let Some(c) = c else {
                     anyhow::ensure!(s.optional, "widening {:?}: no `{}`", e.name, s.field.join("."));
                     continue;
                 };
                 let new = match s.stored {
                     Stored::Range { lo, hi } => {
                         let (lo, hi) = range::<W::N>(lo, hi);
-                        w.owe_inside(ei, p, lo, hi)?;
+                        w.owe_inside(e, c, lo, hi)?;
                         Some(w.value(Lit::Ival(lo, hi)))
                     }
-                    Stored::Band { radius, .. } => Some(w.band(ei, k, &at, p, constant(radius))?),
-                    Stored::AtLeast(m) => Some(w.at_least(ei, p, constant(m))?),
-                    Stored::FullPeriod(_) if w.exact(ei, p)? => None,
+                    Stored::Band { around, radius } => {
+                        let centre = w.block().slot(at, &[around]).ok_or_else(|| anyhow::anyhow!("widening {:?}: no `{around}` to band around", e.name))?;
+                        Some(w.band(e, c, centre, constant(radius))?)
+                    }
+                    Stored::AtLeast(m) => Some(w.at_least(e, c, constant(m))?),
+                    Stored::FullPeriod(_) if w.exact(e, c)? => None,
                     Stored::FullPeriod(period) => {
-                        w.owe_width(ei, p, constant(period))?;
+                        w.owe_width(e, c, constant(period))?;
                         Some(w.value(Lit::Ival(constant(0), constant(period))))
                     }
                     Stored::AbsentAsZero => None,
-                    Stored::Phase { lo, hi } => checked(w, ei, p, Holds::Number, Lit::Ival(constant(lo), constant(hi)))?,
-                    Stored::UnknownNum { countdown } => checked(w, ei, p, Holds::NumberOrUnknown, Lit::UnknownNum { countdown })?,
-                    Stored::UnknownBool => checked(w, ei, p, Holds::Boolean, Lit::UnknownBool)?,
-                    Stored::Num(n) => checked(w, ei, p, Holds::Number, Lit::Num(constant(n)))?,
-                    Stored::Bool(b) => checked(w, ei, p, Holds::Boolean, Lit::Bool(b))?,
+                    Stored::Phase { lo, hi } => checked(w, e, c, Holds::Number, Lit::Ival(constant(lo), constant(hi)))?,
+                    Stored::UnknownNum { countdown } => checked(w, e, c, Holds::NumberOrUnknown, Lit::UnknownNum { countdown })?,
+                    Stored::UnknownBool => checked(w, e, c, Holds::Boolean, Lit::UnknownBool)?,
+                    Stored::Num(n) => checked(w, e, c, Holds::Number, Lit::Num(constant(n)))?,
+                    Stored::Bool(b) => checked(w, e, c, Holds::Boolean, Lit::Bool(b))?,
                 };
                 if let Some(v) = new {
-                    w.write(p, v)?;
+                    w.write(c, v);
                 }
             }
         }
@@ -809,62 +778,53 @@ impl<N: Arithmetic> Rt2<N> {
         widen_level(self, level).unwrap_or_else(|e| panic!("{e:#}"));
     }
 
-    /// The cell of a slot: `field` below the object `base`, else from the
-    /// globals.
-    pub(crate) fn slot_cell(&self, base: Option<u32>, field: &[u32]) -> Option<u32> {
-        let (mut cell, rest) = match base {
-            Some(obj) => (self.obj_field_cell(obj, field[0])?, &field[1..]),
-            None => {
-                let c = self.shape.globals()[field[0] as usize];
-                (c, &field[1..])
-            }
+    /// Entry `e`'s slots: per instance (an object's cell; `None`: the
+    /// globals), each slot's cell, if it has it.
+    pub fn entry_cells(&self, e: &Entry) -> Vec<(Option<u32>, Vec<Option<u32>>)> {
+        let instances = match e.target {
+            Target::Objects(ty) => self.objects_of_type(ty).into_iter().map(Some).collect(),
+            Target::Globals => vec![None],
         };
-        if cell == NONE {
-            return None;
+        instances.into_iter().map(|at| (at, e.slots.iter().map(|s| self.slot_cell(at, &s.ids[..s.field.len()])).collect())).collect()
+    }
+
+    /// The cells of the slots of `level`'s entries that `pred` picks.
+    pub fn slots_where(&self, level: Level, pred: impl Fn(&Slot) -> bool) -> Vec<u32> {
+        let mut out = Vec::new();
+        for e in level.entries() {
+            for (_, cells) in self.entry_cells(e) {
+                out.extend(e.slots.iter().zip(cells).filter(|(s, _)| pred(s)).filter_map(|(_, c)| c));
+            }
         }
-        for f in rest {
-            let Col::U(AV::Ptr(sub)) = self.cols[cell as usize] else { return None };
-            cell = self.obj_field_cell(sub, *f)?;
-        }
-        Some(cell)
+        out
     }
 
     /// Every lane of cell `c` satisfies `ok`, or an error naming the entry.
-    fn check_lanes(&self, ei: usize, c: u32, what: &str, ok: impl Fn(AV<N>) -> bool) -> anyhow::Result<()> {
+    fn check_lanes(&self, e: &Entry, c: u32, what: &str, ok: impl Fn(AV<N>) -> bool) -> anyhow::Result<()> {
         for lane in 0..self.width {
             let v = self.cols[c as usize].at(lane);
-            anyhow::ensure!(ok(v), "widening {:?}: lane {lane} holds {v:?}, {what}", TABLE[ei].name);
+            anyhow::ensure!(ok(v), "widening {:?}: lane {lane} holds {v:?}, {what}", e.name);
         }
         Ok(())
     }
 }
 
-/// The block side: a slot is a cell, a value a column; what is owed is
-/// asserted per lane.
+/// The block side: a value is a column; what is owed is asserted per lane.
 impl<N: Arithmetic> Widener for Rt2<N> {
-    type Instance = Option<u32>;
-    type Place = u32;
     type Val = Col<N>;
     type N = N;
 
-    fn instances(&mut self, ei: usize) -> anyhow::Result<Vec<Option<u32>>> {
-        Ok(match resolved()[ei].ty {
-            Some(ty) => self.objects_of_type(ty).into_iter().map(Some).collect(),
-            None => vec![None],
-        })
+    fn block(&self) -> &Rt2<N> {
+        self
     }
-    fn slot(&mut self, ei: usize, at: &Option<u32>, k: usize) -> anyhow::Result<Option<u32>> {
-        Ok(self.slot_cell(*at, &resolved()[ei].fields[k]))
+    fn write(&mut self, c: u32, v: Col<N>) {
+        self.cols[c as usize] = v;
     }
-    fn write(&mut self, c: &u32, v: Col<N>) -> anyhow::Result<()> {
-        self.cols[*c as usize] = v;
-        Ok(())
-    }
-    fn check(&mut self, ei: usize, c: &u32, holds: Holds) -> anyhow::Result<()> {
+    fn check(&mut self, e: &Entry, c: u32, holds: Holds) -> anyhow::Result<()> {
         match holds {
-            Holds::Number => self.check_lanes(ei, *c, "not a number", |v| span(v).is_some()),
-            Holds::NumberOrUnknown => self.check_lanes(ei, *c, "not a number", |v| span(v).is_some() || v == AV::UNum),
-            Holds::Boolean => self.check_lanes(ei, *c, "not a boolean", |v| matches!(v, AV::Bool(_) | AV::UBool)),
+            Holds::Number => self.check_lanes(e, c, "not a number", |v| span(v).is_some()),
+            Holds::NumberOrUnknown => self.check_lanes(e, c, "not a number", |v| span(v).is_some() || v == AV::UNum),
+            Holds::Boolean => self.check_lanes(e, c, "not a boolean", |v| matches!(v, AV::Bool(_) | AV::UBool)),
         }
     }
     fn value(&mut self, v: Lit<N>) -> Col<N> {
@@ -876,53 +836,50 @@ impl<N: Arithmetic> Widener for Rt2<N> {
             Lit::UnknownBool => AV::UBool,
         })
     }
-    fn at_least(&mut self, ei: usize, c: &u32, m: N) -> anyhow::Result<Col<N>> {
+    fn at_least(&mut self, e: &Entry, c: u32, m: N) -> anyhow::Result<Col<N>> {
         let max = |n: N| N::max(n, m);
         let at_least = |v: AV<N>| match v {
             AV::Num(n) => Ok(AV::Num(max(n))),
             AV::Ival(a, b) => Ok(AV::Ival(max(a), max(b))),
-            other => Err(anyhow::anyhow!("widening {:?}: {other:?} is not a number", TABLE[ei].name)),
+            other => Err(anyhow::anyhow!("widening {:?}: {other:?} is not a number", e.name)),
         };
-        Ok(match &self.cols[*c as usize] {
+        Ok(match &self.cols[c as usize] {
             Col::U(v) => Col::U(at_least(*v)?),
             Col::N(vs) => Col::N(vs.iter().map(|n| max(*n)).collect()),
             col => collapse_uniform(crate::runtime2::col_of((0..self.width).map(|l| at_least(col.at(l))).collect::<anyhow::Result<_>>()?)),
         })
     }
-    fn owe_inside(&mut self, ei: usize, c: &u32, lo: N, hi: N) -> anyhow::Result<()> {
+    fn owe_inside(&mut self, e: &Entry, c: u32, lo: N, hi: N) -> anyhow::Result<()> {
         let le = N::le;
-        self.check_lanes(ei, *c, "outside the widening", |v| span(v).is_some_and(|(a, b)| le(lo, a) && le(b, hi)))
+        self.check_lanes(e, c, "outside the widening", |v| span(v).is_some_and(|(a, b)| le(lo, a) && le(b, hi)))
     }
-    fn band(&mut self, ei: usize, k: usize, at: &Option<u32>, c: &u32, r: N) -> anyhow::Result<Col<N>> {
-        let name = TABLE[ei].name;
+    fn band(&mut self, e: &Entry, c: u32, around: u32, r: N) -> anyhow::Result<Col<N>> {
+        let name = e.name;
         let le = N::le;
-        let f = resolved()[ei].around[k].expect("a band's centre field");
-        let obj = at.ok_or_else(|| anyhow::anyhow!("widening {name:?}: a band is around an object's field"))?;
-        let centre = self.obj_field_cell(obj, f).ok_or_else(|| anyhow::anyhow!("widening {name:?}: no band centre"))?;
         let mut band = Vec::with_capacity(self.width);
         for lane in 0..self.width {
-            let (lo, hi) = match self.cols[centre as usize].at(lane) {
+            let (lo, hi) = match self.cols[around as usize].at(lane) {
                 AV::Num(s) => match (N::sub(s, r), N::add(s, r)) {
                     (Some(lo), Some(hi)) => (lo, hi),
                     _ => anyhow::bail!("widening {name:?}: lane {lane}'s band {s:?} +- {r:?} leaves the arithmetic's range"),
                 },
                 other => anyhow::bail!("widening {name:?}: the band's centre is {other:?}"),
             };
-            let v = self.cols[*c as usize].at(lane);
+            let v = self.cols[c as usize].at(lane);
             anyhow::ensure!(span(v).is_some_and(|(a, b)| le(lo, a) && le(b, hi)), "widening {name:?}: lane {lane} holds {v:?}, outside the band [{lo:?}, {hi:?}]");
             band.push((lo, hi));
         }
         Ok(collapse_uniform(Col::I(band)))
     }
-    fn exact(&mut self, _ei: usize, c: &u32) -> anyhow::Result<bool> {
-        Ok((0..self.width).all(|lane| matches!(self.cols[*c as usize].at(lane), AV::Num(_))))
+    fn exact(&mut self, _: &Entry, c: u32) -> anyhow::Result<bool> {
+        Ok((0..self.width).all(|lane| matches!(self.cols[c as usize].at(lane), AV::Num(_))))
     }
-    fn owe_width(&mut self, ei: usize, c: &u32, period: N) -> anyhow::Result<()> {
+    fn owe_width(&mut self, e: &Entry, c: u32, period: N) -> anyhow::Result<()> {
         let le = N::le;
-        self.check_lanes(ei, *c, "not a full period", |v| matches!(v, AV::Ival(lo, hi) if N::sub(hi, lo).is_some_and(|w| le(period, w))))
+        self.check_lanes(e, c, "not a full period", |v| matches!(v, AV::Ival(lo, hi) if N::sub(hi, lo).is_some_and(|w| le(period, w))))
     }
-    fn near_floors(&mut self, ei: usize) -> anyhow::Result<()> {
-        self.widen_near_floors(&resolved()[ei]);
+    fn near_floors(&mut self, e: &Entry) -> anyhow::Result<()> {
+        self.widen_near_floors(e);
         Ok(())
     }
 }
@@ -932,7 +889,7 @@ impl<N: Arithmetic> Rt2<N> {
     /// and `collideable` widened except where a player certainly overlaps the
     /// floor (kept as they are: the kernels store the cart's invariant there,
     /// which is what a concrete row holds).
-    fn widen_near_floors(&mut self, r: &Resolved) {
+    fn widen_near_floors(&mut self, e: &Entry) {
         let le = N::le;
         let (slo, shi) = range::<N>(FLOOR_STATE_RANGE.0, FLOOR_STATE_RANGE.1);
         let span_of = |v: AV<N>, what: &str| span(v).unwrap_or_else(|| panic!("near floor widening: {what} is {v:?}"));
@@ -941,17 +898,17 @@ impl<N: Arithmetic> Rt2<N> {
             .into_iter()
             .map(|o| {
                 let cell = |f: u32, what: &str| self.obj_field_cell(o, f).unwrap_or_else(|| panic!("near floor widening: the player has no `{what}`"));
-                (cell(names().x, "x"), cell(names().y, "y"))
+                (cell(X, "x"), cell(Y, "y"))
             })
             .collect();
-        let ty = r.ty.expect("the near floors are objects");
-        for obj in self.objects_of_type(ty) {
+        for (obj, cells) in self.entry_cells(e) {
+            let (Some(obj), &[Some(cs), Some(cc)]) = (obj, &cells[..]) else { panic!("near floor widening: a fall floor without `state` and `collideable`") };
             // Floors never move: one position in every lane.
             let at = |f: u32| {
                 let col = self.obj_field_cell(obj, f).map(|c| &self.cols[c as usize]);
                 col.and_then(|c| c.uniform_num(self.width)).unwrap_or_else(|| panic!("near floor widening: a fall floor's position is {col:?}, not one number"))
             };
-            let (fx, fy) = (at(names().x), at(names().y));
+            let (fx, fy) = (at(X), at(Y));
             let window = floor_player_window((fx, fy)).unwrap_or_else(|| panic!("near floor widening: a fall floor at ({fx:?}, {fy:?}): its window leaves the arithmetic's range"));
             let overlap: Vec<bool> = (0..self.width)
                 .map(|lane| {
@@ -960,8 +917,6 @@ impl<N: Arithmetic> Rt2<N> {
                     })
                 })
                 .collect();
-            let field = |k: usize| self.slot_cell(Some(obj), &r.fields[k]).unwrap_or_else(|| panic!("near floor widening: the fall floor has no `{:?}`", r.fields[k]));
-            let (cs, cc) = (field(0), field(1));
             let state: Vec<(N, N)> = (0..self.width)
                 .map(|lane| {
                     let (a, b) = span_of(self.cols[cs as usize].at(lane), "a fall floor's `state`");
@@ -1061,11 +1016,5 @@ mod tests {
             return;
         }
         assert!(doc[a..b] == want, "plans/abstractions.md does not list the widening table; regenerate with CELESTE_REGENERATE=1 (this test), then review:\n{want}");
-    }
-
-    /// Every name in the table resolves.
-    #[test]
-    fn the_table_resolves() {
-        assert_eq!(resolved().len(), TABLE.len());
     }
 }

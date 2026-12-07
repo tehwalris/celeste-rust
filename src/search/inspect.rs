@@ -2,7 +2,6 @@
 //! shapes and levels (shapes number their cells differently).
 
 use celeste_core::arith::Arithmetic;
-use crate::compiled::BoundaryIds;
 use celeste_engine::runtime2::{Col, Rt2, AV};
 use celeste_engine::shape::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -23,7 +22,7 @@ pub(crate) fn av_show<N: Arithmetic>(v: AV<N>) -> String {
 /// `rem.y`, `dash_effect_time`), every object's as `type[i].field[.sub]`,
 /// then the globals' (a table's entries as `name[i]`, 1-based as in Lua, or
 /// `name.field`).
-pub fn cell_names<N: Arithmetic>(rt2: &Rt2<N>, ids: &BoundaryIds) -> HashMap<usize, String> {
+pub fn cell_names<N: Arithmetic>(rt2: &Rt2<N>) -> HashMap<usize, String> {
     let mut names = HashMap::new();
     let cells = rt2.cells();
     let target = |c: u32| match rt2.cols[c as usize] {
@@ -45,18 +44,18 @@ pub fn cell_names<N: Arithmetic>(rt2: &Rt2<N>, ids: &BoundaryIds) -> HashMap<usi
         }
     };
     if let Some(obj) = celeste_engine::shape::Anchors::of(rt2).position.map(|p| p.obj) {
-        for (n, f) in [("player.x", ids.f_x), ("player.y", ids.f_y), ("dash_effect_time", ids.f_dash_effect_time), ("spd", ids.f_spd), ("rem", ids.f_rem)] {
-            if let Some(c) = rt2.obj_field_cell(obj, f) {
+        for (n, f) in [("player.x", "x"), ("player.y", "y"), ("dash_effect_time", "dash_effect_time"), ("spd", "spd"), ("rem", "rem")] {
+            if let Some(c) = rt2.slot(Some(obj), &[f]) {
                 name(c, n);
             }
         }
     }
     let globals = || celeste_names::GLOBAL_NAMES.iter().enumerate().map(|(g, n)| (g as u32, *n));
-    if let Some(Cell::Arr(items)) = rt2.global_target(ids.g_objects).map(|a| &cells[a as usize]) {
+    if let Some(Cell::Arr(items)) = rt2.global_target(celeste_names::global("objects")).map(|a| &cells[a as usize]) {
         for (i, &item) in items.iter().enumerate() {
             let Some(obj) = target(item) else { continue };
             let Cell::Obj(fields) = &cells[obj as usize] else { continue };
-            let ty = rt2.obj_field_cell(obj, ids.f_type).and_then(target);
+            let ty = rt2.slot(Some(obj), &["type"]).and_then(target);
             let ty = globals().find(|(g, _)| ty.is_some() && rt2.global_target(*g) == ty).map_or("?", |(_, n)| n);
             for &(f, c) in fields {
                 name(c, &format!("{ty}[{i}].{}", field(f)));
@@ -80,7 +79,7 @@ pub fn project_row<N: Arithmetic>(rt2: &Rt2<N>, names: &HashMap<usize, String>, 
 
 /// Every row of `rt2` projected (`project_row`).
 pub fn project_all<N: Arithmetic>(rt2: &Rt2<N>) -> Vec<Proj> {
-    let names = cell_names(rt2, crate::compiled::ids());
+    let names = cell_names(rt2);
     (0..rt2.width).map(|r| project_row(rt2, &names, r as u32)).collect()
 }
 

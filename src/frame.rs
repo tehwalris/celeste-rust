@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use celeste_core::arith::Arithmetic;
 use celeste_engine::exact::KeySpace;
-use celeste_engine::runtime2::{Col, Rt2, AV, NONE};
+use celeste_engine::runtime2::{Col, Rt2, AV};
 use celeste_engine::shape::Anchors;
 
 use crate::prune::{MarkFilter, MinusOne, OrbCut, Prunes, Recorded, TreeL1};
@@ -95,9 +95,7 @@ pub fn wins_of<N: Arithmetic>(rt2: &Rt2<N>, s: &Settings) -> Result<Vec<bool>> {
 
 /// Global `name`'s cell.
 fn global_cell<N: Arithmetic>(rt2: &Rt2<N>, name: &str) -> Result<usize> {
-    let c = rt2.shape.globals()[celeste_names::global(name) as usize];
-    ensure!(c != NONE, "wins: no `{name}` global");
-    Ok(c as usize)
+    rt2.slot(None, &[name]).map(|c| c as usize).with_context(|| format!("wins: no `{name}` global"))
 }
 
 /// The cells `wins_of` reads in the blocks of `row`'s shape (by cell): what
@@ -177,16 +175,9 @@ pub(crate) fn widened_keys<N: Arithmetic>(
     coarser: crate::abstraction::Level,
     keys: &KeySpace<N>,
 ) -> Result<(u64, Vec<Option<(u64, u64)>>, Vec<u32>)> {
-    let mut w = rt2.clone_block();
+    let mut w = rt2.clone();
     w.widen_to(coarser);
-    w.canonical();
-    let keys = keys.lookup_keys(&w);
-    let cells = crate::storage::cells::block_cells(&w)?;
-    ensure!(
-        keys.len() == rt2.width && cells.len() == rt2.width,
-        "the widening changed the lane count"
-    );
-    Ok((w.shape_hash(), keys, cells))
+    Ok((w.shape_hash(), keys.lookup_keys(&w), crate::storage::cells::block_cells(&w)?))
 }
 
 /// The interface between the loop and the engines (kernels or reference):
@@ -240,7 +231,7 @@ pub struct ForwardResult {
 /// its frontier: every state whose hull grew, with its layer and hull),
 /// read back and checked to hold exactly the wave's; its steps and bytes
 /// into `stats`.
-fn checkpoint<N: Rem>(dir: &Path, frame: u32, wave: &crate::storage::wave::Wave<N>, emitted: &[layer::SkelRecord<N>], s: &Settings, stats: &mut Stats) -> Result<()> {
+fn checkpoint<N: Rem>(dir: &Path, frame: u32, wave: &crate::storage::wave::Wave<N>, emitted: &[layer::SkelRecord], s: &Settings, stats: &mut Stats) -> Result<()> {
     ensure!(u16::try_from(frame).is_ok(), "frame {frame}: past a u16 layer");
     let mut lap = Lap::start();
     let path = layer::frame_path(dir, frame);
@@ -844,7 +835,7 @@ mod tests {
 
     /// The start room's initial block.
     fn start_blocks(s: &Settings) -> Vec<Rt2<P8>> {
-        vec![ReferenceEngine::<P8>::new(s).expect("ref engine").initial().expect("initial state").canonicalized()]
+        vec![ReferenceEngine::<P8>::new(s).expect("ref engine").initial().expect("initial state")]
     }
 
     /// A fresh forward keeps none of a killed run's files.
@@ -1026,18 +1017,13 @@ mod tests {
         while st.player_objects().is_empty() {
             st = reference.step_one(&st, 0).expect("the spawn");
         }
-        let ids = crate::compiled::ids();
-        let num = |v: i16| Col::U(AV::Num(P8::from_i16(v)));
         let mut rise = |x: i16| {
-            let mut b = st.clone_block();
+            let mut b = st.clone();
             let p = b.player_objects()[0];
-            for (f, v) in [(ids.f_x, x), (ids.f_y, -3)] {
-                let c = b.obj_field_cell(p, f).expect("a position field");
-                b.cols[c as usize] = num(v);
-            }
-            for (f, (vx, vy)) in [(ids.f_spd, (0, -2)), (ids.f_rem, (0, 0))] {
-                let (cx, cy) = b.xy_cells(p, f).expect("a vector field");
-                (b.cols[cx as usize], b.cols[cy as usize]) = (num(vx), num(vy));
+            let fields: [(&[&str], i16); 6] = [(&["x"], x), (&["y"], -3), (&["spd", "x"], 0), (&["spd", "y"], -2), (&["rem", "x"], 0), (&["rem", "y"], 0)];
+            for (f, v) in fields {
+                let c = b.slot(Some(p), f).expect("a player's field");
+                b.cols[c as usize] = Col::U(AV::Num(P8::from_i16(v)));
             }
             reference.step_one(&b, 0).expect("one concrete successor")
         };

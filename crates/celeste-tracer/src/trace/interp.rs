@@ -12,7 +12,6 @@ use super::ast::{Block, Expr, For, Op, Split, Stmt, Var};
 use super::domain::{refuse_unknown, Arith, Cmp, Domain, Fun1};
 use super::game::{MOVE_STEP, PLAYER, ROOM};
 use super::heap::{refers, Root, SlotKey, TableId, Value};
-use super::iface;
 use super::name::Name;
 use super::state::{aligned, merge, split, Canon, Sides, State};
 use crate::transpile::graph::Cut;
@@ -52,7 +51,7 @@ pub struct Interp<D: Domain> {
     pub d: D,
     /// The guard and reason of each path that raised (`poison`: a Lua error);
     /// their OR is the raise row's liveness. Reset per trace by
-    /// `frame::trace_frame`.
+    /// `frame::Tracer::trace`.
     pub raised: Vec<(D::Bool, String)>,
     /// The room whose tiles `tile_flag_at` reads (`cart::boot`; none in
     /// unit tests).
@@ -642,8 +641,8 @@ impl<D: Domain> Interp<D> {
     }
 
     fn room_has_flag(&mut self, st: &State<D>, flag: i16) -> Result<bool> {
-        let coord = |k: &str| match iface::get(st, &[iface::key(ROOM), iface::key(k)]) {
-            Some(Value::Num(n)) => self.d.as_const(&n).and_then(D::A::as_i16).ok_or_else(|| anyhow!("tile_flag_at: room.{k} is not a known integer")),
+        let coord = |k: &str| match st.at(st.globals, &[ROOM, k]) {
+            Some(Value::Num(n)) => self.d.as_const(n).and_then(D::A::as_i16).ok_or_else(|| anyhow!("tile_flag_at: room.{k} is not a known integer")),
             other => bail!("tile_flag_at: room.{k} is {other:?}"),
         };
         let (rx, ry) = (coord("x")?, coord("y")?);
@@ -778,9 +777,9 @@ impl<D: Domain> Interp<D> {
         let Some(Split { obj, axis, step }) = split else {
             bail!("arc capture: a split whose argument is not `<obj>.rem.<x|y>`: no way to tell whose remainder it splits")
         };
-        let players = super::widen::objects_of_type(st, PLAYER);
+        let players = st.objects_of_type(PLAYER);
         ensure!(players.len() <= 1, "arc capture: {} player objects", players.len());
-        if players.first().and_then(|p| iface::get(st, p)) != Some(read(obj, st)) {
+        if players.first().map(|p| Value::Table(*p)) != Some(read(obj, st)) {
             return Ok(None);
         }
         let Value::Num(ox) = read(step, st) else { bail!("arc capture: the player's split on axis {axis} has no number `{}` in scope", MOVE_STEP[axis]) };

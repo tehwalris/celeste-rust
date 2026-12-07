@@ -8,19 +8,19 @@
 
 use anyhow::{bail, ensure, Result};
 use celeste_core::arith::{Arithmetic, Interval};
-use celeste_engine::runtime2::{Rt2, AV};
+use celeste_engine::runtime2::{Col, Rt2, AV};
 
 use crate::abstraction::Level;
 use crate::search::rem::{Capture, Pair, Rem};
 use crate::trace::ast::{self, Block};
-use crate::trace::block::{self, fn_info_of, FnInfo};
+use crate::trace::block::{to_rt2, Base, Slots};
 use crate::trace::game::{BUTTONS, PLAYER, PLAYER_SPAWN};
+use crate::trace::domain::Domain;
 use crate::trace::heap::{TableId, Value};
-use crate::trace::iface;
 use crate::trace::interp::Interp;
 use crate::trace::refdomain::{Cursor, RefDomain};
 use crate::trace::state::{ArcAxis, State};
-use crate::trace::widen::{field, objects_of_type};
+use crate::trace::widen;
 
 /// The reference engine of arithmetic `A`: `ReferenceEngine<Fixed>` is the
 /// real game's (16.16), the oracle of the kernels; `ReferenceEngine<Float>`
@@ -32,9 +32,9 @@ pub struct ReferenceEngine<A: Arithmetic> {
     body: &'static Block<A>,
     /// `_update();_draw()` with no reset: the caller has set the buttons.
     body_concrete: &'static Block<A>,
-    /// The post-`_init` state: the room's start, and what a block does not carry.
-    base: State<RefDomain<A>>,
-    fn_info: FnInfo<A>,
+    /// The post-`_init` state: the room's start.
+    start: State<RefDomain<A>>,
+    base: Base<A>,
     path_cap: usize,
     /// The level `run_lane` (the engine as a `FrameStep`) reads a row at
     /// (`widen::read_inputs`): `Level::EXACT` unless `at_level`.
@@ -49,9 +49,8 @@ impl<A: Arithmetic> ReferenceEngine<A> {
         let chunks = crate::trace::cart::Chunks::parse(s)?;
         let body = ast::parse(&format!("__reset_button_states()\n{}", crate::trace::cart::FRAME_CODE))?;
         let mut it = Interp::new(RefDomain::new());
-        let base = crate::trace::cart::boot(&mut it, &chunks, s.room)?;
-        let fn_info = fn_info_of(&base)?;
-        Ok(ReferenceEngine { it, body, body_concrete: chunks.frame, base, fn_info, path_cap: 1_000_000, level: Level::EXACT, settings: std::sync::Arc::new(s.clone()) })
+        let start = crate::trace::cart::boot(&mut it, &chunks, s.room)?;
+        Ok(ReferenceEngine { it, body, body_concrete: chunks.frame, base: Base::of(&start)?, start, path_cap: 1_000_000, level: Level::EXACT, settings: std::sync::Arc::new(s.clone()) })
     }
 
     pub fn at_level(mut self, level: Level) -> Self {
@@ -66,7 +65,7 @@ impl<A: Arithmetic> ReferenceEngine<A> {
     }
 
     pub fn start_state(&self) -> &State<RefDomain<A>> {
-        &self.base
+        &self.start
     }
 
     /// The start room (`cart::boot` loaded it).
@@ -95,7 +94,7 @@ impl<A: Arithmetic> ReferenceEngine<A> {
 impl<A: Arithmetic> ReferenceEngine<A> {
     /// The room's start as a one-row block, without keys.
     pub fn initial(&self) -> Result<Rt2<A>> {
-        to_block(&self.base, self.room())
+        to_block(&self.start, self.room())
     }
 
     /// One CONCRETE frame of row 0 of `row` under input `byte`: every leaf,
@@ -112,8 +111,8 @@ impl<A: Arithmetic> ReferenceEngine<A> {
     /// the same successors.
     fn step_reads(&mut self, row: &Rt2<A>, byte: u8) -> Result<(Vec<Rt2<A>>, u8)> {
         use celeste_engine::stages::{time, St};
-        let mut st = time(St::from_block, || from_block(row, 0, &self.fn_info, &self.base))?;
-        let (leaves, mask) = self.under_buttons(&mut st, byte, &|_, _| Ok(()))?;
+        let (mut st, _) = time(St::from_block, || self.base.load(&mut self.it.d, row, 0))?;
+        let (leaves, mask) = self.under_buttons(&mut st, byte, &|_, _| Ok(())).map_err(|e| e.context(ran_from(row, 0, Some(byte))))?;
         let out = self.blocks(&leaves)?;
         time(St::drop_leaves, || drop(leaves));
         time(St::drop_state, || drop(st));
@@ -127,11 +126,12 @@ impl<A: Arithmetic> ReferenceEngine<A> {
         self.it.button_reads = Some((buttons, 0));
         let leaves = run_frame_all(&mut self.it, self.body_concrete, st, read, self.path_cap);
         let (_, mask) = self.it.button_reads.take().expect("set above");
-        Ok((leaves.map_err(|e| e.context(ran_from(st, Some(byte))))?, mask))
+        Ok((leaves?, mask))
     }
 
     fn blocks(&self, leaves: &[State<RefDomain<A>>]) -> Result<Vec<Rt2<A>>> {
-        leaves.iter().map(|l| to_block(l, self.room())).collect()
+        use celeste_engine::stages::{time, St};
+        leaves.iter().map(|l| time(St::to_block, || to_block(l, self.room()))).collect()
     }
 
     /// One whole GAME frame: `step` once, or under the split frame
@@ -179,31 +179,31 @@ impl<A: Arithmetic> ReferenceEngine<A> {
     /// level's (the others as the row holds them): the test compares pinned
     /// and unpinned with the buttons' memory as a route has it.
     fn step_at_pinned(&mut self, row: &Rt2<A>, byte: u8, level: Level, pin: bool, keep: &dyn Fn(&celeste_engine::widening::Entry) -> bool) -> Result<(Vec<Rt2<A>>, u8)> {
-        let mut st = from_block(row, 0, &self.fn_info, &self.base)?;
-        let pinned_floors = pin && level.floors_near && pin_isolated_floors(&mut st)?;
+        let mut row = row.clone();
+        let pinned_floors = pin && level.floors_near && pin_isolated_floors(&mut row)?;
         let fruit = pin && level.fruit;
+        let (mut st, slots) = self.base.load(&mut self.it.d, &row, 0)?;
         // The fruit's pin after the reading, which reads the literal ranges.
         let read = |st: &mut State<RefDomain<A>>, d: &mut RefDomain<A>| -> Result<()> {
-            crate::trace::widen::read_entries(st, d, level, keep)?;
+            widen::read_entries(st, &slots, d, level, keep)?;
             if fruit {
-                pin_fly_fruit_motion(st)?;
+                pin_fly_fruit_motion(st, &slots)?;
             }
             Ok(())
         };
-        let (leaves, mask) = self.under_buttons(&mut st, byte, &read)?;
+        let (leaves, mask) = self.under_buttons(&mut st, byte, &read).map_err(|e| e.context(ran_from(&row, 0, Some(byte))))?;
+        let out = self.blocks(&leaves)?;
         if pinned_floors {
             // What the floors' pin assumes: no player went far this frame.
-            let before = players(&st)?;
-            for leaf in &leaves {
-                for (x, y) in players(leaf)? {
-                    ensure!(
-                        before.iter().any(|&(bx, by)| within::<A>(x, bx, PLAYER_STEP) && within::<A>(y, by, PLAYER_STEP)),
-                        "pinned floors: a player at ({x:?}, {y:?}) is more than {PLAYER_STEP} px from every player of the input {before:?}"
-                    );
-                }
+            let before = players(&row)?;
+            for (x, y) in out.iter().map(players).collect::<Result<Vec<_>>>()?.into_iter().flatten() {
+                ensure!(
+                    before.iter().any(|&(bx, by)| within::<A>(x, bx, PLAYER_STEP) && within::<A>(y, by, PLAYER_STEP)),
+                    "pinned floors: a player at ({x:?}, {y:?}) is more than {PLAYER_STEP} px from every player of the input {before:?}"
+                );
             }
         }
-        Ok((self.blocks(&leaves)?, mask))
+        Ok((out, mask))
     }
 
     /// `step` where the frame must not fork.
@@ -225,27 +225,43 @@ where
     /// captures it for the kernels, decoded by the arithmetic's decoder
     /// (`Rem::transfer`; a refusal is fatal, as theirs).
     pub fn run_lane(&mut self, block: &Rt2<A>, lane: usize) -> Result<Vec<(Rt2<A>, Pair<A>)>> {
-        let mut st = from_block(block, lane, &self.fn_info, &self.base)?;
+        let (mut st, slots) = self.base.load(&mut self.it.d, block, lane)?;
         st.arc = Some(Box::new([ArcAxis::none(&mut self.it.d), ArcAxis::none(&mut self.it.d)]));
         self.it.arc_capture = true;
         let level = self.level;
-        let leaves = run_frame_all(&mut self.it, self.body, &st, &|st, d| crate::trace::widen::read_inputs(st, d, level), self.path_cap);
+        let leaves = run_frame_all(&mut self.it, self.body, &st, &|st, d| widen::read_inputs(st, &slots, d, level), self.path_cap);
         self.it.arc_capture = false;
-        let leaves = leaves.map_err(|e| e.context(ran_from(&st, None)))?;
-        leaves
-            .iter()
-            .map(|l| {
-                let pair = transfer_of::<A>(l).map_err(|e| e.context(ran_from(&st, None)))?;
-                Ok((to_block(l, self.room())?, pair))
-            })
-            .collect()
+        let rows = leaves.and_then(|leaves| leaves.iter().map(|l| Ok((to_block(l, self.room())?, transfer_of::<A>(l)?))).collect());
+        rows.map_err(|e| e.context(ran_from(block, lane, None)))
     }
 }
 
 impl<A: crate::transpile::garith::GraphArith> ReferenceEngine<A> {
-    /// The one converter agrees across the two sides on every lane of `row`.
+    /// THE TWO SIDES AGREE on a block: every lane of `row`, read into the
+    /// reference's domain and into the tracer's, converts back to ONE block, of
+    /// `row`'s shape.
     pub fn check_agreement(&self, row: &Rt2<A>) -> Result<()> {
-        check_agreement::<A>(row, &self.fn_info, &self.base)
+        use crate::trace::domain::Symbolic;
+        use crate::transpile::graph::{NodeId, Op};
+        for lane in 0..row.width {
+            let a: Rt2<A> = to_block(&self.base.load(&mut RefDomain::new(), row, lane)?.0, row.room)?;
+            let mut d = Symbolic::<A>::default();
+            let traced = self.base.load(&mut d, row, lane)?.0;
+            let num = |n: &NodeId| match d.graph.get(*n).op {
+                Op::Const(lo, hi) if lo == hi => Ok(AV::Num(A::from_lit(lo))),
+                Op::Const(lo, hi) => Ok(AV::Ival(A::from_lit(lo), A::from_lit(hi))),
+                ref other => bail!("lane {lane}: a traced number {other:?}, not a constant"),
+            };
+            let boolean = |b: &NodeId| match d.graph.get(*b).op {
+                Op::ConstBool(v) => Ok(AV::Bool(v)),
+                ref other => bail!("lane {lane}: a traced boolean {other:?}, not a constant"),
+            };
+            let (b, _) = to_rt2(&traced, row.room, num, boolean)?;
+            ensure!(a.shape == row.shape && b.shape == row.shape, "lane {lane}: read back, its shape is {:#x} (the reference), {:#x} (the tracer)", a.shape_hash(), b.shape_hash());
+            let differ = (0..a.cols.len()).find(|&c| a.cols[c] != b.cols[c]);
+            ensure!(differ.is_none(), "lane {lane}: the reference's block and the tracer's differ, first at cell {differ:?}");
+        }
+        Ok(())
     }
 }
 
@@ -274,20 +290,15 @@ fn transfer_of<N: Rem>(leaf: &State<RefDomain<N>>) -> Result<Pair<N>> {
 /// 100% f27: ~140 leaves a step); the test
 /// `pinning_the_fly_fruits_motion_keeps_the_projected_successors` checks the
 /// sets agree.
-fn pin_fly_fruit_motion<A: Arithmetic>(st: &mut State<RefDomain<A>>) -> Result<()> {
+fn pin_fly_fruit_motion<A: Arithmetic>(st: &mut State<RefDomain<A>>, slots: &Slots<A>) -> Result<()> {
     use celeste_engine::widening::{Flag, Stored, TABLE};
     for e in TABLE.iter().filter(|e| e.flag == Flag::Fruit) {
-        for paths in crate::trace::widen::entry_paths(st, e) {
-            for (s, p) in e.slots.iter().zip(&paths) {
-                match s.stored {
-                    Stored::UnknownNum { .. } => ensure!(
-                        matches!(iface::get(st, p), Some(Value::Num(v)) if v == A::unknown()),
-                        "pinning the fly fruit's motion: {} is not the unknown number",
-                        iface::show(p)
-                    ),
-                    Stored::Range { .. } => iface::set(st, p, Value::Num(Interval::point(A::from_i16(0))))?,
-                    _ => {}
-                }
+        for (s, c) in slots.block.entry_cells(e).iter().flat_map(|(_, cells)| e.slots.iter().zip(cells)) {
+            let c = c.ok_or_else(|| anyhow::anyhow!("a fly fruit without `{}`", s.field.join(".")))?;
+            match s.stored {
+                Stored::UnknownNum { .. } => ensure!(slots.num(st, c)? == A::unknown(), "pinning the fly fruit's motion: {} is not the unknown number", slots.name(c)),
+                Stored::Range { .. } => slots.set(st, c, Value::Num(Interval::point(A::from_i16(0)))),
+                _ => {}
             }
         }
     }
@@ -345,40 +356,32 @@ where
     distance_cmp::<A>(a, b, d) != std::cmp::Ordering::Greater
 }
 
+/// The players and player spawns of `b`.
+fn bodies<A: Arithmetic>(b: &Rt2<A>) -> impl Iterator<Item = u32> + '_ {
+    [PLAYER, PLAYER_SPAWN].into_iter().flat_map(|ty| b.objects_of_type(celeste_names::global(ty)))
+}
+
 /// What a reference frame ran from, for its error: the input and where every
 /// player and player spawn was.
-fn ran_from<A: Arithmetic>(st: &State<RefDomain<A>>, byte: Option<u8>) -> String {
-    let at: Vec<String> = [PLAYER, PLAYER_SPAWN]
-        .iter()
-        .flat_map(|ty| objects_of_type(st, ty))
-        .map(|o| {
-            let n = |f: &str| match iface::get(st, &field(&o, &[f])) {
-                Some(Value::Num(v)) => crate::trace::refdomain::show::<A>(&v),
-                other => format!("{other:?}"),
-            };
-            format!("{} at ({}, {})", iface::show(&o), n("x"), n("y"))
-        })
-        .collect();
+fn ran_from<A: Arithmetic>(b: &Rt2<A>, lane: usize, byte: Option<u8>) -> String {
+    let at = |o: u32, f: &str| b.slot(Some(o), &[f]).map(|c| b.cols[c as usize].at(lane));
+    let at: Vec<String> = bodies(b).map(|o| format!("{} at ({:?}, {:?})", b.name_of(o), at(o, "x"), at(o, "y"))).collect();
     let input = byte.map_or("every input".to_string(), |b| format!("input {b:#04x}"));
     format!("the reference frame under {input} from a state with {}", if at.is_empty() { "no player".to_string() } else { at.join(", ") })
 }
 
-/// The positions of every player and player spawn, concrete.
-fn players<A: Arithmetic>(st: &State<RefDomain<A>>) -> Result<Vec<(A, A)>> {
-    let mut out = Vec::new();
-    for ty in [PLAYER, PLAYER_SPAWN] {
-        for o in objects_of_type(st, ty) {
-            out.push(position(st, &o)?.ok_or_else(|| anyhow::anyhow!("{}: a player position that is not a point", iface::show(&o)))?);
-        }
-    }
-    Ok(out)
+/// The positions of a row's every player and player spawn, concrete.
+fn players<A: Arithmetic>(b: &Rt2<A>) -> Result<Vec<(A, A)>> {
+    bodies(b).map(|o| position(b, o)?.ok_or_else(|| anyhow::anyhow!("{}: a player position that is not a point", b.name_of(o)))).collect()
 }
 
-/// An object's `(x, y)`, when both are points.
-fn position<A: Arithmetic>(st: &State<RefDomain<A>>, obj: &iface::Path) -> Result<Option<(A, A)>> {
-    let num = |f: &str| match iface::get(st, &field(obj, &[f])) {
-        Some(Value::Num(v)) => Ok(v.as_point()),
-        other => Err(anyhow::anyhow!("{}.{f}: not a number: {other:?}", iface::show(obj))),
+/// An object's `(x, y)` in a row, when both are points.
+fn position<A: Arithmetic>(b: &Rt2<A>, obj: u32) -> Result<Option<(A, A)>> {
+    let num = |f: &str| match b.slot(Some(obj), &[f]).map(|c| b.cols[c as usize].at(0)) {
+        Some(AV::Num(n)) => Ok(Some(n)),
+        Some(AV::Ival(lo, hi)) => Ok(Interval::new(lo, hi).as_point()),
+        Some(AV::UNum) => Ok(None),
+        other => Err(anyhow::anyhow!("{}.{f}: not a number: {other:?}", b.name_of(obj))),
     };
     Ok(num("x")?.zip(num("y")?))
 }
@@ -396,41 +399,27 @@ fn position<A: Arithmetic>(st: &State<RefDomain<A>>, obj: &iface::Path) -> Resul
 /// such floor's three states as a PRODUCT (room (3,0), 12 floors: over 1M
 /// paths a step). Whether any floor was pinned; the caller checks
 /// `PLAYER_STEP` on the leaves.
-fn pin_isolated_floors<A: Arithmetic>(st: &mut State<RefDomain<A>>) -> Result<bool>
-where
-    A: Arithmetic,
-{
-    let ppos = players(st)?;
-    let floors = objects_of_type(st, "fall_floor");
+fn pin_isolated_floors<A: Arithmetic>(b: &mut Rt2<A>) -> Result<bool> {
+    let ppos = players(b)?;
+    let floors = b.objects_of_type(celeste_names::global("fall_floor"));
     // The fly fruit is not solid and collides with the player alone (its `y`
     // is unknown at a fruit level).
-    let fly_fruits = objects_of_type(st, "fly_fruit");
-    let Some(Value::Table(objects)) = iface::get(st, &[iface::key("objects")]) else { return Ok(false) };
-    let n = st.heap.tables[&objects].arr.len();
-    let mut others = Vec::new();
-    for i in 0..n {
-        let o = vec![iface::key("objects"), iface::Step::Idx(i)];
-        // (A destroyed object's slot is nil until `del` closes it.)
-        let live = matches!(iface::get(st, &o), Some(Value::Table(_)));
-        if live && !floors.contains(&o) && !fly_fruits.contains(&o) {
-            // An object not at a point is near everything.
-            others.push(position(st, &o)?);
-        }
-    }
+    let fly_fruits = b.objects_of_type(celeste_names::global("fly_fruit"));
+    // (An object not at a point is near everything.)
+    let others = b.objects().filter(|o| !floors.contains(o) && !fly_fruits.contains(o)).map(|o| position(b, o)).collect::<Result<Vec<_>>>()?;
     let apart = |a: (A, A), b: (A, A), d: f64| far::<A>(a.0, b.0, d) || far::<A>(a.1, b.1, d);
     let mut any = false;
-    for f in &floors {
-        let ps = field(f, &["state"]);
-        let Some(Value::Num(state)) = iface::get(st, &ps) else { anyhow::bail!("{}: not a number", iface::show(&ps)) };
-        let Some(at) = position(st, f)? else { continue };
-        if state.as_point().is_some()
+    for f in floors {
+        let (Some(state), Some(collideable)) = (b.slot(Some(f), &["state"]), b.slot(Some(f), &["collideable"])) else { bail!("{}: a fall floor without `state` and `collideable`", b.name_of(f)) };
+        let Some(at) = position(b, f)? else { continue };
+        if matches!(b.cols[state as usize].at(0), AV::Num(_))
             || !ppos.iter().all(|&p| apart(p, at, PLAYER_FAR))
             || !others.iter().all(|o| o.is_some_and(|o| ppos.contains(&o) || apart(o, at, OTHERS_FAR)))
         {
             continue;
         }
-        iface::set(st, &ps, Value::Num(Interval::point(A::from_i16(0))))?;
-        iface::set(st, &field(f, &["collideable"]), Value::Bool(true))?;
+        b.cols[state as usize] = Col::U(AV::Num(A::from_i16(0)));
+        b.cols[collideable as usize] = Col::U(AV::Bool(true));
         any = true;
     }
     Ok(any)
@@ -500,7 +489,7 @@ impl<N: Rem> crate::frame::FrameStep<N> for RefFrameStep<N> {
         sink: &mut crate::storage::unit::UnitSink<N>,
     ) -> Result<()> {
         // The rows as the kernels read them.
-        let mut wide = block.clone_block();
+        let mut wide = block.clone();
         wide.widen_to(self.widening);
         let block = &wide;
         // The lanes in parallel, each on an engine of the pool, emitted in order a
@@ -562,8 +551,8 @@ pub fn run_frame_all<A: Arithmetic>(
             1 => {
                 let (mut out, flow) = ended.into_iter().next().expect("one state");
                 anyhow::ensure!(!matches!(flow, crate::trace::interp::Flow::Break), "break at chunk toplevel");
-                // The absent-as-zero fields, as `trace_frame` writes them.
-                time(St::materialize, || crate::trace::widen::materialize_absent_fields(&mut out, &mut it.d))?;
+                // The absent-as-zero fields, as a trace writes them.
+                time(St::materialize, || widen::materialize_absent_fields(&mut out, &mut it.d, |d| d.int(0)))?;
                 outputs.push(out);
             }
             n => bail!("a frame path ended in {n} states (expected one, or none after a raise)"),
@@ -591,12 +580,6 @@ impl std::fmt::Display for TooManyPaths {
 
 impl std::error::Error for TooManyPaths {}
 
-/// Lane `lane` of a block as a reference state of the block's arithmetic
-/// (plus the base state's builtins: `block::from_block`).
-pub fn from_block<N: Arithmetic>(rt2: &Rt2<N>, lane: usize, fn_info: &FnInfo<N>, base: &State<RefDomain<N>>) -> Result<State<RefDomain<N>>> {
-    block::from_block(&mut RefDomain::<N>::new(), rt2, lane, fn_info, base)
-}
-
 /// Set the six buttons of a reference state from an input byte (bit 0 left,
 /// 1 right, 2 up, 3 down, 4 jump, 5 dash). Returns the button table.
 pub fn set_buttons<A: celeste_core::arith::Arithmetic>(st: &mut State<RefDomain<A>>, byte: u8) -> Result<TableId> {
@@ -611,71 +594,15 @@ pub fn set_buttons<A: celeste_core::arith::Arithmetic>(st: &mut State<RefDomain<
 }
 
 /// A reference state as a one-lane block (no row keys) in a search from
-/// `room`, CANONICAL by construction: `block::to_rt2` makes it through
-/// `Rt2::canonical_of` (`canonical_ids` and the shape's interning) and
-/// changes only string ids after it, which `canonical_ids` does not read;
-/// and `canonical_ids` is idempotent - its objects' fields come out sorted
-/// by name, its BFS from the globals rediscovers its own numbering (every
-/// cell it keeps is reachable, children in their order), its columns come
-/// out compressed and collapsed. So `canonicalized()` on it is the identity
-/// (`a_blocks_canonical_form_is_to_blocks_own`).
+/// `room`.
 pub fn to_block<N: Arithmetic>(st: &State<RefDomain<N>>, room: &'static celeste_core::room::Room) -> Result<Rt2<N>> {
-    block::to_rt2(
-        st,
-        room,
-        |iv| {
-            Ok(match iv.as_point() {
-                Some(n) => AV::Num(n),
-                None => AV::Ival(iv.lo, iv.hi),
-            })
-        },
-        |b| Ok(AV::Bool(*b)),
-    )
-}
-
-/// THE TWO SIDES AGREE on a block: every lane of `rt2`, read into the
-/// reference's domain and into the tracer's, converts back to ONE block -
-/// the same structure, shape, values and exact key - and the tracer's
-/// skeleton of it (what its kernels bind) has that shape.
-fn check_agreement<A: crate::transpile::garith::GraphArith>(rt2: &Rt2<A>, fn_info: &FnInfo<A>, base: &State<RefDomain<A>>) -> Result<()> {
-    use crate::trace::block::{skeleton, to_rt2};
-    use crate::trace::domain::Symbolic;
-    use crate::transpile::graph::{NodeId, Op};
-    use celeste_engine::exact::exact_rows;
-    use celeste_engine::runtime2::Col;
-    for lane in 0..rt2.width {
-        let reference = from_block(rt2, lane, fn_info, base)?;
-        let mut a: Rt2<A> = to_block(&reference, rt2.room)?;
-        let mut d = Symbolic::<A>::default();
-        let traced = block::from_block(&mut d, rt2, lane, fn_info, base)?;
-        let g = &d.graph;
-        let num = |n: &NodeId| match g.get(*n).op {
-            Op::Const(lo, hi) if lo == hi => Ok(AV::Num(A::from_lit(lo))),
-            Op::Const(lo, hi) => Ok(AV::Ival(A::from_lit(lo), A::from_lit(hi))),
-            ref other => bail!("lane {lane}: a traced number {other:?}, not a constant"),
-        };
-        let boolean = |b: &NodeId| match g.get(*b).op {
-            Op::ConstBool(v) => Ok(AV::Bool(v)),
-            ref other => bail!("lane {lane}: a traced boolean {other:?}, not a constant"),
-        };
-        let mut b = to_rt2(&traced, rt2.room, num, boolean)?;
-        let s = skeleton::<_, A>(&traced, rt2.room)?;
-        let first = |x: &Rt2<A>, y: &Rt2<A>| (0..x.cells().len().max(y.cells().len())).find(|&c| x.cells().get(c) != y.cells().get(c) || x.cols.get(c) != y.cols.get(c));
-        ensure!(
-            a.cells() == b.cells() && a.cols == b.cols && a.shape.globals() == b.shape.globals() && a.strings == b.strings,
-            "lane {lane}: the reference's block and the tracer's differ, first at cell {:?}",
-            first(&a, &b)
-        );
-        let pointers = |x: &Rt2<A>| -> Vec<Option<AV<A>>> { x.cols.iter().map(|c| matches!(c, Col::U(AV::Ptr(_))).then(|| c.at(0))).collect() };
-        ensure!(
-            s.cells() == a.cells() && s.shape.globals() == a.shape.globals() && pointers(&s) == pointers(&a) && s.shape_hash() == a.shape_hash(),
-            "lane {lane}: the tracer's skeleton is not the reference block's shape"
-        );
-        a.canonical();
-        b.canonical();
-        ensure!(exact_rows(&a) == exact_rows(&b), "lane {lane}: the reference's block and the tracer's key differently");
-    }
-    Ok(())
+    let num = |iv: &Interval<N>| {
+        Ok(match iv.as_point() {
+            Some(n) => AV::Num(n),
+            None => AV::Ival(iv.lo, iv.hi),
+        })
+    };
+    Ok(to_rt2(st, room, num, |b| Ok(AV::Bool(*b)))?.0)
 }
 
 #[cfg(test)]
@@ -710,13 +637,13 @@ mod tests {
     /// reference row.
     #[test]
     fn a_builtin_in_several_slots_converts_alike_on_both_sides() {
-        use celeste_engine::runtime2::{Col, AV};
         use celeste_engine::shape::Cell;
         let eng = ReferenceEngine::<Fixed>::new(&Default::default()).expect("ref engine");
-        let mut st = eng.base.clone();
+        let mut st = eng.start.clone();
         // `abs` also in the global `flr` and in `room.x`.
         st.set_global("flr", Value::Builtin("abs"));
-        iface::set(&mut st, &[iface::key("room"), iface::key("x")], Value::Builtin("abs")).expect("the room");
+        let Some(&Value::Table(room)) = st.global("room") else { panic!("no room") };
+        st.heap.tables.get_mut(&room).expect("the room").hash.insert(crate::trace::name::Name::of("x"), Value::Builtin("abs"));
         let row = to_block(&st, eng.room()).expect("block");
         let abs = crate::builtins::BUILTIN_NAMES.iter().position(|n| *n == "abs").expect("abs") as u32;
         assert_eq!(row.cells().iter().filter(|c| **c == Cell::Bi(abs)).count(), 3, "a Bi cell at each of the three slots");
@@ -730,39 +657,6 @@ mod tests {
     /// input on the buttons that run read must make the same successors,
     /// exactly. Checked for all 64 inputs at states along room (1,0)'s
     /// 99-frame exit.
-    /// `to_block`'s block is already canonical (its doc says why), so the
-    /// reference step takes it as it is: every successor along two routes
-    /// (one through objects, platforms and `rnd` forks), one input a class.
-    #[test]
-    fn a_blocks_canonical_form_is_to_blocks_own() {
-        let mut checked = 0;
-        for (settings, route) in [(crate::settings::Settings::default(), "tas/room_1_0_exit_frame_99.txt"), (crate::settings::Settings { room: (1, 2), ..Default::default() }, "tas/room_1_2_exit_frame_103.txt")] {
-            let inputs = crate::concrete::read_inputs(route).expect("the route's inputs");
-            let mut eng = ReferenceEngine::<Fixed>::new(&settings).expect("ref engine");
-            let mut row = eng.initial().expect("initial state");
-            for (f, &byte) in inputs.iter().enumerate() {
-                if f % 8 == 0 {
-                    let mut ran = crate::search::concrete::Covered::default();
-                    for b in 0..64u8 {
-                        if ran.covers(b) {
-                            continue;
-                        }
-                        let (succ, read) = eng.frame_reads(&row, b).expect("frame");
-                        ran.push(b, read);
-                        for s in succ {
-                            let c = s.clone_block().canonicalized();
-                            assert!(c.shape_hash() == s.shape_hash() && c.cols == s.cols && c.strings == s.strings, "{route} f{f} input {b}: canonicalizing to_block's block changed it");
-                            checked += 1;
-                        }
-                    }
-                }
-                let Some(next) = eng.frame(&row, byte).expect("frame").into_iter().next() else { break };
-                row = next;
-            }
-        }
-        assert!(checked > 100, "{checked} successors checked");
-    }
-
     #[test]
     fn inputs_agreeing_on_the_buttons_read_make_the_same_successors() {
         let inputs = crate::concrete::read_inputs("tas/room_1_0_exit_frame_99.txt").expect("the exit's inputs");
@@ -806,9 +700,8 @@ mod tests {
         let projected = |bs: &[Rt2<Fixed>]| -> std::collections::BTreeSet<(celeste_engine::exact::ExactRow, u32)> {
             bs.iter()
                 .map(|b| {
-                    let mut w = b.clone_block();
+                    let mut w = b.clone();
                     w.widen_to(level);
-                    w.canonical();
                     (celeste_engine::exact::exact_rows(&w).swap_remove(0), crate::storage::cells::block_cells(&w).expect("cells")[0])
                 })
                 .collect()
@@ -820,7 +713,7 @@ mod tests {
         let mut sampled: Vec<(usize, Rt2<Fixed>)> = Vec::new();
         for (f, &byte) in inputs.iter().enumerate() {
             if f % stride == 0 {
-                let mut abs = row.clone_block();
+                let mut abs = row.clone();
                 abs.widen_to(level);
                 // The buttons' memory as the route has it: the objects are
                 // the subject, and the jump buffer's forks would multiply the
@@ -832,7 +725,7 @@ mod tests {
                         }
                     }
                 }
-                if !objects_of_type(&from_block(&abs, 0, &eng.fn_info, &eng.base).expect("state"), what).is_empty() {
+                if !abs.objects_of_type(celeste_names::global(what)).is_empty() {
                     with += 1;
                 }
                 sampled.push((f, abs));

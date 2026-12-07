@@ -328,16 +328,14 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// first one's `error` explained (`rewrite explain`, `check::explain`).
     #[cold]
     fn report_decline(&self, chunk: &Rt2<N>, lanes: &[usize], declined: u16, sink: &crate::storage::unit::UnitSink<N>) {
-        let ids = crate::compiled::ids();
         let mut rows = String::new();
         for i in crate::storage::unit::lanes_of(declined) {
             let lane = lanes[i];
             rows.push_str(&format!("lane {lane} (state {}):", sink.state_of(lane).show()));
             for obj in chunk.player_objects() {
-                for (name, f) in [("rem", ids.f_rem), ("spd", ids.f_spd)] {
-                    let Some((cx, cy)) = chunk.xy_cells(obj, f) else { continue };
-                    for (axis, c) in [("x", cx), ("y", cy)] {
-                        rows.push_str(&format!(" {name}.{axis}={:?}", chunk.cols[c as usize].at(lane)));
+                for f in [["rem", "x"], ["rem", "y"], ["spd", "x"], ["spd", "y"]] {
+                    if let Some(c) = chunk.slot(Some(obj), &f) {
+                        rows.push_str(&format!(" {}={:?}", f.join("."), chunk.cols[c as usize].at(lane)));
                     }
                 }
             }
@@ -1175,7 +1173,7 @@ mod tests {
                     row = next.swap_remove(below(next.len()));
                     let cell = crate::storage::cells::block_cells(&row).expect("cells")[0];
                     let region = Some(cell).filter(|_| !row.player_objects().is_empty()).and_then(|c| crate::storage::cells::region_of(grid, c));
-                    let mut view = row.clone_block();
+                    let mut view = row.clone();
                     view.widen_to(run.level);
                     reached.entry((row.shape_hash(), region)).or_default().push(view.cols.iter().map(|c| c.at(0)).collect());
                 }

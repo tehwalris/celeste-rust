@@ -85,33 +85,17 @@ mod cart {
 
 mod widen {
     use celeste_core::pico8_num::Pico8Num as P8;
+    use celeste_engine::runtime2::{Rt2, AV};
     use celeste_engine::widening::{Level, Slot, Stored, TABLE};
-    use crate::trace::domain::{Domain, Symbolic};
-    use crate::trace::heap::Value;
-    use crate::trace::iface::{self, Path, Step};
-    use crate::trace::state::State;
-    use crate::trace::widen::*;
+    use crate::engines::reference::ReferenceEngine;
+    use crate::trace::block::Base;
+    use crate::trace::domain::Symbolic;
     use crate::transpile::graph::Op;
     use crate::trace::cart;
     use crate::trace::interp::Interp;
-    use crate::trace::frame::trace_frame;
+    use crate::trace::frame::{TraceSpec, Tracer};
     use crate::transpile::eval::{Lanes, Val};
-    use std::collections::HashMap;
-
-    fn canonical(st: &State<Symbolic<P8>>, p: &Path) -> Option<Val<P8>> {
-        for e in Level::EXACT.entries() {
-            for paths in entry_paths(st, e) {
-                for (s, q) in e.slots.iter().zip(paths) {
-                    match s.stored {
-                        Stored::Num(k) if &q == p => return Some(Val::exact_num(P8::from_raw(k))),
-                        Stored::Bool(b) if &q == p => return Some(Val::Bool(Some(b))),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        None
-    }
+    use std::collections::{BTreeMap, HashMap};
 
     /// THE DEAD FIELDS are unread: the slots the table stores as a constant
     /// (`Stored::Num`/`Bool`: the timers, the key's sprite, the sound timers,
@@ -128,34 +112,42 @@ mod widen {
     #[test]
     fn dead_fields_are_unread() {
         let dead = |s: &Slot| matches!(s.stored, Stored::Num(_) | Stored::Bool(_));
+        let at = |b: &Rt2<P8>, obj: Option<u32>, f: &str| b.slot(obj, &[f]).map(|c| b.cols[c as usize].at(0));
         // Per dead slot (its entry and field), the frames traced with it.
-        let mut seen: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut seen: BTreeMap<String, usize> = Default::default();
         let mut overflow_checks = 0;
-        let routes: [((i16, i16), &str, &dyn Fn(&State<Symbolic<P8>>, &Symbolic<P8>) -> bool); 3] = [
-            ((4, 0), "tas/room_4_0_hundred_frame_152.txt", &|st, d| matches!(iface::get(st, &[iface::key("has_key")]), Some(Value::Bool(b)) if d.decide(&b) == Some(true))),
-            ((6, 2), "tas/room_6_2_hundred_frame_93.txt", &|st, d| objects_of_type(st, "fly_fruit").iter().any(|f| matches!(iface::get(st, &field(f, &["fly"])), Some(Value::Bool(b)) if d.decide(&b) == Some(true)))),
-            ((5, 2), "tas/room_5_2_exit_frame_150.txt", &|st, d| matches!(iface::get(st, &[iface::key("music_timer")]), Some(Value::Num(n)) if d.as_const(&n).is_some_and(|v| v > P8::from_i16(0)))),
+        let routes: [((i16, i16), &str, &dyn Fn(&Rt2<P8>) -> bool); 3] = [
+            ((4, 0), "tas/room_4_0_hundred_frame_152.txt", &|b| at(b, None, "has_key") == Some(AV::Bool(true))),
+            ((6, 2), "tas/room_6_2_hundred_frame_93.txt", &|b| b.objects_of_type(celeste_names::global("fly_fruit")).iter().any(|f| at(b, Some(*f), "fly") == Some(AV::Bool(true)))),
+            ((5, 2), "tas/room_5_2_exit_frame_150.txt", &|b| matches!(at(b, None, "music_timer"), Some(AV::Num(v)) if v > P8::from_i16(0))),
         ];
         for (room, file, happened) in routes {
             let s = crate::settings::Settings { room, ..Default::default() };
             let chunks = cart::Chunks::parse(&s).expect("chunks");
-            let frame = chunks.frame;
             let mut it: Interp<Symbolic<P8>> = Interp::new(Symbolic::default());
-            let mut st = cart::boot(&mut it, &chunks, s.room).expect("boot");
-            let route = crate::concrete::read_inputs(file).expect("the route");
+            let start = cart::boot(&mut it, &chunks, s.room).expect("boot");
+            let mut tr = Tracer { it, chunks, base: std::sync::Arc::new(Base::of(&start).expect("the start's functions")) };
+            let mut eng = ReferenceEngine::<P8>::new(&s).expect("ref engine");
+            let mut row = eng.initial().expect("the start");
             let mut event = false;
-            for &byte in &route {
-                let roots = slots_where(&st, Level::EXACT, dead);
+            for &byte in &crate::concrete::read_inputs(file).expect("the route") {
+                // The dead slots' cells, and what is stored there.
+                let mut stored: BTreeMap<u32, Val<P8>> = Default::default();
                 for e in Level::EXACT.entries() {
-                    for paths in entry_paths(&st, e) {
-                        for (sl, p) in e.slots.iter().zip(paths) {
-                            if dead(sl) && roots.contains(&p) {
-                                *seen.entry(format!("{}: {}", e.name, sl.field.join("."))).or_default() += 1;
-                            }
+                    for (sl, c) in row.entry_cells(e).iter().flat_map(|(_, cells)| e.slots.iter().zip(cells)) {
+                        let v = match sl.stored {
+                            Stored::Num(k) => Val::exact_num(P8::from_raw(k)),
+                            Stored::Bool(b) => Val::Bool(Some(b)),
+                            _ => continue,
+                        };
+                        if let Some(c) = c {
+                            stored.insert(*c, v);
+                            *seen.entry(format!("{}: {}", e.name, sl.field.join("."))).or_default() += 1;
                         }
                     }
                 }
-                let f = trace_frame(&mut it, &chunks, st.clone(), &crate::trace::frame::TraceSpec { roots: &roots, concrete: true, ..Default::default() }).expect("trace");
+                let inputs: Vec<u32> = stored.keys().copied().collect();
+                let f = tr.trace(&row, &TraceSpec { concrete: true, ..TraceSpec::new(&inputs, &BTreeMap::new()) }).expect("trace");
                 // Everything a successor depends on, decided as far as the
                 // interval fold can (a guard re-merged after a branch on `frames`,
                 // `c or not c`, folded to true as it was built: `Graph::fold`).
@@ -164,25 +156,17 @@ mod widen {
                 for (k, o) in f.outs.iter().enumerate() {
                     roots_in.extend([o.guard, o.error]);
                     what.extend([format!("outcome {k}'s guard"), format!("outcome {k}'s error")]);
-                    // The dead slots as the outcome names them (objects move in
-                    // `objects` when one before them is destroyed).
-                    let dead_out = slots_where(&o.st, Level::EXACT, dead);
-                    for (p, n, _) in &o.fields {
-                        if !dead_out.contains(p) {
-                            roots_in.push(*n);
-                            what.push(iface::show(p));
-                        }
+                    // The dead slots as the outcome has them (an object's cells
+                    // move when one before it is destroyed).
+                    let dead_out = o.end.block.slots_where(Level::EXACT, dead);
+                    for (n, (c, ..)) in o.fields.iter().zip(&o.end.fields).filter(|(_, f)| !dead_out.contains(&f.0)) {
+                        roots_in.push(*n);
+                        what.push(format!("outcome {k}'s cell {c}"));
                     }
                 }
-                let (g, map) = crate::transpile::eval::fold(&it.d.graph, &roots_in, None);
-                // Every input cell is a dead slot's; at its stored constant.
-                let stored: HashMap<u32, Val<P8>> = f
-                    .iface
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| (i as u32, canonical(&st, p).unwrap_or_else(|| panic!("{} is no dead slot", iface::show(p)))))
-                    .collect();
+                let (g, map) = crate::transpile::eval::fold(&tr.it.d.graph, &roots_in, None);
+                // Every input is a dead slot's; at its stored constant.
+                let stored: HashMap<u32, Val<P8>> = (0..).zip(stored.into_values()).collect();
                 let at_stored = crate::transpile::eval::eval(&g, &stored, Lanes::Over, None);
                 for (r, w) in roots_in.iter().zip(&what) {
                     // Down to the cells, but not through an overflow check, which
@@ -203,15 +187,11 @@ mod widen {
                         }
                     }
                 }
-                for b in 0..6 {
-                    let v = it.d.boolean(byte >> b & 1 == 1);
-                    iface::set(&mut st, &[iface::key(crate::trace::game::BUTTONS), Step::Idx(b)], Value::Bool(v)).expect("a button");
-                }
                 // Until an `rnd` makes the concrete frame two (room (4,0): the
                 // chest's, once the key is taken and the chest opened).
-                let Ok(next) = cart::run_one(&mut it, frame, st) else { break };
-                st = next;
-                event |= happened(&st, &it.d);
+                let Ok(next) = eng.step_one(&row, byte) else { break };
+                row = next;
+                event |= happened(&row);
             }
             assert!(event, "room {room:?}: the route never did what it is here for");
         }

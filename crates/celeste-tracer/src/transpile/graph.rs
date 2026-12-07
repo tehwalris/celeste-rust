@@ -251,7 +251,7 @@ pub struct Graph<A: GraphArith> {
     fork_ways: Vec<u8>,
     /// Each input cell's type, recorded where made and carried through every
     /// rebuild (undeclared: a number). A tracer's arena renumbers its cells
-    /// every frame (`iface::symbolize`), so a kind may change: the nodes are
+    /// every frame (`frame::symbolize`), so a kind may change: the nodes are
     /// retyped.
     cell_kinds: std::collections::BTreeMap<u32, Ty>,
 }

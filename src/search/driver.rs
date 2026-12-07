@@ -238,7 +238,7 @@ fn run_levels<N: KernelLanes>(
         }
         let run = Run::new(cfg, lvl);
         let engine = || -> Result<Box<dyn crate::frame::FrameStep<N>>> { Ok(Box::new(crate::compiled::Kernels::<N>::new(&run)?)) };
-        let initial = || -> Result<Vec<Rt2<N>>> { Ok(vec![crate::engines::reference::ReferenceEngine::<N>::new(cfg)?.initial()?.canonicalized()]) };
+        let initial = || -> Result<Vec<Rt2<N>>> { Ok(vec![crate::engines::reference::ReferenceEngine::<N>::new(cfg)?.initial()?]) };
         let first_win = crate::frame::grow_tree(&dir, crate::frame::Grow::to(steps), want, filter, &run, engine, initial)?.win_frame;
         let forward_s = t.elapsed().as_secs_f64();
         // `f` counts search steps.

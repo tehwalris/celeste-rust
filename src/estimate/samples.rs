@@ -124,7 +124,7 @@ impl Sample {
             None,
             &run,
             || Ok(Box::new(Kernels::<N>::new(&run)?)),
-            || Ok(vec![ReferenceEngine::<N>::new(&settings)?.initial()?.canonicalized()]),
+            || Ok(vec![ReferenceEngine::<N>::new(&settings)?.initial()?]),
         )?;
         std::fs::write(tmp.join("manifest.txt"), format!("flags {}\nlevel {}\nhorizon {}\n{}\n", self.flags, self.level, self.horizon, self.places_line()))?;
         std::fs::rename(&tmp, &dir)?;

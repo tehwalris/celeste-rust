@@ -19,7 +19,6 @@ use celeste_core::arith::Float;
 use celeste_core::lua_f64::LuaF64;
 
 use crate::trace::heap::Value;
-use crate::trace::iface::{self, Step};
 use crate::trace::refdomain::RefDomain;
 use crate::engines::reference::ReferenceEngine;
 use crate::trace::state::State;
@@ -151,12 +150,12 @@ fn type_name(st: &FState, t: crate::trace::heap::TableId) -> Option<String> {
 
 /// Our objects, in order: type and fields.
 pub fn our_objects(st: &FState) -> Result<Vec<(String, BTreeMap<String, Scalar>)>> {
-    let Some(Value::Table(objects)) = iface::get(st, &[iface::key("objects")]) else { bail!("no `objects`") };
+    let Some(Value::Table(objects)) = st.global("objects") else { bail!("no `objects`") };
     let mut out = Vec::new();
-    for (i, o) in st.heap.tables[&objects].arr.iter().enumerate() {
+    for (i, o) in st.heap.tables[objects].arr.iter().enumerate() {
         let Value::Table(t) = o else { continue };
-        let Some(Value::Table(ty)) = iface::get(st, &[iface::key("objects"), Step::Idx(i), iface::key("type")]) else { bail!("objects[{i}]: no type") };
-        let name = type_name(st, ty).ok_or_else(|| anyhow!("objects[{i}]: a type no global names"))?;
+        let Some(Value::Table(ty)) = st.at(*t, &["type"]) else { bail!("objects[{i}]: no type") };
+        let name = type_name(st, *ty).ok_or_else(|| anyhow!("objects[{i}]: a type no global names"))?;
         let mut f = BTreeMap::new();
         fields(st, *t, "", &mut f);
         out.push((name, f));
@@ -166,8 +165,7 @@ pub fn our_objects(st: &FState) -> Result<Vec<(String, BTreeMap<String, Scalar>)
 
 /// The globals a trace records that the traced program holds.
 fn our_global(st: &FState, name: &str) -> Option<Scalar> {
-    let path: Vec<Step> = name.split('.').map(iface::key).collect();
-    iface::get(st, &path).and_then(|v| ours(&v))
+    st.at(st.globals, &name.split('.').collect::<Vec<_>>()).and_then(ours)
 }
 
 /// Whether `w`'s double lies in our range `v`.

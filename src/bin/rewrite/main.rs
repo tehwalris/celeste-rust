@@ -564,7 +564,7 @@ fn main() -> Result<()> {
             celeste_rust::with_arith!(cfg.arith, N => {
                 let engine: Box<dyn FrameStep<N>> = if reference { Box::new(celeste_rust::engines::reference::RefFrameStep::<N>::new(&run)?) } else { Box::new(celeste_rust::compiled::Kernels::<N>::new(&run)?) };
                 eprintln!("[fwd] engine up in {:.2} s ({level}{what}{arith})", t.elapsed().as_secs_f64());
-                forward(dir, a.steps, a.horizon.unwrap_or(a.steps), engine, || Ok(vec![celeste_rust::engines::reference::ReferenceEngine::<N>::new(&cfg)?.initial()?.canonicalized()]))
+                forward(dir, a.steps, a.horizon.unwrap_or(a.steps), engine, || Ok(vec![celeste_rust::engines::reference::ReferenceEngine::<N>::new(&cfg)?.initial()?]))
             })
         }
         Command::Run(a) => run::run(&cfg, a),

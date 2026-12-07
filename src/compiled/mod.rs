@@ -30,47 +30,6 @@ pub fn set_purge_delay(ms: std::os::raw::c_long) {
     unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, ms) };
 }
 
-/// THE GAME'S NAMES the search reads off a block, as ids (`celeste_names`).
-macro_rules! boundary_ids {
-    ($($(#[$doc:meta])* $id:ident: $table:ident $name:literal,)*) => {
-        pub struct BoundaryIds {
-            $($(#[$doc])* pub $id: u32,)*
-        }
-
-        pub fn ids() -> &'static BoundaryIds {
-            static IDS: std::sync::OnceLock<BoundaryIds> = std::sync::OnceLock::new();
-            IDS.get_or_init(|| BoundaryIds { $($id: celeste_names::$table($name),)* })
-        }
-    };
-}
-
-boundary_ids! {
-    g_objects: global "objects",
-    /// 2 once the orb is taken (`frame::wins_of`).
-    g_max_djump: global "max_djump",
-    f_type: field "type",
-    f_rem: field "rem",
-    f_spd: field "spd",
-    f_x: field "x",
-    f_y: field "y",
-    f_dash_effect_time: field "dash_effect_time",
-    /// The berry's sources (`prune::berry_lost`): the strawberry, the fly
-    /// fruit, the key, the chest the key opens (its `state`), and the fake
-    /// wall that drops one when broken.
-    g_fruit: global "fruit",
-    g_fly_fruit: global "fly_fruit",
-    g_key: global "key",
-    g_chest: global "chest",
-    g_fake_wall: global "fake_wall",
-    f_state: field "state",
-    /// The orb room's big chest (`prune::orb_deadline_skip`).
-    g_big_chest: global "big_chest",
-    /// The balloon's phase and bob (`concrete::lookup_view`, a seeded state).
-    g_balloon: global "balloon",
-    f_offset: field "offset",
-    f_start: field "start",
-}
-
 /// The kernels of one LEVEL under the run's settings
 /// (`asm_kernel::registry`, built on first use), in the arithmetic of `N`.
 pub struct Kernels<N: KernelLanes> {
