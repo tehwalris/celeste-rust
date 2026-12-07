@@ -163,7 +163,7 @@ pub fn replay<N: Rem>(dir: &std::path::Path, to: u32, threads: usize) -> Result<
         frontier: vec![(0, 0); n],
         error: None,
     };
-    let starts: Vec<(Sk, HullOf<N>)> = tree.layer(0, None, threads)?.0.states_iter().map(|s| (s, start)).collect();
+    let starts: Vec<(Sk, HullOf<N>)> = tree.layer(0, None, threads)?.states_iter().map(|s| (s, start)).collect();
     flow.made(0, &starts);
     crate::search::reach::forward(&mut flow, starts, to, threads, |_, _, _| Ok(()))?;
     if let Some(e) = flow.error.take() {
@@ -174,7 +174,7 @@ pub fn replay<N: Rem>(dir: &std::path::Path, to: u32, threads: usize) -> Result<
         out[f as usize].states += 1;
     }
     for (f, o) in out.iter_mut().enumerate() {
-        let (layer, _) = tree.layer(f as u32, None, threads)?;
+        let layer = tree.layer(f as u32, None, threads)?;
         o.held = layer.states();
         if let Some(file) = tree.file(f as u32) {
             o.tree_frontier = crate::storage::hulls::fingerprint(file.frontier_states(&layer, threads)?.into_iter(), &tree.space, &tree.shapes)?;

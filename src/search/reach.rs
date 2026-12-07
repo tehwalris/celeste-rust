@@ -307,7 +307,7 @@ pub(crate) mod exact {
             // Out-edges are recorded once, at a state's LAYER + 1 (a later
             // visit has the same successors): read at its first reach, by layer.
             while self.layers.len() <= t as usize {
-                self.layers.push(self.tree.layer(self.layers.len() as u32, None, self.threads)?.0);
+                self.layers.push(self.tree.layer(self.layers.len() as u32, None, self.threads)?);
             }
             let mut by_layer: Vec<Vec<Sk>> = vec![Vec::new(); t as usize + 1];
             for &s in nodes {

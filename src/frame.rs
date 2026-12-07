@@ -757,7 +757,7 @@ pub(crate) fn restore_visited<N: Rem>(dir: &std::path::Path, last: u32, room: (i
         }
         // Past a frontier that died: no frame; in the snapshot: merged.
         let Some(file) = tree.file(f).filter(|_| merged.is_none_or(|k| f > k)) else { continue };
-        let (new, _) = tree.layer(f, (f == last).then_some(room), threads)?;
+        let new = tree.layer(f, (f == last).then_some(room), threads)?;
         let (hulls, mut grown) = file.frontier(threads).with_context(|| format!("{}: frame {f}'s frontier", dir.display()))?;
         let layer = u16::try_from(f).map_err(|_| anyhow::anyhow!("frame {f}: past a u16 layer"))?;
         anyhow::ensure!(grown.iter().all(|g| g.layer < layer), "{}: a grown state of a layer past frame {f} in its frontier", dir.display());
@@ -997,7 +997,7 @@ mod tests {
         let states = |d: &std::path::Path| -> Vec<rustc_hash::FxHashSet<u64>> {
             let t = crate::storage::layer::Tree::<P8>::open(d, to).expect("tree");
             let content = t.space.content_hash();
-            (0..=to).map(|f| t.layer(f, None, 4).expect("layer").0.states_iter().map(|sk| { let (shape, key, cell) = t.state(sk).expect("state"); content.state(shape, key, cell) }).collect()).collect()
+            (0..=to).map(|f| t.layer(f, None, 4).expect("layer").states_iter().map(|sk| { let (shape, key, cell) = t.state(sk).expect("state"); content.state(shape, key, cell) }).collect()).collect()
         };
         let (wide, hull) = (base.join("widened"), base.join("hull"));
         WIDEN.store(true, Ordering::Relaxed);
@@ -1005,7 +1005,7 @@ mod tests {
         WIDEN.store(false, Ordering::Relaxed);
         ForwardState::start(init(), &hull, to, None, &run).expect("start").extend(&e, &hull, to, None).expect("hull");
         let t = crate::storage::layer::Tree::<P8>::open(&wide, to).expect("tree");
-        let lines: Vec<String> = (0..=to).map(|f| { let (n, acc) = t.layer(f, None, 4).expect("layer").0.content_fingerprint(&t.space, &t.shapes).expect("fp"); format!("f{f:03} {n} {acc:016x}") }).collect();
+        let lines: Vec<String> = (0..=to).map(|f| { let (n, acc) = t.layer(f, None, 4).expect("layer").content_fingerprint(&t.space, &t.shapes).expect("fp"); format!("f{f:03} {n} {acc:016x}") }).collect();
         let pin = concat!(env!("CARGO_MANIFEST_DIR"), "/gates/ckhash_room10_f000-034_widened.txt");
         if std::env::var_os("CELESTE_REGENERATE").is_some() {
             std::fs::write(pin, lines.join("\n") + "\n").expect("write the pin");
@@ -1027,7 +1027,7 @@ mod tests {
         // The exact reach, inside the hull tree's states and hulls.
         let st = ForwardState::<P8>::at(&hull, to, &run).expect("at");
         let tree = crate::storage::layer::Tree::<P8>::open(&hull, to).expect("tree");
-        let layers: Vec<Layer<P8>> = (0..=to).map(|f| tree.layer(f, None, 4).expect("layer").0).collect();
+        let layers: Vec<Layer<P8>> = (0..=to).map(|f| tree.layer(f, None, 4).expect("layer")).collect();
         let p0 = crate::search::rem::start_point::<P8>();
         let mut checked = 0u64;
         crate::search::reach::exact::reach(&hull, to, p0, 4, |t, cur| {
@@ -1108,7 +1108,7 @@ mod tests {
         assert_eq!(st.frames, ends - 1, "the untrusted frame is discarded");
         st.extend(&e, &b, ends, None).expect("rerun");
         for f in 0..=ends {
-            let keys = |d: &std::path::Path| -> Vec<(u32, (u64, u64), u64)> { crate::storage::layer::Tree::<P8>::open(d, ends).expect("tree").layer(f, None, 2).expect("layer").0.iter().collect() };
+            let keys = |d: &std::path::Path| -> Vec<(u32, (u64, u64), u64)> { crate::storage::layer::Tree::<P8>::open(d, ends).expect("tree").layer(f, None, 2).expect("layer").iter().collect() };
             assert_eq!(keys(&a), keys(&b), "f{f}");
         }
         assert!(st.xfers.pairs.len() > 1, "transfers recorded");
@@ -1278,7 +1278,7 @@ mod tests {
                 let (shape, key, cell) = tree.state(sk).expect("state");
                 h.state(shape, key, cell)
             };
-            let states = (0..=last).map(|f| tree.layer(per * f, None, 4).expect("layer").0.states_iter().map(id).collect()).collect();
+            let states = (0..=last).map(|f| tree.layer(per * f, None, 4).expect("layer").states_iter().map(id).collect()).collect();
             let mut exact: ByFrame = vec![Default::default(); last as usize + 1];
             crate::search::reach::exact::reach(&dir, per * last, crate::search::rem::start_point::<P8>(), 4, |t, cur| {
                 if t % per == 0 {

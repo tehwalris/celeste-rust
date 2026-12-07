@@ -11,7 +11,7 @@
 use crate::search::hull::HullOf;
 use anyhow::{anyhow, ensure, Result};
 
-use super::codec::{get_varint, get_varint128, narrow, put_varint, put_varint128, wide};
+use super::codec::{get_keys, get_u64s, get_varint, narrow, put_keys, put_u64s, put_varint, wide};
 use super::visited::Key;
 use super::Sk;
 use crate::search::rem::Rem;
@@ -141,14 +141,8 @@ impl<N: Rem> Rows<N> {
         let (ia, ib) = (self.at[a] as usize, self.at[b] as usize);
         put_varint(raw, (b - a) as u64);
         put_varint(raw, (ib - ia) as u64);
-        let mut prev = 0u128;
-        for (k, &key) in self.keys[a..b].iter().enumerate() {
-            put_varint128(raw, if k == 0 { key } else { key - prev });
-            prev = key;
-        }
-        for &m in &self.masks[a..b] {
-            raw.extend_from_slice(&m.to_le_bytes());
-        }
+        put_keys(raw, self.keys[a..b].iter().copied());
+        put_u64s(raw, self.masks[a..b].iter().copied());
         for &m in &self.bare[a..b] {
             put_varint(raw, m);
         }
@@ -158,10 +152,9 @@ impl<N: Rem> Rows<N> {
         for i in &self.infos[ia..ib] {
             i.hull.to_bytes(raw);
         }
-        ensure!(raw.len() < u32::MAX as usize, "a packed block of {} bytes", raw.len());
         let states: u32 = self.masks[a..b].iter().map(|m| m.count_ones()).sum();
         let head = BlockHead { first: self.keys[a], last: self.keys[b - 1], entries: (b - a) as u32, states, infos: (ib - ia) as u32, raw: raw.len() as u32 };
-        Ok(Block { head, bytes: zstd_pack(raw)?, full: self.full(a, b) })
+        Ok(Block { head, bytes: super::file::compress(raw)?.into_boxed_slice(), full: self.full(a, b) })
     }
 
     /// Entries `a..b`, a block's, of full states (`Block::full`): what a
@@ -185,21 +178,14 @@ impl<N: Rem> Rows<N> {
     /// model's) into these rows (cleared first); where the infos start.
     fn decode_cells(&mut self, block: &Block, raw: &mut Vec<u8>) -> Result<usize> {
         self.clear();
-        zstd_unpack(&block.bytes, block.head.raw as usize, raw)?;
+        super::file::decompress(&block.bytes, block.head.raw as usize, raw)?;
         let (head, b) = (&block.head, &raw[..]);
         let mut pos = 0usize;
         let n = get_varint(b, &mut pos) as usize;
         let ni = get_varint(b, &mut pos) as usize;
         ensure!((n, ni) == (head.entries as usize, head.infos as usize), "a packed block of {n} entries and {ni} infos, its index says {} and {}", head.entries, head.infos);
-        let mut prev = 0u128;
-        for k in 0..n {
-            let d = get_varint128(b, &mut pos);
-            prev = if k == 0 { d } else { prev + d };
-            self.keys.push(prev);
-        }
-        ensure!(pos + 8 * n <= b.len(), "a packed block cut short");
-        self.masks.extend(b[pos..pos + 8 * n].chunks_exact(8).map(|x| u64::from_le_bytes(x.try_into().unwrap())));
-        pos += 8 * n;
+        self.keys.extend(get_keys(b, &mut pos, n));
+        self.masks.extend(get_u64s(b, &mut pos, n)?);
         let mut at = 0u32;
         for k in 0..n {
             let bare = get_varint(b, &mut pos);
@@ -211,31 +197,6 @@ impl<N: Rem> Rows<N> {
         ensure!(self.keys.first() == Some(&head.first) && self.keys.last() == Some(&head.last), "a packed block's keys are not its index's");
         Ok(pos)
     }
-}
-
-thread_local! {
-    static ZSTD: std::cell::RefCell<Option<(zstd::bulk::Compressor<'static>, zstd::bulk::Decompressor<'static>)>> = const { std::cell::RefCell::new(None) };
-}
-
-/// `f` with the thread's zstd contexts (made on first use).
-fn with_zstd<R>(f: impl FnOnce(&mut zstd::bulk::Compressor<'static>, &mut zstd::bulk::Decompressor<'static>) -> Result<R>) -> Result<R> {
-    ZSTD.with(|z| {
-        let mut z = z.borrow_mut();
-        let (c, d) = match &mut *z {
-            Some(x) => x,
-            None => z.insert((super::file::compressor()?, zstd::bulk::Decompressor::new()?)),
-        };
-        f(c, d)
-    })
-}
-
-fn zstd_pack(raw: &[u8]) -> Result<Box<[u8]>> {
-    with_zstd(|c, _| Ok(super::file::compress(raw, c)?.into_boxed_slice()))
-}
-
-/// `bytes` decompressed into `out` (`raw` bytes; the thread's context).
-fn zstd_unpack(bytes: &[u8], raw: usize, out: &mut Vec<u8>) -> Result<()> {
-    with_zstd(|_, d| super::file::decompress(bytes, raw, d, out))
 }
 
 /// One change of a packed table (`upsert`): state `(key, cell)`, its info
@@ -342,7 +303,7 @@ impl Table for PlainTable {
         self.keys.len()
     }
     fn states(&self) -> u64 {
-        self.masks().map(|m| m.count_ones() as u64).sum()
+        self.masks.iter().map(|m| m.count_ones() as u64).sum()
     }
     fn bytes(&self) -> usize {
         self.keys.capacity() * std::mem::size_of::<Key>() + self.masks.capacity() * 8
@@ -371,14 +332,17 @@ impl PlainTable {
         self.masks[e as usize]
     }
 
-    /// Every entry's cells, in order.
-    pub(crate) fn masks(&self) -> impl Iterator<Item = u64> + '_ {
-        self.masks.iter().copied()
+    pub(crate) fn keys(&self) -> &[Key] {
+        &self.keys
+    }
+
+    pub(crate) fn masks(&self) -> &[u64] {
+        &self.masks
     }
 
     /// Every entry `(key, cells)`, by key.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (Key, u64)> + '_ {
-        self.keys.iter().copied().zip(self.masks())
+        self.keys.iter().copied().zip(self.masks.iter().copied())
     }
 
     /// The first entry whose key is `k` or past it.

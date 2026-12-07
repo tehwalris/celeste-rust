@@ -236,21 +236,15 @@ impl Segment {
         if bundles == 0 {
             return Ok(None);
         }
-        Ok(Some(Segment { region, bytes: super::scratch::Body::Mem(file::compress(&enc.raw, &mut enc.z)?), raw: enc.raw.len() as u32, bundles, edges }))
+        Ok(Some(Segment { region, bytes: super::scratch::Body::Mem(file::compress(&enc.raw)?), raw: enc.raw.len() as u32, bundles, edges }))
     }
 }
 
-/// What encodes segments: the block encoder, its raw block, the compressor.
+/// What encodes segments: the block encoder, its raw block.
+#[derive(Default)]
 pub(crate) struct SegEncoder {
     enc: bundle::Encoder,
     raw: Vec<u8>,
-    z: zstd::bulk::Compressor<'static>,
-}
-
-impl Default for SegEncoder {
-    fn default() -> Self {
-        SegEncoder { enc: Default::default(), raw: Vec::new(), z: file::compressor().expect("a zstd compressor") }
-    }
 }
 
 /// Bundles a worker's encoder keeps room for between segments (~25 MB):
@@ -354,21 +348,15 @@ pub(crate) fn expand(region: u32, b: &Bundle, mut f: impl FnMut(Sk, Sk)) {
     bundle::edges(b.mask, region % crate::storage::cells::SLOTS, b.o, |c, _, s_cell| f(Sk::at(b.s_shape, b.s_key, s_cell), Sk { region, key: b.t_key, local: c as u8 }));
 }
 
+#[derive(Default)]
 pub(crate) struct Decoder {
-    z: zstd::bulk::Decompressor<'static>,
     raw: Vec<u8>,
-}
-
-impl Default for Decoder {
-    fn default() -> Self {
-        Decoder { z: zstd::bulk::Decompressor::new().expect("a zstd decompressor"), raw: Vec::new() }
-    }
 }
 
 impl Decoder {
     /// Segment `s`'s raw block, opened (its dictionaries read).
     pub(crate) fn open(&mut self, s: &SegRef) -> Result<bundle::Block<'_>> {
-        file::decompress(s.bytes, s.raw, &mut self.z, &mut self.raw)?;
+        file::decompress(s.bytes, s.raw, &mut self.raw)?;
         bundle::Block::open(&self.raw)
     }
 

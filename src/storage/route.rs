@@ -583,9 +583,9 @@ pub(crate) fn sealed<N: Rem>(touch: Touch<N>, parts: Vec<SealPart<N>>) -> Result
 
 /// A WAITED segment re-encoded for `region` with final keys.
 pub(crate) fn reencode(seg: &Segment, region: u32, finals: &FxHashMap<Key, Key>) -> Result<Segment> {
-    let (mut dz, mut raw) = (zstd::bulk::Decompressor::new()?, Vec::new());
+    let mut raw = Vec::new();
     let super::scratch::Body::Mem(bytes) = &seg.bytes else { anyhow::bail!("a waiting segment spooled") };
-    super::file::decompress(bytes, seg.raw as usize, &mut dz, &mut raw)?;
+    super::file::decompress(bytes, seg.raw as usize, &mut raw)?;
     let blk = bundle::Block::open(&raw)?;
     let final_key = |k: &Key| finals.get(k).map(|&k| (k, 0)).ok_or_else(|| anyhow::anyhow!("a provisional target key without its final key"));
     let targets = blk.t_keys.iter().map(final_key).collect::<Result<Vec<_>>>()?;

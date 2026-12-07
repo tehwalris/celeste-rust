@@ -1201,7 +1201,7 @@ fn layer_wins<N: Rem>(visited: &VisitedSet<N>, next: &Layer<N>, frame: u32, s: &
     let mut chunks: Vec<(usize, std::ops::Range<u32>)> = Vec::new();
     for (ti, (_, t)) in tables.iter().enumerate() {
         let (mut a, mut n) = (0u32, 0u32);
-        for (e, m) in t.masks().enumerate() {
+        for (e, m) in t.masks().iter().enumerate() {
             n += m.count_ones();
             if n >= WIN_CHUNK {
                 chunks.push((ti, a..e as u32 + 1));

@@ -16,7 +16,7 @@
 
 use anyhow::{anyhow, ensure, Result};
 
-use super::codec::{get_varint, get_varint128, narrow, put_varint, put_varint128, wide};
+use super::codec::{get_keys, get_u64s, get_varint, get_varint128, narrow, put_keys, put_u64s, put_varint, put_varint128, wide};
 use super::visited::Key;
 use crate::storage::cells::{GRID, NO_CELL};
 
@@ -32,7 +32,6 @@ pub(crate) struct Bundle {
     pub(crate) t_key: Key,
     pub(crate) mask: u64,
 }
-
 
 /// The offset codes: target cell minus source cell, `(dx + 1024) << 11 |
 /// (dy + 1024)`, between two cells (below `TO_NONE`); into `NO_CELL`,
@@ -151,12 +150,7 @@ pub(crate) fn edges(mask: u64, t_slot: u32, o: u32, mut f: impl FnMut(u32, u32, 
 /// one's, its key raw or as a delta).
 fn write_dicts(t: &[(Key, u32)], s: &[((u32, Key), u32)], out: &mut Vec<u8>) {
     put_varint(out, t.len() as u64);
-    let mut prev = 0u128;
-    for (i, &(k, _)) in t.iter().enumerate() {
-        let w = wide(k);
-        put_varint128(out, if i == 0 { w } else { w - prev });
-        prev = w;
-    }
+    put_keys(out, t.iter().map(|x| wide(x.0)));
     put_varint(out, s.len() as u64);
     let (mut ps, mut pk) = (0u32, 0u128);
     for (i, &((shape, k), _)) in s.iter().enumerate() {
@@ -385,7 +379,7 @@ impl Encoder {
         }
         let groups = || self.order.iter().map(|&g| self.groups[g as usize]);
         put_varint(out, self.groups.len() as u64);
-        groups().for_each(|g| out.extend_from_slice(&g.mask.to_le_bytes()));
+        put_u64s(out, groups().map(|g| g.mask));
         groups().for_each(|g| put_off(out, g.o));
         groups().for_each(|g| put_varint(out, g.x as u64));
         out.extend_from_slice(&self.g);
@@ -429,13 +423,7 @@ impl<'a> Block<'a> {
     pub(crate) fn open(raw: &'a [u8]) -> Result<Self> {
         let mut pos = 0usize;
         let nt = get_varint(raw, &mut pos) as usize;
-        let mut t_keys = Vec::with_capacity(nt);
-        let mut prev = 0u128;
-        for i in 0..nt {
-            let d = get_varint128(raw, &mut pos);
-            prev = if i == 0 { d } else { prev + d };
-            t_keys.push(narrow(prev));
-        }
+        let t_keys: Vec<Key> = get_keys(raw, &mut pos, nt).map(narrow).collect();
         let ns = get_varint(raw, &mut pos) as usize;
         let mut sources = Vec::with_capacity(ns);
         let (mut ps, mut pk) = (0u32, 0u128);
@@ -456,9 +444,7 @@ impl<'a> Block<'a> {
             starts.push(n);
         }
         let ng = get_varint(raw, &mut pos) as usize;
-        ensure!(raw.len() - pos >= 8 * ng, "an edge block ends in its groups");
-        let mut groups: Vec<Group> = raw[pos..pos + 8 * ng].chunks_exact(8).map(|m| Group { mask: u64::from_le_bytes(m.try_into().expect("8 bytes")), o: 0, x: 0 }).collect();
-        pos += 8 * ng;
+        let mut groups: Vec<Group> = get_u64s(raw, &mut pos, ng)?.map(|mask| Group { mask, o: 0, x: 0 }).collect();
         groups.iter_mut().for_each(|g| g.o = get_off(raw, &mut pos));
         groups.iter_mut().for_each(|g| g.x = get_varint(raw, &mut pos) as u32);
         let (n, w) = (n as usize, width(nt));
@@ -547,13 +533,10 @@ mod tests {
         assert_eq!(b.len(), 1, "a near offset is one byte");
     }
 
-    /// A block decodes to its bundles, wide keys and shapes included;
-    /// compression round-trips.
+    /// A block decodes to its bundles, wide keys and shapes included.
     #[test]
     fn blocks_round_trip() {
         let mut v = 7u64;
-        let mut z = super::super::file::compressor().unwrap();
-        let mut d = zstd::bulk::Decompressor::new().unwrap();
         let mut enc = Encoder::default();
         for (n, xs) in [(3000usize, 300), (100_000, 2), (1, 1), (0, 1), (500, 1)] {
             let mut bundles: Vec<Bundle> = (0..n)
@@ -576,11 +559,7 @@ mod tests {
             let part = |bundles| Part { targets: &targets, sources: &sources, bundles, new_x: u32::MAX, x_ids: &[] };
             let parts = [part(&ubs[..n / 3]), part(&ubs[n / 3..])];
             assert_eq!(enc.encode(&parts, |_| true, &mut raw).unwrap(), (bundles.len() as u32, bundles.iter().map(|b| b.mask.count_ones() as u64).sum()));
-            let stored = super::super::file::compress(&raw, &mut z).unwrap();
-            let mut back = Vec::new();
-            super::super::file::decompress(&stored, raw.len(), &mut d, &mut back).unwrap();
-            assert_eq!(back, raw);
-            let blk = Block::open(&back).unwrap();
+            let blk = Block::open(&raw).unwrap();
             let mut got = Vec::new();
             blk.bundles(|b| got.push(b));
             got.sort_unstable();

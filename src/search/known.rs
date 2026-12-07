@@ -54,7 +54,7 @@ impl<N: Rem> Hulls<N> {
         let tree = crate::storage::layer::Tree::<N>::open(dir, horizon)?;
         let (visited, ..) = crate::frame::restore_visited::<N>(dir, horizon, s.room, s.threads(), None)?;
         let edges = crate::storage::edges::EdgeStore::<N>::open(&dir, horizon)?;
-        let starts: Vec<Sk> = tree.layer(0, None, s.threads())?.0.states_iter().collect();
+        let starts: Vec<Sk> = tree.layer(0, None, s.threads())?.states_iter().collect();
         anyhow::ensure!(starts.len() == 1, "{}: {} states at frame 0", dir.display(), starts.len());
         Ok(Hulls { tree, visited, edges, start: starts[0] })
     }
@@ -258,7 +258,7 @@ fn explain<N: KernelLanes>(run: &super::replay::Replay<N>, idx: &[usize], s: usi
     let s0 = s.checked_sub(per_frame).ok_or_else(|| anyhow::anyhow!("the start is the tree's"))?;
     let tree = crate::storage::layer::Tree::<N>::open(p.dir, s as u32)?;
     let (sk, layer) = if s0 == 0 {
-        (tree.layer(0, None, 1)?.0.states_iter().next().ok_or_else(|| anyhow::anyhow!("no frame-0 state"))?, 0)
+        (tree.layer(0, None, 1)?.states_iter().next().ok_or_else(|| anyhow::anyhow!("no frame-0 state"))?, 0)
     } else {
         let (shape, keys, cells) = lookup_keys(&run.layers[s0][idx[s0]].1, p.side.run.level, seeded, p.side.keys)?;
         let sk = keys[0].and_then(|k| tree.sk(shape, k, cells[0])).ok_or_else(|| anyhow::anyhow!("its state at step {s0} is not in the tree either"))?;

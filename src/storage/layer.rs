@@ -18,7 +18,7 @@ use celeste_engine::exact::{Key, KeyAdditions, KeySpace};
 use celeste_engine::runtime2::{mix64, Col, ColRepr, Rt2, Template, AV};
 use celeste_engine::shape::{Cell, Shape};
 
-use super::codec::{get_varint, get_varint128, narrow, put_varint, put_varint128, wide};
+use super::codec::{get_keys, get_u64s, get_varint, narrow, put_keys, put_u64s, put_varint, wide};
 use super::file::{self, At, Mapped, FORMAT_VERSION};
 use super::set::{PlainTable, RegionSet, Table};
 use super::Sk;
@@ -274,27 +274,21 @@ pub(crate) struct FrameMeta<'a, N: Arithmetic> {
     pub(crate) emitted: &'a [SkelRecord<N>],
 }
 
-/// One region's block: its entries' keys (delta-coded, ascending), masks
-/// and win masks (sparse: entry delta, mask).
-fn encode_region(keys: &[Key], masks: &[u64], wins: &[(u32, u64)], out: &mut Vec<u8>) {
-    out.clear();
-    put_varint(out, keys.len() as u64);
-    let mut prev = 0u128;
-    for (i, k) in keys.iter().enumerate() {
-        let w = wide(*k);
-        put_varint128(out, if i == 0 { w } else { w - prev });
-        prev = w;
-    }
-    for m in masks {
-        out.extend_from_slice(&m.to_le_bytes());
-    }
-    put_varint(out, wins.len() as u64);
+/// One region's block: its entries' keys (delta-coded), masks and win masks
+/// (sparse: entry delta, mask).
+fn encode_region(t: &PlainTable, wins: &[(u32, u64)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_varint(&mut out, t.len() as u64);
+    put_keys(&mut out, t.keys().iter().map(|&k| wide(k)));
+    put_u64s(&mut out, t.masks().iter().copied());
+    put_varint(&mut out, wins.len() as u64);
     let mut last = 0u32;
-    for (i, &(e, m)) in wins.iter().enumerate() {
-        put_varint(out, (if i == 0 { e } else { e - last }) as u64);
-        out.extend_from_slice(&m.to_le_bytes());
+    for &(e, m) in wins {
+        put_varint(&mut out, (e - last) as u64);
+        put_u64s(&mut out, std::iter::once(m));
         last = e;
     }
+    out
 }
 
 /// A region's entries and win masks (by entry index), decoded.
@@ -308,27 +302,15 @@ fn decode_region(raw: &[u8]) -> Result<RegionEntries> {
     let mut pos = 0usize;
     let n = get_varint(raw, &mut pos) as usize;
     ensure!(n <= raw.len(), "a region block of {n} entries in {} bytes", raw.len());
-    let mut keys = Vec::with_capacity(n);
-    let mut prev = 0u128;
-    for i in 0..n {
-        let d = get_varint128(raw, &mut pos);
-        let w = if i == 0 { d } else { prev + d };
-        keys.push(narrow(w));
-        prev = w;
-    }
-    ensure!(pos + 8 * n <= raw.len(), "a region block cut short");
-    let masks = raw[pos..pos + 8 * n].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
-    pos += 8 * n;
+    let keys: Vec<Key> = get_keys(raw, &mut pos, n).map(narrow).collect();
+    let masks = get_u64s(raw, &mut pos, n)?.collect();
     let nw = get_varint(raw, &mut pos) as usize;
     let mut wins = Vec::with_capacity(nw);
-    let mut last = 0u32;
-    for i in 0..nw {
-        let d = get_varint(raw, &mut pos) as u32;
-        let e = if i == 0 { d } else { last + d };
-        ensure!(pos + 8 <= raw.len() && (e as usize) < n, "a region block's wins cut short");
-        wins.push((e, u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap())));
-        pos += 8;
-        last = e;
+    let mut e = 0u32;
+    for _ in 0..nw {
+        e += get_varint(raw, &mut pos) as u32;
+        ensure!((e as usize) < n, "a region block's win past its entries");
+        wins.extend(get_u64s(raw, &mut pos, 1)?.map(|m| (e, m)));
     }
     ensure!(pos == raw.len(), "a region block with {} bytes past its entries", raw.len() - pos);
     Ok(RegionEntries { keys, masks, wins })
@@ -344,36 +326,21 @@ pub(crate) fn write_frame<N: crate::search::rem::Rem>(path: &Path, meta: &FrameM
     ensure!(layer.states() == front.hulls.len() as u64, "write_frame: {} new states, {} hulls", layer.states(), front.hulls.len());
     ensure!(wins.windows(2).all(|w| w[0].0 < w[1].0), "write_frame: wins not by entry");
     let tables = layer.set.tables();
-    let starts = layer.set.entry_starts();
-    // Per region its wins (entry numbers made region-relative).
-    let mut win_at = Vec::with_capacity(tables.len());
-    let mut wi = 0usize;
-    for (i, (_, t)) in tables.iter().enumerate() {
-        let (a, end) = (wi, starts[i] + t.len());
-        while wi < wins.len() && (wins[wi].0 as usize) < end {
-            let e = wins[wi].0 as usize;
-            ensure!(e >= starts[i] && wins[wi].1 & !t.mask((e - starts[i]) as u32) == 0, "write_frame: a win outside its entry");
-            wi += 1;
-        }
-        win_at.push(a..wi);
-    }
-    ensure!(wi == wins.len(), "write_frame: a win past the layer");
-    let blocks: Vec<(Vec<u8>, usize)> = crate::par::Pool::new(threads).map_with(tables.len(), || Ok(super::file::compressor()?), |z, i| {
-        let t = &tables[i].1;
-        let w: Vec<(u32, u64)> = wins[win_at[i].clone()].iter().map(|&(e, m)| (e - starts[i] as u32, m)).collect();
-        let keys: Vec<Key> = t.iter().map(|x| x.0).collect();
-        let mut raw = Vec::new();
-        let masks: Vec<u64> = t.masks().collect();
-        encode_region(&keys, &masks, &w, &mut raw);
-        Ok((file::compress(&raw, z)?, raw.len()))
+    ensure!(wins.last().is_none_or(|w| (w.0 as usize) < layer.entries()), "write_frame: a win past the layer");
+    let per_region = region_wins(layer, wins);
+    let blocks: Vec<(Vec<u8>, usize)> = crate::par::Pool::new(threads).map(tables.len(), |i| {
+        let (t, wins) = (&tables[i].1, &per_region[i]);
+        ensure!(wins.iter().all(|&(e, m)| m & !t.mask(e) == 0), "write_frame: a win outside its entry");
+        let raw = encode_region(t, wins);
+        Ok((file::compress(&raw)?, raw.len()))
     })?;
     let mut frontier = super::hulls::encode(front, threads).with_context(|| path.display().to_string())?;
     let mut ats = At::place(blocks.iter().map(|b| (b.0.len(), b.1)).chain(frontier.iter().map(|b| (b.1.len(), b.2)))).into_iter();
     let index: Vec<RegionIndex> = tables
         .iter()
-        .zip(&win_at)
+        .zip(&per_region)
         .zip(ats.by_ref())
-        .map(|(((region, t), w), at)| RegionIndex { region: *region, entries: t.len() as u32, states: t.states() as u32, wins: wins[w.clone()].iter().map(|x| x.1.count_ones()).sum(), at })
+        .map(|(((region, t), wins), at)| RegionIndex { region: *region, entries: t.len() as u32, states: t.states() as u32, wins: wins.iter().map(|x| x.1.count_ones()).sum(), at })
         .collect();
     let mut skeletons: Vec<SkelRecord<N>> = layer.skeletons.values().map(|s| SkelRecord::of(s)).collect::<Result<_>>()?;
     skeletons.sort_by_key(|s| s.shape_hash);
@@ -391,6 +358,15 @@ pub(crate) fn write_frame<N: crate::search::rem::Rem>(path: &Path, meta: &FrameM
         }
         Ok(())
     })
+}
+
+/// Per region of `layer` its wins of `wins` (by entry of the layer), by
+/// entry of the region.
+fn region_wins<N: Arithmetic>(layer: &Layer<N>, wins: &[(u32, u64)]) -> Vec<Vec<(u32, u64)>> {
+    let place = |e: u32| wins.partition_point(|w| w.0 < e);
+    let starts = layer.set.entry_starts();
+    let tables = layer.set.tables().iter().zip(starts);
+    tables.map(|((_, t), start)| (start as u32, (start + t.len()) as u32)).map(|(a, b)| wins[place(a)..place(b)].iter().map(|&(e, m)| (e - a, m)).collect()).collect()
 }
 
 pub(crate) struct FrameFile<N: Arithmetic> {
@@ -413,8 +389,7 @@ impl<N: Arithmetic> FrameFile<N> {
     /// Region `i` (of `header.regions`) decoded.
     pub(crate) fn region(&self, i: usize) -> Result<RegionEntries> {
         let r = &self.header.regions[i];
-        let mut raw = Vec::new();
-        self.file.block(r.at, &mut zstd::bulk::Decompressor::new()?, &mut raw).with_context(|| format!("region {}", r.region))?;
+        let raw = self.file.block(r.at).with_context(|| format!("region {}", r.region))?;
         let e = decode_region(&raw).with_context(|| format!("{}: region {}", self.path().display(), r.region))?;
         ensure!(e.keys.len() == r.entries as usize, "{}: region {}: {} entries, its index says {}", self.path().display(), r.region, e.keys.len(), r.entries);
         Ok(e)
@@ -425,18 +400,13 @@ impl<N: Arithmetic> FrameFile<N> {
         self.file.release(self.file.stored(self.header.regions[i].at))
     }
 
-    /// The file's states as a layer and its wins, its skeletons in a search
-    /// from `room` (`None`: none - a reader of keys and cells only).
-    pub(crate) fn layer(&self, room: Option<(i16, i16)>, threads: usize) -> Result<(Layer<N>, Vec<(u32, u64)>)> {
+    /// The file's states as a layer, its skeletons in a search from `room`
+    /// (`None`: none - a reader of keys and cells only).
+    pub(crate) fn layer(&self, room: Option<(i16, i16)>, threads: usize) -> Result<Layer<N>> {
         let n = self.header.regions.len();
-        let parts: Vec<Result<RegionEntries>> = crate::par::map(&(0..n).collect::<Vec<_>>(), threads, |&i| self.region(i));
         let mut layer = Layer::<N>::default();
-        let mut wins = Vec::new();
-        for (i, p) in parts.into_iter().enumerate() {
-            let p = p?;
-            let base = layer.entries() as u32;
-            layer.push_region(self.header.regions[i].region, p.keys, p.masks).with_context(|| self.path().display().to_string())?;
-            wins.extend(p.wins.into_iter().map(|(e, m)| (base + e, m)));
+        for (r, p) in self.header.regions.iter().zip(crate::par::Pool::new(threads).map(n, |i| self.region(i))?) {
+            layer.push_region(r.region, p.keys, p.masks).with_context(|| self.path().display().to_string())?;
         }
         ensure!(layer.set.tables().len() == n, "{}: an empty region", self.path().display());
         if let Some(room) = room {
@@ -444,7 +414,7 @@ impl<N: Arithmetic> FrameFile<N> {
                 layer.skeletons.insert(s.shape_hash, Arc::new(s.template(celeste_core::room::Room::of(room))?));
             }
         }
-        Ok((layer, wins))
+        Ok(layer)
     }
 
     pub(crate) fn wins(&self) -> Result<Vec<Sk>> {
@@ -488,22 +458,17 @@ pub(crate) fn check_frame_file<N: crate::search::rem::Rem>(path: &Path, front: &
     let layer = &front.new;
     let f = FrameFile::<N>::open(path)?;
     let tables = layer.set.tables();
-    let starts = layer.set.entry_starts();
+    let per_region = region_wins(layer, wins);
     let differ = |what: String| anyhow!("{}: STORED STATES DIFFER from the forward's ({what})", path.display());
     ensure!(f.header.regions.len() == tables.len(), differ(format!("{} regions in memory, {} read back", tables.len(), f.header.regions.len())));
-    let parts: Vec<Result<()>> = crate::par::map(&(0..tables.len()).collect::<Vec<_>>(), threads, |&i| {
+    crate::par::Pool::new(threads).map(tables.len(), |i| {
         let (region, t) = &tables[i];
         ensure!(f.header.regions[i].region == *region, differ(format!("region {} read back as {}", region, f.header.regions[i].region)));
         let e = f.region(i)?;
-        ensure!(e.keys.len() == t.len() && t.iter().zip(e.keys.iter().zip(&e.masks)).all(|((k, m), (k2, m2))| k == *k2 && m == *m2), differ(format!("region {region}'s entries")));
-        let (a, end) = (starts[i], starts[i] + t.len());
-        let lo = wins.partition_point(|w| (w.0 as usize) < a);
-        let hi = wins.partition_point(|w| (w.0 as usize) < end);
-        let want: Vec<(u32, u64)> = wins[lo..hi].iter().map(|&(x, m)| (x - a as u32, m)).collect();
-        ensure!(e.wins == want, differ(format!("region {region}'s wins")));
+        ensure!((&e.keys[..], &e.masks[..]) == (t.keys(), t.masks()), differ(format!("region {region}'s entries")));
+        ensure!(e.wins == per_region[i], differ(format!("region {region}'s wins")));
         Ok(())
-    });
-    parts.into_iter().collect::<Result<Vec<()>>>()?;
+    })?;
     ensure!(f.header.states() == layer.states(), differ(format!("{} states in memory, {} in the header", layer.states(), f.header.states())));
     super::hulls::check(&f.file, &f.header.frontier, front, threads)
 }
@@ -544,20 +509,10 @@ impl<N: Arithmetic> Tree<N> {
         Ok(Tree { dir: dir.to_path_buf(), last, frames, shapes: shapes.into_iter().map(|s| s.1).collect(), space })
     }
 
-    /// Frame `f`'s states and wins, skeletons in a search from `room` if given.
-    pub fn layer(&self, f: u32, room: Option<(i16, i16)>, threads: usize) -> Result<(Layer<N>, Vec<Sk>)> {
+    /// Frame `f`'s states, skeletons in a search from `room` if given.
+    pub fn layer(&self, f: u32, room: Option<(i16, i16)>, threads: usize) -> Result<Layer<N>> {
         let file = self.frames.get(f as usize).ok_or_else(|| anyhow!("{}: no frame {f} (the tree is open to {})", self.dir.display(), self.last))?;
-        let Some(file) = file else { return Ok((Layer::default(), Vec::new())) };
-        let (l, w) = file.layer(room, threads)?;
-        let starts = l.set.entry_starts();
-        let mut wins = Vec::new();
-        for &(e, m) in &w {
-            let (ti, local) = l.set.locate(&starts, e as usize)?;
-            let (region, t) = &l.set.tables()[ti];
-            let key = t.key(local);
-            wins.extend(bits(m).map(|c| Sk { region: *region, key, local: c as u8 }));
-        }
-        Ok((l, wins))
+        file.as_ref().map_or_else(|| Ok(Layer::default()), |file| file.layer(room, threads))
     }
 
     /// Frame `f`'s file (`None`: past a dead frontier, or past `last`).
@@ -617,7 +572,7 @@ impl<N: Arithmetic> Tree<N> {
 
     /// Frame `f`'s ROWS in a search from `room` (`decode_states`; keys set).
     pub fn rows(&self, f: u32, room: (i16, i16), chunk: usize, keep: &dyn Fn(Sk) -> bool, threads: usize) -> Result<Vec<(Vec<Sk>, Rt2<N>)>> {
-        let (layer, _) = self.layer(f, Some(room), threads)?;
+        let layer = self.layer(f, Some(room), threads)?;
         decode_states(&layer, &self.space, &self.shapes, chunk, keep)
     }
 
@@ -727,8 +682,8 @@ mod tests {
         let f = FrameFile::<P8>::open(&p).unwrap();
         assert_eq!(f.header.states(), a.states());
         assert_eq!(f.header.wins(), 2);
-        let (back, w) = f.layer(None, 1).unwrap();
-        assert_eq!((back.iter().collect::<Vec<_>>(), w), (a.iter().collect::<Vec<_>>(), wins.clone()));
+        assert_eq!(f.layer(None, 1).unwrap().iter().collect::<Vec<_>>(), a.iter().collect::<Vec<_>>());
+        assert_eq!(f.wins().unwrap(), [st(3, (0, 9), 63), st(4095, (5, 5), 16)]);
         assert_eq!(f.frontier(2).unwrap(), (hulls.clone(), grown.clone()));
         let mut moved = grown.clone();
         moved[5].hull = h(1, 1);

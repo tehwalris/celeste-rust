@@ -993,7 +993,7 @@ pub struct Seeds<N: Rem> {
 impl<N: Rem> Seeds<N> {
     pub fn load(dir: &std::path::Path, horizon: u32) -> anyhow::Result<Self> {
         let tree = crate::storage::layer::Tree::<N>::open(dir, horizon)?;
-        let (first, _) = tree.layer(0, None, 1)?;
+        let first = tree.layer(0, None, 1)?;
         let mut start = first.states_iter();
         let (Some(start), None) = (start.next(), start.next()) else { anyhow::bail!("{}: frame 0 is not one state", dir.display()) };
         let mut wins: Vec<(Sk, u32)> = Vec::new();
