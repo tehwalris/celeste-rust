@@ -1330,16 +1330,14 @@ pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start
     let numbered = shapes.into_iter().map(|h| (visited.add_shape(h), h)).collect();
     // Every row's state, checked to decode to the row; its win.
     let mut states: Vec<(Sk, bool)> = Vec::new();
-    let mut skels: FxHashMap<u64, super::layer::SkelRecord<N>> = FxHashMap::default();
+    let skeletons = Skeletons::<N>::default();
     for r in blocks.iter_mut() {
         let keys: Vec<Key> = visited.keys.lookup_keys(r).into_iter().map(|k| k.expect("seeded codes")).collect();
         let cells = cells::block_cells(r)?;
         r.row_keys = keys.clone();
         let skel = celeste_engine::Template::of_block(r);
         super::decode::check_decodes(&visited.keys, &skel, r, &cells).context("frame 0")?;
-        let rec = super::layer::SkelRecord::of(&skel)?;
-        ensure!(skels.get(&r.shape_hash()).is_none_or(|x| *x == rec), "two initial blocks of shape {:016x} with other skeletons", r.shape_hash());
-        skels.insert(r.shape_hash(), rec);
+        skeletons.register(&skel)?;
         let si = visited.shape_index(r.shape_hash()).expect("numbered above");
         for ((&k, &c), w) in keys.iter().zip(&cells).zip(crate::frame::wins_of(r, s)?) {
             states.push((Sk::at(si, k, c), w));
@@ -1372,8 +1370,8 @@ pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start
     let held = visited.absorb(&parts, s.threads())?.held_new;
     drop(parts);
     ensure!(held == 0, "frame 0 into a visited set that held {held} of its states");
-    for (h, rec) in skels {
-        next.skeletons.insert(h, std::sync::Arc::new(rec.template(blocks[0].room)?));
+    for h in skeletons.shapes() {
+        next.skeletons.insert(h, skeletons.get(h)?);
     }
     Ok(Wave { frontier: Frontier { new: next, hulls, old: Vec::new() }, wins, stats: Stats::default(), shapes: numbered, keys: keys_added })
 }

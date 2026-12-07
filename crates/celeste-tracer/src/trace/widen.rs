@@ -9,7 +9,7 @@
 use anyhow::{anyhow, bail, ensure, Result};
 
 use celeste_engine::runtime2::Rt2;
-use celeste_engine::widening::{range, widen_level, Holds, Lit, Widener, TABLE};
+use celeste_engine::widening::{range, widen_level, Holds, Lit, Widener};
 use celeste_engine::widening::{floor_player_window, Entry, Hook, Input, Level, Slot, Stored, FLOOR_HITBOX, PLAYER_HITBOX};
 
 use super::block::Slots;
@@ -113,7 +113,7 @@ impl<A: GraphArith> Widener for Out<'_, A> {
     fn write(&mut self, c: u32, v: Value<Symbolic<A>>) {
         self.slots.set(self.st, c, v);
     }
-    fn check(&mut self, _: usize, c: u32, holds: Holds) -> Result<()> {
+    fn check(&mut self, _: &Entry, c: u32, holds: Holds) -> Result<()> {
         match holds {
             Holds::Number | Holds::NumberOrUnknown => self.num(c).map(drop),
             Holds::Boolean => self.slots.boolean(self.st, c).map(drop),
@@ -128,12 +128,12 @@ impl<A: GraphArith> Widener for Out<'_, A> {
             Lit::UnknownBool => Value::Bool(self.d.unknown_bool_output()),
         }
     }
-    fn at_least(&mut self, _: usize, c: u32, m: A) -> Result<Value<Symbolic<A>>> {
+    fn at_least(&mut self, _: &Entry, c: u32, m: A) -> Result<Value<Symbolic<A>>> {
         let v = self.num(c)?;
         let m = self.d.num(m);
         Ok(Value::Num(self.d.arith(super::domain::Arith::Max, &v, &m)?))
     }
-    fn owe_inside(&mut self, _: usize, c: u32, lo: A, hi: A) -> Result<()> {
+    fn owe_inside(&mut self, _: &Entry, c: u32, lo: A, hi: A) -> Result<()> {
         let v = self.num(c)?;
         if let Some(h) = contain(self.d, v, (lo, hi)) {
             self.owe(c, h);
@@ -141,18 +141,18 @@ impl<A: GraphArith> Widener for Out<'_, A> {
         Ok(())
     }
     /// The centre a shape's constant: the band a literal.
-    fn band(&mut self, ei: usize, c: u32, around: u32, r: A) -> Result<Value<Symbolic<A>>> {
+    fn band(&mut self, e: &Entry, c: u32, around: u32, r: A) -> Result<Value<Symbolic<A>>> {
         let s = constant(self.st, self.slots, self.d, around)?;
         // As the block side: `s - radius`, `s + radius` in the arithmetic.
         let (Some(lo), Some(hi)) = (A::sub(s, r), A::add(s, r)) else { bail!("{}: the band {s:?} +- {r:?} leaves {}", self.slots.name(c), A::RANGE_NOTE) };
-        self.owe_inside(ei, c, lo, hi)?;
+        self.owe_inside(e, c, lo, hi)?;
         Ok(self.value(Lit::Ival(lo, hi)))
     }
-    fn exact(&mut self, _: usize, c: u32) -> Result<bool> {
+    fn exact(&mut self, _: &Entry, c: u32) -> Result<bool> {
         let v = self.num(c)?;
         Ok(!self.d.is_interval(&v))
     }
-    fn owe_width(&mut self, _: usize, c: u32, period: A) -> Result<()> {
+    fn owe_width(&mut self, _: &Entry, c: u32, period: A) -> Result<()> {
         let v = self.num(c)?;
         let g = &mut self.d.graph;
         let (lo, hi) = (g.fold(Op::Lo, vec![v]), g.fold(Op::Hi, vec![v]));
@@ -163,8 +163,8 @@ impl<A: GraphArith> Widener for Out<'_, A> {
         self.owe(c, full);
         Ok(())
     }
-    fn near_floors(&mut self, ei: usize) -> Result<()> {
-        self.widen_near_floors(ei)
+    fn near_floors(&mut self, e: &Entry) -> Result<()> {
+        self.widen_near_floors(e)
     }
 }
 
@@ -202,11 +202,11 @@ pub fn read_entries<D: Domain>(st: &mut State<D>, slots: &Slots<D::A>, d: &mut D
     if level.floors_near && !mid {
         materialize_absent_fields(st, d, |d| d.read_unknown(true))?;
     }
-    for (ei, e) in level.entries().filter(|(_, e)| keep(e)) {
+    for e in level.entries().filter(|e| keep(e)) {
         match e.hook {
-            Some(Hook::NearFloor) => read_near_floors(st, slots, d, ei, mid)?,
+            Some(Hook::NearFloor) => read_near_floors(st, slots, d, e, mid)?,
             None => {
-                for (s, c) in slots.block.entry_cells(ei).iter().flat_map(|(_, cells)| e.slots.iter().zip(cells)) {
+                for (s, c) in slots.block.entry_cells(e).iter().flat_map(|(_, cells)| e.slots.iter().zip(cells)) {
                     match c {
                         Some(c) => read_slot(st, slots, d, s, *c).map_err(|err| err.context(format!("widening {:?}", e.name)))?,
                         None => ensure!(s.optional || s.input == Input::Stored, "widening {:?}: no `{}`", e.name, s.field.join(".")),
@@ -246,9 +246,9 @@ fn constant<A: GraphArith>(st: &State<Symbolic<A>>, slots: &Slots<A>, d: &Symbol
 /// admit players inside solid floors). Mid split frame a lane may hold an
 /// unknown `collideable`: the cell where the lane knows it, else a fork of
 /// both values (`Domain::read_known_else_both`).
-fn read_near_floors<D: Domain>(st: &mut State<D>, slots: &Slots<D::A>, d: &mut D, ei: usize, mid: bool) -> Result<()> {
+fn read_near_floors<D: Domain>(st: &mut State<D>, slots: &Slots<D::A>, d: &mut D, e: &Entry, mid: bool) -> Result<()> {
     let two = if mid { None } else { Some(d.int(2)) };
-    for (_, cells) in slots.block.entry_cells(ei) {
+    for (_, cells) in slots.block.entry_cells(e) {
         let [Some(cs), Some(cc)] = cells[..] else { bail!("a fall floor without `state` and `collideable`") };
         match &two {
             None => {
@@ -292,7 +292,7 @@ impl<A: GraphArith> Out<'_, A> {
     /// `collideable` also stays computed in the `PLAYER_PROBE` window: widening
     /// there would let the second step reach states the unsplit frame does not.
     /// `Rt2::widen_to` agrees.
-    fn widen_near_floors(&mut self, ei: usize) -> Result<()> {
+    fn widen_near_floors(&mut self, e: &Entry) -> Result<()> {
         use super::domain::Cmp;
         let (slots, mid) = (self.slots, self.mid);
         let mut players = Vec::new();
@@ -300,8 +300,8 @@ impl<A: GraphArith> Out<'_, A> {
             self.check_hitbox(obj, PLAYER_HITBOX)?;
             players.push((self.num(slots.below(obj, &["x"])?)?, self.num(slots.below(obj, &["y"])?)?));
         }
-        let Stored::Range { lo: slo, hi: shi, .. } = TABLE[ei].slots[0].stored else { bail!("the near floors' `state` stores a range") };
-        for (obj, cells) in slots.block.entry_cells(ei) {
+        let Stored::Range { lo: slo, hi: shi, .. } = e.slots[0].stored else { bail!("the near floors' `state` stores a range") };
+        for (obj, cells) in slots.block.entry_cells(e) {
             let (Some(obj), &[Some(cs), Some(cc)]) = (obj, &cells[..]) else { bail!("a fall floor without `state` and `collideable`") };
             self.check_hitbox(obj, FLOOR_HITBOX)?;
             // (Constants: floors never move.)

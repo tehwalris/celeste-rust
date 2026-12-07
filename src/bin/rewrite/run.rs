@@ -5,7 +5,7 @@
 use anyhow::Result;
 use celeste_core::arith::{Arithmetic, Fixed};
 use celeste_engine::runtime2::{Rt2, AV, NONE};
-use celeste_rust::concrete::{format_input, num_at, objects_of_type};
+use celeste_rust::concrete::{format_input, num_at};
 use celeste_rust::settings::Settings;
 use celeste_rust::engines::reference::ReferenceEngine;
 
@@ -92,11 +92,11 @@ fn dump_start_state(st: &Rt2<Fixed>) {
     use celeste_engine::shape::Cell;
     let mut names = std::collections::HashMap::new();
     for t in celeste_rust::tools::pico8::TYPES {
-        for o in objects_of_type(st, t) {
+        for o in celeste_names::global_id(t).into_iter().flat_map(|g| st.objects_of_type(g)) {
             names.insert(o, *t);
         }
     }
-    let Some(arr) = celeste_names::global_id("objects").and_then(|g| st.global_target(g)) else { return };
+    let Some(arr) = st.global_target(celeste_names::global("objects")) else { return };
     let Cell::Arr(items) = &st.cells()[arr as usize] else { return };
     for (i, &item) in items.iter().enumerate() {
         let AV::Ptr(o) = st.cols[item as usize].at(0) else { continue };
@@ -127,7 +127,7 @@ fn format_num(n: Fixed) -> String {
 }
 
 fn first_object(st: &Rt2<Fixed>, type_name: &str) -> Option<u32> {
-    objects_of_type(st, type_name).first().copied()
+    st.objects_of_type(celeste_names::global(type_name)).first().copied()
 }
 
 fn xy(st: &Rt2<Fixed>, obj: u32, field: &str) -> Option<(Fixed, Fixed)> {

@@ -303,8 +303,8 @@ key LAYOUT (`shape::Layout`, recorded as an `exact::ShapeRecord`) gives
 every cell its `KeyRole` - structure, a keyed value, a position coordinate
 (keyed by its fraction), a member of the joint field - and
 `KeyRole::code` is the code rule's one site; the position object's, the
-`room`'s and the first player's cells are `shape::Anchors::of`'s one rule. A block of no rows is a TEMPLATE (`runtime2::Template`: its shape,
-strings and room, per cell its `ColRepr` - one value in every row, or per
+`room`'s and the first player's remainder's cells are `shape::Anchors`' one rule. A block of no rows is a TEMPLATE (`runtime2::Template`: its shape
+and room, per cell its `ColRepr` - one value in every row, or per
 row numbers, intervals, booleans, any values): a kernel outcome's rows and
 their union, a reference row's, a stored shape's skeleton
 (`layer::SkelRecord`, which decodes numbers by `ColRepr::decoded`).
@@ -666,8 +666,8 @@ plans/refactor.md: `git show c4dd3241:plans/refactor.md`).
   - The cart patches are written twice, for the tracer (`trace::cart`) and
     for PICO-8 (`tools::pico8`); their two semantic differences are named
     (`tools::pico8::FENCED`: C4, C11) until plans/correctness.md decides them.
-  - The engine crate knows the game (`runtime2::BoundaryIds`,
-    `Rt2::player_objects`).
+  - The engine crate knows the game (`Rt2::player_objects`, `shape::JOINT`,
+    the widening table).
   - The tracer beyond its audit: one trace for every level (today each
     level re-traces), the split pass replaced. These change behaviour.
   - `--category onlydiag` has no run yet (kept by Philippe).

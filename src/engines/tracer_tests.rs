@@ -133,8 +133,8 @@ mod widen {
             for &byte in &crate::concrete::read_inputs(file).expect("the route") {
                 // The dead slots' cells, and what is stored there.
                 let mut stored: BTreeMap<u32, Val<P8>> = Default::default();
-                for (ei, e) in Level::EXACT.entries() {
-                    for (sl, c) in row.entry_cells(ei).iter().flat_map(|(_, cells)| e.slots.iter().zip(cells)) {
+                for e in Level::EXACT.entries() {
+                    for (sl, c) in row.entry_cells(e).iter().flat_map(|(_, cells)| e.slots.iter().zip(cells)) {
                         let v = match sl.stored {
                             Stored::Num(k) => Val::exact_num(P8::from_raw(k)),
                             Stored::Bool(b) => Val::Bool(Some(b)),

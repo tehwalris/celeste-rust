@@ -26,7 +26,7 @@
 //! widens, which the level's input side reads (`widen::read_inputs`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use anyhow::{anyhow, bail, ensure, Result};
 use celeste_core::room::Room;
@@ -139,7 +139,6 @@ pub fn to_rt2<D: Domain, N: Arithmetic>(
     let present = &st.heap.tables[&st.globals].hash;
     let globals = GLOBALS.iter().map(|g| if present.contains_key(g) { cx.met(Of::Slot(st.globals, SlotKey::Hash(*g))) } else { NONE }).collect();
     let (mut cells, mut cols): (Vec<Cell>, Vec<AV<N>>) = (Vec::new(), Vec::new());
-    let mut strings = gen::STRINGS.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     // (Each cell as the walk meets it, in order: `of` is its queue.)
     while let Some(&of) = cx.of.get(cells.len()) {
         let (cell, value) = match of {
@@ -155,10 +154,7 @@ pub fn to_rt2<D: Domain, N: Arithmetic>(
                         Some(Value::Num(n)) => num(n)?,
                         Some(Value::Bool(_)) if Some(t) == buttons => AV::UBool,
                         Some(Value::Bool(b)) => boolean(b)?,
-                        Some(Value::Str(s)) => {
-                            strings.push(s.to_string());
-                            AV::Str((strings.len() - 1) as u32)
-                        }
+                        Some(Value::Str(s)) => bail!("a state holds the string {s:?}, which no block does"),
                         Some(Value::Table(u)) => AV::Ptr(cx.object(*u, Of::Table(*u))),
                         Some(Value::Func(c)) => AV::Ptr(cx.closure(*c, t)?),
                         _ => AV::Nil,
@@ -173,7 +169,7 @@ pub fn to_rt2<D: Domain, N: Arithmetic>(
     let shape = time(St::to_block_intern, || Shape::intern(cells, globals));
     shape.points_as(cols.iter().map(|v| if let AV::Ptr(t) = v { *t } else { NONE }));
     let at = cx.of.into_iter().map(|of| if let Of::Slot(t, key) = of { Some((t, key)) } else { None }).collect();
-    Ok((Rt2::new(1, shape, cols.into_iter().map(Col::U).collect(), strings.into(), room), at))
+    Ok((Rt2::new(1, shape, cols.into_iter().map(Col::U).collect(), room), at))
 }
 
 struct ToRt2<'a, D: Domain> {
@@ -317,7 +313,6 @@ impl<A: Arithmetic, D: Domain<A = A>> Load<'_, A, D> {
             }
             AV::Bool(b) => Value::Bool(self.d.boolean(b)),
             AV::UBool => Value::Bool(self.d.boolean(false)),
-            AV::Str(s) => Value::Str(Arc::from(self.rt2.strings[s as usize].as_str())),
             AV::Nil => Value::Nil,
             AV::Ptr(p) => self.object(p)?,
         })

@@ -52,28 +52,13 @@ pub fn read_inputs(spec: &str) -> Result<Vec<u8>> {
     }
 }
 
-/// The objects of type `name` (a global type table) in `objects`, in array
-/// order, as cells of a one-row block.
-pub fn objects_of_type<N: Arithmetic>(rt2: &Rt2<N>, name: &str) -> Vec<u32> {
-    match celeste_names::global_id(name) {
-        Some(g) => rt2.objects_of_type(g),
-        None => Vec::new(),
-    }
-}
-
 /// The number at `path` (field names, e.g. `["spd", "x"]`) below the object
 /// cell `obj` of a one-row block; `None` if absent or not a number.
 pub fn num_at<N: Arithmetic>(rt2: &Rt2<N>, obj: u32, path: &[&str]) -> Option<N> {
-    let mut cell = obj;
-    for (i, name) in path.iter().enumerate() {
-        let c = rt2.obj_field_cell(cell, celeste_names::field_id(name)?)?;
-        match rt2.cols[c as usize].at(0) {
-            AV::Ptr(t) if i + 1 < path.len() => cell = t,
-            AV::Num(n) if i + 1 == path.len() => return Some(n),
-            _ => return None,
-        }
+    match rt2.cols[rt2.slot(Some(obj), path)? as usize].at(0) {
+        AV::Num(n) => Some(n),
+        _ => None,
     }
-    None
 }
 
 /// The frame the start room's player is created on under `s` without input
@@ -92,7 +77,7 @@ pub fn spawn_frame(s: &crate::settings::Settings) -> Result<u32> {
         let mut next = eng.frame(&state, 0)?;
         anyhow::ensure!(next.len() == 1, "room {:?} frame {f}: {} leaves without input (seed its balloons: --balloon-seeds)", s.room, next.len());
         state = next.remove(0);
-        if !objects_of_type(&state, "player").is_empty() {
+        if !state.player_objects().is_empty() {
             return Ok(f);
         }
     }
@@ -180,7 +165,7 @@ mod tests {
         for &b in &inputs[..42] {
             state = eng.frame(&state, b).expect("frame").pop().expect("one leaf");
         }
-        let p = *objects_of_type(&state, "player").first().expect("a player");
+        let p = *state.player_objects().first().expect("a player");
         let at = |path: &[&str]| num_at(&state, p, path).expect("a number");
         assert_eq!((at(&["x"]), at(&["y"]), at(&["spd", "x"]), at(&["spd", "y"])), (P8::from_i16(49), P8::from_i16(109), P8::from_i16(-2), P8::from_i16(-2)));
     }

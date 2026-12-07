@@ -42,7 +42,7 @@ impl<N: Arithmetic> Scalars<'_, N> {
     fn walk(&mut self, c: u32) {
         match (&self.b.cells()[c as usize], &self.b.cols[c as usize]) {
             (Cell::Val, Col::U(AV::Ptr(t))) => self.walk(*t),
-            (Cell::Val, Col::U(AV::Nil | AV::Str(_))) => {}
+            (Cell::Val, Col::U(AV::Nil)) => {}
             (Cell::Val, _) => self.out.push(c),
             _ if std::mem::replace(&mut self.met[c as usize], true) => {}
             (Cell::Obj(fields), _) => fields.iter().for_each(|f| self.walk(f.1)),

@@ -8,6 +8,7 @@
 //! (`ReferenceEngine::step_at`: the row read as the kernels read it).
 
 use anyhow::{anyhow, Result};
+use celeste_engine::shape::Anchors;
 use celeste_engine::runtime2::{Col, Rt2, AV};
 
 use super::differential::{run as run_samples, spread, verdict, Ran};
@@ -82,10 +83,6 @@ struct Check<'a, N: Rem> {
 }
 
 impl<N: Rem> Check<'_, N> {
-    fn rem_cells(&self, b: &Rt2<N>) -> Option<(u32, u32)> {
-        celeste_engine::shape::Anchors::of(b).player_xy(b, crate::compiled::ids().f_rem)
-    }
-
     /// Every successor of `row` at remainder `rem`, over all 64 inputs.
     fn successors(&self, eng: &mut ReferenceEngine<N>, row: &Rt2<N>, rem: At<N>) -> Result<Vec<Succ<N>>> {
         let level = self.o.run.level;
@@ -93,7 +90,7 @@ impl<N: Rem> Check<'_, N> {
         // stored exact), then the probe's remainder.
         let mut rt2 = row.clone();
         rt2.widen_to(level);
-        if let Some((cx, cy)) = self.rem_cells(&rt2) {
+        if let Some((cx, cy)) = Anchors::rem_of(&rt2) {
             rt2.cols[cx as usize] = Col::U(AV::Num(N::at_point(rem.0)));
             rt2.cols[cy as usize] = Col::U(AV::Num(N::at_point(rem.1)));
         }
@@ -127,7 +124,7 @@ impl<N: Rem> Check<'_, N> {
         let (gx, gy) = (r.t.0.guard, r.t.1.guard);
         let mid = |g: Seg<Point<N>>| N::C::narrow((N::C::wide(g.lo) + N::C::wide(g.hi)) / 2);
         let last = |g: Seg<Point<N>>| N::C::prev(g.hi);
-        let has_player = self.rem_cells(&row).is_some();
+        let has_player = Anchors::rem_of(&row).is_some();
         let inside = if has_player {
             vec![(gx.lo, gy.lo), (last(gx), last(gy)), (mid(gx), mid(gy)), (gx.lo, last(gy))]
         } else {

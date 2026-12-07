@@ -676,7 +676,7 @@ fn at(x: i64, y: i64) -> usize {
 /// its cell then (the reference engine, no button held): what a death costs.
 fn respawn<N: super::rem::Rem>(s: &Settings) -> Result<(u32, (i32, i32))> {
     let run = super::replay::Replay::<N>::of(&[0; 120], None, s)?;
-    let first = |l: &Vec<(u32, celeste_engine::runtime2::Rt2<N>)>| l.first().filter(|(_, b)| celeste_engine::shape::Anchors::of(b).player.is_some()).map(|(_, b)| crate::storage::cells::block_cells(b));
+    let first = |l: &Vec<(u32, celeste_engine::runtime2::Rt2<N>)>| l.first().filter(|(_, b)| !b.player_objects().is_empty()).map(|(_, b)| crate::storage::cells::block_cells(b));
     let (t, cells) = run.layers.iter().enumerate().find_map(|(t, l)| first(l).map(|c| (t, c))).ok_or_else(|| anyhow!("no player within 120 frames"))?;
     Ok((t as u32, crate::storage::cells::cell_xy(cells?[0]).ok_or_else(|| anyhow!("the player has no cell"))?))
 }

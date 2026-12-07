@@ -418,7 +418,7 @@ mod tests {
     fn the_seeded_view_leaves_a_loaded_balloon() {
         let s = Settings { room: (6, 1), ..Default::default() };
         let start = crate::engines::reference::ReferenceEngine::<P8>::new(&s).expect("engine").initial().expect("start");
-        assert!(!start.objects_of_type(crate::compiled::ids().g_balloon).is_empty(), "the room has balloons");
+        assert!(!start.objects_of_type(celeste_names::global("balloon")).is_empty(), "the room has balloons");
         let view = super::super::concrete::lookup_view(&start).expect("a view");
         assert_eq!(celeste_engine::exact::exact_rows(&view), celeste_engine::exact::exact_rows(&start));
     }

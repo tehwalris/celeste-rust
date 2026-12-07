@@ -10,15 +10,50 @@
 
 pub mod gen;
 
-pub use gen::{field_id, global_id, FIELD_NAMES, FN_NAMES, GLOBAL_NAMES, STRINGS};
+pub use gen::{FIELD_NAMES, FN_NAMES, GLOBAL_NAMES, STRINGS};
 
-/// The id of global `name`, which the code names as one of the frozen
-/// table's: a name it lacks is a bug of the caller's.
-pub fn global(name: &str) -> u32 {
-    global_id(name).unwrap_or_else(|| panic!("`{name}` is not a frozen name of a global (celeste_names::gen)"))
+/// The id of global `name`, if the frozen table has it.
+pub const fn global_id(name: &str) -> Option<u32> {
+    id(GLOBAL_NAMES, name)
+}
+
+/// The id of field `name` (`global_id`'s for the fields).
+pub const fn field_id(name: &str) -> Option<u32> {
+    id(FIELD_NAMES, name)
+}
+
+/// The id of global `name`, which the code names as one of the frozen table's:
+/// a name it lacks is a bug of the caller's (in a constant, a build error).
+pub const fn global(name: &str) -> u32 {
+    match global_id(name) {
+        Some(g) => g,
+        None => panic!("{}", name),
+    }
 }
 
 /// The id of field `name` (`global`'s for the fields).
-pub fn field(name: &str) -> u32 {
-    field_id(name).unwrap_or_else(|| panic!("`{name}` is not a frozen name of a field (celeste_names::gen)"))
+pub const fn field(name: &str) -> u32 {
+    match field_id(name) {
+        Some(f) => f,
+        None => panic!("{}", name),
+    }
+}
+
+const fn id(names: &[&str], name: &str) -> Option<u32> {
+    let mut i = 0;
+    while i < names.len() {
+        if same(names[i].as_bytes(), name.as_bytes()) {
+            return Some(i as u32);
+        }
+        i += 1;
+    }
+    None
+}
+
+const fn same(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() && a[i] == b[i] {
+        i += 1;
+    }
+    i == a.len() && i == b.len()
 }

@@ -297,7 +297,6 @@ where
         None => differential::spread(all.len(), a.samples).into_iter().map(|k| all[k]).collect(),
     };
     let n = picked.len();
-    let ids = celeste_rust::compiled::ids();
     // One row: (its report, reference-only successors, kernel-only,
     // skipped over the path cap, lanes converted alike, the kernels' frame
     // stats).
@@ -317,14 +316,14 @@ where
         let (next, kstats) = one_frame(&kernels, vec![rt2.clone()], frame + 1)?;
         let mut kset: std::collections::BTreeSet<Proj> = Default::default();
         let mut shown = String::new();
-        let me = project_row(&rt2, &cell_names(&rt2, ids), 0);
+        let me = project_row(&rt2, &cell_names(&rt2), 0);
         if a.row.is_some() {
             shown += &format!("    the row: {}\n", me.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
         }
         for mut b in next {
             agree(reference, &b)?;
             if a.row.is_some() {
-                let (cells, names) = (celeste_rust::storage::cells::block_cells(&b)?, cell_names(&b, ids));
+                let (cells, names) = (celeste_rust::storage::cells::block_cells(&b)?, cell_names(&b));
                 for i in 0..b.width {
                     let p = project_row(&b, &names, i as u32);
                     let changed: Vec<String> = p.iter().filter(|(k, v)| me.get(*k) != Some(*v)).map(|(k, v)| format!("{k}={v}")).collect();

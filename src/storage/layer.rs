@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use celeste_core::arith::Arithmetic;
 use celeste_engine::exact::{Key, KeyAdditions, KeySpace};
-use celeste_engine::runtime2::{mix64, Col, ColRepr, Rt2, Template, AV};
+use celeste_engine::runtime2::{mix64, ColRepr, Rt2, Template, AV};
 use celeste_engine::shape::{Cell, Shape};
 
 use super::cells;
@@ -100,105 +100,54 @@ pub(crate) fn bits(mut m: u64) -> impl Iterator<Item = u32> {
     })
 }
 
-/// A SHAPE'S SKELETON as the storage keeps it: everything of a shape's rows
+/// A SHAPE'S SKELETON as a frame file holds it: everything of a shape's rows
 /// their keys do not say - its shape (structure with closure captures,
-/// globals), strings, the non-value cells' uniform columns, and per value
+/// globals), and per value
 /// cell how its column holds numbers (`ColRepr::decoded`: the code merges
 /// `Num(n)` and `Ival(n, n)`). Equal records decode every key alike.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
-pub(crate) struct SkelRecord<N> {
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct SkelRecord {
     pub(crate) shape_hash: u64,
-    pub(crate) structure: Vec<DiskCell<N>>,
-    pub(crate) globals: Vec<u32>,
-    pub(crate) strings: Vec<String>,
-    /// The cells that are not values, with their (uniform) columns.
-    pub(crate) others: Vec<(u32, Col<N>)>,
+    structure: Vec<Cell>,
+    globals: Vec<u32>,
+    /// Filler of the format: `celeste_names::STRINGS`, and per cell that is
+    /// not a value what was its column (`NIL`).
+    strings: Vec<String>,
+    others: Vec<(u32, (u32, u32))>,
     /// The value cells whose columns hold numbers (0) or intervals (1); the
     /// others any value (`ColRepr::Other`).
-    pub(crate) numeric: Vec<(u32, u8)>,
+    numeric: Vec<(u32, u8)>,
 }
 
-/// A shape's cell as a frame file holds it: variant for variant the block
-/// cell it was before `shape::Cell` (a closure's captures as uniform
-/// pointer columns), so the files' bytes are the same.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
-pub(crate) enum DiskCell<N> {
-    Val,
-    Obj(Vec<(u32, u32)>),
-    Arr(Vec<u32>),
-    Unk,
-    Clo(u32, Vec<Col<N>>),
-    Bi(u32),
-}
+/// A uniform column of nil, as bytes.
+const NIL: (u32, u32) = (0, 6);
 
-impl<N: Arithmetic> DiskCell<N> {
-    fn of(c: &Cell) -> DiskCell<N> {
-        match c {
-            Cell::Val => DiskCell::Val,
-            Cell::Obj(fields) => DiskCell::Obj(fields.to_vec()),
-            Cell::Arr(items) => DiskCell::Arr(items.to_vec()),
-            Cell::Unk => DiskCell::Unk,
-            Cell::Clo { f, caps } => DiskCell::Clo(*f, caps.iter().map(|&t| Col::U(AV::Ptr(t))).collect()),
-            Cell::Bi(b) => DiskCell::Bi(*b),
-        }
-    }
-
-    fn cell(&self) -> Result<Cell> {
-        Ok(match self {
-            DiskCell::Val => Cell::Val,
-            DiskCell::Obj(fields) => Cell::Obj(fields.clone().into_boxed_slice()),
-            DiskCell::Arr(items) => Cell::Arr(items.clone().into_boxed_slice()),
-            DiskCell::Unk => Cell::Unk,
-            DiskCell::Clo(f, caps) => Cell::Clo {
-                f: *f,
-                caps: caps
-                    .iter()
-                    .map(|c| match c {
-                        Col::U(AV::Ptr(t)) => Ok(*t),
-                        other => Err(anyhow!("a skeleton's closure capture is {other:?}, not a pointer")),
-                    })
-                    .collect::<Result<_>>()?,
-            },
-            DiskCell::Bi(b) => Cell::Bi(*b),
-        })
-    }
-}
-
-impl<N: Arithmetic> SkelRecord<N> {
+impl SkelRecord {
     /// The skeleton of template `t`'s shape.
-    pub(crate) fn of(t: &Template<N>) -> Result<SkelRecord<N>> {
+    pub(crate) fn of<N: Arithmetic>(t: &Template<N>) -> SkelRecord {
         let (mut others, mut numeric) = (Vec::new(), Vec::new());
-        for (c, (cell, col)) in t.shape.cells().iter().zip(t.cols.iter()).enumerate() {
-            if *cell != Cell::Val {
-                let ColRepr::Uniform(v) = col else { anyhow::bail!("skeleton of {:016x}: the non-value cell {c} has a varying column", t.shape_hash()) };
-                others.push((c as u32, Col::U(*v)));
-                continue;
-            }
-            match col.decoded() {
-                ColRepr::Num => numeric.push((c as u32, 0)),
-                ColRepr::Ival => numeric.push((c as u32, 1)),
-                _ => {}
+        for (c, (cell, col)) in (0..).zip(t.shape.cells().iter().zip(&t.cols)) {
+            match (cell, col.decoded()) {
+                (Cell::Val, ColRepr::Num) => numeric.push((c, 0)),
+                (Cell::Val, ColRepr::Ival) => numeric.push((c, 1)),
+                (Cell::Val, _) => {}
+                _ => others.push((c, NIL)),
             }
         }
-        let structure = t.shape.cells().iter().map(DiskCell::of).collect();
-        Ok(SkelRecord { shape_hash: t.shape_hash(), structure, globals: t.shape.globals().to_vec(), strings: t.strings.to_vec(), others, numeric })
+        let strings = celeste_names::STRINGS.iter().map(|s| s.to_string()).collect();
+        SkelRecord { shape_hash: t.shape_hash(), structure: t.shape.cells().to_vec(), globals: t.shape.globals().to_vec(), strings, others, numeric }
     }
 
     /// The skeleton as the decode reads it, in a search from `room` (its
     /// shape the record's: interned, its hash checked).
-    pub(crate) fn template(&self, room: &'static celeste_core::room::Room) -> Result<Template<N>> {
-        let cells = self.structure.iter().map(DiskCell::cell).collect::<Result<Vec<Cell>>>()?;
-        let shape = Shape::intern(cells, self.globals.clone());
+    pub(crate) fn template<N: Arithmetic>(&self, room: &'static celeste_core::room::Room) -> Result<Template<N>> {
+        let shape = Shape::intern(self.structure.clone(), self.globals.clone());
         ensure!(shape.hash() == self.shape_hash, "a skeleton record of shape {:016x} holds the structure of {:016x}", self.shape_hash, shape.hash());
-        let mut cols = vec![ColRepr::Other; self.structure.len()];
-        for (c, col) in &self.others {
-            let Col::U(v) = col else { anyhow::bail!("a skeleton record of shape {:016x}: the non-value cell {c} has a varying column", self.shape_hash) };
-            cols[*c as usize] = ColRepr::Uniform(*v);
-        }
+        let mut cols: Box<[ColRepr<N>]> = self.structure.iter().map(|c| if *c == Cell::Val { ColRepr::Other } else { ColRepr::Uniform(AV::Nil) }).collect();
         for &(c, r) in &self.numeric {
             cols[c as usize] = if r == 0 { ColRepr::Num } else { ColRepr::Ival };
         }
-        Ok(Template { shape, strings: self.strings.clone().into(), room, cols: cols.into_boxed_slice() })
+        Ok(Template { shape, room, cols })
     }
 }
 
@@ -239,11 +188,11 @@ pub(crate) struct FrameHeader<N: Arithmetic> {
     pub(crate) shapes: Vec<(u32, u64)>,
     pub(crate) keys: KeyAdditions<N>,
     /// The skeletons of the shapes the file holds states of.
-    pub(crate) skeletons: Vec<SkelRecord<N>>,
+    pub(crate) skeletons: Vec<SkelRecord>,
     /// The skeletons first EMITTED at the frame of shapes it holds no state
     /// of: a re-push reaches such a shape's state later without emitting
     /// it - a resume registers every file's (`frame::restore_visited`).
-    pub(crate) emitted: Vec<SkelRecord<N>>,
+    pub(crate) emitted: Vec<SkelRecord>,
     /// Per region held (ascending) its block.
     pub(crate) regions: Vec<RegionIndex>,
     /// The frontier's blocks (`hulls`), after the regions'.
@@ -306,7 +255,7 @@ fn decode_region(raw: &[u8]) -> Result<RegionEntries> {
 /// file's states) with their wins, skeletons and hulls, the grown states
 /// (`hulls::encode`) - and what the frame added to the codebooks, with the
 /// skeletons `emitted` (`FrameHeader::emitted`). Returns its bytes.
-pub(crate) fn write_frame<N: Rem>(path: &Path, frame: u32, wave: &super::wave::Wave<N>, emitted: &[SkelRecord<N>], threads: usize) -> Result<u64> {
+pub(crate) fn write_frame<N: Rem>(path: &Path, frame: u32, wave: &super::wave::Wave<N>, emitted: &[SkelRecord], threads: usize) -> Result<u64> {
     let (front, wins) = (&wave.frontier, &wave.wins[..]);
     let layer = &front.new;
     ensure!(layer.states() == front.hulls.len() as u64, "write_frame: {} new states, {} hulls", layer.states(), front.hulls.len());
@@ -328,7 +277,7 @@ pub(crate) fn write_frame<N: Rem>(path: &Path, frame: u32, wave: &super::wave::W
         .zip(ats.by_ref())
         .map(|(((region, t), wins), at)| RegionIndex { region: *region, entries: t.len() as u32, states: t.states() as u32, wins: wins.iter().map(|x| x.1.count_ones()).sum(), at })
         .collect();
-    let mut skeletons: Vec<SkelRecord<N>> = layer.skeletons.values().map(|s| SkelRecord::of(s)).collect::<Result<_>>()?;
+    let mut skeletons: Vec<SkelRecord> = layer.skeletons.values().map(|s| SkelRecord::of(s)).collect();
     skeletons.sort_by_key(|s| s.shape_hash);
     ensure!(emitted.iter().all(|e| !layer.skeletons.contains_key(&e.shape_hash)), "write_frame: an emitted skeleton of a shape the layer holds");
     for (b, at) in frontier.iter_mut().zip(ats) {

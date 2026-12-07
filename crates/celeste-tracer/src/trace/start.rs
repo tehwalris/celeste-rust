@@ -68,9 +68,9 @@ impl<A: GraphArith> Start<A> {
     /// Every field, to be hashed (the kernel cache's key).
     pub fn content(&self) -> impl serde::Serialize + '_ {
         let Start { code, room, level, grid, block, draws, arena } = self;
-        let Rt2 { width: _, shape, cols, strings, room: _, row_keys: _ } = block;
+        let Rt2 { width: _, shape, cols, room: _, row_keys: _ } = block;
         let grid = grid.map(|RegionGrid { px, speed }| (px, speed));
-        (code, room, level.to_string(), grid, shape.cells(), shape.globals(), cols, &strings[..], draws, format!("{arena:?}"))
+        (code, room, level.to_string(), grid, shape.cells(), shape.globals(), cols, draws, format!("{arena:?}"))
     }
 
     /// The walk's tracer, the start's graph in its arena.

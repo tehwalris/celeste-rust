@@ -7,7 +7,7 @@ use celeste_core::arith::Arithmetic;
 use serde::{Deserialize, Serialize};
 
 use crate::exact::{Code, ShapeRecord};
-use crate::runtime2::{names, Rt2, AV};
+use crate::runtime2::{Rt2, AV, PLAYER_SPAWN, REM, ROOM, X, Y};
 
 /// THE SIGNATURE, word by word: every cell in canonical order, each its
 /// kind's tag and what the kind names - an object `OBJ, n, (field, cell)*n`,
@@ -162,8 +162,26 @@ pub enum Cell {
     Obj(Box<[(u32, u32)]>),
     Arr(Box<[u32]>),
     Unk,
-    Clo { f: u32, caps: Box<[u32]> },
+    Clo {
+        f: u32,
+        #[serde(with = "disk_caps")]
+        caps: Box<[u32]>,
+    },
     Bi(u32),
+}
+
+/// A closure's captures as the frame files hold them: each the uniform column
+/// of a pointer it once was.
+mod disk_caps {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(caps: &[u32], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(caps.iter().map(|t| (0u32, 7u32, *t)))
+    }
+
+    pub fn deserialize<'d, D: Deserializer<'d>>(d: D) -> Result<Box<[u32]>, D::Error> {
+        Ok(Vec::<(u32, u32, u32)>::deserialize(d)?.into_iter().map(|c| c.2).collect())
+    }
 }
 
 /// A SHAPE: a block's structure - its cells and the cells its globals are
@@ -262,41 +280,36 @@ pub struct Position {
 }
 
 /// THE CELLS A ROW'S CELL AND KEY ARE COMPUTED FROM, by the one rule each:
-/// the position object's (`Position`), the `room` global's `x`/`y` (the
-/// room a row is in, relative to the start room), and the first player
-/// INSTANCE (the global `player` is the type table), whose remainder the
-/// arcs read (not `player_spawn`'s, which is real state).
+/// the position object's (`Position`) and the `room` global's `x`/`y` (the
+/// room a row is in, relative to the start room).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Anchors {
     pub position: Option<Position>,
     pub room: Option<[u32; 2]>,
-    pub player: Option<u32>,
 }
 
 impl Anchors {
     pub fn of<N: Arithmetic>(b: &Rt2<N>) -> Anchors {
-        let n = names();
-        let player = b.objects_of_type(n.player).first().copied();
-        let obj = player.or_else(|| b.objects_of_type(n.player_spawn).first().copied());
-        let position = obj.and_then(|obj| Some(Position { obj, x: b.obj_field_cell(obj, n.x)?, y: b.obj_field_cell(obj, n.y)? }));
-        Anchors { position, room: Anchors::room_of(b), player }
+        let obj = b.player_objects().first().copied().or_else(|| b.objects_of_type(PLAYER_SPAWN).first().copied());
+        let position = obj.and_then(|obj| Some(Position { obj, x: b.obj_field_cell(obj, X)?, y: b.obj_field_cell(obj, Y)? }));
+        Anchors { position, room: Anchors::room_of(b) }
     }
 
     /// `of(b).room` alone (no object scanned).
     pub fn room_of<N: Arithmetic>(b: &Rt2<N>) -> Option<[u32; 2]> {
-        let n = names();
-        let r = b.global_target(n.room)?;
-        Some([b.obj_field_cell(r, n.x)?, b.obj_field_cell(r, n.y)?])
+        let r = b.global_target(ROOM)?;
+        Some([b.obj_field_cell(r, X)?, b.obj_field_cell(r, Y)?])
     }
 
     pub fn pos(&self) -> Option<(u32, u32)> {
         self.position.map(|p| (p.x, p.y))
     }
 
-    /// The first player's table field `f`'s `x`/`y` cells (`rem`, `spd`)
-    /// in `b`, the block these are the anchors of.
-    pub fn player_xy<N: Arithmetic>(&self, b: &Rt2<N>, f: u32) -> Option<(u32, u32)> {
-        b.xy_cells(self.player?, f)
+    /// The first player INSTANCE's remainder (the global `player` is the type
+    /// table; `player_spawn`'s is real state): what the arcs read.
+    pub fn rem_of<N: Arithmetic>(b: &Rt2<N>) -> Option<(u32, u32)> {
+        let player = Some(*b.player_objects().first()?);
+        Some((b.slot_cell(player, &[REM, X])?, b.slot_cell(player, &[REM, Y])?))
     }
 }
 

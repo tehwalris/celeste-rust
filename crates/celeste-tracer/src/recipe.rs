@@ -139,7 +139,7 @@ impl<N: Arithmetic> Outcome<N> {
     /// The template, in `room`.
     pub fn template(&self, room: &'static Room) -> Template<N> {
         let shape = celeste_engine::shape::Shape::intern(self.cells.clone(), self.globals.clone());
-        Template { shape, strings: celeste_engine::runtime2::static_strings(), room, cols: self.cols.clone().into_boxed_slice() }
+        Template { shape, room, cols: self.cols.clone().into_boxed_slice() }
     }
 }
 

@@ -18,6 +18,7 @@ use anyhow::{Context, Result};
 
 use celeste_core::arith::Arithmetic;
 use celeste_engine::runtime2::{Rt2, AV};
+use celeste_names::{field, global};
 
 use crate::frame::Visited;
 use crate::settings::Settings;
@@ -180,9 +181,8 @@ impl<'a, N: Arithmetic> Prunes<'a, N> {
 /// drops it - the fruit, the fly fruit (gone once it flew off), the key and
 /// its chest, a fake wall. Exact: every state the row stands for is lost.
 fn berry_lost<N: Arithmetic>(rt2: &Rt2<N>, s: &Settings) -> Vec<bool> {
-    let ids = crate::compiled::ids();
-    let sources = [ids.g_fruit, ids.g_fly_fruit, ids.g_key, ids.g_chest, ids.g_fake_wall];
-    if sources.iter().any(|&g| !rt2.objects_of_type(g).is_empty()) {
+    const SOURCES: [u32; 5] = [global("fruit"), global("fly_fruit"), global("key"), global("chest"), global("fake_wall")];
+    if SOURCES.iter().any(|&g| !rt2.objects_of_type(g).is_empty()) {
         return vec![false; rt2.width];
     }
     crate::frame::got_fruit(rt2, s.room).into_iter().map(|taken| !taken).collect()
@@ -200,9 +200,8 @@ const ORB_MIN_FRAMES_AFTER_CHEST: u32 = 70;
 /// (`Clock::frame_of(step + 1)`), and a win comes at least
 /// `ORB_MIN_FRAMES_AFTER_CHEST` frames after: both counted in frames.
 fn orb_deadline_skip<N: Arithmetic>(rt2: &Rt2<N>, step: u32, h: u32, clock: crate::settings::Clock) -> Vec<bool> {
-    let ids = crate::compiled::ids();
     let late = clock.frame_of(step + 1) + ORB_MIN_FRAMES_AFTER_CHEST > clock.frame_of(h);
-    let chest = rt2.objects_of_type(ids.g_big_chest).first().and_then(|&o| rt2.obj_field_cell(o, ids.f_state));
+    let chest = rt2.objects_of_type(const { global("big_chest") }).first().and_then(|&o| rt2.obj_field_cell(o, const { field("state") }));
     match chest {
         Some(state) if late => (0..rt2.width).map(|l| rt2.cols[state as usize].at(l) == AV::Num(N::from_i16(0))).collect(),
         _ => vec![false; rt2.width],
@@ -393,19 +392,13 @@ mod tests {
     /// the player's update) comes no sooner than the two together.
     #[test]
     fn the_orb_deadline_is_below_the_carts_chest_to_orb_time() {
-        let ids = crate::compiled::ids();
-        let num = |b: &Rt2<P8>, c: u32| match b.cols[c as usize].at(0) {
-            AV::Num(n) => n,
-            other => panic!("not a number: {other:?}"),
+        let num = |b: &Rt2<P8>, obj: Option<u32>, fields: &[&str]| match b.slot(obj, fields).map(|c| b.cols[c as usize].at(0)) {
+            Some(AV::Num(n)) => n,
+            other => panic!("{fields:?}: not a number: {other:?}"),
         };
-        let global = |b: &Rt2<P8>, name: &str| num(b, b.shape.globals()[celeste_names::global(name) as usize]);
-        let chest_state = |b: &Rt2<P8>| b.objects_of_type(ids.g_big_chest).first().map(|&o| num(b, b.obj_field_cell(o, ids.f_state).expect("a state")));
-        let orb_still = |b: &Rt2<P8>| {
-            b.objects_of_type(celeste_names::global("orb")).iter().any(|&o| {
-                let AV::Ptr(spd) = b.cols[b.obj_field_cell(o, ids.f_spd).expect("spd") as usize].at(0) else { panic!("the orb's spd is no table") };
-                num(b, b.obj_field_cell(spd, ids.f_y).expect("spd.y")) == P8::from_i16(0)
-            })
-        };
+        let global = |b: &Rt2<P8>, name: &str| num(b, None, &[name]);
+        let chest_state = |b: &Rt2<P8>| b.objects_of_type(super::global("big_chest")).first().map(|&o| num(b, Some(o), &["state"]));
+        let orb_still = |b: &Rt2<P8>| b.objects_of_type(super::global("orb")).iter().any(|&o| num(b, Some(o), &["spd", "y"]) == P8::from_i16(0));
         let inputs = crate::concrete::read_inputs("tas/room_5_2_exit_frame_150.txt").expect("the witness");
         for split_frame in [false, true] {
             let s = Settings { room: (5, 2), split_frame, ..Default::default() };

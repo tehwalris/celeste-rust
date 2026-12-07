@@ -291,8 +291,8 @@ fn transfer_of<N: Rem>(leaf: &State<RefDomain<N>>) -> Result<Pair<N>> {
 /// sets agree.
 fn pin_fly_fruit_motion<A: Arithmetic>(st: &mut State<RefDomain<A>>, slots: &Slots<A>) -> Result<()> {
     use celeste_engine::widening::{Flag, Stored, TABLE};
-    for (ei, e) in TABLE.iter().enumerate().filter(|(_, e)| e.flag == Flag::Fruit) {
-        for (s, c) in slots.block.entry_cells(ei).iter().flat_map(|(_, cells)| e.slots.iter().zip(cells)) {
+    for e in TABLE.iter().filter(|e| e.flag == Flag::Fruit) {
+        for (s, c) in slots.block.entry_cells(e).iter().flat_map(|(_, cells)| e.slots.iter().zip(cells)) {
             let c = c.ok_or_else(|| anyhow::anyhow!("a fly fruit without `{}`", s.field.join(".")))?;
             match s.stored {
                 Stored::UnknownNum { .. } => ensure!(slots.num(st, c)? == A::unknown(), "pinning the fly fruit's motion: {} is not the unknown number", slots.name(c)),
