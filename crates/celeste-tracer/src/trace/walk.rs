@@ -793,7 +793,7 @@ impl<A: GraphArith> WalkState<A> {
     /// drop is followed up at once, where it costs a trace or two - in the
     /// node it came from, and in the shapes without a player, one node each
     /// (a death, the respawn) - then new nodes are traced, the stale rest last.
-    /// (Every room: 3.0 traces a node before this order, 1.1 to 2.1 with it.)
+    /// (Every room: 3.0 traces a node before this order, 1.1 to 2.7 with it.)
     fn frontier(&mut self) -> Vec<WalkNode> {
         let mut now: std::collections::BTreeSet<WalkNode> = self.stale.iter().filter(|n| n.1.is_none() || self.probes.contains(n)).copied().collect();
         self.probes.clear();
