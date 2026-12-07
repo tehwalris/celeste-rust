@@ -238,44 +238,6 @@ impl std::ops::Deref for Args {
     }
 }
 
-/// Where each node of an arena is, by its hash: an open-addressed table of
-/// hashes and ids (`UNBUILT`: none), at most half full.
-#[derive(Clone, Default)]
-struct Index {
-    slots: Vec<(u32, NodeId)>,
-    len: usize,
-}
-
-impl Index {
-    /// The id of the node `is` says, hashed `hash`, or where it goes.
-    fn find(&self, hash: u32, is: impl Fn(NodeId) -> bool) -> Result<NodeId, usize> {
-        let mut i = hash as usize;
-        loop {
-            i &= self.slots.len().wrapping_sub(1);
-            match self.slots.get(i) {
-                None | Some(&(_, UNBUILT)) => return Err(i),
-                Some(&(h, id)) if h == hash && is(id) => return Ok(id),
-                _ => i += 1,
-            }
-        }
-    }
-
-    fn insert(&mut self, hash: u32, id: NodeId) {
-        self.len += 1;
-        if 2 * self.len > self.slots.len() {
-            let slots = vec![(0, UNBUILT); 4 * self.len.next_power_of_two()];
-            for (h, id) in std::mem::replace(&mut self.slots, slots) {
-                if id != UNBUILT {
-                    let at = self.find(h, |_| false).expect_err("a new table");
-                    self.slots[at] = (h, id);
-                }
-            }
-        }
-        let at = self.find(hash, |_| false).expect_err("a new node");
-        self.slots[at] = (hash, id);
-    }
-}
-
 /// A hash-consed arena: same op over same operand ids is the same node. A
 /// TYPED one: each node's lane type (`Ty`), from its op's signature
 /// (`Graph::type_of`) and, for a cell, the cell's recorded kind.
@@ -285,9 +247,10 @@ pub struct Graph<A: GraphArith> {
     nodes: Vec<Node<A>>,
     /// Parallel to `nodes`: each node's lane type.
     tys: Vec<Ty>,
-    /// Not stored: a graph read back is only read (`add` asserts it).
+    /// rustc-hash 2 (1.1's Fx made probing dominate). Never iterated. Not
+    /// stored: a graph read back is only read (`add` asserts it).
     #[serde(skip)]
-    index: Index,
+    intern: rustc_hash2::FxHashMap<Node<A>, NodeId>,
     /// Per fork `d`, its fragment count (absent = 2).
     fork_ways: Vec<u8>,
     /// Each input cell's type, recorded where made and carried through every
@@ -419,16 +382,14 @@ impl<A: GraphArith> Graph<A> {
             assert_eq!(cut, cut.grid(), "{op:?}: a validity op is over the grid");
         }
         let node = Node { op, args: args.into() };
-        // (rustc-hash 2: 1.1's ends in a bare multiply, its low bits poor.)
-        let hash = std::hash::BuildHasher::hash_one(&rustc_hash2::FxBuildHasher, &node) as u32;
-        if let Ok(id) = self.index.find(hash, |id| self.nodes[id as usize] == node) {
-            return id;
+        if let Some(id) = self.intern.get(&node) {
+            return *id;
         }
         let id = self.nodes.len() as NodeId;
-        assert_eq!(self.nodes.len(), self.index.len, "a graph read back is only read");
+        assert_eq!(self.nodes.len(), self.intern.len(), "a graph read back is only read");
         self.tys.push(self.type_of(&node.op, &node.args));
-        self.nodes.push(node);
-        self.index.insert(hash, id);
+        self.nodes.push(node.clone());
+        self.intern.insert(node, id);
         id
     }
 
