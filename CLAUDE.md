@@ -325,8 +325,10 @@ flock /var/tmp/celeste-heavy.lock ./safe-run.sh --memory 40G -- ./target/release
 ### The UI (`ui/`)
 
 `ui/v2/` is the new one, for the public later: every room's run replayed from
-a real PICO-8's draw calls, and what its search tried. Its data (`rewrite site
-replay|heat`, the category runner after every job) holds private runs and the
+a real PICO-8's draw calls, what its search tried (the possibility sheets),
+and sampled optimal runs (`rewrite site routes`: each verified on PICO-8). Its
+data (`rewrite site replay|heat|routes`, the category runner after every job)
+holds private runs and the
 game's sprites: `/var/tmp/celeste-ui/staging`, never the repo. What of it is
 public is what `rewrite site publish` lets through, nothing else (ui/README.md).
 
