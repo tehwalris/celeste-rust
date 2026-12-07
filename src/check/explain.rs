@@ -49,10 +49,14 @@ fn rebuilt_explains<N: KernelLanes>(run: &Run, row: &Rt2<N>, key: (u64, Option<c
     let refs = crate::compiled::asm_kernel::lowered::<N>(run)?;
     let si = refs.iter().position(|r| r.node == key).ok_or_else(|| anyhow::anyhow!("the walk traced no frame of shape {:#x} region {:?}", key.0, key.1))?;
     let (fused, bodies) = (&refs[si].fused, &refs[si].bodies);
-    let (flat_roots, _) = celeste_tracer::recipe::root_slots(bodies);
-    let sym = celeste_tracer::recipe::kernel_name(key.0, si);
-    let (compiled, _) = crate::transpile::asm::compile_and_load(fused, &flat_roots, crate::transpile::asm::SYM)?;
-    anyhow::ensure!(compiled.text_digest == digest, "{sym}: the rebuilt kernel's text ({:016x}) is not the running one's ({digest:016x})", compiled.text_digest);
+    // The function it is, with its other kernels.
+    let functions = crate::transpile::share::functions(&refs, 1)?;
+    let f = functions.iter().find(|f| f.contains(&si)).expect("every kernel is one of the functions'");
+    let (recipes, ll) = N::emit(&crate::compiled::asm_kernel::members(&refs, f), crate::transpile::asm::PartSize::KERNELS)?;
+    let compiled = recipes.into_iter().find(|r| (r.shape, r.region) == key).expect("its recipe").compiled;
+    let sym = &compiled.name;
+    let (code, _) = crate::transpile::asm::build(&ll, sym)?;
+    anyhow::ensure!(code.text_digest == digest, "{sym}: the rebuilt kernel's text ({:016x}) is not the running one's ({digest:016x})", code.text_digest);
     let mut cells: HashMap<u32, Val<N>> = HashMap::new();
     for &c in &compiled.input_cells {
         let v = match row.cols[c as usize].at(0) {

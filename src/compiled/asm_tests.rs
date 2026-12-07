@@ -7,8 +7,8 @@
 //! A value is UNDEFINED on a lane where the arithmetic has no answer (an
 //! overflow; a fork fragment the lane does not reach) and is not compared
 //! there; the operation's `NoWrap` is, so the kernel must decline exactly
-//! those lanes. Booleans are compared on both planes (`val` and `known`) on
-//! every lane: the oracle spells out the planes' Kleene formulas.
+//! those lanes. Booleans are compared on both planes (`must` and `may`) on
+//! every lane: the oracle spells out Kleene's formulas.
 
 use std::os::raw::c_void;
 
@@ -21,7 +21,7 @@ use celeste_core::pico8_num::Pico8Num as P8;
 use celeste_engine::runtime2::{Col, AV};
 
 use crate::compiled::asm_kernel::{pack_input, KernelLanes};
-use crate::transpile::asm::{compile, compile_and_load, AsmCtx, CollisionEnv, Compiled, Loaded, PartSize};
+use crate::transpile::asm::{compile, compile_and_load, AsmCtx, CollisionEnv, Compiled, Loaded, PartSize, Root};
 use crate::transpile::graph::{Cut, Graph, NodeId, Op, Ty, Unknown};
 
 /// A tiny deterministic PRNG (splitmix64), so the tests need no `rand`.
@@ -160,8 +160,7 @@ impl TestArith for Float {
 enum V<A: Arithmetic> {
     N(A),
     I(Interval<A>),
-    /// `(val, known)`: both planes' bits, `val` meaningful on unknown lanes
-    /// too (the kernels' representation).
+    /// `(val, known)`: `val` false where it is not known.
     B(bool, bool),
 }
 
@@ -292,7 +291,7 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
         // Booleans: equal planes where both are known. Numbers: the cart's
         // `==`. Intervals: decided on two points, or two boxes apart.
         Op::Eq => match (arg(0)?, arg(1)?) {
-            (V::B(p, pk), V::B(q, qk)) => V::B(p == q, pk && qk),
+            (V::B(p, pk), V::B(q, qk)) => V::B(p == q && pk && qk, pk && qk),
             (V::N(x), V::N(y)) => V::B(A::num_eq(x, y), true),
             (x, y) => {
                 let (x, y) = (as_ival(x), as_ival(y));
@@ -305,7 +304,7 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
         Op::Same => V::B(as_point(arg(0)?) == as_point(arg(1)?), true),
         Op::Not => {
             let (v, k) = as_bool(arg(0)?);
-            V::B(!v, k)
+            V::B(!v && k, k)
         }
         // Kleene: known where both are, or either is known false (`And`) /
         // true (`Or`).
@@ -333,7 +332,7 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
             let (lo, hi) = as_ival(arg(0)?).ends();
             V::N(if matches!(node.op, Op::Lo) { lo } else { hi })
         }
-        // A blend by the condition's `val` plane (an undecided lane blends as
+        // A blend by the condition's `must` plane (an undecided lane blends as
         // it says: the select's own error).
         Op::Sel => {
             if as_bool(arg(0)?).0 {
@@ -407,8 +406,13 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
     })
 }
 
+/// The roots `nodes`, every plane of each.
+fn roots_of(nodes: &[NodeId]) -> Vec<Root> {
+    nodes.iter().map(|n| Root::from(*n)).collect()
+}
+
 fn build<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, Loaded) {
-    compile_and_load(g, roots, &format!("kernel_{tag}")).expect("compile and load")
+    compile_and_load(g, &roots_of(roots), &format!("kernel_{tag}")).expect("compile and load")
 }
 
 /// `build` with the body CUT into parts of one instruction (`llvm::parts`):
@@ -416,14 +420,13 @@ fn build<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, 
 /// buffer, in its own type.
 fn build_cut<A: TestArith>(g: &Graph<A>, roots: &[NodeId], tag: &str) -> (Compiled, Loaded) {
     let sym = format!("kernel_{tag}_cut");
-    let (compiled, ll) = crate::transpile::asm::compile_cut(g, roots, &sym, PartSize { part: 1, above: 0 }).expect("compile");
+    let (compiled, ll) = crate::transpile::asm::compile_cut(g, &roots_of(roots), &sym, PartSize { part: 1, above: 0 }).expect("compile");
     assert!(ll.contains(&format!("@{sym}.p1(")), "{tag}: the body is cut into parts");
     crate::transpile::asm::load(compiled, &ll, &sym).expect("build and load")
 }
 
-/// Run up to sixteen lanes (`rows[j]`: lane `j`'s cells); per lane, per root,
-/// its slot.
-fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<AV<A>>], env: Option<&CollisionEnv>) -> Vec<Vec<Out<A::Raw>>> {
+/// Run up to sixteen lanes (`rows[j]`: lane `j`'s cells); the output buffer.
+pub(super) fn call<A: KernelLanes>(c: &Compiled, l: &Loaded, rows: &[Vec<AV<A>>], env: Option<&CollisionEnv>) -> Vec<u8> {
     assert!(!rows.is_empty() && rows.len() <= 16);
     let halves = if c.halves { 2 } else { 1 };
     let (ib, ob) = (c.input_bytes as usize, c.out_bytes as usize);
@@ -436,6 +439,12 @@ fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<AV<A>>], env: Option<
     let ctx = AsmCtx::<A>::new(env.map_or(std::ptr::null(), |e| e as *const CollisionEnv as *const c_void));
     // SAFETY: the buffers have the layout `c` states (`halves` of each).
     unsafe { (l.func)(inbuf.as_ptr(), out.as_mut_ptr(), &ctx as *const AsmCtx<A> as *const c_void) };
+    out
+}
+
+/// `call`; per lane, per root, its slot.
+fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<AV<A>>], env: Option<&CollisionEnv>) -> Vec<Vec<Out<A::Raw>>> {
+    let (out, ob) = (call(c, l, rows, env), c.out_bytes as usize);
     (0..rows.len())
         .map(|j| {
             (0..c.n_roots)
@@ -445,6 +454,7 @@ fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<AV<A>>], env: Option<
                         Ty::Num => Out::N(A::lane(&out, ob, o, j)),
                         Ty::Ival => Out::I(A::lane(&out, ob, o, j), A::lane(&out, ob, o + 64, j)),
                         Ty::Bool | Ty::UBool => {
+                            assert_eq!(A::plane(&out, ob, o) & !A::may(&out, ob, o), 0, "root {r}: it must hold where it may not");
                             let (val, known) = A::masks(&out, ob, o);
                             Out::B(val >> j & 1 == 1, known >> j & 1 == 1)
                         }
@@ -857,7 +867,7 @@ fn division_by_a_power_of_two_is_inline() {
             roots.push(g.add(Op::Div, vec![x, k]));
         }
     }
-    let ir = compile(&g, &roots, "pow2").expect("compile").1;
+    let ir = compile(&g, &roots_of(&roots), "pow2").expect("compile").1;
     assert!(!ir.contains("call void"), "a power-of-two divisor is inline (no call-out)");
     let xs = (0..31).flat_map(|k| [-1i32, 0, 1].map(|d| (1i32 << k).wrapping_add(d))).flat_map(|x| [P8::from_raw(x), P8::from_raw(x.wrapping_neg())]);
     let xs: Vec<P8> = Fixed::specials().into_iter().chain(xs).collect();

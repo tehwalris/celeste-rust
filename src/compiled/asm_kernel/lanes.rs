@@ -1,9 +1,9 @@
 //! A kernel's LANES as its buffers hold them, per arithmetic (`KernelLanes`):
 //! 16.16's sixteen `i32` lanes a 64-byte slot; the doubles' eight `f64`
 //! lanes a 64-byte slot in each of two HALVES (`Compiled::halves`: lanes
-//! 8..16 one buffer on, `half` bytes past lanes 0..8). A boolean slot is a
-//! `(val, known)` pair of lane masks at +0 and +2: 16.16's 16-bit, the
-//! doubles' 8-bit a half. Everything the runtime reads or writes of a
+//! 8..16 one buffer on, `half` bytes past lanes 0..8). A boolean slot is two
+//! lane masks, where it MUST hold at +0 and where it MAY at +2: 16.16's
+//! 16-bit, the doubles' 8-bit a half. Everything the runtime reads or writes of a
 //! kernel buffer goes through here, so the slices, the emission and the
 //! sink see sixteen lanes of `N::Raw` whatever the arithmetic.
 
@@ -24,10 +24,21 @@ pub trait KernelLanes: crate::search::rem::Rem + celeste_tracer::recipe::Traced 
     fn lane(buf: &[u8], half: usize, off: usize, l: usize) -> Self::Raw;
     /// Write its 16 lanes.
     fn put_col(buf: &mut [u8], half: usize, off: usize, c: [Self::Raw; 16]);
-    /// A boolean slot's 16-lane `(val, known)` masks.
-    fn masks(buf: &[u8], half: usize, off: usize) -> (u16, u16);
-    /// Write a boolean slot's masks (`known` only where `ubool`).
-    fn put_masks(buf: &mut [u8], half: usize, off: usize, val: u16, known: Option<u16>);
+    /// A boolean slot's plane at byte `off`, 16 lanes.
+    fn plane(buf: &[u8], half: usize, off: usize) -> u16;
+    /// Write it.
+    fn put_plane(buf: &mut [u8], half: usize, off: usize, m: u16);
+    /// The lanes a boolean slot MAY hold on.
+    #[inline]
+    fn may(buf: &[u8], half: usize, off: usize) -> u16 {
+        Self::plane(buf, half, off + 2)
+    }
+    /// A boolean slot's `(val, known)`: `val` false where it is not known.
+    #[inline]
+    fn masks(buf: &[u8], half: usize, off: usize) -> (u16, u16) {
+        let (must, may) = (Self::plane(buf, half, off), Self::may(buf, half, off));
+        (must, must | !may)
+    }
     fn eq_lanes(c: &[Self::Raw; 16], v: Self::Raw) -> u16;
     /// The lanes where the value slots `a` and `b` are equal.
     fn eq_slots(buf: &[u8], half: usize, a: usize, b: usize) -> u16;
@@ -99,15 +110,12 @@ impl KernelLanes for P8 {
         buf[off..off + 64].chunks_exact_mut(4).zip(c).for_each(|(b, r)| b.copy_from_slice(&r.to_le_bytes()));
     }
     #[inline]
-    fn masks(buf: &[u8], _half: usize, o: usize) -> (u16, u16) {
-        (u16::from_le_bytes([buf[o], buf[o + 1]]), u16::from_le_bytes([buf[o + 2], buf[o + 3]]))
+    fn plane(buf: &[u8], _half: usize, off: usize) -> u16 {
+        u16::from_le_bytes([buf[off], buf[off + 1]])
     }
     #[inline]
-    fn put_masks(buf: &mut [u8], _half: usize, off: usize, val: u16, known: Option<u16>) {
-        buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
-        if let Some(k) = known {
-            buf[off + 2..off + 4].copy_from_slice(&k.to_le_bytes());
-        }
+    fn put_plane(buf: &mut [u8], _half: usize, off: usize, m: u16) {
+        buf[off..off + 2].copy_from_slice(&m.to_le_bytes());
     }
     #[inline]
     fn eq_lanes(c: &[u32; 16], v: u32) -> u16 {
@@ -160,18 +168,13 @@ impl KernelLanes for LuaF64 {
         }
     }
     #[inline]
-    fn masks(buf: &[u8], half: usize, o: usize) -> (u16, u16) {
-        let m = |k: usize| buf[o + k] as u16 | (buf[half + o + k] as u16) << 8;
-        (m(0), m(2))
+    fn plane(buf: &[u8], half: usize, off: usize) -> u16 {
+        buf[off] as u16 | (buf[half + off] as u16) << 8
     }
     #[inline]
-    fn put_masks(buf: &mut [u8], half: usize, off: usize, val: u16, known: Option<u16>) {
-        buf[off] = val as u8;
-        buf[half + off] = (val >> 8) as u8;
-        if let Some(k) = known {
-            buf[off + 2] = k as u8;
-            buf[half + off + 2] = (k >> 8) as u8;
-        }
+    fn put_plane(buf: &mut [u8], half: usize, off: usize, m: u16) {
+        buf[off] = m as u8;
+        buf[half + off] = (m >> 8) as u8;
     }
     #[inline]
     fn eq_lanes(c: &[u64; 16], v: u64) -> u16 {

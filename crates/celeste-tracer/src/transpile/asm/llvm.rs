@@ -5,12 +5,16 @@
 //! The IR is the graph's ops in vector types: 16.16 as `<16 x i32>`, the
 //! doubles (`float`) as `<8 x double>`, the body running twice per 16-lane
 //! call (a loop over the halves); a tri-state boolean is two `<N x i1>`
-//! planes `[val, known]` (k-registers), an interval two number planes `[lo,
-//! hi]`. Value numbering, dead code, scheduling, register allocation and
+//! planes `[must, may]` (k-registers), where it holds and where it is not
+//! known false, so Kleene's `and` and `or` are one operation a plane and a
+//! DECIDED boolean is one plane twice; an interval two number planes `[lo,
+//! hi]`. Value numbering, scheduling, register allocation and
 //! the peephole are `llc`'s (`jit::LLC_FLAGS`); the emitter folds only
 //! constant planes (`Mask::Const`, `Num`'s literals), so a literal stays one
 //! where the lowering requires one (`tile_flag_at`'s box). The call-outs
-//! (`callout`) go through stack buffers to `AsmCtx`'s function pointers.
+//! (`callout`) go through a stack buffer to `AsmCtx`'s function pointers: a
+//! call clobbers every vector and mask register, so they run in a few rounds
+//! (`schedule`), and a result stays in the buffer until it is read.
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -64,7 +68,7 @@ pub struct Compiled {
     pub input_types: Vec<Ty>,
     pub input_bytes: u32,
     pub n_roots: usize,
-    /// Root byte offsets: bools first (4 B: `val` u16, `known` at +2), then
+    /// Root byte offsets: bools first (4 B: `must` u16, `may` at +2), then
     /// numbers (64 B) and intervals (128 B: `lo`, `hi` at +64), 64-aligned.
     pub root_offsets: Vec<u32>,
     /// The output buffer's bytes: the roots', and a kernel cut into parts
@@ -72,6 +76,10 @@ pub struct Compiled {
     pub out_bytes: u32,
     /// Each root's type (never `UBool`: a boolean root is two planes).
     pub root_kinds: Vec<Ty>,
+    /// Is each root a boolean decided on every lane, its two planes one? (As
+    /// compiled; not kept.)
+    #[serde(skip)]
+    pub decided: Vec<bool>,
     /// Its name, for reports.
     pub name: String,
     /// The stack frame in bytes (`built`), for the caller's stack check.
@@ -83,6 +91,13 @@ pub struct Compiled {
 }
 
 impl Compiled {
+    /// The same code, read at its roots `which` alone (a kernel of several
+    /// that are one function).
+    pub fn with_roots(&self, which: impl Iterator<Item = usize>) -> Compiled {
+        let (root_offsets, root_kinds): (Vec<u32>, Vec<Ty>) = which.map(|r| (self.root_offsets[r], self.root_kinds[r])).unzip();
+        Compiled { n_roots: root_offsets.len(), root_offsets, root_kinds, decided: Vec::new(), ..self.clone() }
+    }
+
     /// Its code is `code`.
     pub fn built(&mut self, code: &super::Code) {
         self.text_digest = code.text_digest;
@@ -91,9 +106,9 @@ impl Compiled {
 }
 
 /// The bytes an input cell of type `ty` takes (its layout, by type):
-/// `Num` 16 x i32 (64 B; the doubles' 8 x f64 a half); `Bool` a u16 `val`
-/// mask (the doubles' u8 a half) at +0 of 64 B (known); `UBool` `val` at
-/// +0, `known` at +2 of 64 B; `Ival` `lo` at +0, `hi` at +64.
+/// `Num` 16 x i32 (64 B; the doubles' 8 x f64 a half); `Bool` a u16 mask
+/// (the doubles' u8 a half) at +0 of 64 B (decided); `UBool` `must` at
+/// +0, `may` at +2 of 64 B; `Ival` `lo` at +0, `hi` at +64.
 fn input_bytes(ty: Ty) -> u32 {
     match ty {
         Ty::Num | Ty::Bool | Ty::UBool => 64,
@@ -153,58 +168,53 @@ fn output_layout(kinds: &[Ty]) -> (Vec<u32>, u32) {
     (offsets, next.max(64))
 }
 
-/// The emission order over BATCHES of roots: each batch's unplaced cone
-/// depth-major while only ~`batch` roots' temporaries are live (`llc`'s
-/// instruction selection keeps the block's order where it is free to).
-fn schedule<A: GraphArith>(g: &Graph<A>, live: &[bool], roots: &[NodeId], batch: usize) -> Vec<NodeId> {
-    // ALAP depth (consumers have larger ids; operands are strictly shallower,
-    // so depth-major is a valid order) keeps shared live ranges short.
-    let maxd = g.len() as u32;
-    let mut depth = vec![maxd; g.len()];
-    for id in (0..g.len() as NodeId).rev() {
-        if !live[id as usize] {
-            continue;
-        }
-        let d = depth[id as usize];
-        for a in g.get(id).args.iter() {
-            let e = &mut depth[*a as usize];
-            *e = (*e).min(d.saturating_sub(1));
+/// THE EMISSION ORDER (`llc`'s instruction selection keeps the block's where it
+/// is free to). First the call-outs, in ROUNDS: each round what its calls
+/// read, then the calls, every one whose arguments no later call computes (a
+/// kernel's hundred tile tests are three rounds), so that little is live across
+/// a call. Then the roots, each DEPTH FIRST: what it alone reads right before it.
+fn schedule<A: LlArith>(g: &Graph<A>, live: &[bool], roots: &[NodeId]) -> Vec<NodeId> {
+    // Per node, the rounds of calls it waits for; each round's calls.
+    let mut after = vec![0usize; g.len()];
+    let mut rounds: Vec<Vec<NodeId>> = Vec::new();
+    for id in (0..g.len() as NodeId).filter(|id| live[*id as usize]) {
+        let round = g.get(id).args.iter().map(|a| after[*a as usize]).max().unwrap_or(0);
+        after[id as usize] = round;
+        if A::calls_out(g, id) {
+            rounds.resize(rounds.len().max(round + 1), Vec::new());
+            rounds[round].push(id);
+            after[id as usize] = round + 1;
         }
     }
-    let batch = batch.max(1);
-    let mut scheduled = vec![false; g.len()];
+    let mut placed = vec![false; g.len()];
     let mut order: Vec<NodeId> = Vec::new();
-    let mut stack: Vec<NodeId> = Vec::new();
-    for chunk in roots.chunks(batch) {
-        let mut mine: Vec<NodeId> = Vec::new();
-        stack.extend_from_slice(chunk);
-        let mut seen_local = vec![false; g.len()];
-        while let Some(n) = stack.pop() {
-            if seen_local[n as usize] {
-                continue;
-            }
-            seen_local[n as usize] = true;
-            if scheduled[n as usize] {
-                continue; // already placed by an earlier batch (shared)
-            }
-            if live[n as usize] {
-                mine.push(n);
-            }
-            stack.extend(g.get(n).args.iter().copied());
-        }
-        mine.sort_by_key(|id| (depth[*id as usize], *id));
-        for id in mine {
-            if !scheduled[id as usize] {
-                scheduled[id as usize] = true;
-                order.push(id);
+    // `n` after its operands, each with how many of its own are placed.
+    let mut place = |n: NodeId| {
+        let mut stack = vec![(n, 0)];
+        while let Some((n, k)) = stack.last_mut() {
+            match g.get(*n).args.get(*k) {
+                _ if placed[*n as usize] => drop(stack.pop()),
+                Some(a) => {
+                    *k += 1;
+                    stack.push((*a, 0));
+                }
+                None => {
+                    placed[*n as usize] = true;
+                    order.push(*n);
+                }
             }
         }
+    };
+    for calls in &rounds {
+        calls.iter().flat_map(|c| g.get(*c).args.iter()).for_each(|a| place(*a));
+        calls.iter().for_each(|c| place(*c));
     }
+    roots.iter().for_each(|r| place(*r));
     order
 }
 
 /// A number plane: an SSA value or a literal (in every lane).
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Num {
     Reg(u32),
     I32(i32),
@@ -222,10 +232,44 @@ enum Mask {
 #[derive(Clone, Copy)]
 enum Value {
     Num(Num),
-    /// `[val, known]`.
+    /// `[must, may]`: the lanes it holds on, those it is not known false on
+    /// (`must` within `may`; decided, one plane twice: `exact`).
     Bool([Mask; 2]),
     /// `[lo, hi]`.
     Ival([Num; 2]),
+    /// A call-out's result, in the buffer at this byte: a number, or (`true`)
+    /// a decided boolean.
+    Called(u32, bool),
+}
+
+/// A DECIDED boolean.
+fn exact(m: Mask) -> Value {
+    Value::Bool([m, m])
+}
+
+/// A root a kernel stores, and how it is read if it is a boolean.
+#[derive(Clone, Copy)]
+pub struct Root {
+    pub node: NodeId,
+    pub read: Read,
+}
+
+/// The planes of a boolean root that are read (so stored).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Read {
+    /// Where it MAY hold (a body's `live`).
+    May,
+    /// Where it MAY hold, and where it MUST if that is not the same
+    /// (`Compiled::decided`): the error's logic (`transpile::gates`).
+    Logic,
+    /// Both (a row).
+    Row,
+}
+
+impl From<NodeId> for Root {
+    fn from(node: NodeId) -> Root {
+        Root { node, read: Read::Row }
+    }
 }
 
 /// A number plane as an operand.
@@ -246,6 +290,8 @@ trait LlArith: GraphArith {
     /// A boolean plane in memory (one bit a lane).
     const MASK_INT: &'static str;
     fn konst(lit: Self::Lit) -> Num;
+    /// Is `id` computed by a call-out?
+    fn calls_out(g: &Graph<Self>, id: NodeId) -> bool;
 }
 
 impl LlArith for Fixed {
@@ -255,6 +301,15 @@ impl LlArith for Fixed {
     fn konst(lit: i32) -> Num {
         Num::I32(lit)
     }
+    fn calls_out(g: &Graph<Fixed>, id: NodeId) -> bool {
+        let node = g.get(id);
+        match node.op {
+            Op::Mget | Op::TileFlagAt | Op::Sin => true,
+            Op::Div => pow2_divisor(g, node.args[1]).is_none(),
+            Op::Rem => pow2_modulus_mask(g, node.args[1]).is_none(),
+            _ => false,
+        }
+    }
 }
 
 impl LlArith for Float {
@@ -263,6 +318,9 @@ impl LlArith for Float {
     const MASK_INT: &'static str = "i8";
     fn konst(lit: u64) -> Num {
         Num::Q(lit)
+    }
+    fn calls_out(g: &Graph<Float>, id: NodeId) -> bool {
+        matches!(g.get(id).op, Op::Mget | Op::TileFlagAt | Op::Sin)
     }
 }
 
@@ -288,7 +346,11 @@ struct Emit<'a, A: GraphArith> {
     body: String,
     next: u32,
     cell_off: HashMap<u32, u32>,
-    has_calls: bool,
+    /// The call-outs' buffer's bytes so far; where in it each number an
+    /// argument has been; the results in it loaded since the last call.
+    buf: u32,
+    args: HashMap<Num, u32>,
+    loaded: HashMap<u32, u32>,
 }
 
 macro_rules! ins {
@@ -306,8 +368,23 @@ mod parts;
 pub use parts::{OverBudget, PartSize};
 
 impl<A: LlArith> Emit<'_, A> {
-    fn as_num(&self, id: NodeId) -> Result<Num> {
-        match self.vals[id as usize] {
+    /// Node `id`'s value, a call-out's result loaded from the buffer (again
+    /// after every call: held in a register across one, it would be stored
+    /// and loaded too).
+    fn value(&mut self, id: NodeId) -> Option<Value> {
+        let v = self.vals[id as usize]?;
+        let Value::Called(at, mask) = v else { return Some(v) };
+        let reg = self.loaded.get(&at).copied().unwrap_or_else(|| {
+            let p = self.at("%buf", at);
+            let r = ins!(self, "load {}, ptr %v{p}, align 64", if mask { A::MASK } else { A::NUM });
+            self.loaded.insert(at, r);
+            r
+        });
+        Some(if mask { exact(Mask::Reg(reg)) } else { Value::Num(Num::Reg(reg)) })
+    }
+
+    fn as_num(&mut self, id: NodeId) -> Result<Num> {
+        match self.value(id) {
             Some(Value::Num(v)) => Ok(v),
             _ => bail!(
                 "node {} is not a numeric value where one was needed; interval source: {}",
@@ -333,15 +410,15 @@ impl<A: LlArith> Emit<'_, A> {
         }
     }
 
-    fn as_bool(&self, id: NodeId) -> Result<[Mask; 2]> {
-        match self.vals[id as usize] {
+    fn as_bool(&mut self, id: NodeId) -> Result<[Mask; 2]> {
+        match self.value(id) {
             Some(Value::Bool(b)) => Ok(b),
             _ => bail!("node {id} is not a boolean value where one was needed"),
         }
     }
 
-    fn as_ival(&self, id: NodeId) -> Result<[Num; 2]> {
-        match self.vals[id as usize] {
+    fn as_ival(&mut self, id: NodeId) -> Result<[Num; 2]> {
+        match self.value(id) {
             Some(Value::Ival(i)) => Ok(i),
             Some(Value::Num(v)) => Ok([v, v]),
             _ => bail!("node {id} is not an interval where one was needed"),
@@ -365,8 +442,21 @@ impl<A: LlArith> Emit<'_, A> {
     /// The lane mask at input byte `off`.
     fn load_mask(&mut self, off: u32) -> Mask {
         let p = self.at("%inp", off);
-        let bits = ins!(self, "load {}, ptr %v{p}, align 1, !invariant.load !0", A::MASK_INT);
-        Mask::Reg(ins!(self, "bitcast {} %v{bits} to {}", A::MASK_INT, A::MASK))
+        Mask::Reg(ins!(self, "load {}, ptr %v{p}, align 1, !invariant.load !0", A::MASK))
+    }
+
+    /// Store the operand `v` (with its type) at output byte `off`.
+    fn store(&mut self, v: String, off: u32) {
+        let p = self.at("%outp", off);
+        let _ = writeln!(self.body, "  store {v}, ptr %v{p}, align 1");
+    }
+
+    /// A boolean plane as an operand, with its type (a constant as bits).
+    fn mask(m: Mask) -> String {
+        match m {
+            Mask::Const(b) => format!("{} {}", A::MASK_INT, -(b as i32)),
+            Mask::Reg(r) => format!("{} %v{r}", A::MASK),
+        }
     }
 
     /// A boolean op of two planes.
@@ -419,6 +509,13 @@ impl<A: LlArith> Emit<'_, A> {
         }
     }
 
+    /// A boolean plane by plane, a decided one (`decided`: every operand is)
+    /// once.
+    fn planes(&mut self, decided: bool, mut f: impl FnMut(&mut Self, usize) -> Mask) -> Value {
+        let must = f(self, 0);
+        Value::Bool([must, if decided { must } else { f(self, 1) }])
+    }
+
     /// `c ? t : f`, one boolean plane.
     fn m_sel(&mut self, c: Mask, t: Mask, f: Mask) -> Mask {
         match (c, t, f) {
@@ -438,6 +535,15 @@ impl<A: LlArith> Emit<'_, A> {
         }
     }
 
+    /// The lanes `[must, may]` is decided on.
+    fn known(&mut self, [must, may]: [Mask; 2]) -> Mask {
+        if must == may {
+            return Mask::Const(true);
+        }
+        let never = self.m_not(may);
+        self.m_or(must, never)
+    }
+
     /// `c ? t : f` on a number plane.
     fn n_sel(&mut self, c: Mask, t: Num, f: Num) -> Num {
         match c {
@@ -448,19 +554,33 @@ impl<A: LlArith> Emit<'_, A> {
         }
     }
 
-    /// A call-out: the number arguments through the stack buffers
-    /// `%arg0..`, the result from `%res` (a number, or a lane mask for a
-    /// tile test).
+    /// A slot of the buffer: a value's bytes.
+    fn slot(&mut self) -> u32 {
+        self.buf += 64;
+        self.buf - 64
+    }
+
+    /// A call-out: its number arguments and its result (`Value::Called`)
+    /// through the buffer.
     fn call(&mut self, call: Call, args: &[Num]) -> Value {
-        self.has_calls = true;
-        for (i, a) in args.iter().enumerate() {
-            let _ = writeln!(self.body, "  store {} {}, ptr %arg{i}, align 64", A::NUM, n(*a));
+        for &a in args {
+            if !self.args.contains_key(&a) {
+                let at = self.slot();
+                self.args.insert(a, at);
+                let p = self.at("%buf", at);
+                let _ = writeln!(self.body, "  store {} {}, ptr %v{p}, align 64", A::NUM, n(a));
+            }
         }
-        let ctx_off = match call {
-            Call::Arith2(o) | Call::Arith1(o) => o,
-            Call::Mget => CTX_MGET,
-            Call::TileFlag(..) => CTX_TILE,
-            Call::TileFlagLanes(_) => CTX_TILE_LANES,
+        let res = self.slot();
+        let mut bufs = vec![self.at("%buf", res)];
+        for a in args {
+            bufs.push(self.at("%buf", self.args[a]));
+        }
+        let (ctx_off, mask) = match call {
+            Call::Arith2(o) | Call::Arith1(o) => (o, false),
+            Call::Mget => (CTX_MGET, false),
+            Call::TileFlag(..) => (CTX_TILE, true),
+            Call::TileFlagLanes(_) => (CTX_TILE_LANES, true),
         };
         let fp_at = self.at("%ctx", ctx_off);
         let fp = ins!(self, "load ptr, ptr %v{fp_at}, align 8, !invariant.load !0");
@@ -470,21 +590,15 @@ impl<A: LlArith> Emit<'_, A> {
             let env = ins!(self, "load ptr, ptr %v{env_at}, align 8, !invariant.load !0");
             params.push(format!("ptr %v{env}"));
         }
-        params.push("ptr %res".to_string());
-        params.extend((0..args.len()).map(|i| format!("ptr %arg{i}")));
+        params.extend(bufs.into_iter().map(|b| format!("ptr %v{b}")));
         match call {
             Call::TileFlag(w, h, flag) => params.extend([format!("i32 {w}"), format!("i32 {h}"), format!("i32 {flag}")]),
             Call::TileFlagLanes(flag) => params.push(format!("i32 {flag}")),
             _ => {}
         }
         let _ = writeln!(self.body, "  call void %v{fp}({})", params.join(", "));
-        match call {
-            Call::TileFlag(..) | Call::TileFlagLanes(_) => {
-                let bits = ins!(self, "load {}, ptr %res, align 64", A::MASK_INT);
-                Value::Bool([Mask::Reg(ins!(self, "bitcast {} %v{bits} to {}", A::MASK_INT, A::MASK)), Mask::Const(true)])
-            }
-            _ => Value::Num(Num::Reg(ins!(self, "load {}, ptr %res, align 64", A::NUM))),
-        }
+        self.loaded.clear();
+        Value::Called(res, mask)
     }
 
     /// The ops every arithmetic lowers alike (the boolean layer, selects,
@@ -500,10 +614,10 @@ impl<A: LlArith> Emit<'_, A> {
                 let off = *self.cell_off.get(c).expect("input cell offset assigned before lowering");
                 match self.g.cell_kind(*c) {
                     Ty::Num => Value::Num(self.load(off)),
-                    Ty::Bool => Value::Bool([self.load_mask(off), Mask::Const(true)]),
+                    Ty::Bool => exact(self.load_mask(off)),
                     Ty::UBool => {
-                        let val = self.load_mask(off);
-                        Value::Bool([val, self.load_mask(off + 2)])
+                        let must = self.load_mask(off);
+                        Value::Bool([must, self.load_mask(off + 2)])
                     }
                     Ty::Ival => {
                         let lo = self.load(off);
@@ -514,13 +628,22 @@ impl<A: LlArith> Emit<'_, A> {
             Op::Eq if self.g.ty(a[0]).is_bool() => {
                 let (p, q) = (self.as_bool(a[0])?, self.as_bool(a[1])?);
                 let x = self.m_xor(p[0], q[0]);
-                let val = self.m_not(x);
-                let known = self.m_and(p[1], q[1]);
-                Value::Bool([val, known])
+                let same = self.m_not(x);
+                if p[0] == p[1] && q[0] == q[1] {
+                    return Ok(Some(exact(same)));
+                }
+                let (kp, kq) = (self.known(p), self.known(q));
+                let known = self.m_and(kp, kq);
+                let must = self.m_and(same, known);
+                let unknown = self.m_not(known);
+                Value::Bool([must, self.m_or(same, unknown)])
             }
-            Op::Known if self.g.ty(a[0]).is_bool() => Value::Bool([self.as_bool(a[0])?[1], Mask::Const(true)]),
-            Op::ConstBool(b) => Value::Bool([Mask::Const(*b), Mask::Const(true)]),
-            Op::UnknownBool(_) => Value::Bool([Mask::Const(false), Mask::Const(false)]),
+            Op::Known if self.g.ty(a[0]).is_bool() => {
+                let b = self.as_bool(a[0])?;
+                exact(self.known(b))
+            }
+            Op::ConstBool(b) => exact(Mask::Const(*b)),
+            Op::UnknownBool(_) => Value::Bool([Mask::Const(false), Mask::Const(true)]),
             Op::Mget => {
                 let (x, y) = (self.as_num(a[0])?, self.as_num(a[1])?);
                 self.call(Call::Mget, &[x, y])
@@ -539,27 +662,12 @@ impl<A: LlArith> Emit<'_, A> {
             Op::UnknownNum { .. } => bail!("node {}: an unknown number reached the kernel", id),
             Op::Not => {
                 let b = self.as_bool(a[0])?;
-                let nv = self.m_not(b[0]);
-                Value::Bool([nv, b[1]])
+                self.planes(b[0] == b[1], |e, k| e.m_not(b[1 - k]))
             }
             op @ (Op::And | Op::Or) => {
-                let ([pv, pk], [qv, qk]) = (self.as_bool(a[0])?, self.as_bool(a[1])?);
-                let kk = self.m_and(pk, qk);
-                if matches!(op, Op::And) {
-                    // known = (pk & qk) | (~pv & pk) | (~qv & qk)
-                    let val = self.m_and(pv, qv);
-                    let kfa = self.m_andn(pv, pk);
-                    let kfb = self.m_andn(qv, qk);
-                    let kf = self.m_or(kfa, kfb);
-                    Value::Bool([val, self.m_or(kk, kf)])
-                } else {
-                    // known = (pk & qk) | (pv & pk) | (qv & qk)
-                    let val = self.m_or(pv, qv);
-                    let kta = self.m_and(pv, pk);
-                    let ktb = self.m_and(qv, qk);
-                    let kt = self.m_or(kta, ktb);
-                    Value::Bool([val, self.m_or(kk, kt)])
-                }
+                let (p, q) = (self.as_bool(a[0])?, self.as_bool(a[1])?);
+                let and = matches!(op, Op::And);
+                self.planes(p[0] == p[1] && q[0] == q[1], |e, k| if and { e.m_and(p[k], q[k]) } else { e.m_or(p[k], q[k]) })
             }
             Op::Lo | Op::Hi => {
                 if self.wide(a[0]) {
@@ -570,12 +678,13 @@ impl<A: LlArith> Emit<'_, A> {
                 }
             }
             Op::Sel => {
+                // A lane that holds its condition undecided is in error
+                // (`trace::error`): either plane.
                 let cv = self.as_bool(a[0])?[0];
                 match self.g.ty(id) {
                     Ty::Bool | Ty::UBool => {
                         let (t, f) = (self.as_bool(a[1])?, self.as_bool(a[2])?);
-                        let val = self.m_sel(cv, t[0], f[0]);
-                        Value::Bool([val, self.m_sel(cv, t[1], f[1])])
+                        self.planes(t[0] == t[1] && f[0] == f[1], |e, k| e.m_sel(cv, t[k], f[k]))
                     }
                     Ty::Ival => {
                         let (t, f) = (self.as_ival(a[1])?, self.as_ival(a[2])?);
@@ -606,6 +715,29 @@ fn literal_i16<A: GraphArith>(id: NodeId, v: Num, what: &str) -> Result<i32> {
         Num::Reg(_) => bail!("node {id}: tile_flag's {what} must be an exact constant"),
     };
     w.map(i32::from).ok_or_else(|| anyhow::anyhow!("node {id}: tile_flag's {what} {v:?} is not a whole number"))
+}
+
+/// What an interval compare compares: the ends farthest from holding where
+/// it MUST hold, the nearest where it MAY.
+fn ival_ends<A: GraphArith>(op: &Op<A>, a: [Num; 2], b: [Num; 2]) -> [(Num, Num); 2] {
+    let (must, may) = ((a[1], b[0]), (a[0], b[1]));
+    if matches!(op, Op::Lt | Op::Le) { [must, may] } else { [may, must] }
+}
+
+/// The `s` of a division by `2^s` a kernel computes inline.
+fn pow2_divisor(g: &Graph<Fixed>, id: NodeId) -> Option<u8> {
+    match g.point(id).map(Fixed::lit) {
+        Some(lo) if lo > 0 && (lo as u32).is_power_of_two() => {
+            let m = (lo as u32).trailing_zeros();
+            (16..=30).contains(&m).then(|| (m - 16) as u8)
+        }
+        _ => None,
+    }
+}
+
+/// The mask of a modulus a kernel computes inline.
+fn pow2_modulus_mask(g: &Graph<Fixed>, id: NodeId) -> Option<i32> {
+    g.point(id).map(Fixed::lit).filter(|&lo| lo > 0 && (lo as u32).is_power_of_two()).map(|lo| lo - 1)
 }
 
 const STEP: i32 = 1 << 16;
@@ -659,20 +791,6 @@ impl Emit<'_, Fixed> {
         let bias = self.ibin("lshr", sign, Num::I32(32 - s as i32));
         let biased = self.ibin("add", x, bias);
         self.ibin("ashr", biased, Num::I32(s as i32))
-    }
-
-    fn pow2_divisor(&self, id: NodeId) -> Option<u8> {
-        match self.g.point(id).map(Fixed::lit) {
-            Some(lo) if lo > 0 && (lo as u32).is_power_of_two() => {
-                let m = (lo as u32).trailing_zeros();
-                (16..=30).contains(&m).then(|| (m - 16) as u8)
-            }
-            _ => None,
-        }
-    }
-
-    fn pow2_modulus_mask(&self, id: NodeId) -> Option<i32> {
-        self.g.point(id).map(Fixed::lit).filter(|&lo| lo > 0 && (lo as u32).is_power_of_two()).map(|lo| lo - 1)
     }
 
     fn pos_const_scalar(&self, id: NodeId) -> Option<i32> {
@@ -735,15 +853,10 @@ impl Emit<'_, Fixed> {
         }
     }
 
-    /// `zi_cmp`: tri-state; `pred` the point compare.
-    fn ival_cmp(&mut self, op: &Op<Fixed>, a: [Num; 2], b: [Num; 2]) -> [Mask; 2] {
-        let (t, f) = match op {
-            Op::Lt => (self.cmp("slt", a[1], b[0]), self.cmp("sge", a[0], b[1])),
-            Op::Le => (self.cmp("sle", a[1], b[0]), self.cmp("sgt", a[0], b[1])),
-            Op::Gt => (self.cmp("sgt", a[0], b[1]), self.cmp("sle", a[1], b[0])),
-            _ => (self.cmp("sge", a[0], b[1]), self.cmp("slt", a[1], b[0])),
-        };
-        [t, self.m_or(t, f)]
+    /// `zi_cmp`: the compare `pred` of two intervals.
+    fn ival_cmp(&mut self, op: &Op<Fixed>, pred: &str, a: [Num; 2], b: [Num; 2]) -> [Mask; 2] {
+        let [must, may] = ival_ends(op, a, b);
+        [self.cmp(pred, must.0, must.1), self.cmp(pred, may.0, may.1)]
     }
 
     fn lower_node(&mut self, id: NodeId) -> Result<()> {
@@ -795,14 +908,17 @@ impl Emit<'_, Fixed> {
                     bail!("node {}: interval Div by a non-positive / non-constant scalar is not modelled", id);
                 }
                 let iv = self.as_ival(a[0])?;
-                if let Some(sh) = self.pow2_divisor(a[1]) {
+                if let Some(sh) = pow2_divisor(self.g, a[1]) {
                     let lo = self.div_pow2(iv[0], sh);
                     Value::Ival([lo, self.div_pow2(iv[1], sh)])
                 } else {
                     let s = self.as_num(a[1])?;
-                    let Value::Num(lo) = self.call(Call::Arith2(CTX_DIV), &[iv[0], s]) else { unreachable!() };
-                    let Value::Num(hi) = self.call(Call::Arith2(CTX_DIV), &[iv[1], s]) else { unreachable!() };
-                    Value::Ival([lo, hi])
+                    let ends = iv.map(|end| {
+                        self.vals[id as usize] = Some(self.call(Call::Arith2(CTX_DIV), &[end, s]));
+                        self.as_num(id)
+                    });
+                    let [lo, hi] = ends;
+                    Value::Ival([lo?, hi?])
                 }
             }
             Op::Neg => {
@@ -829,36 +945,36 @@ impl Emit<'_, Fixed> {
                 Value::Num(self.flr(iv[0]))
             }
             op @ (Op::Lt | Op::Le | Op::Gt | Op::Ge) => {
+                let pred = match op {
+                    Op::Lt => "slt",
+                    Op::Le => "sle",
+                    Op::Gt => "sgt",
+                    _ => "sge",
+                };
                 if self.wide(a[0]) || self.wide(a[1]) {
                     let (x, y) = (self.as_ival(a[0])?, self.as_ival(a[1])?);
-                    Value::Bool(self.ival_cmp(op, x, y))
+                    Value::Bool(self.ival_cmp(op, pred, x, y))
                 } else {
-                    let pred = match op {
-                        Op::Lt => "slt",
-                        Op::Le => "sle",
-                        Op::Gt => "sgt",
-                        _ => "sge",
-                    };
                     let (x, y) = (self.as_num(a[0])?, self.as_num(a[1])?);
-                    Value::Bool([self.cmp(pred, x, y), Mask::Const(true)])
+                    exact(self.cmp(pred, x, y))
                 }
             }
             Op::Eq => {
                 if self.wide(a[0]) || self.wide(a[1]) {
-                    // As `Graph::compare`: decided if disjoint or both points.
+                    // As `Graph::compare`: it holds on two points alike, and
+                    // may unless they are disjoint.
                     let (x, y) = (self.as_ival(a[0])?, self.as_ival(a[1])?);
                     let xs = self.cmp("eq", x[0], x[1]);
                     let ys = self.cmp("eq", y[0], y[1]);
                     let both = self.m_and(xs, ys);
                     let lo_eq = self.cmp("eq", x[0], y[0]);
-                    let val = self.m_and(both, lo_eq);
-                    let d1 = self.cmp("sgt", x[0], y[1]);
-                    let d2 = self.cmp("sgt", y[0], x[1]);
-                    let disjoint = self.m_or(d1, d2);
-                    Value::Bool([val, self.m_or(both, disjoint)])
+                    let must = self.m_and(both, lo_eq);
+                    let d1 = self.cmp("sle", x[0], y[1]);
+                    let d2 = self.cmp("sle", y[0], x[1]);
+                    Value::Bool([must, self.m_and(d1, d2)])
                 } else {
                     let (x, y) = (self.as_num(a[0])?, self.as_num(a[1])?);
-                    Value::Bool([self.cmp("eq", x, y), Mask::Const(true)])
+                    exact(self.cmp("eq", x, y))
                 }
             }
             Op::Known => {
@@ -868,7 +984,7 @@ impl Emit<'_, Fixed> {
                     if self.wide(src) {
                         let iv = self.as_ival(src)?;
                         let (fl, fh) = (self.flr(iv[0]), self.flr(iv[1]));
-                        self.vals[id as usize] = Some(Value::Bool([self.cmp("eq", fl, fh), Mask::Const(true)]));
+                        self.vals[id as usize] = Some(exact(self.cmp("eq", fl, fh)));
                         return Ok(());
                     }
                 }
@@ -876,16 +992,16 @@ impl Emit<'_, Fixed> {
                     Ty::Bool | Ty::UBool => unreachable!("a boolean's `Known` is `lower_common`'s"),
                     Ty::Ival => {
                         let iv = self.as_ival(inner)?;
-                        Value::Bool([self.cmp("eq", iv[0], iv[1]), Mask::Const(true)])
+                        exact(self.cmp("eq", iv[0], iv[1]))
                     }
-                    Ty::Num => Value::Bool([Mask::Const(true), Mask::Const(true)]),
+                    Ty::Num => exact(Mask::Const(true)),
                 }
             }
             Op::Frag(Cut::Floors | Cut::Ints, c) | Op::FragOk(Cut::Floors, c) => {
                 let iv = self.as_ival(a[0])?;
                 let (frag, ok) = self.fork_flr(iv, *c);
                 match node.op {
-                    Op::FragOk(..) => Value::Bool([ok, Mask::Const(true)]),
+                    Op::FragOk(..) => exact(ok),
                     Op::Frag(Cut::Ints, _) => Value::Num(frag[0]),
                     _ => Value::Ival(frag),
                 }
@@ -894,7 +1010,7 @@ impl Emit<'_, Fixed> {
                 let iv = self.as_ival(a[0])?;
                 let (fl, fh) = (self.flr(iv[0]), self.flr(iv[1]));
                 let top = self.ibin("add", fl, Num::I32(STEP.wrapping_mul(*ways as i32 - 1)));
-                Value::Bool([self.cmp("sle", fh, top), Mask::Const(true)])
+                exact(self.cmp("sle", fh, top))
             }
             Op::NoWrap => {
                 let x = a[0];
@@ -918,15 +1034,15 @@ impl Emit<'_, Fixed> {
                         crate::transpile::why::Explain::of(self.g).tree(x, 2)
                     ),
                 };
-                Value::Bool([ok, Mask::Const(true)])
+                exact(ok)
             }
-            Op::Div if self.pow2_divisor(a[1]).is_some() => {
-                let sh = self.pow2_divisor(a[1]).expect("guarded");
+            Op::Div if pow2_divisor(self.g, a[1]).is_some() => {
+                let sh = pow2_divisor(self.g, a[1]).expect("guarded");
                 let x = self.as_num(a[0])?;
                 Value::Num(self.div_pow2(x, sh))
             }
-            Op::Rem if !self.wide(a[0]) && self.pow2_modulus_mask(a[1]).is_some() => {
-                let mask = self.pow2_modulus_mask(a[1]).expect("guarded");
+            Op::Rem if !self.wide(a[0]) && pow2_modulus_mask(self.g, a[1]).is_some() => {
+                let mask = pow2_modulus_mask(self.g, a[1]).expect("guarded");
                 let x = self.as_num(a[0])?;
                 Value::Num(self.ibin("and", x, Num::I32(mask)))
             }
@@ -946,93 +1062,73 @@ impl Emit<'_, Fixed> {
 }
 
 /// 16.16's kernel: its layouts and its IR (`GraphArith::compile_kernel`).
-pub fn compile_fixed(g: &Graph<Fixed>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
+pub fn compile_fixed(g: &Graph<Fixed>, roots: &[Root], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
     compile_with(g, roots, sym, false, cut, |e, id| e.lower_node(id))
 }
 
 /// The doubles' kernel, its body over two halves of eight lanes.
-pub fn compile_float(g: &Graph<Float>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
+pub fn compile_float(g: &Graph<Float>, roots: &[Root], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
     compile_with(g, roots, sym, true, cut, |e, id| e.lower_node_f64(id))
 }
 
 /// The kernel computing `roots` of `g` as the function `sym`, its layouts
 /// and its IR (the text digest and frame are `jit::build`'s, unset here).
-pub fn compile<A: GraphArith>(g: &Graph<A>, roots: &[NodeId], sym: &str) -> Result<(Compiled, String)> {
+pub fn compile<A: GraphArith>(g: &Graph<A>, roots: &[Root], sym: &str) -> Result<(Compiled, String)> {
     A::compile_kernel(g, roots, sym, PartSize::KERNELS)
 }
 
 /// `compile`, the body cut into parts by `cut` (`PartSize::KERNELS`: the
 /// kernels'; `WHOLE`: never, `bench kernels`' comparison; the tests cut
 /// every kernel into parts of one instruction).
-pub fn compile_cut<A: GraphArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
+pub fn compile_cut<A: GraphArith>(g: &Graph<A>, roots: &[Root], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
     A::compile_kernel(g, roots, sym, cut)
 }
 
 /// `compile` with the arithmetic's lowering (`lower`, one node), lane
-/// layout (`halves`) and cut into parts (`cut`).
-fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, halves: bool, cut: PartSize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<()>) -> Result<(Compiled, String)> {
-    let live = g.reachable(roots);
+/// layout (`halves`) and cut into parts (`size`).
+fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: bool, size: PartSize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<()>) -> Result<(Compiled, String)> {
+    let nodes: Vec<NodeId> = roots.iter().map(|r| r.node).collect();
+    let live = g.reachable(&nodes);
     let (cells, input_types, input_offsets, input_bytes) = input_layout(g, &live);
     let cell_off: HashMap<u32, u32> = cells.iter().zip(&input_offsets).map(|(c, o)| (*c, *o)).collect();
-    let mut e = Emit { g, vals: vec![None; g.len()], body: String::new(), next: 0, cell_off, has_calls: false };
-    // Each root's store goes right after its node (spliced in below, once the
-    // roots' types give the output layout), in the batched order.
-    let mut root_at: HashMap<NodeId, Vec<usize>> = HashMap::new();
-    for (ri, r) in roots.iter().enumerate() {
-        root_at.entry(*r).or_default().push(ri);
-    }
-    let mut marks: Vec<(usize, usize)> = Vec::with_capacity(roots.len());
-    for id in schedule(g, &live, roots, 4) {
-        lower(&mut e, id)?;
-        for &ri in root_at.get(&id).map(Vec::as_slice).unwrap_or(&[]) {
-            marks.push((e.body.len(), ri));
-        }
-    }
-    let root_kinds: Vec<Ty> = roots
-        .iter()
-        .map(|r| match e.vals[*r as usize] {
-            Some(Value::Num(_)) => Ok(Ty::Num),
-            Some(Value::Ival(_)) => Ok(Ty::Ival),
-            Some(Value::Bool(_)) => Ok(Ty::Bool),
-            None => bail!("root {} was never lowered", r),
-        })
-        .collect::<Result<_>>()?;
+    let mut e = Emit { g, vals: vec![None; g.len()], body: String::new(), next: 0, cell_off, buf: 0, args: HashMap::new(), loaded: HashMap::new() };
+    let root_kinds: Vec<Ty> = nodes.iter().map(|n| if g.ty(*n) == Ty::UBool { Ty::Bool } else { g.ty(*n) }).collect();
     let (root_offsets, out_bytes) = output_layout(&root_kinds);
-    let mut body = String::with_capacity(e.body.len() + 128 * roots.len());
-    let (mut from, mut s) = (0usize, 0u32);
-    for (pos, ri) in marks {
-        body.push_str(&e.body[from..pos]);
-        from = pos;
-        let off = root_offsets[ri];
-        let planes: Vec<(String, String, u32)> = match e.vals[roots[ri] as usize].expect("every root lowered") {
-            Value::Num(v) => vec![(A::NUM.to_string(), n(v), off)],
-            Value::Ival([lo, hi]) => vec![(A::NUM.to_string(), n(lo), off), (A::NUM.to_string(), n(hi), off + 64)],
-            Value::Bool(planes) => planes
-                .iter()
-                .enumerate()
-                .map(|(k, p)| {
-                    let bits = match p {
-                        Mask::Const(b) => format!("{}", -(*b as i32)),
-                        Mask::Reg(r) => {
-                            let _ = writeln!(body, "  %s{s} = bitcast {} %v{r} to {}", A::MASK, A::MASK_INT);
-                            s += 1;
-                            format!("%s{}", s - 1)
-                        }
-                    };
-                    (A::MASK_INT.to_string(), bits, off + 2 * k as u32)
-                })
-                .collect(),
-        };
-        for (ty, v, off) in planes {
-            let _ = writeln!(body, "  %s{s} = getelementptr inbounds i8, ptr %outp, i64 {off}\n  store {ty} {v}, ptr %s{s}, align 1");
-            s += 1;
+    let mut decided = vec![false; nodes.len()];
+    let mut root_at: HashMap<NodeId, Vec<usize>> = HashMap::new();
+    for (ri, n) in nodes.iter().enumerate() {
+        root_at.entry(*n).or_default().push(ri);
+    }
+    for id in schedule(g, &live, &nodes) {
+        lower(&mut e, id)?;
+        // Each root's store goes right after its node.
+        for &ri in root_at.get(&id).map(Vec::as_slice).unwrap_or(&[]) {
+            let off = root_offsets[ri];
+            match root_kinds[ri] {
+                Ty::Num => {
+                    let v = e.as_num(id)?;
+                    e.store(format!("{} {}", A::NUM, n(v)), off);
+                }
+                Ty::Ival => {
+                    let [lo, hi] = e.as_ival(id)?;
+                    e.store(format!("{} {}", A::NUM, n(lo)), off);
+                    e.store(format!("{} {}", A::NUM, n(hi)), off + 64);
+                }
+                Ty::Bool | Ty::UBool => {
+                    let [must, may] = e.as_bool(id)?;
+                    decided[ri] = must == may;
+                    if roots[ri].read == Read::Row || roots[ri].read == Read::Logic && !decided[ri] {
+                        e.store(Emit::<A>::mask(must), off);
+                    }
+                    e.store(Emit::<A>::mask(may), off + 2);
+                }
+            }
         }
     }
-    body.push_str(&e.body[from..]);
     // A large body in parts (`parts`), its crossing values past the roots.
-    let (ll, out_bytes) = match parts::cut(sym, &body, out_bytes, A::NUM, cut)? {
-        None => (module(sym, &body, e.has_calls, A::NUM, halves.then_some((input_bytes, out_bytes)), ""), out_bytes),
-        Some(c) => (module(sym, &c.calls, false, A::NUM, halves.then_some((input_bytes, c.out_bytes)), &c.parts), c.out_bytes),
+    let (ll, out_bytes) = match parts::cut(sym, &e.body, out_bytes, size)? {
+        parts::Body::Whole(body) => (module(sym, &body, e.buf, halves.then_some((input_bytes, out_bytes)), ""), out_bytes),
+        parts::Body::Parts(c) => (module(sym, &c.calls, e.buf, halves.then_some((input_bytes, c.out_bytes)), &c.parts), c.out_bytes),
     };
     let compiled = Compiled {
         text_digest: 0,
@@ -1044,6 +1140,7 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, halves: b
         root_offsets,
         out_bytes,
         root_kinds,
+        decided,
         name: sym.to_string(),
         frame_bytes: 0,
         halves,
@@ -1052,19 +1149,16 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, halves: b
 }
 
 /// The module: the kernel `sym(in, out, ctx)` around `body` (with call-outs,
-/// its argument and result buffers; with `halves`, the loop over the two
+/// their buffer of `buf` bytes; with `halves`, the loop over the two
 /// halves, each buffer's size its step), then the functions `fns` it calls
 /// (a cut kernel's parts, `parts::cut`).
-fn module(sym: &str, body: &str, calls: bool, num: &str, halves: Option<(u32, u32)>, fns: &str) -> String {
+fn module(sym: &str, body: &str, buf: u32, halves: Option<(u32, u32)>, fns: &str) -> String {
     let mut ll = String::with_capacity(body.len() + 1024);
     let _ = writeln!(ll, "source_filename = \"{sym}\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n");
     let (inp, outp) = if halves.is_some() { ("%in0", "%out0") } else { ("%inp", "%outp") };
     let _ = writeln!(ll, "define void @{sym}(ptr noalias readonly {inp}, ptr noalias {outp}, ptr readonly %ctx) #0 {{\nentry:");
-    if calls {
-        for i in 0..4 {
-            let _ = writeln!(ll, "  %arg{i} = alloca {num}, align 64");
-        }
-        let _ = writeln!(ll, "  %res = alloca {num}, align 64");
+    if buf > 0 || !fns.is_empty() {
+        let _ = writeln!(ll, "  %buf = alloca [{buf} x i8], align 64");
     }
     match halves {
         None => {

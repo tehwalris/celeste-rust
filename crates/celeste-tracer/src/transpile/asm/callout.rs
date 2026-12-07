@@ -98,6 +98,11 @@ pub unsafe extern "C" fn co_fsin(out: *mut f64, a: *const f64) {
 /// `mget`, per lane: 0 outside the map (as PICO-8; a branch-free kernel
 /// reads there on lanes that do not take the iteration).
 pub unsafe extern "C" fn co_mget<L: CallLanes>(_env: *const c_void, out: *mut L::Lane, x: *const L::Lane, y: *const L::Lane) {
+    if let Some((x, y)) = L::wholes(x).zip(L::wholes(y)) {
+        let tiles = CART.mget16(&x, &y);
+        (0..L::N).for_each(|i| *out.add(i) = L::tile(tiles[i] as u8));
+        return;
+    }
     for i in 0..L::N {
         *out.add(i) = L::tile(CART.mget(L::whole_lane(x, i, "mget: x"), L::whole_lane(y, i, "mget: y")));
     }
@@ -107,8 +112,12 @@ pub unsafe extern "C" fn co_mget<L: CallLanes>(_env: *const c_void, out: *mut L:
 /// lowering's): writes the lanes' `val` mask (known is all-ones).
 pub unsafe extern "C" fn co_tile_flag<L: CallLanes>(env: *const c_void, out_mask: *mut L::Mask, x: *const L::Lane, y: *const L::Lane, w: i32, h: i32, flag: i32) {
     let env = &*(env as *const CollisionEnv);
-    let lanes = (0..L::N).map(|i| (L::whole_lane(x, i, "tile_flag_at: x"), L::whole_lane(y, i, "tile_flag_at: y")));
-    *out_mask = L::mask(env.tile_flags(w as i16, h as i16, flag as i16, lanes));
+    let (w, h, flag) = (w as i16, h as i16, flag as i16);
+    let mapped = env.room.map(w, h, flag).zip(L::wholes(x)).zip(L::wholes(y)).and_then(|((map, x), y)| map.get16(&x, &y));
+    *out_mask = L::mask(mapped.unwrap_or_else(|| {
+        let lanes = (0..L::N).map(|i| (L::whole_lane(x, i, "tile_flag_at: x"), L::whole_lane(y, i, "tile_flag_at: y")));
+        env.tile_flags(w, h, flag, lanes)
+    }));
 }
 
 /// `tile_flag_at` with a PER-LANE box (`w`/`h` are columns; in the frame an
@@ -141,6 +150,9 @@ pub trait CallLanes: Sized {
     /// Lane `i` of a column as a whole number (a coordinate, a box): the
     /// traced cart never makes a fraction where one is read; FATAL if it did.
     unsafe fn whole_lane(p: *const Self::Lane, i: usize, what: &str) -> i16;
+    /// A column's lanes as whole numbers (`whole_lane`'s), eight of them twice:
+    /// the look-ups' fast path. `None` where one is none.
+    unsafe fn wholes(p: *const Self::Lane) -> Option<[i32; LANES]>;
     /// A tile number (`mget`'s result) as a lane.
     fn tile(t: u8) -> Self::Lane;
     /// The lanes' 16-bit answer as the kernel's mask.
@@ -157,6 +169,11 @@ impl CallLanes for P8 {
     #[inline]
     unsafe fn whole_lane(p: *const i32, i: usize, what: &str) -> i16 {
         whole16(num(p, i), what)
+    }
+    #[inline]
+    unsafe fn wholes(p: *const i32) -> Option<[i32; LANES]> {
+        let lanes = p.cast::<[i32; LANES]>().read();
+        (lanes.iter().fold(0, |m, x| m | x) & 0xffff == 0).then(|| lanes.map(|x| x >> 16))
     }
     fn tile(t: u8) -> i32 {
         P8::from_i16(t as i16).as_raw_u32() as i32
@@ -181,6 +198,12 @@ impl CallLanes for LuaF64 {
             Some(n) => n,
             None => not_whole(v, i, what),
         }
+    }
+    #[inline]
+    unsafe fn wholes(p: *const f64) -> Option<[i32; LANES]> {
+        let lanes = p.cast::<[f64; 8]>().read();
+        let whole = lanes.map(|v| v as i16);
+        (whole.map(f64::from) == lanes).then(|| std::array::from_fn(|i| whole[i % 8] as i32))
     }
     fn tile(t: u8) -> f64 {
         t as f64

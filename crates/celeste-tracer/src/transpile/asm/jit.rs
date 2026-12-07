@@ -76,17 +76,14 @@ fn unique_stem(tag: &str) -> String {
 /// instructions; `-combiner-disabled` (a debugging flag) saved 35-42% of
 /// `llc`'s time at the same speed (plans/lessons.md).
 ///
-/// THE COST IS BOUNDED BY SIZE, not by flags (`llvm::parts`, measured
-/// 2026-11-28 on room (3,0)'s kernels): whole, `llc` is linear only to
-/// ~40k fused nodes (26-55 us a node), then the register allocator, the
-/// machine scheduler and stack-slot colouring grow superlinearly in the one
-/// block (126k nodes 54 s, 189k 559 s, 931k past 50 minutes at 4.7 GB).
-/// No flag bounds that: at `-O0` a 55k-node kernel still costs 120 us a
-/// node (the combiner's known-bits walks over the mask logic), and
-/// `-regalloc=basic` 23x more. So a kernel past 32k live instructions is
-/// cut into functions of 8k (`parts::PartSize::KERNELS`), at ~0.43 G
-/// instructions of `llc` per thousand; one past 500k (`parts::BUDGET`) is
-/// refused before `llc` runs.
+/// THE COST IS BOUNDED BY SIZE, not by flags: the register allocator, the
+/// machine scheduler and stack-slot colouring grow superlinearly in one
+/// block (whole, room (3,0)'s kernel of 126k nodes took 54 s, the one of 931k
+/// past 50 minutes at 4.7 GB; 2026-11-28), and no flag bounds that: at `-O0` a
+/// 55k-node kernel still cost 120 us a node (the combiner's known-bits walks
+/// over the mask logic), and `-regalloc=basic` 23x more. So a kernel is cut
+/// into functions of ~512 instructions (`llvm::parts`), and one past 500k
+/// (`parts::BUDGET`) is refused before `llc` runs.
 pub const LLC_FLAGS: &[&str] = &["-O2", "-mattr=+avx512f,+avx512bw,+avx512dq,+avx512vl", "-relocation-model=pic", "-x86-use-vzeroupper=false", "-no-integrated-as"];
 
 /// The toolchain the kernels' code is built by, for the kernel cache: `llc`'s

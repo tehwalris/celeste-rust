@@ -14,6 +14,7 @@ use celeste_engine::shape::{Anchors, Cell};
 
 use crate::recipe::Outcome;
 use crate::transpile::garith::GraphArith;
+use crate::transpile::gates::{Gates, Plane};
 use crate::transpile::graph::{Graph, NodeId, Op, Ty};
 use crate::transpile::kernel::{Body, OutField, Roots};
 
@@ -190,8 +191,19 @@ pub struct LoweredFrame<A: GraphArith> {
     /// its bodies.
     pub fused: Graph<A>,
     pub bodies: Vec<Body>,
+    /// Where a lane is in error on one of them.
+    pub error: Gates<(NodeId, Plane)>,
     /// Per outcome, its stored fields' cells and its rows' template.
     pub outcomes: Vec<(Vec<u32>, Outcome<A>)>,
+}
+
+impl<A: GraphArith> LoweredFrame<A> {
+    /// What its kernel computes: its bodies' rows and lives, and what their
+    /// error is logic of.
+    pub fn roots(&self) -> Vec<NodeId> {
+        let bodies = self.bodies.iter().flat_map(|b| b.roots.row().into_iter().chain([b.roots.live]));
+        bodies.chain(self.error.leaves.iter().map(|l| l.0)).collect()
+    }
 }
 
 /// Lower a walk's frames in order, on `threads` workers: each with ALL of its
@@ -208,6 +220,6 @@ pub fn lower<A: GraphArith>(mut walked: Walked<A>, threads: usize) -> Result<Vec
             crate::transpile::lower::konst_fields(&fused, &bodies, oi, &mut o.fields);
             (o.fields.iter().map(|f| f.cell).collect(), templates[&o.shape].with(&o.fields, &o.unknown))
         });
-        Ok(LoweredFrame { node: *node, forks: bound.forks, outcomes: outcomes.collect(), fused, bodies })
+        Ok(LoweredFrame { node: *node, forks: bound.forks, outcomes: outcomes.collect(), error: Gates::of(&fused, &bodies), fused, bodies })
     })
 }

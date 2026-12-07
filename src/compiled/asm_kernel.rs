@@ -1,9 +1,11 @@
 //! Runtime AVX-512 kernels: the start room's shapes traced at startup, each
 //! (shape, region)'s fused fork-free graph assembled, and chunks dispatched to
-//! it; each `live & !error` lane is emitted at the boundary (`emit`).
+//! it; each body's `live` lanes are emitted at the boundary (`emit`), and a lane
+//! in error is FATAL (`AsmKernel::declined`).
 
 use std::collections::HashMap;
 use std::os::raw::c_void;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
@@ -11,11 +13,13 @@ use celeste_core::arith::Arithmetic;
 use celeste_engine::exact::Code;
 use celeste_engine::shape::{KeyRole, Layout};
 use celeste_engine::runtime2::{Col, ColRepr, Rt2, Template, AV};
-use celeste_tracer::recipe::{kernel_name, root_slots, Recipe};
+use celeste_tracer::recipe::Recipe;
+use celeste_tracer::trace::lower::LoweredFrame;
 
 use crate::storage::stats::S;
-use crate::transpile::asm::{AsmCtx, CollisionEnv, Compiled, Loaded, SYM};
+use crate::transpile::asm::{AsmCtx, CollisionEnv, Compiled, Loaded, OverBudget, PartSize, SYM};
 use celeste_core::room::Room;
+use crate::transpile::gates::{Gate, Gates};
 use crate::transpile::graph::Ty;
 
 mod emit;
@@ -35,16 +39,27 @@ struct AsmField {
     may_unknown: bool,
 }
 
-/// One fused body (outcome, fork configuration): its fields and `error` /
-/// `live` roots; a lane is emitted iff `live & !error`.
+/// One fused body (outcome, fork configuration): its fields and `live` root.
 struct AsmBody {
     outcome: usize,
     /// The fork configuration (a fragment a fork, `graph::ANY_VALID` for a
     /// dead one): `dup_refs`' "one fork away".
     splits: Vec<u8>,
     fields: Vec<AsmField>,
-    error_off: usize,
     live_off: usize,
+}
+
+/// The slices a kernel's gates run over at once: a vector register's masks.
+const SLICES: usize = 32;
+
+/// A lane mask of each of `SLICES` slices.
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct Masks([u16; SLICES]);
+
+thread_local! {
+    /// The thread's slots for the error's logic, whatever the kernel.
+    static MASKS: std::cell::Cell<Vec<Masks>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// A kernel's DUP REFS (`dup_refs`), flat: per body its refs (`bodies`),
@@ -153,9 +168,13 @@ fn thread_stack() -> usize {
 /// One shape's assembled kernel and the metadata the append needs, in the
 /// lanes of `N` (`KernelLanes`).
 struct AsmKernel<N: KernelLanes> {
-    loaded: Loaded,
+    /// Its function: maybe other kernels' too (`transpile::share`).
+    loaded: Arc<Loaded>,
     compiled: Compiled,
     bodies: Vec<AsmBody>,
+    /// Where a lane is live and in error on one of them, its leaves' bytes in
+    /// the output buffer.
+    error: Gates<u32>,
     dups: DupRefs,
     /// What the bodies read at emission (`emit`).
     plan: emit::Plan<N>,
@@ -180,8 +199,8 @@ impl<N: KernelLanes> AsmKernel<N> {
     }
 
     /// Run `lanes` of one block in 16-lane slices, emitting each body's
-    /// `live & !error` lanes into the sink with their edges. Any `live &
-    /// error` (declined) fails the call: a coverage gap.
+    /// `live` lanes into the sink with their edges. A lane in error on one
+    /// (declined) fails the call: a coverage gap.
     fn run(&self, chunk: &Rt2<N>, lanes: &[usize], sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
         if lanes.is_empty() {
             return true;
@@ -193,15 +212,54 @@ impl<N: KernelLanes> AsmKernel<N> {
         let (uniform, inputs): (Vec<_>, Vec<_>) = self.inputs(chunk).into_iter().partition(|i| matches!(i.2, Col::U(_)));
         pack_input(&uniform, lanes, &mut sc.inbuf, self.halves().0 .0);
         sink.stats.tick(S::PhSetup, t);
-        let ok = lanes.chunks(16).all(|part| self.run_slice(chunk, &inputs, part, &mut sc, sink));
+        let mut masks = MASKS.take();
+        masks.resize(masks.len().max(self.error.slots as usize), Masks([0; SLICES]));
+        // (A lane in error is emitted before it is found: the run ends there.)
+        let ok = lanes.chunks(16 * SLICES).all(|batch| {
+            for (s, part) in batch.chunks(16).enumerate() {
+                self.run_slice(chunk, &inputs, part, (s, &mut masks), &mut sc, sink);
+            }
+            let t = sink.stats.tick_start();
+            let declined = self.declined(&mut masks);
+            sink.stats.tick(S::PhKernel, t);
+            // Only expanded lanes reach a slice: an unexpanded row's (an exit,
+            // a lost berry) error would be no decline.
+            let first = batch.chunks(16).zip(declined.0).find(|(part, m)| m & valid(part) != 0);
+            first.inspect(|(part, m)| self.report_decline(chunk, part, m & valid(part), sink)).is_none()
+        });
         sc.put_back();
+        MASKS.set(masks);
         ok
     }
 
-    /// Run ONE slice of up to 16 lanes (of any id groups): the kernel, each
-    /// body's lanes (`live & !error`, less those an earlier body emits
-    /// identically), then their EMISSION (`emit`).
-    fn run_slice(&self, chunk: &Rt2<N>, inputs: &[Input<N>], lanes: &[usize], sc: &mut Scratch<N>, sink: &mut crate::storage::unit::UnitSink<N>) -> bool {
+    /// The error's leaves in the output buffer of a batch's `s`-th slice.
+    fn keep_leaves(&self, buf: &[u8], half: usize, s: usize, masks: &mut [Masks]) {
+        for (m, off) in masks.iter_mut().zip(&self.error.leaves) {
+            m.0[s] = N::plane(buf, half, *off as usize);
+        }
+    }
+
+    /// WHERE A BATCH'S LANES ARE IN ERROR, on a body they are live on: the
+    /// gates run over its slices' leaves (`keep_leaves`).
+    fn declined(&self, masks: &mut [Masks]) -> Masks {
+        for &(gate, to) in &self.error.gates {
+            let at = |i: u32| &masks[i as usize].0;
+            let m = match gate {
+                Gate::And(x, y) => std::array::from_fn(|s| at(x)[s] & at(y)[s]),
+                Gate::Or(x, y) => std::array::from_fn(|s| at(x)[s] | at(y)[s]),
+                Gate::Not(x) => at(x).map(|m| !m),
+                Gate::Every => [u16::MAX; SLICES],
+            };
+            masks[to as usize] = Masks(m);
+        }
+        self.error.declines.map_or(Masks([0; SLICES]), |d| masks[d as usize])
+    }
+
+    /// Run ONE slice of up to 16 lanes (of any id groups), its batch's `s`-th:
+    /// the kernel, its error's leaves kept (`declined`), each body's lanes
+    /// (`live`, less those an earlier body emits identically), then their
+    /// EMISSION (`emit`).
+    fn run_slice(&self, chunk: &Rt2<N>, inputs: &[Input<N>], lanes: &[usize], (s, masks): (usize, &mut [Masks]), sc: &mut Scratch<N>, sink: &mut crate::storage::unit::UnitSink<N>) {
         let t_setup = sink.stats.tick_start();
         let n = lanes.len();
         debug_assert!((1..=16).contains(&n));
@@ -231,22 +289,17 @@ impl<N: KernelLanes> AsmKernel<N> {
                 &ctx as *const AsmCtx<N> as *const c_void,
             );
         }
+        self.keep_leaves(outbuf, ohalf, s, masks);
         let t_emit = sink.stats.tick(S::PhKernel, t_ph);
-        let valid = ((1u32 << n) - 1) as u16;
+        let valid = valid(lanes);
         dups.next(self.dups.slots.len());
         takes.clear();
         for (bi, body) in self.bodies.iter().enumerate() {
-            // Tri-state masks, each read where it MAY hold.
-            let error = read_zb_may::<N>(outbuf, ohalf, body.error_off);
-            let live = read_zb_may::<N>(outbuf, ohalf, body.live_off);
-            // Only expanded lanes reach a slice: an unexpanded row's (an
-            // exit, a lost berry) error would be no decline.
-            if live & error & valid != 0 {
-                // Declined: fatal in the caller.
-                self.report_decline(chunk, lanes, body, live, error, live & error & valid, sink);
-                return false;
-            }
-            let mut take = live & !error & valid;
+            // A tri-state mask, read where it MAY hold: an unknown `live` is
+            // live. Emitting over-approximates (sound, the concrete search
+            // refutes) where dropping loses successors. (An unknown `error` is
+            // a decline: strict.)
+            let mut take = N::may(outbuf, ohalf, body.live_off) & valid;
             // A lane whose emission equals an earlier body's is that
             // body's emission again: skip it (`DupRefs`).
             took[bi] = take;
@@ -275,14 +328,13 @@ impl<N: KernelLanes> AsmKernel<N> {
         for (k, v) in [(S::KernelRows, n as u64), (S::KernelSlices, 1), (S::KernelBodies, self.bodies.len() as u64), (S::KernelBodiesTaken, n_taken), (S::KernelTakes, n_lanes)] {
             sink.stats.add(k, v);
         }
-        true
     }
 
-    /// A decline (`declined`: the lanes `live & error`): the lanes, their
+    /// A decline (the lanes `declined` of a slice): the lanes, their
     /// states and their player's `rem` and `spd`, and how to have the
     /// first one's `error` explained (`rewrite explain`, `check::explain`).
     #[cold]
-    fn report_decline(&self, chunk: &Rt2<N>, lanes: &[usize], body: &AsmBody, live: u16, error: u16, declined: u16, sink: &crate::storage::unit::UnitSink<N>) {
+    fn report_decline(&self, chunk: &Rt2<N>, lanes: &[usize], declined: u16, sink: &crate::storage::unit::UnitSink<N>) {
         let mut rows = String::new();
         for i in crate::storage::unit::lanes_of(declined) {
             let lane = lanes[i];
@@ -296,10 +348,7 @@ impl<N: KernelLanes> AsmKernel<N> {
             }
             rows.push('\n');
         }
-        eprintln!(
-            "[kernel] shape {:#x} body of outcome {} declined lanes {:#06x} (live {:#06x} error {:#06x}):\n{rows}",
-            chunk.shape_hash(), body.outcome, declined, live, error
-        );
+        eprintln!("[kernel] {} declined lanes {declined:#06x}:\n{rows}", self.compiled.name);
         let first = sink.state_of(lanes[declined.trailing_zeros() as usize]);
         eprintln!("[kernel] why its error holds: rewrite explain --tree TREE --step {} --state {} (TREE: this run's tree)", sink.frame() - 1, first.show());
     }
@@ -308,6 +357,11 @@ impl<N: KernelLanes> AsmKernel<N> {
         let c = &self.compiled;
         c.input_cells.iter().zip(&c.input_types).zip(&c.input_offsets).map(|((&cell, &ty), &off)| (off as usize, ty, &chunk.cols[cell as usize])).collect()
     }
+}
+
+/// The mask of a slice's lanes (its tail's the caller's to ignore).
+fn valid(lanes: &[usize]) -> u16 {
+    ((1u32 << lanes.len()) - 1) as u16
 }
 
 /// One input of a kernel: its byte offset, its type, the block's column.
@@ -332,13 +386,16 @@ pub(super) fn pack_input<N: KernelLanes>(inputs: &[Input<N>], lanes: &[usize], b
                 put(off + 64, idx.map(|i| ival_raw(col.at(i)).1));
             }
             (Ty::Bool | Ty::UBool, col) => {
-                let (val, known) = idx.iter().enumerate().fold((0u16, 0u16), |(val, known), (l, &i)| match col.at(i) {
-                    AV::Bool(b) => (val | (b as u16) << l, known | 1 << l),
-                    AV::UBool if ty == Ty::UBool => (val, known),
+                let (must, may) = idx.iter().enumerate().fold((0u16, 0u16), |(must, may), (l, &i)| match col.at(i) {
+                    AV::Bool(b) => (must | (b as u16) << l, may | (b as u16) << l),
+                    AV::UBool if ty == Ty::UBool => (must, may | 1 << l),
                     // Never an unknown packed as false: it drops the true arm.
                     other => panic!("ASM bool input lane holds {other:?}: a kernel reads a boolean the block does not decide"),
                 });
-                N::put_masks(buf, half, off, val, (ty == Ty::UBool).then_some(known));
+                N::put_plane(buf, half, off, must);
+                if ty == Ty::UBool {
+                    N::put_plane(buf, half, off + 2, may);
+                }
             }
         }
     }
@@ -462,15 +519,6 @@ fn ival_raw<N: Arithmetic>(av: AV<N>) -> (N::Raw, N::Raw) {
     }
 }
 
-/// A tri-state mask read where it MAY hold (`val | !known`; `val` at +0,
-/// `known` at +2). An unknown `live` reads live: emitting over-approximates
-/// (sound, the concrete search refutes) where dropping loses successors. An
-/// unknown `error` is a decline: strict.
-fn read_zb_may<N: KernelLanes>(buf: &[u8], half: usize, off: usize) -> u16 {
-    let (val, known) = N::masks(buf, half, off);
-    val | !known
-}
-
 /// The start room's assembled kernels for one level.
 pub struct Registry<N: KernelLanes> {
     /// One kernel per reached (shape, region); a missing key is a coverage gap.
@@ -568,51 +616,59 @@ impl<N: KernelLanes> Registry<N> {
             return Ok(registry(kernels, KernelSet { hit: true, load_s, ..Default::default() }));
         }
         let walked = super::cache::walk(&start, threads, store).context("tracing the start room for ASM kernels")?;
-        let mut refs = N::lower(walked, threads)?;
+        let refs = N::lower(walked, threads)?;
+        let mut functions = crate::transpile::share::functions(&refs, threads)?;
         let trace_s = t0.elapsed().as_secs_f64();
         let t_asm = std::time::Instant::now();
         // The largest first (the set's critical path); a build recurses deeply.
         let pool = crate::par::Pool::new(threads).stack(128 * 1024 * 1024);
-        let n_workers = pool.workers(refs.len());
-        let built = pool.map_mut(&mut refs, |r| r.fused.len() as u64, |si, r| {
+        let n_workers = pool.workers(functions.len());
+        let size = |f: &Vec<usize>| f.iter().map(|si| refs[*si].fused.len()).max().unwrap_or(0);
+        let built = pool.map_mut(&mut functions, |f| size(f) as u64, |_, f| {
             let t = std::time::Instant::now();
-            let (mut recipe, ll) = N::emit(r, si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
+            let (recipes, ll) = N::emit(&members(&refs, f), PartSize::KERNELS).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
             let emit_s = t.elapsed().as_secs_f64();
-            let name = recipe.compiled.name.clone();
-            let (file, code, secs) = store.code(&ll, &name).with_context(|| format!("building shape {si} ({name}, region {:?})", r.node.1))?;
-            recipe.compiled.built(&code);
-            let stored = store.recipe(&recipe, file)?;
-            let loaded = Loaded::of(&code, &name, SYM)?;
-            Ok(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded, room)?, stored, emit_s, secs))
+            let name = recipes[0].compiled.name.clone();
+            let (file, code, secs) = store.code(&ll, &name).with_context(|| format!("building shape {} ({name}, region {:?})", f[0], recipes[0].region))?;
+            let loaded = Arc::new(Loaded::of(&code, &name, SYM)?);
+            let kernels = recipes.into_iter().map(|mut recipe| {
+                recipe.compiled.built(&code);
+                let stored = store.recipe(&recipe, file.clone())?;
+                Ok(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded.clone(), room)?, stored))
+            });
+            Ok((kernels.collect::<Result<Vec<_>>>()?, emit_s, secs))
         })?;
         let mut kernels = HashMap::new();
         let mut entry: Vec<super::cache::Stored> = Vec::new();
         // The workers' seconds emitting IR, in `llc`, in `as` and `ld`; the
-        // kernels compiled; the slowest `llc` (its seconds and kernel).
+        // functions compiled; the slowest `llc` (its seconds and function).
         let (mut emit_s, mut spent, mut compiled, mut slowest) = (0f64, crate::transpile::asm::BuildSecs::default(), 0u64, (0f64, 0usize));
-        for (si, ((shape, key), kernel, stored, emit, secs)) in built.into_iter().enumerate() {
+        for (fi, (made, emit, secs)) in built.into_iter().enumerate() {
             emit_s += emit;
             if let Some(s) = secs {
                 compiled += 1;
                 spent.llc += s.llc;
                 spent.link += s.link;
                 if s.llc > slowest.0 {
-                    slowest = (s.llc, si);
+                    slowest = (s.llc, fi);
                 }
             }
-            entry.push(stored);
-            anyhow::ensure!(kernels.insert((shape, key), kernel).is_none(), "two start-room frames of shape {shape:#x}, region {key:?}");
+            for ((shape, key), kernel, stored) in made {
+                entry.push(stored);
+                anyhow::ensure!(kernels.insert((shape, key), kernel).is_none(), "two start-room frames of shape {shape:#x}, region {key:?}");
+            }
         }
         unify(&mut kernels, threads)?;
         store.store(&key, &entry)?;
         let assemble_s = t_asm.elapsed().as_secs_f64();
         let slowest = match compiled {
             0 => String::new(),
-            _ => format!(" (slowest llc {:.2}s, shape {} of {} fused nodes)", slowest.0, slowest.1, refs[slowest.1].fused.len()),
+            _ => format!(" (slowest llc {:.2}s, shape {} of {} fused nodes)", slowest.0, functions[slowest.1][0], size(&functions[slowest.1])),
         };
         eprintln!(
-            "[asm build] {} kernels: trace {trace_s:.2}s, assemble {assemble_s:.2}s ({n_workers} workers' seconds: IR {emit_s:.1}, llc {:.1}, as and ld {:.1}), {compiled} compiled{slowest}, the others' code cached; kernel cache MISS {}, stored; kernel text {:016x}",
+            "[asm build] {} kernels in {} functions: trace {trace_s:.2}s, assemble {assemble_s:.2}s ({n_workers} workers' seconds: IR {emit_s:.1}, llc {:.1}, as and ld {:.1}), {compiled} compiled{slowest}, the others' code cached; kernel cache MISS {}, stored; kernel text {:016x}",
             kernels.len(),
+            functions.len(),
             spent.llc,
             spent.link,
             key.name,
@@ -622,18 +678,33 @@ impl<N: KernelLanes> Registry<N> {
     }
 }
 
+/// The frames `f` of `refs`, with their places.
+pub(crate) fn members<'r, N: KernelLanes>(refs: &'r [LoweredFrame<N>], f: &[usize]) -> Vec<(usize, &'r LoweredFrame<N>)> {
+    f.iter().map(|si| (*si, &refs[*si])).collect()
+}
+
 /// A start room's kernels, by shape and region.
 type Set<N> = HashMap<(u64, Option<Region>), AsmKernel<N>>;
 
-/// `key`'s set as `store` holds it, if it holds all of it: each kernel's files
-/// read, its code loaded and its kernel made on `threads` workers, as a build
-/// makes them, the largest first.
+/// `key`'s set as `store` holds it, if it holds all of it: each function's code
+/// loaded, then each kernel's recipe read and its kernel made, as a build
+/// makes them, on `threads` workers, the largest first.
 fn loaded_set<N: KernelLanes>(store: &super::cache::Store, key: &super::cache::Key, room: &'static Room, threads: usize) -> Result<Option<Set<N>>> {
     let Some(mut set) = store.load(key)? else { return Ok(None) };
-    let made = crate::par::Pool::new(threads).map_mut(&mut set, |k| k.bytes, |_, k| {
-        let Some((recipe, code)) = store.kernel::<N>(k)? else { return Ok(None) };
-        let loaded = Loaded::of(&code, &recipe.compiled.name, SYM)?;
-        Ok(Some(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded, room)?)))
+    let pool = crate::par::Pool::new(threads);
+    let mut names: Vec<String> = set.iter().map(|k| k.code.clone()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let codes = pool.map(names.len(), |i| {
+        let code = store.stored_code(&names[i])?;
+        code.map(|c| Ok((c.text_digest, Arc::new(Loaded::of(&c, &names[i], SYM)?)))).transpose()
+    })?;
+    let Some(codes) = codes.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let codes: HashMap<String, (u64, Arc<Loaded>)> = names.into_iter().zip(codes).collect();
+    let made = pool.map_mut(&mut set, |k| k.bytes, |_, k| {
+        let (text, loaded) = &codes[&k.code];
+        let Some(recipe) = store.stored_recipe::<N>(k, *text)? else { return Ok(None) };
+        Ok(Some(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded.clone(), room)?)))
     })?;
     let n = made.len();
     let Some(kernels) = made.into_iter().collect::<Option<Set<N>>>() else { return Ok(None) };
@@ -645,7 +716,7 @@ fn loaded_set<N: KernelLanes>(store: &super::cache::Store, key: &super::cache::K
 /// run avoids it: a finer region grid (a multiple of 8 px) quarters a
 /// kernel's area. Any other error as it is.
 fn over_budget_advice(e: anyhow::Error, grid: Option<crate::trace::walk::RegionGrid>) -> anyhow::Error {
-    if e.downcast_ref::<crate::transpile::asm::OverBudget>().is_none() {
+    if e.downcast_ref::<OverBudget>().is_none() {
         return e;
     }
     match grid {
@@ -656,23 +727,23 @@ fn over_budget_advice(e: anyhow::Error, grid: Option<crate::trace::walk::RegionG
 }
 
 /// `run`'s start-room set traced and lowered, whatever is cached.
-pub(crate) fn lowered<N: KernelLanes>(run: &crate::settings::Run) -> Result<Vec<crate::trace::lower::LoweredFrame<N>>> {
+pub(crate) fn lowered<N: KernelLanes>(run: &crate::settings::Run) -> Result<Vec<LoweredFrame<N>>> {
     let threads = run.settings.threads();
     N::lower(N::walk(&N::start(run)?, threads).context("tracing the start room")?, threads)
 }
 
-/// One kernel of a start room's set and what building it costs (`bench`).
+/// One function of a start room's set and what building it costs (`bench`).
 pub struct KernelCost {
+    /// Its first kernel's name and region; the kernels it is.
     pub sym: String,
     pub region: Option<Region>,
-    /// The fused graph's nodes, and those the kernel's roots reach.
+    pub kernels: usize,
+    /// Its kernels' fused graphs' nodes, the bodies and the roots they read.
     pub fused_nodes: usize,
-    pub live_nodes: usize,
     pub bodies: usize,
-    /// The distinct roots (the output slots).
     pub roots: usize,
     pub ir_bytes: usize,
-    /// The functions it is cut into (`transpile::asm::PartSize`; 0: whole).
+    /// The parts it is cut into (`transpile::asm::PartSize`; 0: whole).
     pub parts: usize,
     /// Over the budget (`transpile::asm::OverBudget`): its live instructions;
     /// its IR the whole one, not built.
@@ -682,56 +753,57 @@ pub struct KernelCost {
 }
 
 /// THE KERNEL BUILD, measured (`rewrite bench kernels`): `run`'s start-room set
-/// as a build without the cache makes it, each kernel's IR written to `ir`
+/// as a build without the cache makes it, each function's IR written to `ir`
 /// (`<sym>.ll`; one cut into parts also whole, `<sym>.whole.ll`; one over the
 /// budget only whole) and, with `build`, built ONE AT A TIME (`llc`'s wall time
-/// its own); `each` sees every kernel.
+/// its own); `each` sees every function.
 pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::path::Path>, build: bool, mut each: impl FnMut(&KernelCost) -> Result<()>) -> Result<()> {
     let refs = lowered::<N>(run)?;
     if let Some(dir) = ir {
         std::fs::create_dir_all(dir)?;
     }
-    for (si, r) in refs.iter().enumerate() {
-        let ((shape, region), fused, bodies) = (r.node, &r.fused, &r.bodies);
-        let (flat_roots, _) = root_slots(bodies);
-        let sym = kernel_name(shape, si);
-        let whole = || crate::transpile::asm::compile_cut(fused, &flat_roots, SYM, crate::transpile::asm::PartSize::WHOLE).map(|(_, ll)| ll);
-        // As built; a kernel over the budget whole (it is refused).
-        let (ll, refused) = match crate::transpile::asm::compile(fused, &flat_roots, SYM) {
-            Ok((_, ll)) => (ll, None),
-            Err(e) => match e.downcast_ref::<crate::transpile::asm::OverBudget>() {
+    for f in crate::transpile::share::functions(&refs, run.settings.threads())? {
+        let frames = members(&refs, &f);
+        let whole = || N::emit(&frames, PartSize::WHOLE);
+        // As built; a function over the budget whole (it is refused).
+        let ((recipes, ll), refused) = match N::emit(&frames, PartSize::KERNELS) {
+            Ok(built) => (built, None),
+            Err(e) => match e.downcast_ref::<OverBudget>() {
                 Some(o) => (whole()?, Some(o.live)),
-                None => return Err(e.context(format!("emitting shape {si} (region {region:?})"))),
+                None => return Err(e.context(format!("emitting shape {}", f[0]))),
             },
         };
+        let sym = recipes[0].compiled.name.clone();
         let parts = ll.matches(&format!("define internal void @{SYM}.p")).count();
         if let Some(dir) = ir {
             std::fs::write(dir.join(format!("{sym}{}.ll", if refused.is_some() { ".whole" } else { "" })), &ll)?;
             if parts > 0 {
-                std::fs::write(dir.join(format!("{sym}.whole.ll")), whole()?)?;
+                std::fs::write(dir.join(format!("{sym}.whole.ll")), whole()?.1)?;
             }
         }
-        let llc = (build && refused.is_none()).then(|| crate::transpile::asm::build(&ll, &sym).map(|(_, secs)| secs.llc).with_context(|| format!("building shape {si}"))).transpose()?;
-        let live_nodes = fused.reachable(&flat_roots).iter().filter(|x| **x).count();
-        each(&KernelCost { sym, region, fused_nodes: fused.len(), live_nodes, bodies: bodies.len(), roots: flat_roots.len(), ir_bytes: ll.len(), parts, refused, llc })?;
+        let llc = (build && refused.is_none()).then(|| crate::transpile::asm::build(&ll, &sym).map(|(_, secs)| secs.llc).with_context(|| format!("building {sym}"))).transpose()?;
+        let sum = |of: fn(&Recipe<N>) -> usize| recipes.iter().map(of).sum();
+        let (fused_nodes, bodies, roots) = (sum(|r| r.fused_nodes), sum(|r| r.bodies.len()), sum(|r| r.compiled.n_roots));
+        each(&KernelCost { sym, region: recipes[0].region, kernels: f.len(), fused_nodes, bodies, roots, ir_bytes: ll.len(), parts, refused, llc })?;
     }
     Ok(())
 }
 
 /// THE KERNELS' CODE, fingerprinted (`rewrite estimate kernels`): `run`'s
-/// start-room set traced, lowered and emitted as a build does (but each under
-/// its own name), not built (so no toolchain in it): its kernels, and their
-/// IR's digest in key order.
+/// start-room set traced, lowered and emitted as a build does, not built (so
+/// no toolchain in it): its kernels, and a digest of its functions, each its
+/// IR, its kernels' places in the set and their error's logic.
 pub(crate) fn ir_digest<N: KernelLanes>(run: &crate::settings::Run) -> Result<(usize, u64)> {
     use crate::storage::bench::bytes_hash;
-    let mut refs = lowered::<N>(run)?;
+    let refs = lowered::<N>(run)?;
+    let mut functions = crate::transpile::share::functions(&refs, run.settings.threads())?;
     let pool = crate::par::Pool::new(run.settings.threads()).stack(128 * 1024 * 1024);
-    let mut irs = pool.map_mut(&mut refs, |r| r.fused.len() as u64, |si, r| {
-        let (_, ll) = crate::transpile::asm::compile(&r.fused, &root_slots(&r.bodies).0, &kernel_name(r.node.0, si))?;
-        Ok((r.node, bytes_hash(ll.len() as u64, ll.as_bytes())))
+    let irs = pool.map_mut(&mut functions, |f| refs[f[0]].fused.len() as u64, |_, f| {
+        let (recipes, ll) = N::emit(&members(&refs, f), PartSize::KERNELS)?;
+        let kernels: Vec<_> = recipes.iter().map(|r| (&r.compiled.name, r.region.map(|r| (r.ix, r.iy)), &r.error)).collect();
+        Ok(bytes_hash(bytes_hash(ll.len() as u64, ll.as_bytes()), &bincode::serialize(&kernels)?))
     })?;
-    irs.sort_unstable();
-    Ok((irs.len(), irs.iter().fold(0, |h, (_, ir)| bytes_hash(h, &ir.to_le_bytes()))))
+    Ok((refs.len(), irs.iter().fold(0, |h, ir| bytes_hash(h, &ir.to_le_bytes()))))
 }
 
 /// A kernel set's text, fingerprinted: each kernel's (shape, region) and
@@ -819,8 +891,8 @@ impl<N: KernelLanes> AsmKernel<N> {
     /// The kernel of `recipe`, its code `loaded`, in `room`: its
     /// accumulator templates, its bodies on their slots with what each reads
     /// at emission (`emit::Plan`), the earlier bodies each repeats.
-    fn of(recipe: Recipe<N>, loaded: Loaded, room: &'static Room) -> Result<AsmKernel<N>> {
-        let Recipe { shape: recipe_shape, compiled, fused_nodes, may_unknown, bodies, outcomes, .. } = recipe;
+    fn of(recipe: Recipe<N>, loaded: Arc<Loaded>, room: &'static Room) -> Result<AsmKernel<N>> {
+        let Recipe { shape: recipe_shape, compiled, fused_nodes, may_unknown, bodies, error, outcomes, .. } = recipe;
         let acc_templates: Vec<AccTemplate<N>> = outcomes.iter().map(|o| AccTemplate::of(o.template(room))).collect();
         let off = |s: u32| compiled.root_offsets[s as usize] as usize;
         let kind = |s: u32| compiled.root_kinds[s as usize];
@@ -862,7 +934,7 @@ impl<N: KernelLanes> AsmKernel<N> {
             // (`emit::miss_key`).
             key_fields.sort_unstable_by_key(|f| f.cell());
             let arc = ArcSlots { roots: b.arc.0.map(|s| (off(s), kind(s))), fin: b.arc.1 };
-            asm_bodies.push(AsmBody { outcome: b.outcome, splits: b.splits, fields, error_off: off(b.error), live_off: off(b.live) });
+            asm_bodies.push(AsmBody { outcome: b.outcome, splits: b.splits, fields, live_off: off(b.live) });
             reads.push(emit::BodyReads { outcome: b.outcome, shape: t.shape_hash, key_fields, arc, pos: None });
         }
         for (b, rd) in asm_bodies.iter().zip(reads.iter_mut()) {
@@ -874,7 +946,7 @@ impl<N: KernelLanes> AsmKernel<N> {
         let class: Vec<usize> = acc_templates.iter().map(|a| acc_templates.iter().position(|b| a.shape_hash == b.shape_hash && a.uniform == b.uniform).expect("itself")).collect();
         let dups = dup_refs(&asm_bodies, &reads, &class);
         let plan = emit::Plan::of(&reads);
-        Ok(AsmKernel { loaded, compiled, bodies: asm_bodies, dups, plan, acc_templates, body_cols: Vec::new(), fused_nodes, room })
+        Ok(AsmKernel { loaded, compiled, bodies: asm_bodies, error, dups, plan, acc_templates, body_cols: Vec::new(), fused_nodes, room })
     }
 }
 
@@ -1059,8 +1131,12 @@ pub(crate) fn registry<N: KernelLanes>(run: &crate::settings::Run) -> Registry<N
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::abstraction::Level;
+    use crate::settings::{Run, Settings};
     use crate::trace::walk::RegionGrid;
-    use crate::transpile::asm::OverBudget;
+    use crate::transpile::asm::{compile_and_load, Read, Root};
+    use celeste_core::pico8_num::Pico8Num as P8;
 
     /// A kernel refused for its size names the grid that makes it smaller,
     /// or says there is none; any other error passes unchanged.
@@ -1072,5 +1148,87 @@ mod tests {
         assert!(refused(Some(RegionGrid { px: 8, speed: 6 })).contains("no finer one"));
         let other = super::over_budget_advice(anyhow::anyhow!("llc failed"), Some(RegionGrid { px: 16, speed: 6 }));
         assert_eq!(format!("{other:#}"), "llc failed");
+    }
+
+    /// A LANE IS DECLINED EXACTLY WHERE A BODY IS LIVE AND IN ERROR: every
+    /// kernel of rooms (1,0) and (4,2) that random play reaches, on the rows it
+    /// reaches and on those rows with a cell or two changed (a pin broken, the
+    /// player past its region or its speed), against its graph's `live` and
+    /// `error`, compiled body by body.
+    #[test]
+    #[ignore = "slow, ./check.sh t2 runs it: two rooms' kernels traced and compiled, ~5 s"]
+    fn a_lane_is_declined_where_a_body_is_live_and_in_error() {
+        let mut seed = 7u64;
+        let mut below = move |n: usize| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (seed >> 33) as usize % n
+        };
+        for room in [(1, 0), (4, 2)] {
+            let run = Run::new(&Settings { room, ..Default::default() }, Level::EXACT);
+            let grid = run.settings.region_grid().expect("a grid");
+            let mut reached: std::collections::BTreeMap<(u64, Option<Region>), Vec<Vec<AV<P8>>>> = Default::default();
+            let mut eng = crate::engines::reference::ReferenceEngine::<P8>::new(&run.settings).expect("the reference engine");
+            for _ in 0..6 {
+                let mut row = eng.initial().expect("the start");
+                for _ in 0..90 {
+                    // A right or left, a jump, a dash now and then.
+                    let byte = [1u8, 2, 2, 2][below(4)] | [0, 16, 16, 32][below(4)] | [0, 4, 8][below(3)];
+                    let Ok(mut next) = eng.step(&row, byte) else { break };
+                    row = next.swap_remove(below(next.len()));
+                    let cell = crate::storage::cells::block_cells(&row).expect("cells")[0];
+                    let region = Some(cell).filter(|_| !row.player_objects().is_empty()).and_then(|c| crate::storage::cells::region_of(grid, c));
+                    let mut view = row.clone();
+                    view.widen_to(run.level);
+                    reached.entry((row.shape_hash(), region)).or_default().push(view.cols.iter().map(|c| c.at(0)).collect());
+                }
+            }
+            let refs = lowered::<P8>(&run).expect("lowered");
+            let kernels = build_on_thread::<P8>(&run, crate::compiled::cache::Store::default()).expect("the kernels").kernels;
+            let (mut ran, mut declined, mut taken) = (0, 0, 0);
+            for (key, rows) in reached {
+                let (Some(k), Some(f)) = (kernels.get(&key), refs.iter().find(|f| f.node == key)) else { continue };
+                ran += 1;
+                let may = |node| Root { node, read: Read::May };
+                let roots: Vec<Root> = f.bodies.iter().flat_map(|b| [may(b.roots.live), may(b.roots.error)]).collect();
+                let (c, l) = compile_and_load(&f.fused, &roots, "bodies").expect("compiled");
+                let mut lanes: Vec<Vec<AV<P8>>> = Vec::new();
+                for row in rows {
+                    lanes.push(row.clone());
+                    for _ in 0..7 {
+                        let mut row = row.clone();
+                        for _ in 0..1 + below(2) {
+                            let cell = k.compiled.input_cells[below(k.compiled.input_cells.len())] as usize;
+                            let by = P8::from_i16([1, -1, 3, -8, 40, -300][below(6)]);
+                            let add = |x: P8| celeste_core::arith::Arithmetic::add(x, by).unwrap_or(x);
+                            row[cell] = match row[cell] {
+                                AV::Num(x) => AV::Num(add(x)),
+                                AV::Ival(a, b) => AV::Ival(add(a), add(b)),
+                                AV::Bool(b) => AV::Bool(!b),
+                                other => other,
+                            };
+                        }
+                        lanes.push(row);
+                    }
+                }
+                let env = CollisionEnv { room: run.room() };
+                for (at, rows) in lanes.chunks(16).enumerate() {
+                    let s = at % SLICES;
+                    let out = crate::compiled::asm_tests::call::<P8>(&c, &l, rows, Some(&env));
+                    let want = (0..f.bodies.len()).fold(0, |m, b| {
+                        let at = |r: usize| P8::may(&out, 0, c.root_offsets[r] as usize);
+                        m | at(2 * b) & at(2 * b + 1)
+                    });
+                    let out = crate::compiled::asm_tests::call::<P8>(&k.compiled, &k.loaded, rows, Some(&env));
+                    let mut masks = vec![Masks([0x5555; SLICES]); k.error.slots as usize];
+                    k.keep_leaves(&out, 0, s, &mut masks);
+                    let got = k.declined(&mut masks).0[s];
+                    assert_eq!(got, want, "room {room:?} {key:x?}: the lanes declined");
+                    let valid = (1u32 << rows.len()) - 1;
+                    declined += (got as u32 & valid).count_ones();
+                    taken += (!got as u32 & valid).count_ones();
+                }
+            }
+            assert!(ran >= 10 && declined > 500 && taken > 500, "room {room:?}: {ran} kernels, {declined} lanes declined, {taken} not");
+        }
     }
 }

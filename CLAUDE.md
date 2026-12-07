@@ -262,14 +262,14 @@ room's shapes at startup, specializes them for the level, emits them as
 LLVM IR and builds them with `llc -O2` (exactly `transpile::asm::jit::LLC_FLAGS`;
 no opt passes), `as` and `ld -shared`, loaded with dlopen. What runs is what the tracer makes of this
 checkout's Lua. The kernel cache (`compiled::cache`, `/var/tmp/celeste-kernels`; files hash-checked) builds
-nothing twice: a kernel's CODE is kept by its IR and the
+nothing twice: a function's CODE (the kernels of regions nearly alike are one: `transpile::share`) is kept by its IR and the
 toolchain (llc's version and flags, as, ld), whatever traced it, and a SET (at the exact
 level also its walk, which level -1 reads) by what its
 trace is a function of: the kernel sources (`crates/`, `lua/`, `cart/` and the
 manifests; `./check.sh all` keys on every source file), the profile, and the walk's start
 (`trace::start`: the program, the start state, the level, the region grid - no other
 setting, so 100% loads any%'s set). The `[asm build]` line says HIT or MISS,
-and how many kernels it compiled.
+and how many functions it compiled.
 
 ## The commands
 

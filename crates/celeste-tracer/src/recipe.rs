@@ -18,9 +18,10 @@ use crate::settings::Run;
 use crate::trace::lower::{LoweredFrame, Walked};
 use crate::trace::start::Start;
 use crate::trace::walk::Region;
-use crate::transpile::asm::{Compiled, SYM};
+use crate::transpile::asm::{Compiled, PartSize, Read, Root, SYM};
 use crate::transpile::garith::GraphArith;
-use crate::transpile::graph::Ty;
+use crate::transpile::gates::{Gates, Plane};
+use crate::transpile::graph::{NodeId, Ty};
 use crate::transpile::kernel::OutField;
 
 /// An arithmetic whose kernels this crate builds: the generic build
@@ -33,9 +34,10 @@ pub trait Traced: GraphArith {
     fn walk(start: &Start<Self>, threads: usize) -> Result<Walked<Self>>;
     /// A walk's frames lowered (`trace::lower`).
     fn lower(walked: Walked<Self>, threads: usize) -> Result<Vec<LoweredFrame<Self>>>;
-    /// The set's `si`-th frame as a kernel: its recipe, its code's fields
-    /// still to come (`Compiled::built`), and its IR (`emit_one_shape`).
-    fn emit(r: &LoweredFrame<Self>, si: usize) -> Result<(Recipe<Self>, String)>;
+    /// The kernels of `frames` (with their places in the set) as ONE FUNCTION
+    /// (`transpile::share`): their recipes, the code's fields still to come
+    /// (`Compiled::built`), and its IR, cut into parts by `cut`.
+    fn emit(frames: &[(usize, &LoweredFrame<Self>)], cut: PartSize) -> Result<(Vec<Recipe<Self>>, String)>;
 }
 
 macro_rules! traced {
@@ -50,8 +52,8 @@ macro_rules! traced {
             fn lower(walked: Walked<Self>, threads: usize) -> Result<Vec<LoweredFrame<Self>>> {
                 crate::trace::lower::lower(walked, threads)
             }
-            fn emit(r: &LoweredFrame<Self>, si: usize) -> Result<(Recipe<Self>, String)> {
-                emit_one_shape(r, si)
+            fn emit(frames: &[(usize, &LoweredFrame<Self>)], cut: PartSize) -> Result<(Vec<Recipe<Self>>, String)> {
+                emit_function(frames, cut)
             }
         }
     )*};
@@ -82,6 +84,9 @@ pub struct Recipe<N: Arithmetic> {
     /// (`AsmField::may_unknown`)?
     pub may_unknown: Vec<bool>,
     pub bodies: Vec<BodySlots>,
+    /// Where a lane is in error, its leaves lane masks' byte offsets in the
+    /// output buffer.
+    pub error: Gates<u32>,
     /// Per outcome, its rows' template (`AccTemplate::own`).
     pub outcomes: Vec<Outcome<N>>,
 }
@@ -94,7 +99,6 @@ pub struct BodySlots {
     pub splits: Vec<u8>,
     /// Per stored field, its cell and slot.
     pub fields: Vec<(u32, u32)>,
-    pub error: u32,
     pub live: u32,
     /// The transfer roots' slots (`ArcRoots::nodes`' order), and `fin`.
     pub arc: ([u32; 2 * crate::transpile::kernel::AxisRoots::N], bool),
@@ -144,18 +148,31 @@ impl<N: Arithmetic> Outcome<N> {
 }
 
 /// A lowered frame's OUTPUT SLOTS: one per DISTINCT root node of its
-/// bodies, numbered by first appearance in their roots in the kernel's
-/// order (`Roots::flat`); and each root's slot.
-pub fn root_slots(bodies: &[crate::transpile::kernel::Body]) -> (Vec<crate::transpile::graph::NodeId>, HashMap<crate::transpile::graph::NodeId, u32>) {
-    let mut flat_roots = Vec::new();
-    let mut slot_of = HashMap::new();
-    for n in bodies.iter().flat_map(|b| b.roots.flat()) {
-        slot_of.entry(n).or_insert_with(|| {
-            flat_roots.push(n);
-            flat_roots.len() as u32 - 1
-        });
+/// bodies' rows and lives, numbered by first appearance; and each root's slot.
+fn root_slots(bodies: &[crate::transpile::kernel::Body]) -> (Vec<Root>, HashMap<NodeId, u32>) {
+    let mut roots = Roots::default();
+    for b in bodies {
+        b.roots.row().into_iter().for_each(|node| roots.add(Root { node, read: Read::Row }));
+        roots.add(Root { node: b.roots.live, read: Read::May });
     }
-    (flat_roots, slot_of)
+    (roots.roots, roots.at)
+}
+
+/// Distinct roots, each read as any of its readers does.
+#[derive(Default)]
+struct Roots {
+    roots: Vec<Root>,
+    at: HashMap<NodeId, u32>,
+}
+
+impl Roots {
+    fn add(&mut self, r: Root) {
+        let at = *self.at.entry(r.node).or_insert(self.roots.len() as u32);
+        match self.roots.get_mut(at as usize) {
+            Some(root) => root.read = root.read.max(r.read),
+            None => self.roots.push(r),
+        }
+    }
 }
 
 /// The name of the kernel of shape `shape` built from the set's `si`-th
@@ -164,47 +181,65 @@ pub fn kernel_name(shape: u64, si: usize) -> String {
     format!("kernel_k{shape:016x}_{si}")
 }
 
-/// ONE lowered frame (the set's `si`-th) as its kernel's recipe and IR.
-fn emit_one_shape<N: GraphArith>(r: &LoweredFrame<N>, si: usize) -> Result<(Recipe<N>, String)> {
-    use crate::transpile::graph::NodeId;
-    let ((shape, region), fused, bodies) = (r.node, &r.fused, &r.bodies);
-    let (flat_roots, slot_of) = root_slots(bodies);
-    let slot = |n: NodeId| slot_of[&n];
-    let (mut compiled, ll) = crate::transpile::asm::compile(fused, &flat_roots, SYM).with_context(|| format!("assembling shape {si} (hash {shape:#x}, region {region:?}: {} fused nodes, {} bodies)", fused.len(), bodies.len()))?;
-    compiled.name = kernel_name(shape, si);
-    // Which fused nodes read the canonical output unknown (`may_unknown`).
-    let reads_unknown_output: Vec<bool> = {
-        let mut out = vec![false; fused.len()];
-        for n in 0..fused.len() {
-            let node = fused.get(n as NodeId);
-            out[n] = node.op == crate::transpile::graph::Op::UnknownBool(crate::transpile::graph::Unknown::Output) || node.args.iter().any(|a| out[*a as usize]);
+/// THE KERNELS OF `frames` AS ONE FUNCTION: their recipes and its IR. It
+/// stores every root any of them has; each recipe's slots are its own roots',
+/// where the function puts them.
+fn emit_function<N: GraphArith>(frames: &[(usize, &LoweredFrame<N>)], cut: PartSize) -> Result<(Vec<Recipe<N>>, String)> {
+    let (graph, maps) = crate::transpile::share::one_graph(&frames.iter().map(|f| f.1).collect::<Vec<_>>())?;
+    let slots: Vec<_> = frames.iter().map(|(_, f)| root_slots(&f.bodies)).collect();
+    let mut roots = Roots::default();
+    for (((_, f), (own, _)), map) in frames.iter().zip(&slots).zip(&maps) {
+        own.iter().for_each(|r| roots.add(Root { node: map[r.node as usize], ..*r }));
+        for (n, plane) in &f.error.leaves {
+            roots.add(Root { node: map[*n as usize], read: if *plane == Plane::May { Read::May } else { Read::Logic } });
         }
-        out
-    };
-    let mut slots = Vec::with_capacity(bodies.len());
-    for b in bodies {
-        let cells = &r.outcomes[b.outcome].0;
-        anyhow::ensure!(cells.len() == b.roots.fields.len(), "shape {si} outcome {}: {} outputs vs {} field roots", b.outcome, cells.len(), b.roots.fields.len());
-        // Every body computes its transfer (the rotation graph needs it).
-        let a = b.roots.arc.ok_or_else(|| anyhow::anyhow!("shape {si} outcome {}: no transfer roots", b.outcome))?;
-        slots.push(BodySlots {
-            outcome: b.outcome,
-            splits: b.splits.clone(),
-            fields: cells.iter().zip(&b.roots.fields).map(|(&cell, &n)| (cell, slot(n))).collect(),
-            error: slot(b.roots.error),
-            live: slot(b.roots.live),
-            arc: (a.nodes().map(slot), a.fin),
+    }
+    let (compiled, ll) = crate::transpile::asm::compile_cut(&graph, &roots.roots, SYM, cut).with_context(|| {
+        let whose: Vec<String> = frames.iter().map(|(si, f)| format!("{si} (hash {:#x}, region {:?}: {} fused nodes, {} bodies)", f.node.0, f.node.1, f.fused.len(), f.bodies.len())).collect();
+        format!("assembling shape {}", whose.join(" and shape "))
+    })?;
+    // Which nodes read the canonical output unknown (`may_unknown`).
+    let mut reads_unknown_output = vec![false; graph.len()];
+    for n in 0..graph.len() {
+        let node = graph.get(n as NodeId);
+        reads_unknown_output[n] = node.op == crate::transpile::graph::Op::UnknownBool(crate::transpile::graph::Unknown::Output) || node.args.iter().any(|a| reads_unknown_output[*a as usize]);
+    }
+    let mut recipes = Vec::with_capacity(frames.len());
+    for ((&(si, f), (own, slot_of)), map) in frames.iter().zip(&slots).zip(&maps) {
+        let (shape, region) = f.node;
+        let slot = |n: NodeId| slot_of[&n];
+        let mut bodies = Vec::with_capacity(f.bodies.len());
+        for b in &f.bodies {
+            let cells = &f.outcomes[b.outcome].0;
+            anyhow::ensure!(cells.len() == b.roots.fields.len(), "shape {si} outcome {}: {} outputs vs {} field roots", b.outcome, cells.len(), b.roots.fields.len());
+            // Every body computes its transfer (the rotation graph needs it).
+            let a = b.roots.arc.ok_or_else(|| anyhow::anyhow!("shape {si} outcome {}: no transfer roots", b.outcome))?;
+            bodies.push(BodySlots {
+                outcome: b.outcome,
+                splits: b.splits.clone(),
+                fields: cells.iter().zip(&b.roots.fields).map(|(&cell, &n)| (cell, slot(n))).collect(),
+                live: slot(b.roots.live),
+                arc: (a.nodes().map(slot), a.fin),
+            });
+        }
+        // A boolean slot's `must` plane is at +0, its `may` (a decided one's
+        // both) at +2.
+        let leaves = f.error.leaves.iter().map(|(n, plane)| {
+            let r = roots.at[&map[*n as usize]] as usize;
+            compiled.root_offsets[r] + if *plane == Plane::May || compiled.decided[r] { 2 } else { 0 }
+        });
+        let nodes: Vec<NodeId> = own.iter().map(|r| map[r.node as usize]).collect();
+        recipes.push(Recipe {
+            shape,
+            region,
+            compiled: Compiled { name: kernel_name(shape, si), ..compiled.with_roots(nodes.iter().map(|n| roots.at[n] as usize)) },
+            forks: f.forks,
+            fused_nodes: f.fused.len(),
+            may_unknown: nodes.iter().map(|n| reads_unknown_output[*n as usize]).collect(),
+            bodies,
+            error: Gates { leaves: leaves.collect(), gates: f.error.gates.clone(), slots: f.error.slots, declines: f.error.declines },
+            outcomes: f.outcomes.iter().map(|o| o.1.clone()).collect(),
         });
     }
-    let recipe = Recipe {
-        shape,
-        region,
-        compiled,
-        forks: r.forks,
-        fused_nodes: fused.len(),
-        may_unknown: flat_roots.iter().map(|n| reads_unknown_output[*n as usize]).collect(),
-        bodies: slots,
-        outcomes: r.outcomes.iter().map(|o| o.1.clone()).collect(),
-    };
-    Ok((recipe, ll))
+    Ok((recipes, ll))
 }

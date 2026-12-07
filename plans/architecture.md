@@ -47,8 +47,9 @@ crates/celeste-tracer   the tracer, from the Lua to a kernel set's recipes   dep
                         split pass), widen, error, walk (the lattice walk),
                         shapes, lower, block (blocks <-> the heap), cart
   transpile/            graph IR, eval (the one abstract evaluation), garith,
-                        lowering, asm (the LLVM IR emitter and its doubles,
-                        call-outs, jit)
+                        lowering, gates (a kernel's error, outside its code),
+                        share (which kernels are one function), asm (the LLVM
+                        IR emitter and its doubles, call-outs, jit)
   recipe, settings      what a kernel's build leaves; the run's settings (flags);
                         par, game_runner
 celeste-rust (src/)
@@ -118,10 +119,11 @@ reference for semantics only.
    converter, so their rows key alike.
 3. **The kernel set** (`compiled::asm_kernel::Registry`): one assembled
    kernel per (shape, region), built at startup (LLVM IR, `llc`, `as`,
-   `ld`) and loaded with dlopen. Nothing is checked in; what runs is what
+   `ld`) and loaded with dlopen; the kernels of nearby regions are often one
+   function ("Shared code", below). Nothing is checked in; what runs is what
    the tracer makes of this checkout's Lua. Nothing is built twice: the
    KERNEL CACHE (`compiled::cache`, `/var/tmp/celeste-kernels`) keeps
-   - a kernel's CODE by its IR's text and the toolchain (`llc`'s version and
+   - a function's CODE by its IR's text and the toolchain (`llc`'s version and
      flags, `as`, `ld`), so one IR is compiled once, whatever traced it;
    - a SET (its kernels' recipes and code) by what its trace is a function
      of: the tracer's crate and those below it (build.rs), the build profile,
@@ -137,7 +139,7 @@ reference for semantics only.
      the others load it.
 
    An edit to `src/` loads the set again; one to the tracer traces it and
-   compiles the kernels whose IR changed (the `[asm build]` line says HIT or
+   compiles the functions whose IR changed (the `[asm build]` line says HIT or
    MISS, and how many it compiled).
 
 To the outer loop a state is opaque: `(shape, key, cell)`.
@@ -203,11 +205,19 @@ own outcome (`Frame::raise`): every lane ends in exactly one outcome. It
 fires only where a merge loses a correlation (a spring on a fall floor) and
 is not reachable concretely.
 
-**The kernel**: the compute graph with every fork resolved, per body two
-masks, `live` and `error`; a lane emits where `live and not error`.
-Unknown `live` reads as live (over-approximate); unknown `error` reads as
-error: a declined lane is a FATAL `KERNEL COVERAGE GAP`. There is no
+**The kernel**: the compute graph with every fork resolved; per body its
+row and a mask, `live`, the lanes it emits. Unknown `live` reads as live
+(over-approximate). A lane live and in `error` on a body (unknown `error`
+reads as error) is DECLINED: a FATAL `KERNEL COVERAGE GAP`. There is no
 fallback to the interpreter.
+
+**The error is logic outside the code** (`transpile::gates`). A decline ends
+the run, so a kernel owes one mask: where ANY body is live and in error. The
+and-or logic that says so (half of room (3,0)'s nodes, three quarters of
+(6,1)'s) is a list of GATES; the kernel computes and stores their leaves (the
+comparisons), and `AsmKernel::declined` runs the gates over a batch's masks,
+32 slices at once, after the batch is emitted: a lane in error is emitted
+before it is found, and the run ends either way.
 
 **The lattice walk** (`trace::walk::room_constant_lattice`) walks (shape,
 region) nodes from the start in parallel rounds, traced against the
@@ -251,28 +261,37 @@ restriction is in error by the restriction's own check.
 
 **The kernels' code** (`transpile::asm`): the fused graph as LLVM IR
 (`asm::llvm`: `<16 x i32>` lanes, the doubles' `<8 x double>` over two
-halves, booleans as `<N x i1>` planes), built by `llc -O2` with a fixed
+halves; a three-valued boolean two `<N x i1>` planes, where it MUST hold and
+where it MAY, so `and` and `or` are one operation a plane and a decided one is
+one plane), built by `llc -O2` with a fixed
 flag list (`jit::LLC_FLAGS`, each flag's reason there; no IR passes), its
 text scanned for a fused multiply-add or an MXCSR write, then GNU `as` and
-`ld -shared`. Decided mask planes fold at emission (bit identities);
-`/2^s` and `%2^m` are inline; value numbering, scheduling, register
-allocation and the peephole are `llc`'s. The kernels are 1-3% of a hot
-frame's instructions; the rest is emission and storage. The hand-written
-backend it replaced: plans/lessons.md.
+`ld -shared`. `/2^s` and `%2^m` are inline; the other divisions, `sin` and the
+map's look-ups are CALL-OUTS, which clobber every vector register, so a kernel
+makes them first, in rounds, their results in a buffer (`llvm::schedule`).
+Value numbering, instruction scheduling, register allocation and the peephole
+are `llc`'s. The hand-written backend it replaced: plans/lessons.md.
 
-**`llc`'s cost is bounded by the kernel's size** (`asm::llvm::parts`):
-whole, it grows superlinearly past ~40k fused nodes (the register
-allocator, machine scheduler and stack-slot colouring over one block with
-thousands of shared values live), so a body past 32k live instructions is
-CUT into functions of ~8k called in order, a value one part defines and a
-later one reads stored past the roots in the output buffer (each part to
-`llc` a small kernel: linear, ~0.43 G instructions of `llc` per thousand),
+**Shared code** (`transpile::share`): the regions of one shape compute mostly
+the same things (of the instructions of room (1,0)'s 102 kernels, 9% are
+distinct), so a shape's kernels are grouped into FUNCTIONS: from the largest,
+each joins the function it adds the least to, while that stays within 25% of
+every kernel in it. A function computes the roots of all of them; a kernel's
+lanes read its own.
+
+**`llc` sees small functions** (`asm::llvm::parts`): its cost grows faster
+than a function's size (the register allocator and the machine scheduler over
+one block with hundreds of shared values live), so a body past 768 live
+instructions is CUT into parts of ~512 called in order, a value one part
+defines and a later one reads stored past the roots in the output buffer (in
+whole functions it was a spill: half of `llc`'s time on room (3,0), for 5% more
+instructions executed at the same speed),
 and a body past 500k is REFUSED before `llc` runs (`OverBudget`: a finer
 `--region` grid makes smaller kernels). The cut is bit-exact by
 construction (the parts' instructions are the body's, read back from the
 emitter's text) and checked: every `asm::tests` kernel also runs cut into
 parts of one instruction. `[asm build]` names the slowest `llc`; `rewrite
-bench kernels` measures a set's, kernel by kernel.
+bench kernels` measures a set's, function by function.
 
 ## Keys
 

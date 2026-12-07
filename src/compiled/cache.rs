@@ -1,7 +1,8 @@
 //! THE KERNEL CACHE: nothing is traced or compiled twice. Four kinds of file,
 //! each named by a 128-bit hash of all it is a function of:
 //!
-//! - A kernel's CODE (`.code`): its IR and the toolchain, so one IR is compiled
+//! - A function's CODE (`.code`; the kernels of several regions may be one:
+//!   `transpile::share`): its IR and the toolchain, so one IR is compiled
 //!   once, whatever traced it.
 //! - A kernel's RECIPE (`.recipe`): its own bytes.
 //! - A SET (`.set`): its kernels' recipes and code by name, named by all its
@@ -30,7 +31,7 @@ use celeste_tracer::trace::start::Start;
 use celeste_tracer::transpile::asm::{self, BuildSecs, Code};
 
 /// The files' format: a change of `Recipe` or of a file's layout bumps it.
-pub(crate) const KERNEL_CACHE_FORMAT: u32 = 7;
+pub(crate) const KERNEL_CACHE_FORMAT: u32 = 8;
 
 /// The files' total size past which the least recently used go: room for
 /// many big sets (an object room's is 1.3 GB; at 4 GB, processes evicted each
@@ -62,7 +63,7 @@ pub(crate) struct Key {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Stored {
     recipe: String,
-    code: String,
+    pub(crate) code: String,
     pub(crate) bytes: u64,
 }
 
@@ -139,7 +140,8 @@ impl Store {
         Ok((name, code, Some(secs)))
     }
 
-    fn stored_code(&self, name: &str) -> Result<Option<Code>> {
+    /// The code `name`, if it is stored.
+    pub(crate) fn stored_code(&self, name: &str) -> Result<Option<Code>> {
         let Some(mut so) = self.read(&format!("{name}.code"))? else { return Ok(None) };
         let frame = so.split_off(so.len() - 4);
         let digest = so.split_off(so.len() - 8);
@@ -173,12 +175,13 @@ impl Store {
         }
     }
 
-    /// A kernel of a stored set (`None`: a file of it is gone).
-    pub(crate) fn kernel<N: KernelLanes>(&self, k: &Stored) -> Result<Option<(Recipe<N>, Code)>> {
+    /// The recipe of a stored set's kernel, its code's text `text` (`None`:
+    /// its file is gone).
+    pub(crate) fn stored_recipe<N: KernelLanes>(&self, k: &Stored, text: u64) -> Result<Option<Recipe<N>>> {
         let file = format!("{}.recipe", k.recipe);
-        let (Some(recipe), Some(code)) = (self.read(&file)?, self.stored_code(&k.code)?) else { return Ok(None) };
+        let Some(recipe) = self.read(&file)? else { return Ok(None) };
         match bincode::deserialize::<Recipe<N>>(&recipe) {
-            Ok(recipe) if recipe.compiled.text_digest == code.text_digest => Ok(Some((recipe, code))),
+            Ok(recipe) if recipe.compiled.text_digest == text => Ok(Some(recipe)),
             _ => Ok(self.damaged(&file)),
         }
     }
