@@ -792,7 +792,7 @@ pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::
 /// THE KERNELS' CODE, fingerprinted (`rewrite estimate kernels`): `run`'s
 /// start-room set traced, lowered and emitted as a build does, not built (so
 /// no toolchain in it): its kernels, and a digest of its functions, each its
-/// kernels' places in the set and its IR.
+/// IR, its kernels' places in the set and their error's logic.
 pub(crate) fn ir_digest<N: KernelLanes>(run: &crate::settings::Run) -> Result<(usize, u64)> {
     use crate::storage::bench::bytes_hash;
     let refs = lowered::<N>(run)?;
@@ -800,8 +800,8 @@ pub(crate) fn ir_digest<N: KernelLanes>(run: &crate::settings::Run) -> Result<(u
     let pool = crate::par::Pool::new(run.settings.threads()).stack(128 * 1024 * 1024);
     let irs = pool.map_mut(&mut functions, |f| refs[f[0]].fused.len() as u64, |_, f| {
         let (recipes, ll) = N::emit(&members(&refs, f), PartSize::KERNELS)?;
-        let names: String = recipes.iter().map(|r| format!("{} {:?}\n", r.compiled.name, r.region)).collect();
-        Ok(bytes_hash(bytes_hash(ll.len() as u64, ll.as_bytes()), names.as_bytes()))
+        let kernels: Vec<_> = recipes.iter().map(|r| (&r.compiled.name, r.region.map(|r| (r.ix, r.iy)), &r.error)).collect();
+        Ok(bytes_hash(bytes_hash(ll.len() as u64, ll.as_bytes()), &bincode::serialize(&kernels)?))
     })?;
     Ok((refs.len(), irs.iter().fold(0, |h, ir| bytes_hash(h, &ir.to_le_bytes()))))
 }
