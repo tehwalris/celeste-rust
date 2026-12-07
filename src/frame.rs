@@ -236,10 +236,9 @@ fn checkpoint<N: Rem>(dir: &Path, frame: u32, wave: &crate::storage::wave::Wave<
     ensure!(u16::try_from(frame).is_ok(), "frame {frame}: past a u16 layer");
     let mut lap = Lap::start();
     let path = layer::frame_path(dir, frame);
-    let meta = layer::FrameMeta { frame, shapes: &wave.shapes, keys: &wave.keys, emitted };
-    stats.set(S::FrameBytes, layer::write_frame(&path, &meta, &wave.frontier, &wave.wins, s.threads())?);
+    stats.set(S::FrameBytes, layer::write_frame(&path, frame, wave, emitted, s.threads())?);
     stats.lap(S::CkptFile, &mut lap);
-    layer::check_frame_file(&path, &wave.frontier, &wave.wins, s.threads())?;
+    layer::check_frame_file(&path, wave, s.threads())?;
     stats.lap(S::CkptCheck, &mut lap);
     stats.set(S::Ckpt, stats.get(S::CkptFile) + stats.get(S::CkptCheck));
     Ok(())

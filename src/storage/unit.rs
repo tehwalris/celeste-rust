@@ -76,10 +76,6 @@ impl<N: Arithmetic> RowBuf<N> {
     }
 }
 
-/// A target's verdict under the coarser level's filter (`UnitSink::decide`).
-const VERDICT_PENDING: u8 = 0;
-const VERDICT_YES: u8 = 1;
-const VERDICT_NO: u8 = 2;
 /// Rows awaiting a verdict before a batch is decided.
 const VERDICT_BATCH: usize = 1024;
 
@@ -307,18 +303,19 @@ impl<'a> RouteIds<'a> {
 /// once a unit, decided in batches (a projection per block, not per row).
 struct Verdicts<'a, N: Rem> {
     marks: Option<&'a crate::prune::MarkFilter<'a, N>>,
-    of: rustc_hash2::FxHashMap<Target, u8>,
+    /// Was the target refused? (No, while it awaits its verdict.)
+    refused: rustc_hash2::FxHashMap<Target, bool>,
     /// The rows awaiting a verdict, per shape, and their targets.
     bufs: Vec<RowBuf<N>>,
     at: Vec<Vec<Target>>,
-    /// A target of the unit was disallowed: `end` drops its records.
-    disallowed: bool,
+    /// A target of the unit was refused: `end` drops its records.
+    any_refused: bool,
 }
 
 impl<N: Rem> Verdicts<'_, N> {
     fn clear(&mut self) {
-        self.of.clear();
-        self.disallowed = false;
+        self.refused.clear();
+        self.any_refused = false;
     }
 
     /// The verdicts of the rows awaiting one (`MarkFilter::allowed` per shape).
@@ -329,8 +326,8 @@ impl<N: Rem> Verdicts<'_, N> {
                 continue;
             }
             for (&at, ok) in ats.iter().zip(f.allowed(&buf.block, frame)?) {
-                self.of.insert(at, if ok { VERDICT_YES } else { VERDICT_NO });
-                self.disallowed |= !ok;
+                self.refused.insert(at, !ok);
+                self.any_refused |= !ok;
             }
             buf.clear();
             ats.clear();
@@ -517,7 +514,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
             routes: RouteIds::new(routes),
             pusher: Pusher::default(),
             drops: Drops { l1: cx.prunes.minus_one, last: None },
-            verdicts: Verdicts { marks: cx.prunes.ladder, of: Default::default(), bufs: Vec::new(), at: Vec::new(), disallowed: false },
+            verdicts: Verdicts { marks: cx.prunes.ladder, refused: Default::default(), bufs: Vec::new(), at: Vec::new(), any_refused: false },
             guards: Guards { observer: cx.check, observed: Vec::new(), noted: Default::default(), registered: Default::default(), guarded: Default::default(), reference: false, last_shape: 0 },
             bundles: UnitBundles::default(),
             outbox: Vec::new(),
@@ -670,9 +667,9 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         if self.verdicts.marks.is_some() {
             for i in lanes_of(take) {
                 let at: Target = (t.route[i], key(i), t.local[i]);
-                match self.verdicts.of.get(&at) {
-                    Some(&VERDICT_NO) => take &= !(1 << i),
-                    Some(_) => {}
+                match self.verdicts.refused.get(&at) {
+                    Some(true) => take &= !(1 << i),
+                    Some(false) => {}
                     None => {
                         let v = &mut self.verdicts;
                         let b = Self::buf_of(&mut v.bufs, shape, template);
@@ -681,7 +678,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
                         }
                         push(&mut v.bufs[b], i);
                         v.at[b].push(at);
-                        v.of.insert(at, VERDICT_PENDING);
+                        v.refused.insert(at, false);
                         if v.bufs[b].rows() >= VERDICT_BATCH {
                             v.decide(self.frame)?;
                         }
@@ -777,9 +774,9 @@ impl<'a, N: Rem> UnitSink<'a, N> {
             }
         }
         self.verdicts.decide(self.frame)?;
-        let v = &self.verdicts.of;
-        let drop = |route: u32, key: Key, c: u32| v.get(&(route, key, c as u8)) == Some(&VERDICT_NO);
-        let mut buckets = self.bundles.drain(if self.verdicts.disallowed { Some(&drop) } else { None });
+        let v = &self.verdicts;
+        let drop = |route: u32, key: Key, c: u32| v.refused.get(&(route, key, c as u8)) == Some(&true);
+        let mut buckets = self.bundles.drain(if v.any_refused { Some(&drop) } else { None });
         let sources: std::sync::Arc<[(u32, Key)]> = self.src.unit_sources.as_slice().into();
         buckets.sort_unstable_by_key(|b| b.0);
         for (route, targets, bundles) in buckets {

@@ -430,8 +430,6 @@ struct Shared<'a, N: Rem> {
     /// The old layers' entries by region (the re-pushes').
     index: &'a [ByRegion],
     spool: Option<&'a super::scratch::Scratch>,
-    /// The tree's transfers before the frame (new ones from here).
-    xfers_before: u32,
 }
 
 /// ONE WAVE WORKER (`pipeline`): a region job first (the oldest slice's,
@@ -463,7 +461,7 @@ fn worker<N: Rem>(sh: &Shared<N>, sink: &mut UnitSink<N>, sc: &mut super::edges:
         if let Some(job) = job {
             let t = Instant::now();
             let tp = sink.stats.tick_start();
-            let rcx = RegionCtx { record: sh.cx.edges_dir.is_some(), remaps: &job.remaps, new_xfers: sh.xfers_before, spool: sh.spool };
+            let rcx = RegionCtx { record: sh.cx.edges_dir.is_some(), remaps: &job.remaps, new_xfers: sh.cx.xfers.pairs.len() as u32, spool: sh.spool };
             let cs: Vec<&Chunk<N>> = job.chunks.iter().collect();
             let mut route = job.state.lock().expect("a route");
             let r = super::route::run_route(&mut route, job.slice, &cs, &rcx, sc);
@@ -546,7 +544,6 @@ fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier
     // The visited set and the tree's transfer table are read only until the
     // frame's end; the gather numbers the workers' new pairs (`Gather::fresh`).
     let xtabs: Vec<std::sync::RwLock<Vec<Pair<N>>>> = (0..workers).map(|_| Default::default()).collect();
-    let xfers_before = cx.xfers.pairs.len() as u32;
     let mut sinks: Vec<UnitSink<N>> = (0..workers).map(|w| UnitSink::new(cx, &routes, prov, w as u32, &xtabs[w], s.phases)).collect();
     let mut scratch: Vec<super::edges::SegEncoder> = (0..workers).map(|_| Default::default()).collect();
     let pipe: Pipe<N> = Pipe {
@@ -556,13 +553,13 @@ fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier
         upto: plan.slices.iter().map(|_| (0..workers).map(|_| AtomicUsize::new(0)).collect()).collect(),
         chunks: plan.slices.iter().map(|_| Default::default()).collect(),
         gathered: AtomicUsize::new(0),
-        gather: std::sync::Mutex::new(Gather { fresh: XferTable::default(), first: xfers_before, merged: vec![0; workers], remaps: vec![Vec::new(); workers], routes: Vec::new() }),
+        gather: std::sync::Mutex::new(Gather { fresh: XferTable::default(), first: cx.xfers.pairs.len() as u32, merged: vec![0; workers], remaps: vec![Vec::new(); workers], routes: Vec::new() }),
         jobs: Default::default(),
         jobs_left: AtomicUsize::new(0),
         failed: std::sync::atomic::AtomicBool::new(false),
     };
     let index = crate::par::map(&front.old, workers, by_region);
-    let sh = Shared { engine, cx, plan, front, pipe: &pipe, routes: &routes, index: &index, spool, xfers_before };
+    let sh = Shared { engine, cx, plan, front, pipe: &pipe, routes: &routes, index: &index, spool };
     std::thread::scope(|scope| -> Result<()> {
         let handles: Vec<_> = sinks
             .iter_mut()

@@ -22,6 +22,7 @@ use super::codec::{get_keys, get_u64s, get_varint, narrow, put_keys, put_u64s, p
 use super::file::{self, At, Mapped, FORMAT_VERSION};
 use super::set::{PlainTable, RegionSet, Table};
 use super::Sk;
+use crate::search::rem::Rem;
 
 #[derive(Clone, Default)]
 pub struct Layer<N: Arithmetic> {
@@ -258,15 +259,6 @@ impl<N: Arithmetic> FrameHeader<N> {
     }
 }
 
-/// What a frame file holds besides its states.
-pub(crate) struct FrameMeta<'a, N: Arithmetic> {
-    pub(crate) frame: u32,
-    pub(crate) shapes: &'a [(u32, u64)],
-    pub(crate) keys: &'a KeyAdditions<N>,
-    /// `FrameHeader::emitted`.
-    pub(crate) emitted: &'a [SkelRecord<N>],
-}
-
 /// One region's block: its entries' keys (delta-coded), masks and win masks
 /// (sparse: entry delta, mask).
 fn encode_region(t: &PlainTable, wins: &[(u32, u64)]) -> Vec<u8> {
@@ -309,12 +301,12 @@ fn decode_region(raw: &[u8]) -> Result<RegionEntries> {
     Ok(RegionEntries { keys, masks, wins })
 }
 
-/// WRITE a frame file: its frontier `front` - the new states (the file's
-/// states) with their win masks (`wins`: sorted entry indices of
-/// `front.new` with a win, and the win cells), skeletons and hulls, the
-/// grown states (`hulls::encode`) - and what the frame added to the
-/// codebooks. Returns its bytes.
-pub(crate) fn write_frame<N: crate::search::rem::Rem>(path: &Path, meta: &FrameMeta<N>, front: &super::wave::Frontier<N>, wins: &[(u32, u64)], threads: usize) -> Result<u64> {
+/// WRITE frame `frame`'s file: the wave's frontier - the new states (the
+/// file's states) with their wins, skeletons and hulls, the grown states
+/// (`hulls::encode`) - and what the frame added to the codebooks, with the
+/// skeletons `emitted` (`FrameHeader::emitted`). Returns its bytes.
+pub(crate) fn write_frame<N: Rem>(path: &Path, frame: u32, wave: &super::wave::Wave<N>, emitted: &[SkelRecord<N>], threads: usize) -> Result<u64> {
+    let (front, wins) = (&wave.frontier, &wave.wins[..]);
     let layer = &front.new;
     ensure!(layer.states() == front.hulls.len() as u64, "write_frame: {} new states, {} hulls", layer.states(), front.hulls.len());
     ensure!(wins.windows(2).all(|w| w[0].0 < w[1].0), "write_frame: wins not by entry");
@@ -337,11 +329,11 @@ pub(crate) fn write_frame<N: crate::search::rem::Rem>(path: &Path, meta: &FrameM
         .collect();
     let mut skeletons: Vec<SkelRecord<N>> = layer.skeletons.values().map(|s| SkelRecord::of(s)).collect::<Result<_>>()?;
     skeletons.sort_by_key(|s| s.shape_hash);
-    ensure!(meta.emitted.iter().all(|e| !layer.skeletons.contains_key(&e.shape_hash)), "write_frame: an emitted skeleton of a shape the layer holds");
+    ensure!(emitted.iter().all(|e| !layer.skeletons.contains_key(&e.shape_hash)), "write_frame: an emitted skeleton of a shape the layer holds");
     for (b, at) in frontier.iter_mut().zip(ats) {
         b.0.at = at;
     }
-    let header = FrameHeader { frame: meta.frame, shapes: meta.shapes.to_vec(), keys: meta.keys.clone(), skeletons, emitted: meta.emitted.to_vec(), regions: index, frontier: frontier.iter().map(|b| b.0).collect() };
+    let header = FrameHeader { frame, shapes: wave.shapes.clone(), keys: wave.keys.clone(), skeletons, emitted: emitted.to_vec(), regions: index, frontier: frontier.iter().map(|b| b.0).collect() };
     file::write(path, file::magic::<N>(MAGIC), FORMAT_VERSION, &header, |f| {
         for (z, _) in &blocks {
             f.write_all(z)?;
@@ -425,7 +417,7 @@ impl<N: Arithmetic> FrameFile<N> {
     }
 }
 
-impl<N: crate::search::rem::Rem> FrameFile<N> {
+impl<N: Rem> FrameFile<N> {
     /// The frame's FRONTIER: its new states' hulls (in its state order) and
     /// its grown states (sorted by layer and state).
     pub(crate) fn frontier(&self, threads: usize) -> Result<(Vec<crate::search::hull::HullOf<N>>, Vec<super::hulls::Grown<N>>)> {
@@ -443,15 +435,15 @@ impl<N: crate::search::rem::Rem> FrameFile<N> {
 }
 
 /// THE COMPLETE STORAGE CHECK of a frame file just written: read back,
-/// region by region, its states are exactly `front.new`'s (its regions,
-/// every entry's key and cells) and its wins `wins`, its frontier `front`'s
+/// region by region, its states are exactly the wave's new ones (its regions,
+/// every entry's key and cells, its wins), its frontier the wave's
 /// (`hulls::check`). FATAL otherwise: the frame would resume as another set
 /// than the forward expands.
-pub(crate) fn check_frame_file<N: crate::search::rem::Rem>(path: &Path, front: &super::wave::Frontier<N>, wins: &[(u32, u64)], threads: usize) -> Result<()> {
-    let layer = &front.new;
+pub(crate) fn check_frame_file<N: Rem>(path: &Path, wave: &super::wave::Wave<N>, threads: usize) -> Result<()> {
+    let layer = &wave.frontier.new;
     let f = FrameFile::<N>::open(path)?;
     let tables = layer.set.tables();
-    let per_region = region_wins(layer, wins);
+    let per_region = region_wins(layer, &wave.wins);
     let differ = |what: String| anyhow!("{}: STORED STATES DIFFER from the forward's ({what})", path.display());
     ensure!(f.header.regions.len() == tables.len(), differ(format!("{} regions in memory, {} read back", tables.len(), f.header.regions.len())));
     crate::par::Pool::new(threads).map(tables.len(), |i| {
@@ -463,7 +455,7 @@ pub(crate) fn check_frame_file<N: crate::search::rem::Rem>(path: &Path, front: &
         Ok(())
     })?;
     ensure!(f.header.states() == layer.states(), differ(format!("{} states in memory, {} in the header", layer.states(), f.header.states())));
-    super::hulls::check(&f.file, &f.header.frontier, front, threads)
+    super::hulls::check(&f.file, &f.header.frontier, &wave.frontier, threads)
 }
 
 /// A TREE's frame files through a frame: its codebooks (the shapes by
@@ -556,12 +548,6 @@ impl<N: Arithmetic> Tree<N> {
         Ok(None)
     }
 
-    /// The skeleton of `shape` in frame `f`'s files, in a search from `room`.
-    pub(crate) fn skeleton(&self, f: u32, shape: u64, room: (i16, i16)) -> Result<Template<N>> {
-        let r = self.file(f).into_iter().flat_map(|x| x.header.skeletons.iter()).find(|r| r.shape_hash == shape).ok_or_else(|| anyhow!("{}: frame {f} has no skeleton of shape {shape:016x}", self.dir.display()))?;
-        r.template(celeste_core::room::Room::of(room))
-    }
-
     /// Frame `f`'s ROWS in a search from `room` (`decode_states`; keys set).
     pub fn rows(&self, f: u32, room: (i16, i16), chunk: usize, keep: &dyn Fn(Sk) -> bool, threads: usize) -> Result<Vec<(Vec<Sk>, Rt2<N>)>> {
         let layer = self.layer(f, Some(room), threads)?;
@@ -573,8 +559,9 @@ impl<N: Arithmetic> Tree<N> {
     pub fn row(&self, f: u32, s: Sk, room: (i16, i16)) -> Result<Rt2<N>> {
         ensure!(self.mask_at(f, s.region, s.key)? >> s.local & 1 == 1, "{}: frame {f} does not hold state {}", self.dir.display(), s.show());
         let shape = self.shape_of(s.region)?;
-        let skel = self.skeleton(f, shape, room)?;
-        super::decode::decode_rows(&self.space, &skel, &[(s.key, s.cell())])
+        let skel = self.file(f).and_then(|x| x.header.skeletons.iter().find(|r| r.shape_hash == shape));
+        let skel = skel.with_context(|| format!("{}: frame {f} has no skeleton of shape {shape:016x}", self.dir.display()))?;
+        super::decode::decode_rows(&self.space, &skel.template(celeste_core::room::Room::of(room))?, &[(s.key, s.cell())])
     }
 }
 
