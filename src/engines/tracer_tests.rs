@@ -64,7 +64,7 @@ mod block {
         let start = eng.start_state();
         crate::engines::reference::to_block(start, eng.room()).expect("the start converts");
         let mut st = start.clone();
-        let rebind: Vec<_> = st.heap.closures.values().flat_map(|cl| cl.body.captures.iter().map(|c| (cl.env, *c))).collect();
+        let rebind: Vec<_> = st.heap.closures.iter().flat_map(|(_, cl)| cl.body.captures.iter().map(|c| (cl.env, *c))).collect();
         assert!(!rebind.is_empty(), "the start's objects hold closures with captures");
         let globals = st.globals;
         for (env, cap) in rebind {

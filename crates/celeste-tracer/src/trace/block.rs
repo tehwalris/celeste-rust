@@ -201,11 +201,11 @@ fn dense<D: Domain>(t: TableId, table: &Table<D>) -> Result<Vec<Value<D>>> {
 /// array a block holds (`dense`): a frame's outcome, so a state traced from
 /// its block (`from_block`) names every slot as the state itself does.
 pub fn dense_ints<D: Domain>(st: &mut State<D>) -> Result<()> {
-    for (t, table) in st.heap.tables.iter_mut() {
-        if !table.ints.is_empty() {
-            table.arr = dense(*t, table)?;
-            table.ints.clear();
-        }
+    let sparse: Vec<TableId> = st.heap.tables.iter().filter(|(_, t)| !t.ints.is_empty()).map(|(id, _)| id).collect();
+    for t in sparse {
+        let table = st.heap.tables.get_mut(&t).expect("a live table");
+        table.arr = dense(t, table)?;
+        table.ints.clear();
     }
     Ok(())
 }
@@ -345,7 +345,7 @@ pub type FnInfo<A> = HashMap<u32, &'static Body<A>>;
 /// Every closure of one function has one body; a disagreement is a bug.
 pub fn fn_info_of<D: Domain>(base: &State<D>) -> Result<FnInfo<D::A>> {
     let mut map = FnInfo::new();
-    for cl in base.heap.closures.values() {
+    for (_, cl) in base.heap.closures.iter() {
         let Some(f) = cl.body.fn_id else { continue };
         ensure!(std::ptr::eq(*map.entry(f).or_insert(cl.body), cl.body), "fn {} has two bodies", gen::FN_NAMES[f as usize]);
     }

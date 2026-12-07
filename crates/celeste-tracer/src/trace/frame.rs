@@ -331,7 +331,7 @@ fn finish_outcome<A: GraphArith>(
         fields.iter().map(|(p, _, _)| p.clone()).chain(ubool.iter().cloned()).collect();
     let (rt2, all) = super::block::skeleton_bound(&s, room, &paths)?;
     let (cells, ubool_cells) = all.split_at(fields.len());
-    let (guard, shape) = (s.guard.clone(), s.shape()?);
+    let (guard, shape) = (s.guard.clone(), s.shape());
     Ok(FrameOut {
         guard,
         error,

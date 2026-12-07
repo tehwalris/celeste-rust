@@ -36,6 +36,10 @@ impl Name {
         Name((frozen().len() + i) as u32)
     }
 
+    pub fn id(self) -> u32 {
+        self.0
+    }
+
     pub fn text(self) -> &'static str {
         let (i, frozen) = (self.0 as usize, frozen());
         frozen.get(i).copied().unwrap_or_else(|| OTHERS.lock().expect("the names")[i - frozen.len()])
