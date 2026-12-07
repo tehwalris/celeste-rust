@@ -10,7 +10,7 @@ use anyhow::{bail, Result};
 use celeste_core::arith::Arithmetic;
 use crate::transpile::garith::GraphArith;
 use crate::transpile::eval::Known;
-use crate::transpile::graph::{Args, Cut, Graph, NodeId, Op, Ty, Unknown, UNBUILT};
+use crate::transpile::graph::{Args, Cut, Graph, Node, NodeId, Op, Ty, Unknown, UNBUILT};
 
 /// A binary operation on numbers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -284,7 +284,7 @@ pub struct Symbolic<A: GraphArith> {
     undecidable_memo: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, bool>>,
     beneath_memo: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, bool>>,
     /// `may_answers`'s memo: `(may_true, may_false)`.
-    may_memo: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, (NodeId, NodeId)>>,
+    may_memo: rustc_hash::FxHashMap<NodeId, (NodeId, NodeId)>,
     /// `first_undecided`'s memo, node by node (`UNBUILT`: none).
     first_memo: std::cell::RefCell<Vec<[NodeId; 2]>>,
 }
@@ -347,7 +347,7 @@ impl<A: GraphArith> Symbolic<A> {
         self.frame.facts = Default::default();
         self.undecidable_memo.get_mut().clear();
         self.beneath_memo.get_mut().clear();
-        self.may_memo.get_mut().clear();
+        self.may_memo.clear();
         self.first_memo.get_mut().clear();
     }
 
@@ -356,25 +356,14 @@ impl<A: GraphArith> Symbolic<A> {
     /// `TileFlagAt`/`Mget` are lane-decidable by instruction; `Flr` by assertion
     /// (`zi_flr_ok`, its own error, so `Known(Flr(..))` must not fold away).
     pub fn lane_undecidable(&self, b: NodeId) -> bool {
-        fn go<A: GraphArith>(d: &Symbolic<A>, memo: &mut rustc_hash::FxHashMap<NodeId, bool>, n: NodeId) -> bool {
-            if let Some(x) = memo.get(&n) {
-                return *x;
-            }
-            let node = d.graph.get(n);
-            let r = match node.op {
-                // THE source: an operand spans values, judged BENEATH the
-                // lane-decidable operators, or the exclusions never bite.
-                Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq => node.args.iter().any(|a| d.abstract_beneath_lane_ops(*a)),
-                Op::UnknownBool(_) => true,
-                Op::Not | Op::And | Op::Or | Op::Sel => node.args.iter().any(|a| go(d, memo, *a)),
-                // By instruction (`TileFlagAt`, `Mget`), by assertion (`Flr`,
-                // `Known`), or a lane's own mask.
-                _ => false,
-            };
-            memo.insert(n, r);
-            r
-        }
-        go(self, &mut self.undecidable_memo.borrow_mut(), b)
+        cone_any(&self.graph, &mut self.undecidable_memo.borrow_mut(), b, |_, node| match node.op {
+            // THE source: an operand spans values, judged BENEATH the
+            // lane-decidable operators, or the exclusions never bite.
+            Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq => Ok(node.args.iter().any(|a| self.abstract_beneath_lane_ops(*a))),
+            Op::UnknownBool(_) => Ok(true),
+            Op::Not | Op::And | Op::Or | Op::Sel => Err(0),
+            _ => Ok(false),
+        })
     }
 
     /// The first nodes `n` reads (the lowest) that a lane can hold both ways:
@@ -398,33 +387,19 @@ impl<A: GraphArith> Symbolic<A> {
     /// decides itself (`Flr`, `TileFlagAt`, `Mget`)? How comparison operands are
     /// judged, without spurious forks.
     pub fn abstract_beneath_lane_ops(&self, n: NodeId) -> bool {
-        fn go<A: GraphArith>(d: &Symbolic<A>, memo: &mut rustc_hash::FxHashMap<NodeId, bool>, n: NodeId) -> bool {
-            if let Some(x) = memo.get(&n) {
-                return *x;
-            }
-            let node = d.graph.get(n);
-            let args = node.args.clone();
-            let r = match node.op {
-                // A lane decides these whatever their operands.
-                Op::Flr | Op::TileFlagAt | Op::Mget => false,
-                Op::Cell(_) => d.graph.ty(n) == Ty::Ival,
-                Op::Const(lo, hi) => lo != hi,
-                Op::Span => true,
-                Op::UnknownNum { .. } | Op::UnknownBool(_) => true,
-                // An `Ints` fragment is one exact number.
-                Op::Fork(Cut::Ints, _) | Op::Frag(Cut::Ints, _) | Op::Lo | Op::Hi => false,
-                Op::Fork(..) | Op::Frag(..) => true,
-                Op::ConstBool(_) | Op::Known | Op::NoWrap => false,
-                // THE CONDITION DOES NOT MAKE THE RESULT A SET: `Sel(c, 5, 7)`
-                // is one of two numbers, chosen by forking `c` (the opposite of
-                // `lane_undecidable` for booleans, deliberately).
-                Op::Sel => args[1..].iter().any(|a| go(d, memo, *a)),
-                _ => args.iter().any(|a| go(d, memo, *a)),
-            };
-            memo.insert(n, r);
-            r
-        }
-        go(self, &mut self.beneath_memo.borrow_mut(), n)
+        cone_any(&self.graph, &mut self.beneath_memo.borrow_mut(), n, |n, node| match node.op {
+            Op::Flr | Op::TileFlagAt | Op::Mget | Op::ConstBool(_) | Op::Known | Op::NoWrap => Ok(false),
+            // One exact number.
+            Op::Fork(Cut::Ints, _) | Op::Frag(Cut::Ints, _) | Op::Lo | Op::Hi => Ok(false),
+            Op::Cell(_) => Ok(self.graph.ty(n) == Ty::Ival),
+            Op::Const(lo, hi) => Ok(lo != hi),
+            Op::Span | Op::UnknownNum { .. } | Op::UnknownBool(_) | Op::Fork(..) | Op::Frag(..) => Ok(true),
+            // THE CONDITION DOES NOT MAKE THE RESULT A SET: `Sel(c, 5, 7)`
+            // is one of two numbers, chosen by forking `c` (the opposite of
+            // `lane_undecidable` for booleans, deliberately).
+            Op::Sel => Err(1),
+            _ => Err(0),
+        })
     }
 
     /// The static range of `n`, from the restrictions (`transpile::eval`).
@@ -492,8 +467,15 @@ impl<A: GraphArith> Symbolic<A> {
         if node.op != Op::Sel {
             return None;
         }
-        let (c, t, f) = (node.args[0], node.args[1], node.args[2]);
-        selects_unknown(&self.graph, &mut self.select_memo, n).then_some((c, t, f))
+        let arms = (node.args[0], node.args[1], node.args[2]);
+        // Through the arms of selects, each judged once: nested selects share
+        // their arms, and the tree they unfold to is exponential.
+        let unknown = cone_any(&self.graph, &mut self.select_memo, n, |_, node| match node.op {
+            Op::UnknownNum { .. } => Ok(true),
+            Op::Sel => Err(1),
+            _ => Ok(false),
+        });
+        unknown.then_some(arms)
     }
 
     /// Is anything unknown in the traced set (the fly fruit)? Enables
@@ -520,11 +502,11 @@ impl<A: GraphArith> Symbolic<A> {
     /// cover). Judged by `lane_undecidable`, THE SAME PREDICATE THAT DECIDES WHAT
     /// TO FORK: this is a fork's validity, so the two must agree.
     pub fn may_answers(&mut self, n: NodeId) -> (NodeId, NodeId) {
-        if let Some(hit) = self.may_memo.borrow().get(&n) {
+        if let Some(hit) = self.may_memo.get(&n) {
             return *hit;
         }
         let out = self.may_answers_uncached(n);
-        self.may_memo.borrow_mut().insert(n, out);
+        self.may_memo.insert(n, out);
         out
     }
 
@@ -533,15 +515,11 @@ impl<A: GraphArith> Symbolic<A> {
             let nn = self.graph.fold(Op::Not, vec![n]);
             return (n, nn);
         }
-        let (op, args) = {
-            let node = self.graph.get(n);
-            (node.op.clone(), node.args.clone())
-        };
+        let Node { op, args } = self.graph.get(n).clone();
         let yes = self.graph.leaf(Op::ConstBool(true));
         match op {
             Op::Lt | Op::Le | Op::Gt | Op::Ge => {
-                let (alo, ahi) = (self.graph.fold(Op::Lo, vec![args[0]]), self.graph.fold(Op::Hi, vec![args[0]]));
-                let (blo, bhi) = (self.graph.fold(Op::Lo, vec![args[1]]), self.graph.fold(Op::Hi, vec![args[1]]));
+                let ((alo, ahi), (blo, bhi)) = (self.ends(args[0]), self.ends(args[1]));
                 let ((t, ta, tb), (f, fa, fb)) = match op {
                     Op::Lt => ((Op::Lt, alo, bhi), (Op::Ge, ahi, blo)),
                     Op::Le => ((Op::Le, alo, bhi), (Op::Gt, ahi, blo)),
@@ -555,8 +533,7 @@ impl<A: GraphArith> Symbolic<A> {
             // interval's ends: judged per node, not per frame (else, with the fly
             // fruit unknown, an exact hidden floor's `state == 2` goes both ways).
             Op::Eq if !self.reads_unknown(&args) => {
-                let (alo, ahi) = (self.graph.fold(Op::Lo, vec![args[0]]), self.graph.fold(Op::Hi, vec![args[0]]));
-                let (blo, bhi) = (self.graph.fold(Op::Lo, vec![args[1]]), self.graph.fold(Op::Hi, vec![args[1]]));
+                let ((alo, ahi), (blo, bhi)) = (self.ends(args[0]), self.ends(args[1]));
                 let (meet_a, meet_b) = (self.graph.fold(Op::Le, vec![alo, bhi]), self.graph.fold(Op::Le, vec![blo, ahi]));
                 let (below, above) = (self.graph.fold(Op::Lt, vec![alo, bhi]), self.graph.fold(Op::Gt, vec![ahi, blo]));
                 (self.graph.fold(Op::And, vec![meet_a, meet_b]), self.graph.fold(Op::Or, vec![below, above]))
@@ -574,6 +551,11 @@ impl<A: GraphArith> Symbolic<A> {
             }
             _ => (yes, yes),
         }
+    }
+
+    /// An interval's ends as numbers.
+    fn ends(&mut self, n: NodeId) -> (NodeId, NodeId) {
+        (self.graph.fold(Op::Lo, [n]), self.graph.fold(Op::Hi, [n]))
     }
 
     /// Does any of `ns` read an unknown number or boolean atom?
@@ -772,8 +754,10 @@ impl<A: GraphArith> Symbolic<A> {
 
     /// Does no lane's data reach `n` - no input cell or fork?
     pub fn lane_independent(&mut self, n: NodeId) -> bool {
-        let dependent = |op: &Op<A>| matches!(op, Op::Cell(_) | Op::Fork(..) | Op::ForkValid(..)).then_some(true);
-        !cone_any(&self.graph, &mut self.lane_memo, n, dependent)
+        !cone_any(&self.graph, &mut self.lane_memo, n, |_, node| match node.op {
+            Op::Cell(_) | Op::Fork(..) | Op::ForkValid(..) => Ok(true),
+            _ => Err(0),
+        })
     }
 
     /// `op` over LITERAL operands, one an interval (`eval::literal`: one
@@ -1028,9 +1012,9 @@ impl<A: GraphArith> Domain for Symbolic<A> {
         if !self.unknowns() || self.decide(c).is_some() {
             return false;
         }
-        cone_any(&self.graph, &mut self.atom_memo, *c, |op| match op {
-            Op::UnknownBool(k) => Some(!matches!(k, Unknown::Countdown(_))),
-            _ => None,
+        cone_any(&self.graph, &mut self.atom_memo, *c, |_, node| match node.op {
+            Op::UnknownBool(k) => Ok(!matches!(k, Unknown::Countdown(_))),
+            _ => Err(0),
         })
     }
 
@@ -1039,9 +1023,9 @@ impl<A: GraphArith> Domain for Symbolic<A> {
             return false;
         }
         let refused = &self.frame.merge_refused;
-        cone_any(&self.graph, &mut self.frame.merge_refused_memo, *c, |op| match op {
-            Op::Cell(i) => Some(refused.binary_search(i).is_ok()),
-            _ => None,
+        cone_any(&self.graph, &mut self.frame.merge_refused_memo, *c, |_, node| match node.op {
+            Op::Cell(i) => Ok(refused.binary_search(&i).is_ok()),
+            _ => Err(0),
         })
     }
 
@@ -1163,53 +1147,26 @@ impl<A: GraphArith> Domain for Symbolic<A> {
     }
 }
 
-/// Does a node of `n`'s cone satisfy `leaf`? `leaf` decides a node it
-/// answers for; every other node is its operands' OR (an operand-free one
-/// `false`). Memoized in `memo`: a frame's conditions share their cones.
-fn cone_any<A: GraphArith>(g: &Graph<A>, memo: &mut rustc_hash::FxHashMap<NodeId, bool>, n: NodeId, leaf: impl Fn(&Op<A>) -> Option<bool>) -> bool {
+/// What `rule` says of `n`: an answer, or the OR of its operands' from the
+/// `k`-th on (`Err(k)`; none: false). Memoized in `memo`: a frame's conditions
+/// share their cones.
+fn cone_any<A: GraphArith>(g: &Graph<A>, memo: &mut rustc_hash::FxHashMap<NodeId, bool>, n: NodeId, rule: impl Fn(NodeId, &Node<A>) -> std::result::Result<bool, usize>) -> bool {
     let mut stack: Vec<(NodeId, bool)> = vec![(n, false)];
     while let Some((x, expanded)) = stack.pop() {
         if memo.contains_key(&x) {
             continue;
         }
         let node = g.get(x);
-        if let Some(v) = leaf(&node.op) {
-            memo.insert(x, v);
-        } else if expanded || node.args.is_empty() {
-            let v = node.args.iter().any(|a| memo[a]);
-            memo.insert(x, v);
-        } else {
-            stack.push((x, true));
-            stack.extend(node.args.iter().filter(|a| !memo.contains_key(a)).map(|a| (*a, false)));
-        }
-    }
-    memo[&n]
-}
-
-/// Does select `n` reach the unknown number through the arms of selects
-/// (not their conditions)? Memoized per select in `memo`: nested selects
-/// share their arms, and the tree they unfold to is exponential (room
-/// (6,0) 100%'s level -1 shape traced 16 minutes in it, unmemoized).
-fn selects_unknown<A: GraphArith>(g: &Graph<A>, memo: &mut rustc_hash::FxHashMap<NodeId, bool>, n: NodeId) -> bool {
-    // An arm that is no select answers itself.
-    let leaf = |x: NodeId| match g.get(x).op {
-        Op::UnknownNum { .. } => Some(true),
-        Op::Sel => None,
-        _ => Some(false),
-    };
-    let mut stack: Vec<(NodeId, bool)> = vec![(n, false)];
-    while let Some((x, expanded)) = stack.pop() {
-        if memo.contains_key(&x) {
-            continue;
-        }
-        let a = &g.get(x).args;
-        let arms = [a[1], a[2]];
-        if expanded {
-            let v = arms.iter().any(|&y| leaf(y).unwrap_or_else(|| memo[&y]));
-            memo.insert(x, v);
-        } else {
-            stack.push((x, true));
-            stack.extend(arms.iter().filter(|&&y| leaf(y).is_none()).map(|&y| (y, false)));
+        match rule(x, node) {
+            Ok(v) => drop(memo.insert(x, v)),
+            Err(k) if expanded => {
+                let v = node.args[k..].iter().any(|a| memo[a]);
+                memo.insert(x, v);
+            }
+            Err(k) => {
+                stack.push((x, true));
+                stack.extend(node.args[k..].iter().filter(|a| !memo.contains_key(a)).map(|a| (*a, false)));
+            }
         }
     }
     memo[&n]
