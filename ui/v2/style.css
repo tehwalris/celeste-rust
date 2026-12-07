@@ -74,8 +74,9 @@ b { font-variant-numeric: tabular-nums; }
 .ring text { font: 600 10px Jost, sans-serif; white-space: pre; }
 .meter { flex: 1; min-width: 0; }
 .row { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 4px; }
+.clock { white-space: nowrap; }
 .clock b { font: 400 34px/1 Cut; margin-right: 8px; }
-.tag { padding: 6px 12px; border: 1.5px solid; font-size: 15px; font-weight: 500; }
+.tag { white-space: nowrap; padding: 6px 12px; border: 1.5px solid; font-size: 15px; font-weight: 500; }
 .tag[aria-pressed="true"] { background: var(--ink); color: var(--table); border-color: var(--ink); }
 .timeline { display: grid; grid-template-columns: 36px 1fr; gap: 4px; }
 .keys { display: grid; align-content: start; font-size: 11.5px; line-height: 13px; font-weight: 500; opacity: 0.85; }
@@ -91,7 +92,7 @@ b { font-variant-numeric: tabular-nums; }
 .pull { position: relative; background: var(--grain), var(--card); color: var(--type); padding: 18px 56px 16px 18px; text-align: left; font: 22px/1 Cut; clip-path: polygon(0 4%, 88% 0, 100% 50%, 88.5% 100%, 1% 97%); }
 .pull.on { background: var(--grain), var(--shade); color: #fff; }
 .tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; align-items: end; }
-.tab { font: 15px/1 Cut; padding: 12px 4px 10px; color: var(--type); background: var(--card); transition: padding 0.2s; clip-path: polygon(6% 0, 95% 3%, 100% 100%, 0 100%); }
+.tab { font: min(15px, 3.6vw)/1 Cut; padding: 12px 4px 10px; color: var(--type); background: var(--card); transition: padding 0.2s; clip-path: polygon(6% 0, 95% 3%, 100% 100%, 0 100%); }
 .t0 { background: var(--blue); color: #fff; }
 .t1 { background: var(--yellow); }
 .t2 { background: var(--red); color: #fff; }
@@ -127,4 +128,5 @@ b { font-variant-numeric: tabular-nums; }
   .rooms { grid-template-columns: repeat(6, 1fr); gap: 20px; }
   .postcard .name { font-size: 22px; }
   .room { display: grid; grid-template-columns: minmax(0, 620px) minmax(320px, 1fr); gap: 32px; align-items: start; padding: 0 var(--side); }
+  .stage { width: clamp(330px, calc((100vh - 190px) / 1.06), 100%); margin: auto; }
 }
