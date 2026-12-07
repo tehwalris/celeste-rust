@@ -101,9 +101,10 @@ impl Placed {
         }
     }
 
-    /// `part` with the bits `reads` placed ORed in; and the lanes they missed.
+    /// `part` with the bits `reads` placed ORed in (`high`: past the low word
+    /// too); and the lanes they missed.
     #[inline]
-    fn of_reads(part: u128, reads: &[u32], cols: &[ReadCol]) -> (Placed, u16) {
+    fn of_reads(part: u128, reads: &[u32], cols: &[ReadCol], high: bool) -> (Placed, u16) {
         use core::arch::x86_64::{_mm512_loadu_si512, _mm512_or_si512, _mm512_set1_epi64, _mm512_storeu_si512};
         // SAFETY (the blocks below): AVX-512F is compiled in (`lanes`); a
         // plane is 16 words, two registers.
@@ -117,7 +118,7 @@ impl Placed {
                 for (k, x) in l.iter_mut().enumerate() {
                     *x = _mm512_or_si512(*x, _mm512_loadu_si512(p[0].as_ptr().add(8 * k).cast()));
                 }
-                if c.high {
+                if high {
                     for (k, x) in h.iter_mut().enumerate() {
                         *x = _mm512_or_si512(*x, _mm512_loadu_si512(p[1].as_ptr().add(8 * k).cast()));
                     }
@@ -135,12 +136,6 @@ impl Placed {
             }
         }
         (out, m)
-    }
-
-    /// Does any lane hold bits past the low word?
-    #[inline]
-    fn high(&self) -> bool {
-        self.0[1].iter().fold(0, |a, &x| a | x) != 0
     }
 }
 
@@ -688,13 +683,12 @@ struct Cols {
     merged: Merged,
 }
 
-/// A read's column: its lanes' placed bits (high words, a key's past 64
-/// bits, if `high`) and the lanes whose code its dictionary lacks.
+/// A read's column: its lanes' placed bits and the lanes whose code its
+/// dictionary lacks.
 #[derive(Clone, Copy, Default)]
 struct ReadCol {
     placed: Placed,
     miss: u16,
-    high: bool,
 }
 
 /// A slice's columns (or arcs) made ONE where their lanes hold the same:
@@ -945,7 +939,6 @@ impl<N: KernelLanes> AsmKernel<N> {
                     need
                 }
             };
-            col.high = col.placed.high();
         }
         // THE TRANSFERS, per root set: lanes of one transfer one lookup
         // (every push needs its edge's).
@@ -973,6 +966,9 @@ impl<N: KernelLanes> AsmKernel<N> {
         }
         // Each body's emissions: its keys assembled, into the sink.
         let generation = keys.generation();
+        // Any key past 64 bits? (Asked of the columns, just stored by lanes,
+        // the load waited for the stores: 2% of a frame.)
+        let high = keys.max_bits() > 64;
         for &(bi, take) in &*takes {
             let bi = bi as usize;
             let (b, body) = (&plan.bodies[bi], &self.bodies[bi]);
@@ -986,7 +982,7 @@ impl<N: KernelLanes> AsmKernel<N> {
             }
             let part = &parts[body.outcome].1;
             let reads = &plan.body_reads[b.reads.start as usize..b.reads.end as usize];
-            let (mut keys, miss) = Placed::of_reads(part.key, reads, &c.reads);
+            let (mut keys, miss) = Placed::of_reads(part.key, reads, &c.reads, high);
             let provisional = if part.missing.is_empty() { miss & take } else { take };
             // The lanes of one content (the same codes hit, the same missed)
             // one key.
