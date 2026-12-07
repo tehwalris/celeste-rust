@@ -16,7 +16,7 @@ const DEPTH = { far: 18, tissue: 39, ground: 41, figure: 42, thread: 44 };
 const [MARGIN, TOP, FLOOR, ACROSS] = [17, 13, 92, 152];
 
 /** What a plane is, for the shaders. */
-const enum Kind { Sky, Card, Tissue, Floor, Thread }
+const enum Kind { Sky, Card, Tissue, Floor, Thread, Snow }
 
 const VERTEX = `#version 300 es
 uniform mat4 view;
@@ -34,6 +34,12 @@ void main() {
   at = kind == ${Kind.Thread} ? point.xy : mix(box.xy, box.zw, vec2(gl_VertexID & 1, float(gl_VertexID >> 1) / float(rows)));
   along = kind == ${Kind.Thread} ? point.z : stand.z > 1. ? float(gl_InstanceID) / (stand.z - 1.) : 1.;
   float d = stand.x + stand.y * float(gl_InstanceID);
+  if (kind == ${Kind.Snow}) {
+    vec3 h = fract(sin((float(gl_VertexID) + d) * vec3(12.99, 78.23, 37.72)) * 43758.5);
+    at = vec2(fract(h.y + time * mix(.02, .1, h.x)) * 180. - 26., fract(h.z + time * .02 + .02 * sin(time * h.x + h.y * 9.)) * 160. - 16.);
+    d += 12. * h.x;
+    gl_PointSize = box.x * (h.y > .7 ? 1.7 : 1.);
+  }
   vec2 p = vec2(at.x - 64., 64. - at.y);
   if (kind == ${Kind.Floor}) { d = at.y; p.y = -64.; }
   if (kind == ${Kind.Tissue}) {
@@ -160,6 +166,7 @@ vec4 sheet() {
 }
 
 void main() {
+  if (kind == ${Kind.Snow}) { o = vec4(1., .99, .97, 1.) * .9; return; }
   if (kind == ${Kind.Thread}) { o = vec4(tint.rgb * (border > 0. ? .72 + .28 * sin(along * 4.2) : 1.), 1.) * tint.a; return; }
   o = kind == ${Kind.Sky} ? sky() : kind == ${Kind.Floor} ? ground() : kind == ${Kind.Card} ? card() : sheet();
   if (o.a < .004) discard;
@@ -384,6 +391,14 @@ export class Diorama {
     put(Kind.Floor, 0, { box: [-MARGIN, 0, SIDE + MARGIN, FLOOR] });
     put(Kind.Sky, 0, { box: [-MARGIN, -TOP, SIDE + MARGIN, SIDE], before: "far" });
     put(Kind.Card, DEPTH.far, { tex: "far", before: "front", slices: 4, core: pale(papers.rock, 0.25) });
+    // Snow: at the back, and before everything.
+    const snow = (depth: number) => {
+      gl.uniform1i(this.place("kind"), Kind.Snow);
+      this.set("stand", depth, 0, 1);
+      this.set("box", canvas.width / ACROSS, 0, 0, 0);
+      gl.drawArrays(gl.POINTS, 0, 22);
+    };
+    snow(22);
     // The tissues that are being pulled, and the first that is in its place.
     const still = pose.pulled.findIndex((p) => p < 0.01);
     if (this.textures.has("ink"))
@@ -419,6 +434,7 @@ export class Diorama {
     thread("run", gl.TRIANGLE_STRIP, DEPTH.thread - 3, 0, 1.4, 1.8, 0.1, 0.03, 0.2, 0.3 * pose.thread);
     thread("run", gl.TRIANGLE_STRIP, DEPTH.thread, 1, 0, 0, 1, 0.2, 0.28, pose.thread);
     put(Kind.Card, DEPTH.figure + 2.5, { tex: "player", slices: 4, gap: 0.6, border: 0.85 });
+    snow(52);
   }
 }
 
