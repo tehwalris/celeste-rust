@@ -289,7 +289,7 @@ fn join<N: Rem>(layer: &OldLayer<N>, by: &ByRegion, from: &[u32], sources: &[(u3
 /// How many of `v` are `before` (those first), found near its start: by
 /// doubling steps, then halving.
 #[inline]
-fn ahead<T>(v: &[T], before: impl Fn(&T) -> bool) -> usize {
+pub(crate) fn ahead<T>(v: &[T], before: impl Fn(&T) -> bool) -> usize {
     let mut step = 1;
     while step <= v.len() && before(&v[step - 1]) {
         step *= 2;
@@ -1030,8 +1030,10 @@ struct RepushScratch<N: Rem> {
     /// The segment decoder.
     dec: super::edges::Decoder,
     accs: CellAccs<N>,
-    /// Per segment target its unit target (`u32::MAX`: none yet).
+    /// Per segment target its unit target (`u32::MAX`: none yet), its full
+    /// cells.
     t_of: Vec<u32>,
+    full: Vec<u64>,
     /// Pushes by (hull, last pushed hull, transfer).
     cache: crate::search::hull::PushCache<N>,
     /// The segment's `shifts_of`, per offset its own (from, how many); its
@@ -1049,7 +1051,7 @@ struct RepushScratch<N: Rem> {
 
 impl<N: Rem> Default for RepushScratch<N> {
     fn default() -> Self {
-        RepushScratch { dec: Default::default(), accs: CellAccs::default(), t_of: Vec::new(), cache: Default::default(), shifts: Vec::new(), of_offset: Default::default(), leaves: Vec::new(), of_group: Vec::new(), joined: Vec::new(), read: [0; 4] }
+        RepushScratch { dec: Default::default(), accs: CellAccs::default(), t_of: Vec::new(), full: Vec::new(), cache: Default::default(), shifts: Vec::new(), of_offset: Default::default(), leaves: Vec::new(), of_group: Vec::new(), joined: Vec::new(), read: [0; 4] }
     }
 }
 
@@ -1058,7 +1060,7 @@ impl<N: Rem> Default for RepushScratch<N> {
 /// from the layer's old states (`index`) push the grown hulls
 /// (`Hull::push_grown`: only where an image grows), level -1 dropping as at
 /// an emission. The pushes merge order-free, so it pushes what a read by
-/// source would. Returns the edges looked at.
+/// source would. Returns the edges re-pushed.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, by: &ByRegion, files: &super::edges::EdgeFiles, frame: u32, segs: &[(u32, u32)], visited: &VisitedSet<N>, base: &XferTable<N>, sink: &mut UnitSink<'_, N>, sc: &mut RepushScratch<N>) -> Result<u64> {
@@ -1073,7 +1075,7 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, by: &ByRegion, files: &super:
         sc.read[1] += seg.raw as u64;
         sc.read[2] += blk.records_len() as u64;
         let (t_shape, t_slot) = (visited.shape_hash(region / SLOTS), region % SLOTS);
-        let RepushScratch { accs, cache, t_of, shifts, of_offset, leaves, of_group, joined, read, .. } = sc;
+        let RepushScratch { accs, cache, t_of, full, shifts, of_offset, leaves, of_group, joined, read, .. } = sc;
         join(layer, by, files.sources_of(frame, region), &blk.sources, joined);
         if joined.is_empty() {
             continue;
@@ -1089,6 +1091,13 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, by: &ByRegion, files: &super:
         // the cells level -1 drops.
         let mut route = None;
         let dropped = (0..64u32).filter(|&c| (t_slot != NO_CELL_SLOT || c == 0) && sink.minus_one_drop(t_shape, crate::storage::cells::cell(t_slot, c))).fold(0u64, |a, c| a | 1u64 << c);
+        // Per target its FULL cells: pushed into, they grow no more.
+        full.clear();
+        if let Some(table) = visited.table(region) {
+            let mut c = table.full();
+            full.extend(blk.t_keys.iter().map(|&k| c.seek(k)));
+        }
+        full.resize(blk.t_keys.len(), 0);
         for source in joined.chunk_by(|a, b| a.0 == b.0) {
             let entries = source.iter().map(|&(_, e)| &layer.entries[e as usize]);
             // Its entries in the nine regions around the target slot: their
@@ -1103,6 +1112,10 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, by: &ByRegion, files: &super:
             read[3] += run.len() as u64;
             for (g, t) in run {
                 let group = blk.groups[g as usize];
+                let grows = !full[t as usize];
+                if group.mask & grows == 0 {
+                    continue;
+                }
                 let of = &mut of_group[g as usize];
                 if of.start == u32::MAX {
                     let (at, n) = *of_offset.entry(group.o).or_insert_with(|| {
@@ -1126,7 +1139,7 @@ fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, by: &ByRegion, files: &super:
                         None => entries.clone().find(|e| e.region % SLOTS == x.slot).map_or((0, 0), |e| (e.cells, e.first)),
                     };
                     // Each grown cell's hull along the transfer.
-                    for s_local in bits(x.cells & grown) {
+                    for s_local in bits(x.cells & grown & super::bundle::shift(grows, x.k)) {
                         edges += 1;
                         let [hull, was] = layer.hulls[first as usize + (grown & ((1u64 << s_local) - 1)).count_ones() as usize];
                         let acc = cache.get(hull, was, group.x, |a| {

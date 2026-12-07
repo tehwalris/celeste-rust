@@ -15,9 +15,7 @@ use super::codec::{get_varint, get_varint128, narrow, put_varint, put_varint128,
 use super::visited::Key;
 use super::Sk;
 use crate::search::rem::Rem;
-#[cfg(test)]
 use celeste_core::pico8_num::Pico8Num as P8;
-
 
 /// The bytes key `w` needs (at least 1).
 #[inline]
@@ -78,7 +76,8 @@ pub(crate) trait Table: Clone + Default {
     fn bytes(&self) -> [usize; 3];
 }
 
-/// A packed BLOCK: key range and counts (what a lookup searches), raw, zstd.
+/// A packed BLOCK: key range and counts (what a lookup searches), raw, zstd;
+/// and not packed, its entries with FULL states (bare cells), by key.
 #[derive(Clone)]
 pub(crate) struct Block {
     first: u128,
@@ -88,6 +87,7 @@ pub(crate) struct Block {
     infos: u32,
     raw: u32,
     bytes: Box<[u8]>,
+    full: Box<[(Key, u64)]>,
 }
 
 impl Block {
@@ -167,7 +167,12 @@ impl<N: Rem> Rows<N> {
         }
         ensure!(raw.len() < u32::MAX as usize, "a packed block of {} bytes", raw.len());
         let states: u32 = self.masks[a..b].iter().map(|m| m.count_ones()).sum();
-        Ok(Block { first: self.keys[a], last: self.keys[b - 1], entries: (b - a) as u32, states, infos: (ib - ia) as u32, raw: raw.len() as u32, bytes: zstd_pack(raw)? })
+        Ok(Block { first: self.keys[a], last: self.keys[b - 1], entries: (b - a) as u32, states, infos: (ib - ia) as u32, raw: raw.len() as u32, bytes: zstd_pack(raw)?, full: self.full(a, b) })
+    }
+
+    /// Entries `a..b` with full states (`Block::full`).
+    fn full(&self, a: usize, b: usize) -> Box<[(Key, u64)]> {
+        self.keys[a..b].iter().zip(&self.bare[a..b]).filter(|x| *x.1 != 0).map(|(&k, &bare)| (narrow(k), bare)).collect()
     }
 
     fn decode(&mut self, block: &Block, raw: &mut Vec<u8>) -> Result<()> {
@@ -310,6 +315,26 @@ impl<'a, N: Rem> Cursor<'a, N> {
         self.i += self.rows.keys[self.i..].partition_point(|&x| x < w);
         let i = self.i;
         Ok((self.rows.keys.get(i) == Some(&w)).then(|| Entry { mask: self.rows.masks[i], bare: self.rows.bare[i], infos: self.rows.infos_of(i) }))
+    }
+}
+
+/// A packed table's FULL states walked by ascending keys.
+pub(crate) struct FullCursor<'a> {
+    blocks: &'a [Block],
+    i: usize,
+}
+
+impl FullCursor<'_> {
+    /// Key `k`'s full cells (keys asked in ascending order).
+    #[inline]
+    pub(crate) fn seek(&mut self, k: Key) -> u64 {
+        let w = wide(k);
+        while self.blocks.first().is_some_and(|b| b.last < w) {
+            (self.blocks, self.i) = (&self.blocks[1..], 0);
+        }
+        let Some(b) = self.blocks.first() else { return 0 };
+        self.i += super::wave::ahead(&b.full[self.i..], |x| x.0 < k);
+        b.full.get(self.i).filter(|x| x.0 == k).map_or(0, |x| x.1)
     }
 }
 
@@ -459,7 +484,7 @@ impl Table for PackedTable {
         self.states
     }
     fn bytes(&self) -> [usize; 3] {
-        [self.blocks.iter().map(|b| b.bytes.len()).sum(), 0, self.blocks.capacity() * std::mem::size_of::<Block>()]
+        [self.blocks.iter().map(|b| b.bytes.len()).sum(), self.blocks.iter().map(|b| std::mem::size_of_val(&b.full[..])).sum(), self.blocks.capacity() * std::mem::size_of::<Block>()]
     }
 }
 
@@ -518,6 +543,11 @@ impl PackedTable {
         rows.decode_cells(block, &mut raw).expect("a packed block decodes");
         let i = rows.keys.binary_search(&w).ok()?;
         Some((rows.masks[i], rows.bare[i]))
+    }
+
+    /// Its full states, by key.
+    pub(crate) fn full(&self) -> FullCursor<'_> {
+        FullCursor { blocks: &self.blocks, i: 0 }
     }
 
     /// A cursor over its entries (keys asked in ascending order).
@@ -827,12 +857,25 @@ impl RegionSet<PackedTable> {
 
     /// The set of a snapshot's heads, its blocks read from `file` (each
     /// table checked as `PackedTable::of_blocks` checks it).
-    pub(crate) fn of_snapshot(heads: SnapshotTables, file: &super::file::Mapped) -> Result<Self> {
+    pub(crate) fn of_snapshot(heads: SnapshotTables, file: &super::file::Mapped, threads: usize) -> Result<Self> {
         file.ends_at(heads.0.iter().flat_map(|t| t.1.last()).map(|b| b.at.end()).max().unwrap_or(0))?;
+        let tables = crate::par::map(&heads.0, threads, |(region, blocks)| -> Result<(u32, PackedTable)> {
+            // No info is read: any model's rows do.
+            let (mut rows, mut raw) = (Rows::<P8>::default(), Vec::new());
+            let block = |b: &SnapshotBlock| -> Result<Block> {
+                let mut block = Block { first: b.first, last: b.last, entries: b.entries, states: b.states, infos: b.infos, raw: b.raw, bytes: file.stored(b.at).into(), full: Box::default() };
+                if block.states > block.infos {
+                    rows.decode_cells(&block, &mut raw)?;
+                    block.full = rows.full(0, rows.len());
+                }
+                Ok(block)
+            };
+            Ok((*region, PackedTable::of_blocks(blocks.iter().map(block).collect::<Result<_>>()?)?))
+        });
         let mut set = RegionSet::default();
-        for (region, blocks) in heads.0 {
-            let blocks = blocks.into_iter().map(|b| Block { first: b.first, last: b.last, entries: b.entries, states: b.states, infos: b.infos, raw: b.raw, bytes: file.stored(b.at).into() }).collect();
-            set.push(region, PackedTable::of_blocks(blocks)?)?;
+        for t in tables {
+            let (region, table) = t?;
+            set.push(region, table)?;
         }
         Ok(set)
     }
@@ -925,6 +968,14 @@ mod tests {
             for k in (0..300_000u128).step_by(997) {
                 assert_eq!(cur.seek(narrow(k)).unwrap().map(|e| e.mask), by_key.get(&k).map(|c| c.iter().fold(0, |m, x| m | 1u64 << x.0)));
             }
+            // Its full states: every key's, a few keys', absent ones'.
+            for step in [1, 7, 1013] {
+                let mut f = t.full();
+                for (k, cells) in by_key.iter().step_by(step) {
+                    assert_eq!(f.seek(narrow(*k)), cells.iter().filter(|x| x.1.is_none()).fold(0, |m, x| m | 1u64 << x.0));
+                    assert_eq!(f.seek(narrow(*k + 1)) != 0, by_key.get(&(*k + 1)).is_some_and(|c| c.iter().any(|x| x.1.is_none())));
+                }
+            }
             let (&(k, c), &i) = model.iter().nth(model.len() / 2).unwrap();
             assert_eq!(t.lookup_info::<P8>(narrow(k), c as u32).map(|x| x.1), Some(i));
         }
@@ -952,7 +1003,7 @@ mod tests {
             for _ in 0..3000 {
                 ch.insert(((next() % 50_000) as u128, (next() % 64) as u8), (next() % 90) as u16);
             }
-            let changes: Vec<Change<Fixed>> = ch.iter().map(|(&(k, c), &layer)| Change { key: narrow(k), cell: c, info: Some(StateInfo { hull: Hull::from_bytes(&next().to_le_bytes()), layer }), new: true }).collect();
+            let changes: Vec<Change<Fixed>> = ch.iter().map(|(&(k, c), &layer)| Change { key: narrow(k), cell: c, info: (layer % 5 > 0).then(|| StateInfo { hull: Hull::from_bytes(&next().to_le_bytes()), layer }), new: true }).collect();
             set.table_mut(region).upsert::<P8>(&changes).unwrap();
         }
         let dir = crate::storage::bench::Scratch::new("set-snapshot").unwrap();
@@ -960,12 +1011,13 @@ mod tests {
         let (heads, bytes) = set.snapshot();
         super::super::file::write(&path, *b"TSNP", 1, &heads, |w| bytes.iter().try_for_each(|b| Ok(w.write_all(b)?))).unwrap();
         let file = super::super::file::Mapped::open(&path, *b"TSNP", 1, "a test snapshot").unwrap();
-        let back = RegionSet::of_snapshot(file.header().unwrap(), &file).unwrap();
+        let back = RegionSet::of_snapshot(file.header().unwrap(), &file, 2).unwrap();
         assert_eq!(back.tables().len(), 3);
         for ((ra, a), (rb, b)) in set.tables().iter().zip(back.tables()) {
             assert_eq!((ra, a.len, a.states, a.infos, a.blocks.len()), (rb, b.len, b.states, b.infos, b.blocks.len()));
             for (x, y) in a.blocks.iter().zip(&b.blocks) {
-                assert_eq!((x.first, x.last, x.entries, x.states, x.infos, x.raw, &x.bytes), (y.first, y.last, y.entries, y.states, y.infos, y.raw, &y.bytes));
+                assert_eq!((x.first, x.last, x.entries, x.states, x.infos, x.raw, &x.bytes, &x.full), (y.first, y.last, y.entries, y.states, y.infos, y.raw, &y.bytes, &y.full));
+                assert!(!x.full.is_empty());
             }
         }
         for k in (0..50_000u128).step_by(37) {
@@ -977,7 +1029,7 @@ mod tests {
         cut.pop();
         std::fs::write(&path, &cut).unwrap();
         let file = super::super::file::Mapped::open(&path, *b"TSNP", 1, "a test snapshot").unwrap();
-        assert!(RegionSet::of_snapshot(file.header().unwrap(), &file).is_err(), "cut short");
+        assert!(RegionSet::of_snapshot(file.header().unwrap(), &file, 2).is_err(), "cut short");
     }
 
     /// Sets: plain tables pushed in region order, membership, entries by index.
