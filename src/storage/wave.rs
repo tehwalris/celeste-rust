@@ -366,16 +366,16 @@ fn run_unit<N: Rem>(sh: &Shared<N>, u: u32, entries: std::ops::Range<usize>, sta
         let t = &tables[ti].1;
         let (key, mask) = (t.key(local), t.mask(local));
         local += 1;
-        let si = sink.push_source(region, key);
+        let si = sink.src.push_source(region, key);
         for local in bits(mask) {
             let cell = crate::storage::cells::cell(region % crate::storage::cells::SLOTS, local);
             sc.rows.push((key, cell));
             sc.cells.push(cell);
-            sink.push_lane(si, cell, *hulls.get(state).ok_or_else(|| anyhow!("unit {u}: a state past the layer's hulls"))?);
+            sink.src.push_lane(si, cell, *hulls.get(state).ok_or_else(|| anyhow!("unit {u}: a state past the layer's hulls"))?);
             state += 1;
         }
     }
-    sink.sources_done();
+    sink.src.done();
     let shape = sh.cx.visited.shape_hash(region / crate::storage::cells::SLOTS);
     let skel = layer.skeletons.get(&shape).ok_or_else(|| anyhow!("ROWS FROM KEYS: the frontier holds no skeleton of shape {shape:016x}"))?;
     let block = super::decode::decode_rows(sink.keys(), skel, &sc.rows)?;
@@ -398,7 +398,6 @@ struct Plan {
     /// The kernel units, then the re-push units.
     units: Vec<UnitSpec>,
     slices: Vec<std::ops::Range<usize>>,
-    /// Per unit its slice.
     slice_of: Vec<u32>,
     /// The new layer's first entry per table (`RegionSet::locate`).
     starts: Vec<usize>,
@@ -542,14 +541,13 @@ fn mem_phase(s: &crate::settings::Settings, frame: u32, what: &str) {
 /// the table's length on), the workers' stats.
 fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier<N>, plan: &Plan, prov: &Provisional<N>, spool: Option<&super::scratch::Scratch>) -> Result<(Vec<RouteState<N>>, XferTable<N>, Stats)> {
     let s = &*engine.run().settings;
-    let (visited, base): (&VisitedSet<N>, &XferTable<N>) = (cx.visited, cx.xfers);
     let workers = s.threads();
     let routes = Routes::default();
     // The visited set and the tree's transfer table are read only until the
     // frame's end; the gather numbers the workers' new pairs (`Gather::fresh`).
     let xtabs: Vec<std::sync::RwLock<Vec<Pair<N>>>> = (0..workers).map(|_| Default::default()).collect();
-    let xfers_before = base.pairs.len() as u32;
-    let mut sinks: Vec<UnitSink<N>> = (0..workers).map(|w| UnitSink::new(visited, &routes, cx.skeletons, prov, cx.prunes, cx.frame, w as u32, base, &xtabs[w], s).observed_by(cx.check)).collect();
+    let xfers_before = cx.xfers.pairs.len() as u32;
+    let mut sinks: Vec<UnitSink<N>> = (0..workers).map(|w| UnitSink::new(cx, &routes, prov, w as u32, &xtabs[w], s.phases)).collect();
     let mut scratch: Vec<super::edges::SegEncoder> = (0..workers).map(|_| Default::default()).collect();
     let pipe: Pipe<N> = Pipe {
         xtabs: &xtabs,
@@ -583,8 +581,7 @@ fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier
     let Gather { fresh, routes, .. } = pipe.gather.into_inner().expect("the gather");
     let states: Vec<RouteState<N>> = routes.into_iter().map(|r| std::sync::Arc::into_inner(r).expect("a route still shared").into_inner().expect("a route")).collect();
     let mut stats = Stats::default();
-    for sink in &mut sinks {
-        sink.finish();
+    for sink in &sinks {
         stats.merge(&sink.stats);
     }
     Ok((states, fresh, stats))
@@ -956,7 +953,6 @@ impl<N: Rem> CellAccs<N> {
 
 #[derive(Default)]
 struct RepushScratch<N: Rem> {
-    /// The segment decoder.
     dec: super::edges::Decoder,
     accs: CellAccs<N>,
     /// Per segment target its unit target (`u32::MAX`: none yet), its full
@@ -1074,7 +1070,7 @@ fn run_repush<N: Rem>(sh: &Shared<N>, u: u32, li: usize, frame: u32, segs: &[(u3
                             continue;
                         }
                         if unit_t == u32::MAX {
-                            let route = *route.get_or_insert_with(|| sink.route(t_shape, t_slot));
+                            let route = *route.get_or_insert_with(|| sink.routes.id(t_shape, t_slot));
                             unit_t = accs.target(route, blk.t_keys[t as usize]);
                             t_of[t as usize] = unit_t;
                         }

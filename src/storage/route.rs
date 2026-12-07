@@ -62,7 +62,6 @@ impl<T: Copy> Arena<T> {
         &mut self.chunks[i as usize >> CHUNK_BITS][i as usize & (CHUNK - 1)]
     }
 
-    /// The run of `n` items at place `i`.
     #[inline]
     fn slice(&self, i: u32, n: usize) -> &[T] {
         let o = i as usize & (CHUNK - 1);
@@ -166,7 +165,6 @@ impl<N: Rem> Touched<N> {
         self.n == 0
     }
 
-    /// States pushed into.
     pub(crate) fn len(&self) -> usize {
         self.states
     }
@@ -211,7 +209,6 @@ impl Routes {
         r
     }
 
-    /// Every route's (shape, slot), by id.
     pub(crate) fn list(&self) -> Vec<(u64, u32)> {
         self.list.read().expect("routes").clone()
     }
@@ -246,9 +243,7 @@ pub(crate) struct RouteState<N: Rem> {
     pub(crate) prov: Vec<(u32, Segment)>,
     /// Its segments, per job (slice): jobs run out of slice order.
     pub(crate) segs: Vec<(u32, Segment)>,
-    /// The source regions its edges leave.
     pub(crate) sources: FxHashSet<u32>,
-    /// Edge pushes merged.
     pub(crate) pushes: u64,
 }
 

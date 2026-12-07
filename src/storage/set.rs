@@ -52,7 +52,6 @@ pub(crate) struct PackedTable {
 
 /// What a set's tables share (`RegionSet`).
 pub(crate) trait Table: Clone + Default {
-    /// Its entries.
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -315,13 +314,11 @@ impl PlainTable {
         Ok(PlainTable { keys, masks })
     }
 
-    /// Entry `e`'s key.
     #[inline]
     pub(crate) fn key(&self, e: u32) -> Key {
         self.keys[e as usize]
     }
 
-    /// Entry `e`'s cells.
     #[inline]
     pub(crate) fn mask(&self, e: u32) -> u64 {
         self.masks[e as usize]
@@ -335,7 +332,6 @@ impl PlainTable {
         &self.masks
     }
 
-    /// Every entry `(key, cells)`, by key.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (Key, u64)> + '_ {
         self.keys.iter().copied().zip(self.masks.iter().copied())
     }
@@ -365,7 +361,6 @@ impl PackedTable {
         Ok(PackedTable { blocks })
     }
 
-    /// Its blocks taken out (the table left empty).
     pub(crate) fn take_blocks(&mut self) -> Vec<Block> {
         std::mem::take(&mut self.blocks)
     }
@@ -603,7 +598,6 @@ impl<T: Table> RegionSet<T> {
 }
 
 impl RegionSet<PlainTable> {
-    /// Every entry `(region, key, cells)`, in order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, Key, u64)> + '_ {
         self.tables.iter().flat_map(|(r, t)| t.iter().map(move |(k, m)| (*r, k, m)))
     }

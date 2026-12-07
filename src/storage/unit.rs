@@ -11,15 +11,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::decode::Skeletons;
 use super::route::{Chunk, Routes, UnitBundles};
-use super::visited::{Key, VisitedSet};
-use crate::prune::Prunes;
+use super::visited::Key;
 use crate::search::rem::{Pair, Rem};
 use celeste_engine::exact::{is_provisional, KeySpace, MissKey, Provisional, RowKey};
 
 /// Rows of one shape over its template, buffered only to be looked at: the
 /// coarser level's verdicts, the key check, the decode guard.
 pub(crate) struct RowBuf<N: Arithmetic> {
-    /// The rows, with their keys.
     pub(crate) block: Rt2<N>,
     pub(crate) cells: Vec<u32>,
     /// The template's cells that vary (`varying`).
@@ -120,7 +118,7 @@ type Target = (u32, Key, u8);
 /// next of the same source (`u32::MAX`: none), slot, cells and first lane -
 /// a bundle's source cell is a lane by its rank in its entry's cells.
 #[derive(Default)]
-struct Sources<N: Rem> {
+pub(crate) struct Sources<N: Rem> {
     srcs: Vec<(u32, Key)>,
     src_local: Vec<u32>,
     lanes: Vec<(u32, u32)>,
@@ -141,8 +139,9 @@ impl<N: Rem> Sources<N> {
         self.src_idx.clear();
     }
 
+    /// The unit's next source entry; its index.
     #[inline]
-    fn push_source(&mut self, region: u32, key: Key) -> u32 {
+    pub(crate) fn push_source(&mut self, region: u32, key: Key) -> u32 {
         let s = (region / crate::storage::cells::SLOTS, key);
         let n = self.unit_sources.len() as u32;
         let k = *self.src_idx.entry(s).or_insert(n);
@@ -154,14 +153,15 @@ impl<N: Rem> Sources<N> {
         self.srcs.len() as u32 - 1
     }
 
+    /// The unit's next lane: source entry `entry`'s state at `cell`, its hull.
     #[inline]
-    fn push_lane(&mut self, entry: u32, cell: u32, hull: HullOf<N>) {
+    pub(crate) fn push_lane(&mut self, entry: u32, cell: u32, hull: HullOf<N>) {
         self.lanes.push((entry, cell));
         self.hulls.push(hull);
     }
 
     /// The sources and lanes are in: the lanes by source and cell.
-    fn done(&mut self) {
+    pub(crate) fn done(&mut self) {
         self.src_first.clear();
         self.src_first.resize(self.unit_sources.len(), u32::MAX);
         self.entry_next.clear();
@@ -196,7 +196,6 @@ impl<N: Rem> Sources<N> {
         }
         panic!("unit {unit}: a bundle's source cell {cell} of source {s} is no lane of the unit")
     }
-
 }
 
 /// TRANSFER IDS: a pair in the tree's table (`base`, read only) is its
@@ -269,7 +268,7 @@ impl<'a, N: Rem> Xfers<'a, N> {
 }
 
 /// This worker's ROUTES (and their slots), and the last one asked.
-struct RouteIds<'a> {
+pub(crate) struct RouteIds<'a> {
     routes: &'a Routes,
     ids: FxHashMap<(u64, u32), u32>,
     slots: FxHashMap<u32, (u64, u32)>,
@@ -282,7 +281,7 @@ impl<'a> RouteIds<'a> {
     }
 
     #[inline]
-    fn id(&mut self, shape: u64, slot: u32) -> u32 {
+    pub(crate) fn id(&mut self, shape: u64, slot: u32) -> u32 {
         if (self.last.0, self.last.1) == (shape, slot) {
             return self.last.2;
         }
@@ -299,7 +298,6 @@ impl<'a> RouteIds<'a> {
         r
     }
 
-    /// A route this worker made: its (shape, slot).
     fn slot(&self, route: u32) -> (u64, u32) {
         *self.slots.get(&route).expect("a route this worker made")
     }
@@ -490,59 +488,41 @@ pub struct UnitSink<'a, N: Rem> {
     frame: u32,
     pub(crate) worker: u32,
     pub(crate) unit: u32,
-    src: Sources<N>,
+    pub(crate) src: Sources<N>,
     xfers: Xfers<'a, N>,
-    routes: RouteIds<'a>,
+    pub(crate) routes: RouteIds<'a>,
     pusher: Pusher<N>,
     drops: Drops,
     verdicts: Verdicts<'a, N>,
     guards: Guards<'a, N>,
-    /// The unit's bundles.
     bundles: UnitBundles,
     pub(crate) outbox: Vec<Chunk<N>>,
-    /// The worker's statistics (merged at the frame's end).
     pub(crate) stats: super::stats::Stats,
 }
 
 impl<'a, N: Rem> UnitSink<'a, N> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        visited: &'a VisitedSet<N>,
-        routes: &'a Routes,
-        skeletons: &'a Skeletons<N>,
-        prov: &'a Provisional<N>,
-        prunes: &Prunes<'a, N>,
-        frame: u32,
-        worker: u32,
-        base: &'a super::edges::XferTable<N>,
-        xfer_tab: &'a std::sync::RwLock<Vec<Pair<N>>>,
-        s: &crate::settings::Settings,
-    ) -> Self {
+    /// Worker `worker`'s sink of the wave `cx`, its routes and provisional
+    /// keys the wave's, its new transfers into `xfer_tab`.
+    pub(crate) fn new(cx: &'a super::wave::WaveCtx<'a, N>, routes: &'a Routes, prov: &'a Provisional<N>, worker: u32, xfer_tab: &'a std::sync::RwLock<Vec<Pair<N>>>, phases: bool) -> Self {
         UnitSink {
-            keys: &visited.keys,
-            skeletons,
+            keys: &cx.visited.keys,
+            skeletons: cx.skeletons,
             prov,
             miss: MissKey { shape: 0, partial: (0, 0), missing: Vec::new() },
-            frame,
+            frame: cx.frame,
             worker,
             unit: 0,
             src: Sources::default(),
-            xfers: Xfers::new(base, xfer_tab),
+            xfers: Xfers::new(cx.xfers, xfer_tab),
             routes: RouteIds::new(routes),
             pusher: Pusher::default(),
-            drops: Drops { l1: prunes.minus_one, last: None },
-            verdicts: Verdicts { marks: prunes.ladder, of: Default::default(), bufs: Vec::new(), at: Vec::new(), disallowed: false },
-            guards: Guards { observer: None, observed: Vec::new(), noted: Default::default(), registered: Default::default(), guarded: Default::default(), reference: false, last_shape: 0 },
+            drops: Drops { l1: cx.prunes.minus_one, last: None },
+            verdicts: Verdicts { marks: cx.prunes.ladder, of: Default::default(), bufs: Vec::new(), at: Vec::new(), disallowed: false },
+            guards: Guards { observer: cx.check, observed: Vec::new(), noted: Default::default(), registered: Default::default(), guarded: Default::default(), reference: false, last_shape: 0 },
             bundles: UnitBundles::default(),
             outbox: Vec::new(),
-            stats: super::stats::Stats::new(s.phases),
+            stats: super::stats::Stats::new(phases),
         }
-    }
-
-    /// The sink with its emitted rows shown to `check` (`frame::RowCheck`).
-    pub(crate) fn observed_by(mut self, check: Option<&'a dyn crate::frame::RowCheck<N>>) -> Self {
-        self.guards.observer = check;
-        self
     }
 
     /// The tree's key space (read-only during the wave).
@@ -567,29 +547,12 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         }
     }
 
-    /// Start unit `unit`; then `push_source`, `push_lane`, `sources_done`.
+    /// Start unit `unit`; then its sources (`src`).
     pub(crate) fn begin(&mut self, unit: u32) {
         self.unit = unit;
         self.bundles.clear();
         self.verdicts.clear();
         self.src.clear();
-    }
-
-    /// The unit's next source entry `(region, key)`; its index.
-    #[inline]
-    pub(crate) fn push_source(&mut self, region: u32, key: Key) -> u32 {
-        self.src.push_source(region, key)
-    }
-
-    /// The unit's next lane: source entry `entry`'s state at `cell`, its hull.
-    #[inline]
-    pub(crate) fn push_lane(&mut self, entry: u32, cell: u32, hull: HullOf<N>) {
-        self.src.push_lane(entry, cell, hull);
-    }
-
-    /// The unit's sources and lanes are in: their hulls by source and cell.
-    pub(crate) fn sources_done(&mut self) {
-        self.src.done();
     }
 
     /// The state the unit's lane `lane` is (a decline's report).
@@ -638,11 +601,6 @@ impl<'a, N: Rem> UnitSink<'a, N> {
     /// The transfers this worker has met (its table's length).
     pub(crate) fn xfers_met(&self) -> usize {
         self.xfers.len as usize
-    }
-
-    #[inline]
-    pub(crate) fn route(&mut self, shape: u64, slot: u32) -> u32 {
-        self.routes.id(shape, slot)
     }
 
     /// The buffer of `shape` in `bufs` (made over `template`).
@@ -809,13 +767,6 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         Ok(())
     }
 
-    /// The worker's units are over: the shapes it checked are checked again
-    /// next frame.
-    pub(crate) fn finish(&mut self) {
-        self.guards.guarded.clear();
-        self.guards.last_shape = 0;
-    }
-
     /// The unit is over: its rows checked, its last verdicts decided (refused
     /// targets' records go), its buckets the chunks of their routes.
     pub(crate) fn end(&mut self) -> Result<()> {
@@ -828,9 +779,8 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         self.verdicts.decide(self.frame)?;
         let v = &self.verdicts.of;
         let drop = |route: u32, key: Key, c: u32| v.get(&(route, key, c as u8)) == Some(&VERDICT_NO);
-        let buckets = self.bundles.drain(if self.verdicts.disallowed { Some(&drop) } else { None });
+        let mut buckets = self.bundles.drain(if self.verdicts.disallowed { Some(&drop) } else { None });
         let sources: std::sync::Arc<[(u32, Key)]> = self.src.unit_sources.as_slice().into();
-        let mut buckets = buckets;
         buckets.sort_unstable_by_key(|b| b.0);
         for (route, targets, bundles) in buckets {
             let (_, slot) = self.routes.slot(route);

@@ -51,7 +51,6 @@ impl<N: Arithmetic> Layer<N> {
         self.set.is_empty()
     }
 
-    /// Every entry `(region, key, mask)`, in order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, Key, u64)> + '_ {
         self.set.iter()
     }
@@ -514,7 +513,6 @@ impl<N: Arithmetic> Tree<N> {
         self.frames.get(f as usize).and_then(|x| x.as_ref())
     }
 
-    /// Frame `f`'s state count.
     pub(crate) fn states(&self, f: u32) -> u64 {
         self.file(f).map_or(0, |x| x.header.states())
     }
