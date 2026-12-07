@@ -1,35 +1,48 @@
 # The site (`ui/v2/`)
 
-The new UI, for the public later: every room of Celeste Classic with its
-fastest run, replaying at once, and what the search tried around it. It
-replaces the search UI below once the owner has seen it; until then both are
-served, the new one at
-<https://taxw-ux.porgy-vimba.ts.net/celeste/v2/> (tailnet only).
+The new UI, for the public later: every room of Celeste Classic as a postcard
+that pops up into a paper diorama, its fastest run replaying at once, and
+under it what the search tried and other runs as fast. It replaces the search
+UI below once the owner has seen it; until then both are served, the new one
+at <https://taxw-ux.porgy-vimba.ts.net/celeste/v2/> (tailnet only).
+
+The look is all paper: saturated stock, print dots, card cut by hand. The
+climb takes one night (`paper.ts`), dusk at 100 m, sunrise at the summit. The
+display face is made here, letter by letter, as cuts in a sheet of card
+(`font.ts`); the text face is Jost (`jost.woff2`, SIL Open Font License).
 
 | file | |
 |---|---|
 | `main.ts` | the pages' addresses: `#any`, `#100` the map, `#any/7` a room, `#how` |
-| `map.ts` | the map: every room in the game's order |
-| `room.ts` | a room: the replay, its controls, "Show every possibility", the sentences, the downloads |
+| `map.ts` | the map: every room's card in the game's order |
+| `room.ts` | a room: the replay, its controls, the tissues ("Show every possibility"), the other runs, the sentences, the downloads |
+| `stage.ts` | the card on the table: it unfolds, leans, is tapped; flat without WebGL2, still where less motion is asked for |
+| `diorama.ts` | the card in 3D (WebGL2): parallel layers of cut card, their shadows, the inked tissues, the threads |
+| `picture.ts` | a frame as the card's layers: the rock, the ground, the things, the player, the ghost |
+| `field.ts` | what the search tried, as the tissues' ink |
+| `routes.ts` | the other runs, as the replay plays them |
 | `timeline.ts` | the one time axis: the buttons pressed per frame, under a slider |
-| `picture.ts` | a frame: the run, the database's as a gray ghost, the two heatmap layers, clouds and snow |
 | `screen.ts` | a PICO-8 screen drawn from the game's own draw calls |
+| `paper.ts`, `font.ts` | the colours of each room; the display face |
 | `how.html` | "How it works": the search and its limits |
 | `video.ts` | the replay as an MP4 (loaded when asked for) |
 | `data.ts`, `dom.ts` | the data's types and fetches; element helpers |
 
 **The data** (`src/site/`, its format in `mod.rs`) holds private runs and the
 game's graphics: it stays in `/var/tmp/celeste-ui/staging/data`, never in the
-repository. The category runner adds every job's to it; by hand:
-All its frames are game frames from the room's load.
+repository. All its frames are game frames from the room's load. The category
+runner adds every job's to it; by hand:
 
 ```bash
 # Runs (CAT/TASn.tas, as the tasdatabase takes them) in real play on a real
 # PICO-8, each against the database's published one.
 ./safe-run.sh -- ./target/quick/rewrite site replay --out DATA any/TAS2.tas 100/TAS7.tas
 # What a finished search tried. Its horizon must be its optimum
-# (`search --frames OPTIMUM --ceiling`), or "on record pace" would not be.
+# (`search --frames OPTIMUM --ceiling`), or "in time" would not be.
 ./safe-run.sh -- ./target/quick/rewrite site heat --search-dir DIR --out DATA
+# Other runs as fast: all of them, or 300 through as many places as they can,
+# each played on a real PICO-8 (the replay above must be there).
+./safe-run.sh -- ./target/quick/rewrite site routes --search-dir DIR --out DATA
 cd ui && npm run check:v2 DATA     # every frame against the real PICO-8's screen
 npm run build:v2                   # -> v2/dist/, static; DATA goes beside it as data/
 ```
@@ -37,10 +50,12 @@ npm run build:v2                   # -> v2/dist/, static; DATA goes beside it as
 **A public folder** is built, never uploaded, by `rewrite site publish --data
 DATA --out PUBLIC`: the built page, and of the data only the runs that are the
 community database's own files as fetched that moment. Every other run is
-withheld whole, nothing overrides it, and data of another map is refused.
+withheld whole (with what its search tried and the other runs as fast), nothing
+overrides it, and data of another map is refused.
 
-A room costs 13-60 kB for its replay and ~35 kB for its heat (a fifth of that
-gzipped), the page 9 kB of script.
+A room costs 13-60 kB for its replay (a fifth of that gzipped); what the search
+tried (~100-300 kB) and the other runs (~10-30 kB gzipped) are fetched when
+asked for. The page is 20 kB of script and a 27 kB font.
 
 # Search UI (the old one)
 

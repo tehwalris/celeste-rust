@@ -36,15 +36,19 @@ export async function routesOf(c: Category, level: number, frames: number): Prom
   return {
     ways,
     runs: runs.map((r) => {
-      const hair: [number, number][] = [];
-      let scene = 0;
       const looks = r.player.match(/.{7}/g) ?? [];
       const there = (look: string) => look !== "0000000";
+      let draws: string[] | null = null;
       return {
         tas: r.tas,
         frames,
         path: looks.map((l) => (there(l) ? [parseInt(l.slice(0, 2), 16) - 60, parseInt(l.slice(2, 4), 16) - 60] : null)),
-        draws: looks.map((l, f) => ["r0,0,128,128,0", there(l) && draw(l, hair), scenes[(scene += r.scenes[f])]].filter(Boolean).join(";")),
+        // (Made when the run is played.)
+        get draws() {
+          const hair: [number, number][] = [];
+          let scene = 0;
+          return (draws ??= looks.map((l, f) => ["r0,0,128,128,0", there(l) && draw(l, hair), scenes[(scene += r.scenes[f])]].filter(Boolean).join(";")));
+        },
       };
     }),
   };

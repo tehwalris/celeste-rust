@@ -14,7 +14,7 @@ export type Papers = Record<(typeof NAMES)[number], Rgb>;
 /** By level; between them, mixed. */
 const HOURS: [number, string][] = [
   [1, "#ff7d5a #5b2a86 #ff9d66 #8a3a80 #33309a #1f1c66 #fff3e2"],
-  [6, "#e0447c #3a1f74 #ef5d83 #5a2a7c #4a4fd0 #2c2a86 #fff3ee"],
+  [6, "#d13a74 #3a1f74 #ef5d83 #5a2a7c #4a4fd0 #2c2a86 #fff3ee"],
   [11, "#3346c7 #0d1140 #3b45b5 #242a78 #7a98ff #141b63 #f6f8ff"],
   [17, "#0b7f74 #04242f #1c9a86 #0d4c55 #5fdcb0 #04343c #f7fff6"],
   [22, "#5a4fcf #24206e #8f7df0 #4538a0 #b7a6ff #271a75 #fbf8ff"],
@@ -38,8 +38,10 @@ export const table = (level: number) => css(papersOf(level).table);
 
 /** The page in the colours of `p`. */
 export function lay(p: Papers) {
-  const ink = luminance(p.table) > 0.22 ? "#1d1030" : "#fff6ea";
+  // Whichever reads better: 4.5 to 1 at least.
+  const ink = luminance(p.table) > 0.179 ? "#0a0212" : "#ffffff";
   for (const [name, colour] of Object.entries({ table: css(p.table), ink, shade: css(p.shade) })) document.documentElement.style.setProperty(`--${name}`, colour);
+  document.querySelector<HTMLMetaElement>("meta[name=theme-color]")!.content = css(p.table);
 }
 
 /** PICO-8's sixteen colours as the card's papers. */

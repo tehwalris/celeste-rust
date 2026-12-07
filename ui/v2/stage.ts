@@ -20,10 +20,11 @@ export class Stage {
   private readonly canvas: HTMLCanvasElement;
   private readonly tick: (dt: number) => boolean;
   private readonly sheets = new Map<string, Sheet>();
-  private readonly pose: Pose = { open: calm ? 1 : 0, ...REST, pulled: [1, 1, 1], frame: 0, time: 0 };
+  private readonly pose: Pose = { open: calm ? 1 : 0, ...REST, pulled: [1, 1, 1], thread: 1, many: 0, frame: 0, time: 0 };
   private readonly lean = { ...REST };
   private readonly off = new AbortController();
-  private many = 0;
+  /** Whether it is to be open: 1, or 0. */
+  private opened = 1;
   private asked = 0;
   private last = 0;
 
@@ -82,7 +83,13 @@ export class Stage {
     this.asked = requestAnimationFrame((t) => this.go(t));
   }
 
-  stop() {
+  /** Folds the card up, and is over. */
+  async stop() {
+    this.opened = 0;
+    if (this.card && !calm) {
+      this.wake();
+      await new Promise((r) => setTimeout(r, 420));
+    }
     this.off.abort();
     cancelAnimationFrame(this.asked);
     this.card?.end();
@@ -93,27 +100,29 @@ export class Stage {
     const dt = Math.max(0, Math.min(0.1, (now - this.last) / 1000));
     [this.last, this.asked] = [now, 0];
     const { pose, lean, top } = this;
-    let moving = pose.open > 0.6 ? this.tick(dt) : true;
+    let moving = pose.open < 0.6 || this.tick(dt);
     const ease = (v: number, to: number, rate: number) => {
       if (calm || Math.abs(to - v) < 0.002) return to;
       moving = true;
       return v + (to - v) * (1 - Math.exp(-dt * rate));
     };
     pose.time += calm ? 0 : dt;
-    pose.open = ease(pose.open, 1, 3.2);
+    pose.open = ease(pose.open, this.opened, this.opened ? 3.2 : 8);
     // Faced while there is a tissue to read.
     const face = top >= 0 && top < 3 ? 0.35 : 1;
     pose.yaw = ease(pose.yaw, lean.yaw * face, 5);
     pose.pitch = ease(pose.pitch, lean.pitch * face, 5);
     pose.pulled = pose.pulled.map((p, i) => ease(p, top >= 0 && i >= top ? 0 : 1, 4));
-    this.many = ease(this.many, top === 3 ? 1 : 0, 4);
+    // (On the last tissue the thread would hide what is left.)
+    pose.thread = ease(pose.thread, top === 2 ? 0.15 : 1, 4);
+    pose.many = ease(pose.many, top === 3 ? 1 : 0, 4);
     this.draw();
     if (moving) this.asked = requestAnimationFrame((t) => this.go(t));
   }
 
   /** The card as it is now. */
   draw() {
-    if (this.card) return this.card.draw({ ...this.pose, frame: this.frame }, this.many);
+    if (this.card) return this.card.draw({ ...this.pose, frame: this.frame });
     const image = new ImageData(SIDE, SIDE);
     for (const name of ["far", "ground", "objects", "ghost", "player"]) this.sheets.get(name)?.forEach((v, i, px) => px[i | 3] && (image.data[i] = v));
     this.canvas.getContext("2d")!.putImageData(image, 0, 0);

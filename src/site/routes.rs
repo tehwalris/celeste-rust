@@ -90,9 +90,24 @@ fn follow(runs: &Runs, mut choose: impl FnMut(usize, usize) -> usize) -> Path2 {
     }).unzip()
 }
 
+/// The inputs of the run that moves as `cells` and holds the fewest buttons.
+fn tidy(runs: &Runs, cells: &[u32]) -> Vec<u8> {
+    let mut least: Vec<Vec<(u32, usize)>> = Vec::new();
+    for (f, stops) in runs.frames.iter().enumerate().rev() {
+        let after = least.last();
+        least.push(stops.iter().map(|s| {
+            let of = |w: &(u8, u32)| after.map_or(0, |a| a[w.1 as usize].0).saturating_add(w.0.count_ones());
+            let (n, way) = s.ways.iter().enumerate().map(|(i, w)| (of(w), i)).min().expect("a way");
+            (if s.cell == cells[f] { n } else { u32::MAX }, way)
+        }).collect());
+    }
+    least.reverse();
+    follow(runs, |f, at| least[f][at].1).0
+}
+
 /// Runs through every place some run is at (frame and cell), the ones through
-/// the most new places first; then any, each way of moving as likely as the
-/// next; at most `RUNS`, no two the same way.
+/// the most new places first; then any at random; at most `RUNS`, no two that
+/// move alike, each without needless buttons.
 fn sample(runs: &Runs, dice: &mut Dice) -> Vec<Path2> {
     let mut new: FxHashSet<(usize, u32)> = runs.frames.iter().enumerate().flat_map(|(f, s)| s.iter().map(move |s| (f, s.cell))).filter(|p| p.1 != NO_CELL).collect();
     let mut out: Vec<Path2> = Vec::new();
@@ -134,7 +149,7 @@ fn sample(runs: &Runs, dice: &mut Dice) -> Vec<Path2> {
             out.push(run);
         }
     }
-    out
+    out.into_iter().map(|(_, cells)| (tidy(runs, &cells), cells)).collect()
 }
 
 /// HOW MANY WAYS of moving (the player's pixel, frame by frame) the runs are,
@@ -247,6 +262,6 @@ mod tests {
         let mut got = sample(&runs, &mut Dice(1));
         got.sort_by_key(|r| r.1.clone());
         assert_eq!(got.iter().map(|r| r.1.clone()).collect::<Vec<_>>(), [[1, 5, 9], [1, 6, 9]]);
-        assert_eq!(got[1].0, [2, 2, 16]);
+        assert_eq!((&got[0].0, &got[1].0), (&vec![0, 0, 16], &vec![2, 2, 16]), "the fewest buttons");
     }
 }

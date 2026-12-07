@@ -147,15 +147,15 @@ vec4 sheet() {
     // Lit, as if it were wet.
     c.rgb *= 1. + clamp(dot(vec2(dFdx(v.x), dFdy(v.x)), vec2(-1., 1.)) / fwidth(at.x) * 2., -.2, .25);
   } else if (tissue == 1) {
-    c = vec4(mix(mix(vec3(1., .87, .3), vec3(1., .45, .08), smoothstep(.2, 1., v.y)), WHITE, .6 * vein(v.y, 7.)), smoothstep(.02, .14, v.y));
+    c = vec4(mix(mix(vec3(1., .8, .2), vec3(1., .38, .05), smoothstep(.2, 1., v.y)), WHITE, .6 * vein(v.y, 7.)), mix(smoothstep(.02, .1, v.y) * .75, 1., smoothstep(.2, .4, v.y)));
   } else {
     // Pale where it was only maybe; the rest a dot a pixel, old ones small.
-    c = vec4(1., .82, .35, smoothstep(.02, .14, v.y) * .4);
+    c = vec4(1., .85, .4, smoothstep(.02, .14, v.y) * .5);
     float x = texelFetch(ink, ivec3(clamp(at, 0., 127.), f), 0).b, w = fwidth(at.x);
-    c = mix(c, vec4(.93, .07, .2, 1.), step(.1, x) * smoothstep(w, -w, length(fract(at) - .5) - mix(.34, .7, step(.9, x))));
+    c = mix(c, vec4(.93, .07, .2, 1.), step(.1, x) * smoothstep(w, -w, length(fract(at) - .5) - mix(.42, .8, step(.9, x))));
   }
   vec3 rgb = mix(WHITE, c.rgb, c.a) * (1. - .42 * around(front, at - vec2(3., 4.) * sin(open), 1.6));
-  return vec4(rgb, 1.) * mix(tissue == 2 ? .6 : .42, .97, c.a) * (1. - edge(at, vec2(.1), vec2(127.9)));
+  return vec4(rgb, 1.) * mix(.8, .97, c.a) * (1. - edge(at, vec2(.1), vec2(127.9)));
 }
 
 void main() {
@@ -182,6 +182,9 @@ export interface Pose {
   pitch: number;
   /** How far each tissue is pulled out: 0 in its place, 1 gone. */
   pulled: number[];
+  /** How much of the run's thread is seen, of the many runs' hairs: 0 to 1. */
+  thread: number;
+  many: number;
   /** The tissues' frame. */
   frame: number;
   /** Seconds. */
@@ -189,7 +192,7 @@ export interface Pose {
 }
 
 /** A curve through `points` (its corners rounded) as a band. */
-function band(points: Point[]): Float32Array {
+function band(points: Point[], wide: number): Float32Array {
   const p = points.filter(([x, y], i) => !i || x !== points[i - 1][0] || y !== points[i - 1][1]);
   const curve = p.slice(1).flatMap((c, i) =>
     [0, 1, 2, 3].map((k): Point => {
@@ -203,7 +206,7 @@ function band(points: Point[]): Float32Array {
       const [a, b] = [curve[Math.max(0, i - 1)], curve[Math.min(curve.length - 1, i + 1)]];
       const l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
       along += Math.hypot(x - a[0], y - a[1]);
-      return [-0.62, 0.62].flatMap((s) => [x + (s * (b[1] - a[1])) / l, y - (s * (b[0] - a[0])) / l, along]);
+      return [-wide / 2, wide / 2].flatMap((s) => [x + (s * (b[1] - a[1])) / l, y - (s * (b[0] - a[0])) / l, along]);
     }),
   );
 }
@@ -322,12 +325,15 @@ export class Diorama {
 
   /** The run so far, as a thread. */
   thread(points: Point[]) {
-    this.line("run", band(points));
+    this.line("run", band(points, 1.24));
   }
 
-  /** Many runs, a hair each. */
+  /** Many runs, a hair each: one strip, folded flat from a run to the next. */
   hairs(paths: Point[][]) {
-    this.line("all", new Float32Array(paths.flatMap((p) => p.slice(1).flatMap((b, i) => [...p[i], 0, ...b, 0]))));
+    const bands = paths.map((p) => band(p, 0.3)).filter((b) => b.length);
+    const out: number[] = [];
+    for (const b of bands) out.push(...(out.length ? out.slice(-3).concat(...b.subarray(0, 3)) : []), ...b);
+    this.line("all", new Float32Array(out));
   }
 
   /** The room's pixel at (x, y) of the canvas (0 to 1, y down), where the
@@ -345,8 +351,7 @@ export class Diorama {
     this.gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
 
-  /** `many`: how much of the hairs is seen, 0 to 1. */
-  draw(pose: Pose, many: number) {
+  draw(pose: Pose) {
     const { gl, canvas, papers } = this;
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.clearColor(0, 0, 0, 0);
@@ -378,9 +383,11 @@ export class Diorama {
     put(Kind.Floor, 0, { box: [-MARGIN, 0, SIDE + MARGIN, FLOOR] });
     put(Kind.Sky, 0, { box: [-MARGIN, -TOP, SIDE + MARGIN, SIDE], before: "far" });
     put(Kind.Card, DEPTH.far, { tex: "far", before: "front", slices: 4, core: pale(papers.rock, 0.25) });
+    // The tissues that are being pulled, and the first that is in its place.
+    const still = pose.pulled.findIndex((p) => p < 0.01);
     if (this.textures.has("ink"))
       [2, 1, 0].forEach((i) => {
-        if (pose.pulled[i] > 0.99) return;
+        if (pose.pulled[i] > 0.99 || (still >= 0 && i > still)) return;
         this.set("pulled", pose.pulled[i]);
         gl.uniform1i(this.place("tissue"), i);
         put(Kind.Tissue, DEPTH.tissue - 0.3 * i);
@@ -403,12 +410,13 @@ export class Diorama {
       gl.disableVertexAttribArray(0);
       gl.uniformMatrix4fv(this.place("view"), false, this.view);
     };
+    const { many } = pose;
     if (many > 0.01) {
-      thread("all", gl.LINES, DEPTH.thread - 2, 0, 1, 1.3, 0.1, 0.03, 0.2, 0.2 * many);
-      thread("all", gl.LINES, DEPTH.thread - 1, 0, 0, 0, 1, 0.97, 0.88, 0.5 * many);
+      thread("all", gl.TRIANGLE_STRIP, DEPTH.thread - 2, 0, 1, 1.3, 0.1, 0.03, 0.2, 0.2 * many);
+      thread("all", gl.TRIANGLE_STRIP, DEPTH.thread - 1, 0, 0, 0, 1, 0.93, 0.7, 0.8 * many);
     }
-    thread("run", gl.TRIANGLE_STRIP, DEPTH.thread - 3, 0, 1.4, 1.8, 0.1, 0.03, 0.2, 0.3);
-    thread("run", gl.TRIANGLE_STRIP, DEPTH.thread, 1, 0, 0, 1, 0.2, 0.28, 1);
+    thread("run", gl.TRIANGLE_STRIP, DEPTH.thread - 3, 0, 1.4, 1.8, 0.1, 0.03, 0.2, 0.3 * pose.thread);
+    thread("run", gl.TRIANGLE_STRIP, DEPTH.thread, 1, 0, 0, 1, 0.2, 0.28, pose.thread);
     put(Kind.Card, DEPTH.figure + 2.5, { tex: "player", slices: 4, gap: 0.6, border: 0.85 });
   }
 }

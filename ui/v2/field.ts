@@ -26,15 +26,15 @@ export async function loadInk(c: Category, level: number, frames: number): Promi
     maybe = Math.max(maybe, some(1, at));
   }
   for (let p = 0; p < CELLS; p++) {
-    let was = 0;
+    const was = [0, 0, 0];
     for (let f = 0; f < frames; f++) {
       const [from, to] = [p * frames + f, 4 * (f * CELLS + p)];
-      const now = some(2, from);
-      ink[to] = (255 * gas[from]) / most;
-      ink[to + 1] = some(1, from) && 60 + (195 * some(1, from)) / maybe;
-      // Where it could be before: the trail that leads here.
-      ink[to + 2] = now ? 255 : was;
-      if (now) was = 130;
+      const now = [255 * (gas[from] / most), some(1, from) && 90 + (165 * some(1, from)) / maybe, some(2, from) && 255];
+      now.forEach((v, i) => {
+        ink[to + i] = Math.max(v, was[i]);
+        // Where it once could be stays, pale: the way that leads here.
+        if (v) was[i] = [14, 50, 130][i];
+      });
     }
   }
   return ink;

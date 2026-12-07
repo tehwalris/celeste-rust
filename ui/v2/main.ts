@@ -11,7 +11,7 @@ import { roomPage } from "./room.ts";
 const root = document.getElementById("app")!;
 const site = loadSite();
 const font = loadFont();
-let leave = () => {};
+let leave = async () => {};
 /** Where the map was scrolled to. */
 let scroll = 0;
 /** A page that loads after another was asked for is not shown. */
@@ -34,10 +34,9 @@ async function go() {
   try {
     const data = await site;
     await font;
-    const replay = data.runs[category]?.[level] ? await loadReplay(category, level) : null;
+    const [replay] = await Promise.all([data.runs[category]?.[level] ? loadReplay(category, level) : null, leave()]);
+    leave = async () => {};
     if (turn !== asked) return;
-    leave();
-    leave = () => {};
     const text = id === "how";
     const stay = map() && !level && !text;
     if (text) howPage();
