@@ -13,7 +13,8 @@ use crate::frame::{ForwardState, FrameStep};
 use crate::search::rem::Rem;
 use crate::search::tree::TreeDir;
 use crate::settings::{Run, Settings};
-use crate::storage::bench::{Counters, ScratchDir};
+use crate::storage::bench::ScratchDir;
+use crate::storage::counters::Counters;
 use crate::storage::stats::Stats;
 
 /// A FORWARD SAMPLE: the level 0 of one room's search, at a few PLACES.
@@ -148,7 +149,7 @@ impl Sample {
             std::io::copy(&mut std::fs::File::open(&p).with_context(|| p.display().to_string())?, &mut std::io::sink())?;
         }
         // Open before the frames' threads start (they inherit them).
-        let counters = Counters::open().map(crate::storage::bench::count_steps);
+        let counters = Counters::open().map(crate::storage::counters::count_steps);
         for &(from, steps) in self.places {
             let scratch = ScratchDir::new("estimate")?;
             let snap = snapshot_path(&t.dir, from - 1);

@@ -13,6 +13,7 @@ pub mod bench;
 pub(crate) mod bundle;
 pub mod cells;
 pub(crate) mod codec;
+pub mod counters;
 pub(crate) mod decode;
 pub mod edges;
 pub(crate) mod file;

@@ -279,7 +279,7 @@ The steps run in four lanes:
   user-space instructions on three bench frames, of the RELEASE binary (fat
   LTO, one codegen unit; the tier builds it): r62h f50, r62h57 f56 and float
   f42n f60.
-  - The count is `bench frame`'s own (`storage::bench::Counters`, every
+  - The count is `bench frame`'s own (`storage::counters::Counters`, every
     thread, around the step alone: no kernel build, no tree load, no
     fingerprint), each rep's on its `[bench] rep` line; the least of
     `--reps 3`. Always 16 threads.

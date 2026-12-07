@@ -88,7 +88,7 @@ pub struct FrameArgs {
     /// and ack fifos, `CTL,ACK`.
     #[arg(long, value_name = "CTL,ACK")]
     perf_control: Option<String>,
-    /// Each phase's instructions and cycles (`bench::count_phases`: every
+    /// Each phase's instructions and cycles (`counters::count_phases`: every
     /// thread's counters read at the phase timers, ~0.2-0.5% of the step's
     /// instructions; off, the step counts as the perf tier pins it).
     #[arg(long)]
@@ -215,9 +215,9 @@ fn bench_frame<N: Rem + celeste_rust::compiled::KernelLanes>(t: &TreeDir, a: &Fr
     let scratch = scratch_dir.path();
     let mut lines: Option<String> = None;
     let mut costs: Vec<celeste_rust::storage::bench::Timed> = Vec::new();
-    let counters = celeste_rust::storage::bench::Counters::open().map(celeste_rust::storage::bench::count_steps);
+    let counters = celeste_rust::storage::counters::Counters::open().map(celeste_rust::storage::counters::count_steps);
     if counters.is_some() && a.phase_counts {
-        celeste_rust::storage::bench::count_phases();
+        celeste_rust::storage::counters::count_phases();
     }
     let mut perf = a.perf_control.as_deref().map(PerfControl::open).transpose()?;
     for rep in 0..reps {

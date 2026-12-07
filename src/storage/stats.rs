@@ -181,7 +181,7 @@ registry! {
 
 /// A registry's statistics (`K` its count: a frame's, or a worker's, of
 /// `S`; the arc phase's of `backward::A`); per timed stat its hardware
-/// counts where a bench installed them (`bench::count_steps`).
+/// counts where a bench installed them (`counters::count_steps`).
 #[derive(Clone, Copy)]
 pub struct Stats<R: Registry = S, const K: usize = N> {
     v: [u64; K],
@@ -227,7 +227,7 @@ impl<'de, R: Registry, const K: usize> serde::Deserialize<'de> for Stats<R, K> {
 
 /// A phase timer's reading (`Stats::tick_start`, `--phases`): the TSC and
 /// this thread's phase counters (user instructions and cycles; zeros where
-/// none count, `bench::count_phases`). `OFF`: phases not timed.
+/// none count, `counters::count_phases`). `OFF`: phases not timed.
 #[derive(Clone, Copy)]
 pub(crate) struct Tick {
     tsc: u64,
@@ -239,7 +239,7 @@ impl Tick {
 
     #[inline]
     fn now() -> Tick {
-        let hw = if super::bench::counting_phases() { super::bench::phase_counts() } else { [0; 2] };
+        let hw = if super::counters::counting_phases() { super::counters::phase_counts() } else { [0; 2] };
         // SAFETY: rdtsc reads the time stamp counter; no memory access.
         Tick { tsc: unsafe { core::arch::x86_64::_rdtsc() }, hw }
     }
@@ -260,7 +260,7 @@ pub(crate) struct Lap {
 
 impl Lap {
     pub(crate) fn start() -> Lap {
-        Lap { t: std::time::Instant::now(), hw: super::bench::step_counts() }
+        Lap { t: std::time::Instant::now(), hw: super::counters::step_counts() }
     }
 }
 
@@ -308,7 +308,7 @@ impl<R: Registry, const K: usize> Stats<R, K> {
         *lap = next;
     }
     /// A phase timer's start (`--phases`; off, `Tick::OFF`, and `tick` is a
-    /// no-op): the TSC, and this thread's phase counters (`bench::phase_counts`).
+    /// no-op): the TSC, and this thread's phase counters (`counters::phase_counts`).
     #[inline]
     pub(crate) fn tick_start(&self) -> Tick {
         if self.phases {
