@@ -238,7 +238,8 @@ where
 
 impl<A: crate::transpile::garith::GraphArith> ReferenceEngine<A> {
     /// THE TWO SIDES AGREE on a block: every lane of `row`, read into the
-    /// reference's domain and into the tracer's, converts back to ONE block.
+    /// reference's domain and into the tracer's, converts back to ONE block, of
+    /// `row`'s shape.
     pub fn check_agreement(&self, row: &Rt2<A>) -> Result<()> {
         use crate::trace::domain::Symbolic;
         use crate::transpile::graph::{NodeId, Op};
@@ -256,7 +257,7 @@ impl<A: crate::transpile::garith::GraphArith> ReferenceEngine<A> {
                 ref other => bail!("lane {lane}: a traced boolean {other:?}, not a constant"),
             };
             let (b, _) = to_rt2(&traced, row.room, num, boolean)?;
-            ensure!(a.shape == b.shape, "lane {lane}: the reference's block and the tracer's are of two shapes");
+            ensure!(a.shape == row.shape && b.shape == row.shape, "lane {lane}: read back, its shape is {:#x} (the reference), {:#x} (the tracer)", a.shape_hash(), b.shape_hash());
             let differ = (0..a.cols.len()).find(|&c| a.cols[c] != b.cols[c]);
             ensure!(differ.is_none(), "lane {lane}: the reference's block and the tracer's differ, first at cell {differ:?}");
         }

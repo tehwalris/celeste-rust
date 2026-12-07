@@ -18,7 +18,8 @@
 //! block's structure is made here, so every block is canonical.
 //!
 //! What a block keeps of a state: the `GLOBAL_NAMES` globals and the
-//! `FIELD_NAMES` fields (the dropped builtins are the `Base`'s); integer keys
+//! `FIELD_NAMES` fields (a number, a boolean or a table at any other name is
+//! refused; the dropped builtins are the `Base`'s); integer keys
 //! past an array part as a dense array with explicit nils; a closure's
 //! captures, tables only. The buttons are written `UBool`, as the kernels
 //! write them; `load` reads every `UBool` as a placeholder `false`: a button
@@ -45,12 +46,24 @@ use crate::trace::state::State;
 /// The frozen tables (`gen::GLOBAL_NAMES`, `gen::FIELD_NAMES`) as ids.
 static GLOBALS: LazyLock<Vec<Name>> = LazyLock::new(|| gen::GLOBAL_NAMES.iter().map(|n| Name::of(n)).collect());
 static FIELDS: LazyLock<Vec<Name>> = LazyLock::new(|| gen::FIELD_NAMES.iter().map(|n| Name::of(n)).collect());
-/// Per name (its id) which of `FIELDS` it is.
-static FIELD_OF: LazyLock<Vec<Option<u32>>> = LazyLock::new(|| {
-    let mut of = vec![None; FIELDS.iter().map(|n| n.id() as usize + 1).max().unwrap_or(0)];
-    FIELDS.iter().zip(0..).for_each(|(n, f)| of[n.id() as usize] = Some(f));
+/// Per name (its id) which of `GLOBALS`, and of `FIELDS`, it is.
+static GLOBAL_OF: LazyLock<Vec<Option<u32>>> = LazyLock::new(|| places(&GLOBALS));
+static FIELD_OF: LazyLock<Vec<Option<u32>>> = LazyLock::new(|| places(&FIELDS));
+
+fn places(names: &[Name]) -> Vec<Option<u32>> {
+    let mut of = vec![None; names.iter().map(|n| n.id() as usize + 1).max().unwrap_or(0)];
+    names.iter().zip(0..).for_each(|(n, i)| of[n.id() as usize] = Some(i));
     of
-});
+}
+
+/// Which of a frozen table's names (`of`) `k` is, whose slot holds `v`. A name
+/// it lacks is dropped from the block, so it may hold only what is no state: a
+/// function, a builtin. Anything else is REFUSED.
+fn kept<D: Domain>(of: &[Option<u32>], k: Name, v: &Value<D>) -> Result<Option<u32>> {
+    let place = of.get(k.id() as usize).copied().flatten();
+    ensure!(place.is_some() || matches!(v, Value::Nil | Value::Func(_) | Value::Builtin(_)), "`{k}` holds {v:?}, and is no frozen name (celeste_names::gen): its block would lose it");
+    Ok(place)
+}
 
 /// WHERE A STATE HOLDS ITS BLOCK: per cell, the slot of the heap it is
 /// (`None`: a table's, a closure's). A table's integer keys are the items of
@@ -136,6 +149,9 @@ pub fn to_rt2<D: Domain, N: Arithmetic>(
     };
     let mut cx = ToRt2 { st, of: Vec::new(), objects: vec![NONE; st.heap.mark() as usize] };
     let present = &st.heap.tables[&st.globals].hash;
+    for (k, v) in present {
+        kept(&GLOBAL_OF, *k, v)?;
+    }
     let globals = GLOBALS.iter().map(|g| present.get(g).map_or(NONE, |v| cx.met(Of::Slot(st.globals, SlotKey::Hash(*g), Some(v))))).collect();
     let (mut cells, mut cols): (Vec<Cell>, Vec<AV<N>>) = (Vec::new(), Vec::new());
     // (Each cell as the walk meets it, in order: `of` is its queue.)
@@ -204,8 +220,13 @@ impl<'a, D: Domain> ToRt2<'a, D> {
         let len = table.ints.keys().next_back().map_or(0, |k| *k as usize).max(table.arr.len());
         ensure!(len == 0 || table.hash.is_empty(), "table #{t} has both named fields and integer keys");
         Ok(if !table.hash.is_empty() {
-            let kept = table.hash.iter().filter_map(|(k, v)| Some(((*FIELD_OF.get(k.id() as usize)?)?, *k, v)));
-            Cell::Obj(kept.map(|(f, k, v)| (f, self.met(Of::Slot(t, SlotKey::Hash(k), Some(v))))).collect())
+            let mut fields = Vec::with_capacity(table.hash.len());
+            for (k, v) in &table.hash {
+                if let Some(f) = kept(&FIELD_OF, *k, v)? {
+                    fields.push((f, self.met(Of::Slot(t, SlotKey::Hash(*k), Some(v)))));
+                }
+            }
+            Cell::Obj(fields.into())
         } else if len > 0 {
             Cell::Arr((0..len).map(|i| self.met(Of::Slot(t, SlotKey::Arr(i), held(table, SlotKey::Arr(i))))).collect())
         } else {
@@ -357,5 +378,30 @@ impl<A: Arithmetic, D: Domain<A = A>> Load<'_, A, D> {
         }
         *self.heap.tables.get_mut(&t).expect("just made") = table;
         Ok(Value::Table(t))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::cart;
+    use crate::trace::interp::Interp;
+    use crate::trace::refdomain::RefDomain;
+    use celeste_core::arith::{Fixed, Interval};
+
+    /// A number at a name the frozen tables lack, a global's or a field's, is
+    /// REFUSED: the block would silently lose it.
+    #[test]
+    fn state_at_a_name_no_block_holds_is_refused() {
+        let s = crate::settings::Settings::default();
+        let mut it = Interp::new(RefDomain::<Fixed>::new());
+        let start = cart::boot(&mut it, &cart::Chunks::parse(&s).expect("chunks"), s.room).expect("boot");
+        let block = |st: &State<RefDomain<Fixed>>| to_rt2::<_, Fixed>(st, it.room.expect("the room"), |_| Ok(AV::Nil), |_| Ok(AV::Nil)).map(drop);
+        block(&start).expect("the start converts");
+        for t in [start.globals, start.objects_of_type(super::super::game::PLAYER_SPAWN)[0]] {
+            let mut st = start.clone();
+            st.heap.tables.get_mut(&t).expect("a table").hash.insert(Name::of("no_such_name"), Value::Num(Interval::point(Fixed::from_i16(1))));
+            assert!(block(&st).is_err_and(|e| e.to_string().contains("no_such_name")));
+        }
     }
 }
