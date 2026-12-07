@@ -290,7 +290,10 @@ fn finish_outcome<A: GraphArith>(it: &mut Interp<Symbolic<A>>, mut s: State<Symb
             // The canonical output unknown: the same uniform `AV::UBool` in every
             // body, so no root.
             Some(Value::Bool(b)) if shapes::is_button(&block, c) || d.is_unknown_output(*b) => unknown.push(c),
-            Some(Value::Bool(b)) => fields.push((c, *b, Ty::Bool)),
+            Some(Value::Bool(b)) => {
+                ensure!(!d.reads_unknown_atom(b), "{}: stored undecided (it reads an unknown atom)", slots.name(c));
+                fields.push((c, *b, Ty::Bool))
+            }
             // The column's engine TYPE, asked of the graph: writing an interval as
             // a number would be an unchecked narrowing.
             Some(Value::Num(n)) => fields.push((c, *n, if d.is_interval(n) || ival_always.contains(&c) { Ty::Ival } else { Ty::Num })),

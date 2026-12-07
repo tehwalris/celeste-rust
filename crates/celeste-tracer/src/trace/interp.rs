@@ -11,7 +11,7 @@ use celeste_core::arith::Arithmetic;
 use super::ast::{Block, Expr, For, Op, Split, Stmt, Var};
 use super::domain::{refuse_unknown, Arith, Cmp, Domain, Fun1};
 use super::game::{MOVE_STEP, PLAYER, ROOM};
-use super::heap::{refers, Root, SlotKey, TableId, Value};
+use super::heap::{refers, Root, TableId, Value};
 use super::name::Name;
 use super::state::{aligned, merge, split, Canon, Sides, State};
 use crate::transpile::graph::Cut;
@@ -673,7 +673,6 @@ impl<D: Domain> Interp<D> {
         // The caller's scope stays a GC ROOT (`State::stack`).
         st.stack.push(outer);
         st.scope = frame;
-        let atoms_before = self.d.atoms_minted();
         let mut out = Vec::new();
         for (mut s, flow) in self.exec_block(&body.block, st)? {
             s.stack.pop();
@@ -689,33 +688,7 @@ impl<D: Domain> Interp<D> {
         if out.iter().any(|(s, _)| s.frag.last().is_some_and(|f| f.0 > s.stack.len())) {
             out = self.rejoin_fragments(out)?;
         }
-        // Atoms made inside this call do not escape it.
-        if self.d.atoms_minted() > atoms_before {
-            out = out.into_iter().map(|(s, v)| self.fork_escaped_atoms(s, v, atoms_before)).collect();
-        }
         Ok(out)
-    }
-
-    /// Heap booleans and the returned value holding an atom minted at or
-    /// after `since` become that atom's fork of both values.
-    fn fork_escaped_atoms(&mut self, mut s: State<D>, v: Value<D>, since: u32) -> (State<D>, Value<D>) {
-        let mut forked = |v: &Value<D>| match v {
-            Value::Bool(b) => self.d.escaped_atom(b, since).map(Value::Bool),
-            _ => None,
-        };
-        // Only what the caller can reach: fork ids are scarce.
-        let mut roots = s.roots();
-        roots.extend(refers(&v));
-        let mut reached = s.heap.reachable(&roots).order;
-        reached.sort();
-        for r in reached {
-            let new: Vec<(SlotKey, Value<D>)> = s.heap.slots(r).into_iter().filter_map(|(k, x)| Some((k, forked(x)?))).collect();
-            for (k, x) in new {
-                s.heap.write(r, k, x);
-            }
-        }
-        let v = forked(&v).unwrap_or(v);
-        (s, v)
     }
 
     /// Rejoin the fragments of literal splits made inside a call that just

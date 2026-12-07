@@ -10,7 +10,7 @@ use anyhow::{bail, Result};
 use celeste_core::arith::{Arithmetic, Interval};
 use crate::transpile::garith::GraphArith;
 use crate::transpile::eval::Known;
-use crate::transpile::graph::{Args, Cut, Graph, Node, NodeId, Op, Ty, Unknown, UNBUILT};
+use crate::transpile::graph::{Cut, Graph, Node, NodeId, Op, Ty, Unknown, UNBUILT};
 
 /// A binary operation on numbers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,7 +178,7 @@ pub trait Domain: Clone + Default {
         None
     }
 
-    /// `join_num_independent` for booleans: different arms join to an atom.
+    /// `join_num_independent` for booleans: the arms' three-valued join.
     fn join_bool_independent(&mut self, _c: &Self::Bool, _t: &Self::Bool, _f: &Self::Bool) -> Option<Self::Bool> {
         None
     }
@@ -204,23 +204,7 @@ pub trait Domain: Clone + Default {
     fn literal_fragments(&mut self, _v: &Self::Num, _round: bool) -> Result<Option<Vec<Self::Num>>> {
         Ok(None)
     }
-
-    /// How many undecided atoms this frame handed out (marked per call).
-    fn atoms_minted(&self) -> u32 {
-        0
-    }
-
-    /// A boolean reading an atom minted at or after `since` that ESCAPES its
-    /// call becomes a fork, restricted per lane to its possible values, so
-    /// later reads agree per configuration. `None` if it reads no such atom.
-    fn escaped_atom(&mut self, _b: &Self::Bool, _since: u32) -> Option<Self::Bool> {
-        None
-    }
 }
-
-/// How many atoms an escaping value may read before its fork is left
-/// unrestricted (the restriction enumerates their assignments).
-const ESCAPE_ATOMS: usize = 6;
 
 /// THE overflow error of the tracer's constant folding (`Symbolic::arith`):
 /// the game never overflows, so one is a modelling surprise, never a
@@ -317,8 +301,6 @@ pub struct FrameScratch<A: GraphArith> {
     fork_memo: std::collections::HashMap<(NodeId, Cut), (NodeId, NodeId)>,
     /// How many `Op::UnknownBool` atoms this frame handed out.
     pub unknown_atoms: u32,
-    /// `escaped_atom`'s memo (the atoms' ids restart with the frame).
-    pub escaped: rustc_hash::FxHashMap<NodeId, NodeId>,
     /// WHERE each node with an own error was evaluated (the OR of its path
     /// guards).
     pub evaluated: Sites,
@@ -484,40 +466,16 @@ impl<A: GraphArith> Symbolic<A> {
         self.level.fruit
     }
 
-    /// `n` as `base + literal` (either side), else `n + 0`.
-    fn base_plus_literal(&self, n: NodeId) -> (NodeId, (A::Lit, A::Lit)) {
-        let node = self.graph.get(n);
-        if let Op::Add = node.op {
-            for (b, k) in [(node.args[0], node.args[1]), (node.args[1], node.args[0])] {
-                if let Op::Const(lo, hi) = self.graph.get(k).op {
-                    return (b, (lo, hi));
-                }
-            }
-        }
-        let zero = A::lit(A::from_i16(0));
-        (n, (zero, zero))
-    }
-
-    /// For boolean `n`: where a lane CAN answer true, and where false (a
-    /// cover). Judged by `lane_undecidable`, THE SAME PREDICATE THAT DECIDES WHAT
-    /// TO FORK: this is a fork's validity, so the two must agree.
+    /// Where a lane CAN answer true, and where false (a cover), to `n`, a
+    /// comparison or an atom a lane can hold both ways (`first_undecided`): the
+    /// validity of a split on it.
     pub fn may_answers(&mut self, n: NodeId) -> (NodeId, NodeId) {
         if let Some(hit) = self.may_memo.get(&n) {
             return *hit;
         }
-        let out = self.may_answers_uncached(n);
-        self.may_memo.insert(n, out);
-        out
-    }
-
-    fn may_answers_uncached(&mut self, n: NodeId) -> (NodeId, NodeId) {
-        if !self.lane_undecidable(n) {
-            let nn = self.graph.fold(Op::Not, vec![n]);
-            return (n, nn);
-        }
         let Node { op, args } = self.graph.get(n).clone();
         let yes = self.graph.leaf(Op::ConstBool(true));
-        match op {
+        let out = match op {
             Op::Lt | Op::Le | Op::Gt | Op::Ge => {
                 let ((alo, ahi), (blo, bhi)) = (self.ends(args[0]), self.ends(args[1]));
                 let ((t, ta, tb), (f, fa, fb)) = match op {
@@ -538,19 +496,10 @@ impl<A: GraphArith> Symbolic<A> {
                 let (below, above) = (self.graph.fold(Op::Lt, vec![alo, bhi]), self.graph.fold(Op::Gt, vec![ahi, blo]));
                 (self.graph.fold(Op::And, vec![meet_a, meet_b]), self.graph.fold(Op::Or, vec![below, above]))
             }
-            Op::Not => {
-                let (t, f) = self.may_answers(args[0]);
-                (f, t)
-            }
-            Op::And | Op::Or => {
-                let parts: Vec<(NodeId, NodeId)> = args.iter().map(|a| self.may_answers(*a)).collect();
-                let (join_t, join_f) = if op == Op::And { (Op::And, Op::Or) } else { (Op::Or, Op::And) };
-                let t = self.graph.fold(join_t, parts.iter().map(|p| p.0).collect::<Args>());
-                let f = self.graph.fold(join_f, parts.iter().map(|p| p.1).collect::<Args>());
-                (t, f)
-            }
             _ => (yes, yes),
-        }
+        };
+        self.may_memo.insert(n, out);
+        out
     }
 
     /// An interval's ends as numbers.
@@ -662,8 +611,8 @@ impl<A: GraphArith> Symbolic<A> {
         }
     }
 
-    /// A boolean every lane holds in BOTH values (buttons, held trails,
-    /// escaped atoms): an unmemoized `Ints` fork of `[0, 1]` with no validity,
+    /// A boolean every lane holds in BOTH values (buttons, held trails):
+    /// an unmemoized `Ints` fork of `[0, 1]` with no validity,
     /// so its coverage folds true and its fragments to `0` and `1`.
     pub fn both_values(&mut self) -> NodeId {
         let (zero, one) = (A::lit(A::from_i16(0)), A::lit(A::from_i16(1)));
@@ -704,30 +653,6 @@ impl<A: GraphArith> Symbolic<A> {
         matches!(self.graph.get(b).op, Op::UnknownBool(Unknown::Output))
     }
 
-    /// `root` with `subst`'s nodes replaced and everything above re-folded.
-    pub fn substitute(&mut self, root: NodeId, subst: &rustc_hash::FxHashMap<NodeId, NodeId>) -> NodeId {
-        let mut done: rustc_hash::FxHashMap<NodeId, NodeId> = subst.clone();
-        let mut stack: Vec<(NodeId, bool)> = vec![(root, false)];
-        while let Some((n, expanded)) = stack.pop() {
-            if done.contains_key(&n) {
-                continue;
-            }
-            let (op, args) = {
-                let node = self.graph.get(n);
-                (node.op.clone(), node.args.clone())
-            };
-            if !expanded {
-                stack.push((n, true));
-                stack.extend(args.iter().filter(|a| !done.contains_key(a)).map(|a| (*a, false)));
-                continue;
-            }
-            let new_args: Args = args.iter().map(|a| done[a]).collect();
-            let out = if new_args == args { n } else { self.graph.fold(op, new_args) };
-            done.insert(n, out);
-        }
-        done[&root]
-    }
-
     /// A fresh atom of this frame, of `kind`.
     fn atom(&mut self, kind: fn(u32) -> Unknown) -> NodeId {
         let k = self.frame.unknown_atoms;
@@ -742,9 +667,9 @@ impl<A: GraphArith> Symbolic<A> {
     /// A COUNTDOWN's atom: a comparison of the unknown number where it is a
     /// countdown (a near level's floor `delay`, balloon `timer`, spring timers).
     /// It stays THREE-VALUED wherever the set has other unknowns too: decided
-    /// per lane where read and split by the split pass - never a merge refusal
-    /// or an escape fork, under which every fall floor's `delay <= 0` made two
-    /// successors that never merged (12 floors: 2^13 trace states).
+    /// per lane where read and split by the split pass - never a merge refusal,
+    /// under which every fall floor's `delay <= 0` made two successors that
+    /// never merged (12 floors: 2^13 trace states).
     fn countdown_atom(&mut self) -> NodeId {
         self.atom(Unknown::Countdown)
     }
@@ -977,26 +902,13 @@ impl<A: GraphArith> Domain for Symbolic<A> {
         if !self.reads_unknown_atom(c) || !self.lane_independent(*c) {
             return None;
         }
-        if t == f {
-            return Some(*t);
-        }
         if self.is_unknown_num(*t) || self.is_unknown_num(*f) {
             let countdown = self.countdown_unknown(&[*t, *f]);
             return Some(self.unknown_num(countdown));
         }
-        match (self.graph.get(*t).op.clone(), self.graph.get(*f).op.clone()) {
-            (Op::Const(a0, a1), Op::Const(b0, b1)) => Some(self.graph.leaf(Op::Const(lit_min::<A>(a0, b0), lit_max::<A>(a1, b1)))),
-            // One value plus a literal on each side: that value plus the
-            // literals' hull, so `x - last` still cancels.
-            _ => {
-                let (tb, tk) = self.base_plus_literal(*t);
-                let (fb, fk) = self.base_plus_literal(*f);
-                if tb != fb || matches!(self.graph.get(tb).op, Op::Const(..)) {
-                    return None;
-                }
-                let k = self.graph.leaf(Op::Const(lit_min::<A>(tk.0, fk.0), lit_max::<A>(tk.1, fk.1)));
-                Some(self.graph.fold(Op::Add, vec![tb, k]))
-            }
+        match (&self.graph.get(*t).op, &self.graph.get(*f).op) {
+            (&Op::Const(a0, a1), &Op::Const(b0, b1)) => Some(self.graph.leaf(Op::Const(lit_min::<A>(a0, b0), lit_max::<A>(a1, b1)))),
+            _ => None,
         }
     }
 
@@ -1005,7 +917,7 @@ impl<A: GraphArith> Domain for Symbolic<A> {
             return false;
         }
         cone_any(&self.graph, &mut self.atom_memo, *c, |_, node| match node.op {
-            Op::UnknownBool(k) => Ok(!matches!(k, Unknown::Countdown(_))),
+            Op::UnknownBool(k) => Ok(matches!(k, Unknown::Atom(_))),
             _ => Err(0),
         })
     }
@@ -1029,67 +941,10 @@ impl<A: GraphArith> Domain for Symbolic<A> {
         if t == f {
             return Some(*t);
         }
-        // Arms every lane holds alike: a fresh atom (escapes as a fork).
-        if self.lane_independent(*t) && self.lane_independent(*f) {
-            return Some(self.unknown_bool_atom());
-        }
-        // An arm reading lane data joins EXACTLY in three-valued logic; a
-        // fresh atom would throw the lane's data away.
         let ct = self.and(c, t);
         let nc = self.not(c);
         let cf = self.and(&nc, f);
         Some(self.or(&ct, &cf))
-    }
-
-    fn atoms_minted(&self) -> u32 {
-        self.frame.unknown_atoms
-    }
-
-    fn escaped_atom(&mut self, b: &NodeId, since: u32) -> Option<NodeId> {
-        // Only with unknowns, and never a countdown's atom (`countdown_atom`):
-        // those stay three-valued (decided where read); forking adds a
-        // dimension even if unread.
-        if !self.unknowns() {
-            return None;
-        }
-        if let Some(f) = self.frame.escaped.get(b) {
-            return Some(*f);
-        }
-        // The atoms of this call that `b` reads. Only those make a fork; every
-        // countdown's `b` reads is enumerated with them all the same, so the
-        // restriction below reads no atom (one left in it is unknown on every
-        // lane: the fork's coverage would decline them all).
-        let atoms: Vec<NodeId> = self.graph.cone(&[*b])
-            .into_iter()
-            .filter(|n| matches!(self.graph.get(*n).op, Op::UnknownBool(Unknown::Countdown(_))) || matches!(self.graph.get(*n).op, Op::UnknownBool(Unknown::Atom(k)) if k >= since))
-            .collect();
-        if !atoms.iter().any(|n| matches!(self.graph.get(*n).op, Op::UnknownBool(Unknown::Atom(_)))) {
-            return None;
-        }
-        let g = self.both_values();
-        // A bare atom is both values everywhere. An atom joined with lane data
-        // is the fork RESTRICTED per lane to `b`'s possible values, so every
-        // later read sees one value per configuration.
-        let out = if atoms == [*b] || atoms.len() > ESCAPE_ATOMS {
-            g
-        } else {
-            let (mut may_t, mut may_f) = (self.graph.leaf(Op::ConstBool(false)), self.graph.leaf(Op::ConstBool(false)));
-            for bits in 0u32..(1 << atoms.len()) {
-                let subst: rustc_hash::FxHashMap<NodeId, NodeId> =
-                    atoms.iter().enumerate().map(|(i, a)| (*a, self.graph.leaf(Op::ConstBool(bits >> i & 1 == 1)))).collect();
-                let v = self.substitute(*b, &subst);
-                let nv = self.graph.fold(Op::Not, vec![v]);
-                may_t = self.graph.fold(Op::Or, vec![may_t, v]);
-                may_f = self.graph.fold(Op::Or, vec![may_f, nv]);
-            }
-            let not_f = self.graph.fold(Op::Not, vec![may_f]);
-            let only_t = self.graph.fold(Op::And, vec![may_t, not_f]);
-            let both = self.graph.fold(Op::And, vec![may_t, may_f]);
-            let either = self.graph.fold(Op::And, vec![both, g]);
-            self.graph.fold(Op::Or, vec![only_t, either])
-        };
-        self.frame.escaped.insert(*b, out);
-        Some(out)
     }
 
     fn literal_fragments(&mut self, v: &NodeId, round: bool) -> Result<Option<Vec<NodeId>>> {

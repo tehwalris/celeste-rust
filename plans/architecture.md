@@ -187,11 +187,11 @@ the UNKNOWN a predicate reads over the predicate (two predicates of one
 unknown split apart admit combinations no value gives).
 
 **One fork concept**: choose a node, partition its set, duplicate the
-downstream cone per part, fold. Buttons, held trails and escaped atoms are
-2-way forks every lane takes both ways. `split::split_undecided_selects`
-runs after tracing: split a select driven by something lane-undecidable at
-its most upstream place, refold, dedupe outcomes. `lower::specialize_frame` enumerates per outcome only
-the forks in its own cone.
+downstream cone per part, fold. Buttons and held trails are forks every lane
+takes both ways. `split::split_undecided_selects` runs after tracing: split a
+select driven by something lane-undecidable at its most upstream place,
+refold, dedupe outcomes. `lower::specialize_frame` enumerates per outcome
+only the forks in its own cone.
 
 **Error is derived, never carried** (`trace::error`): `error(n) =
 own_error(n) or OR(error(args))`, where it was evaluated:

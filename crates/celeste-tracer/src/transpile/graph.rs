@@ -177,7 +177,7 @@ pub enum Unknown {
     /// order minted.
     Atom(u32),
     /// A countdown's comparison (`Symbolic::countdown_atom`): three-valued,
-    /// never a merge refusal or an escape fork. Numbered with the atoms.
+    /// never a merge refusal. Numbered with the atoms.
     Countdown(u32),
     /// THE unknown an output widening writes (`Symbolic::unknown_bool_output`),
     /// one node, stored as `AV::UBool`.

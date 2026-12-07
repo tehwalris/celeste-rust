@@ -212,8 +212,8 @@ input, never a stored value); the concrete search's seeded-balloon view
   decides stays two successors (`Interp::joins_independent`); a literal's
   `__split_by_flr` fragments rejoin at the call's return.
 - **With `n`** (`r0sxfn`): a comparison reading a countdown field mints a
-  COUNTDOWN atom, three-valued as at `n` alone (merges select on it, no
-  escape fork); the fruit's atoms keep refusing merges. Equality reads its
+  COUNTDOWN atom, three-valued as at `n` alone (merges select on it);
+  the fruit's atoms keep refusing merges. Equality reads its
   ends unless an operand reads an unknown. Refuted by the ladder
   (`r0sxfn,r0sxn,r0sx`) and the concrete search.
 - **`check arcs` at `f`** steps the reference at the level with the

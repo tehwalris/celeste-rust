@@ -34,8 +34,8 @@ pub fn specialize_frame<A: GraphArith>(
 /// THE CONFIGURATIONS of outcome `oi`, each specialized into `sp` as a
 /// candidate body (`probe`: an arena to compare configurations in). Two kinds
 /// of fork, by what a configuration of it MEANS:
-/// * A fork every lane takes both ways (buttons, held trails, escaped atoms;
-///   the outcome reads no validity of it): a configuration of these is a set
+/// * A fork every lane takes both ways (buttons, held trails; the outcome
+///   reads no validity of it): a configuration of these is a set
 ///   of INPUTS. They are resolved one at a time with the rest standing
 ///   (`graph::OPEN`), keeping a configuration only where its roots differ
 ///   from every one kept before. Sound because substitution preserves
