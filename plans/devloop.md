@@ -60,7 +60,7 @@ byte-identical, or re-pins them on evidence.
 | `local` | the local goldens, the PICO-8 probe goldens | ~2 min (the probe build) |
 | `fixtures` | every fixture rebuilt from scratch against its pin | 3-4 min |
 | `all` | the pre-merge run: every tier above and the pre-merge tests (53 s), the kernel cache keyed on every source (`full-kernel-key`) | ~18 min after an edit (the release build and every kernel set in it) |
-| `kernels` | every room's generated code by digest (its settings the truth's, below): after a tracer or emitter refactor, and nightly; not in `all` | ~16 min |
+| `kernels` | every room's generated code by digest (its settings the truth's, below): after a tracer or emitter refactor, and nightly; not in `all` | ~2 min (16 before 2026-12-07) |
 | `estimate`, `estimate-check` | THE ESTIMATE (`rewrite estimate run`, release) and its correctness pass: "The estimate" below; `all` runs `estimate-check`, not `estimate` (a timing: it reads the machine-local truth and FAILS where there is none) | ~30 s warm (+ the release build; a commit's first run builds its samples' kernels, ~3.5 min), ~4 min |
 
 Develop's ladder before this one (2026-10-16, measured against this one
@@ -141,8 +141,9 @@ files):
   their kernels cached. After an edit to `src/` the kernels stay cached (their
   key is the tracer's crate: "The build" below): 3 s for one frame after an
   edit that moves no line, 10-12 s after one that moves lines in a storage
-  module. After an edit to the tracer, ~40 s: its crate's build (~30 s), then
-  the frame's kernels (3 s r10, 5-7 s r62h, 5 s r42n, 22 s r60s).
+  module. After an edit to the tracer, ~35 s: its crate's build (~30 s), then
+  the frame's kernels, traced again (0.5 s r10, 0.9 r42n, 1.5 r62h, 2.6
+  r60s) and compiled where their IR moved.
 - A frame loads the visited set from the fixture's frames, through the code
   that absorbs each frame, then steps once: what the last step stores is
   checked by the next step alone (`t2`'s forwards).
@@ -555,8 +556,8 @@ then the tiers' `--pin`.
   (search42) and by `check keys`.
 - **Every edit to the tracer or below builds its kernels once** (the kernel
   cache, `compiled::cache`: a set is keyed on the tracer's crate and those
-  below it, so such an edit's first check builds every set; a hit loads in 0.1-2 s against room
-  (1,0)'s ~5 s, (6,2)'s ~20-30 s and (6,0) split's ~70 s).
+  below it, so such an edit's first check traces every set (0.5-3 s; room (3,0)
+  ~10) and compiles the kernels whose IR it moved; a hit loads in 0.1-2 s).
 - **A frame check meets no new transfer** (`ForwardState::at` loads the
   whole table). The numbering of a frame's new transfers is checked by
   the full forwards (t2, `fixtures`).

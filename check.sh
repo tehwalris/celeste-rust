@@ -19,7 +19,7 @@
 #     estimate   the estimate (`rewrite estimate run`, release): peak memory
 #                and total runtime across every room
 #     estimate-check  its correctness pass (the samples by content)
-#     kernels    NIGHTLY (~16 min): the generated code of every
+#     kernels    NIGHTLY (~2 min): the generated code of every
 #                room's every level, by digest
 #     all        every tier above but `estimate` (a timing) and `kernels`
 #

@@ -459,7 +459,7 @@ mod tests {
     /// or not) at most doubles a frame's outcomes: at most 144, twice the
     /// buffer-less bound (measured 48 and 80; 32 and 48 without the buffer).
     #[test]
-    #[ignore = "slow, ./check.sh t2 runs it: room (6,1)'s lattice walk, ~15 s"]
+    #[ignore = "slow, ./check.sh t2 runs it: room (6,1)'s lattice walk"]
     fn near_floors_side_by_side_split_only_what_collisions_read() {
         let s = crate::settings::Settings { room: (6, 1), ..Default::default() };
         let opts = crate::abstraction::Level { floors_near: true, ..crate::abstraction::Level::EXACT };
@@ -482,7 +482,7 @@ mod tests {
     /// reloads the room and updates every object once: the spawn at y 124 in
     /// that shape. Every no-player node's bound on a spawn's `y` covers 124.
     #[test]
-    #[ignore = "slow, ./check.sh t2 runs it: room (0,3)'s lattice walk, ~40 CPU-s"]
+    #[ignore = "slow, ./check.sh t2 runs it: room (0,3)'s lattice walk"]
     fn a_respawn_after_the_loading_jank_is_inside_its_shapes_bounds() {
         use super::super::{iface, shapes, widen};
         let s = crate::settings::Settings { room: (0, 3), category: crate::settings::Category::Gemskip100, loading_jank: Some(1), ..Default::default() };
