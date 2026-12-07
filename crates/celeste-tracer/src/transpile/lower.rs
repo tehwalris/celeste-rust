@@ -6,14 +6,8 @@
 use std::collections::BTreeMap;
 
 use super::garith::GraphArith;
-use super::graph::{Graph, NodeId, Op};
+use super::graph::{Graph, NodeId, Op, Specialized, ANY_VALID, OPEN};
 use super::kernel::{Body, OutField, Roots};
-
-/// `want`'s images under the configuration `cfg`, specialized into `out`.
-fn roots_under<A: GraphArith>(graph: &Graph<A>, cfg: &[u8], need: &[bool], want: &[NodeId], out: &mut Graph<A>) -> Vec<NodeId> {
-    let map = graph.specialize_subset_into(cfg, Some(need), out);
-    want.iter().map(|r| map[*r as usize]).collect()
-}
 
 /// Specialize a traced frame's graph into ONE fused, hash-consed arena:
 /// every fork configuration resolved (`Fork`/`ForkValid` become
@@ -27,17 +21,19 @@ pub fn specialize_frame<A: GraphArith>(
     forks: u8,
     room: Option<&celeste_core::room::Room>,
 ) -> (Graph<A>, Vec<Body>) {
-    let mut sp = graph.like();
+    let (mut sp, mut probe) = (Specialized::new(graph), Specialized::new(graph));
     let mut cands = Vec::new();
     for (oi, out) in outs.iter().enumerate() {
-        cands.extend(configurations(graph, oi, out, forks, &mut sp));
+        cands.extend(configurations(graph, oi, out, forks, &mut sp, &mut probe));
     }
-    let sp = decide(&sp, &mut cands, room);
+    drop(probe);
+    let sp = decide(&sp.out, &mut cands, room);
     fuse(sp, cands)
 }
 
 /// THE CONFIGURATIONS of outcome `oi`, each specialized into `sp` as a
-/// candidate body. Two kinds of fork, by what a configuration of it MEANS:
+/// candidate body (`probe`: an arena to compare configurations in). Two kinds
+/// of fork, by what a configuration of it MEANS:
 /// * A fork every lane takes both ways (buttons, held trails, escaped atoms;
 ///   the outcome reads no validity of it): a configuration of these is a set
 ///   of INPUTS. They are resolved one at a time with the rest standing
@@ -51,38 +47,34 @@ pub fn specialize_frame<A: GraphArith>(
 ///   configurations are the product. Their roots are compared as built:
 ///   compared decided (the interval fold) they find nothing more (measured,
 ///   2026-10-27), and the fused bodies are decided once (`decide`).
-fn configurations<A: GraphArith>(graph: &Graph<A>, oi: usize, out: &Roots, forks: u8, sp: &mut Graph<A>) -> Vec<Body> {
+fn configurations<A: GraphArith>(graph: &Graph<A>, oi: usize, out: &Roots, forks: u8, sp: &mut Specialized<A>, probe: &mut Specialized<A>) -> Vec<Body> {
     let mut cands = Vec::new();
     let want = out.flat();
+    let (cone, probed) = (sp.cone(&want), probe.cone(&want));
+    // The forks the outcome depends on: those in its cone (so no limit on a
+    // frame's fork count); those whose validity it reads.
     let need = graph.reachable(&want);
-    // The forks the outcome depends on: those in its cone (read off the
-    // reachable set, so no limit on a frame's fork count).
-    let bits: Vec<u8> = (0..graph.len())
-        .filter(|&n| need[n])
-        .filter_map(|n| match graph.get(n as NodeId).op {
-            Op::Fork(_, d) | Op::ForkValid(_, d) => Some(d),
-            _ => None,
-        })
-        .collect::<std::collections::BTreeSet<u8>>()
-        .into_iter()
-        .collect();
-    let validity_read: std::collections::BTreeSet<u8> = (0..graph.len())
-        .filter(|&n| need[n])
-        .filter_map(|n| match graph.get(n as NodeId).op {
-            Op::ForkValid(_, d) => Some(d),
-            _ => None,
-        })
-        .collect();
+    let (mut bits, mut validity_read) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    for n in (0..graph.len()).filter(|&n| need[n]) {
+        match graph.get(n as NodeId).op {
+            Op::Fork(_, d) => drop(bits.insert(d)),
+            Op::ForkValid(_, d) => drop((bits.insert(d), validity_read.insert(d))),
+            _ => {}
+        }
+    }
     let (parts, takes_both): (Vec<u8>, Vec<u8>) = bits.iter().partition(|&&d| validity_read.contains(&d));
     // Every configuration's roots land in ONE arena, so comparing roots is
     // comparing node ids. Forks outside the cone are unread: 0.
     let mut open = vec![0u8; forks as usize];
     for &d in &bits {
-        open[d as usize] = crate::transpile::graph::OPEN;
+        open[d as usize] = OPEN;
     }
+    let mut roots_under = |cfg: &[u8]| -> Vec<NodeId> {
+        probe.under(cfg, &probed);
+        want.iter().map(|r| probe.image(*r)).collect()
+    };
     // The classes of the forks every lane takes both ways.
     let mut classes: Vec<Vec<u8>> = vec![open.clone()];
-    let mut probe = graph.like();
     for &d in &takes_both {
         let mut next = Vec::new();
         let mut seen: std::collections::HashSet<Vec<NodeId>> = Default::default();
@@ -90,7 +82,7 @@ fn configurations<A: GraphArith>(graph: &Graph<A>, oi: usize, out: &Roots, forks
             for v in 0..graph.fork_ways(d) {
                 let mut c = cfg.clone();
                 c[d as usize] = v;
-                if seen.insert(roots_under(graph, &c, &need, &want, &mut probe)) {
+                if seen.insert(roots_under(&c)) {
                     next.push(c);
                 }
             }
@@ -99,7 +91,7 @@ fn configurations<A: GraphArith>(graph: &Graph<A>, oi: usize, out: &Roots, forks
     }
     // A DEAD fork (every fragment gives the same fields and error, and the
     // same `live` once its own validity is set aside) is taken once, validity
-    // true (`graph::ANY_VALID`): the OR of its fragments' validities is the lane
+    // true (`ANY_VALID`): the OR of its fragments' validities is the lane
     // covered. Decided here once: dead so, it is dead in every class. A fork
     // this misses is checked per class below; one both miss is enumerated,
     // which costs candidates and never a row.
@@ -111,17 +103,15 @@ fn configurations<A: GraphArith>(graph: &Graph<A>, oi: usize, out: &Roots, forks
             let any: Vec<Vec<u8>> = (0..graph.fork_ways(d))
                 .map(|v| {
                     let mut c = open.clone();
-                    c[d as usize] = v | crate::transpile::graph::ANY_VALID;
+                    c[d as usize] = v | ANY_VALID;
                     c
                 })
                 .collect();
-            let raw: Vec<Vec<NodeId>> = any.iter().map(|c| roots_under(graph, c, &need, &want, &mut probe)).collect();
+            let raw: Vec<Vec<NodeId>> = any.iter().map(|c| roots_under(c)).collect();
             raw.iter().all(|r| *r == raw[0])
         })
         .collect();
     for m in classes {
-        // A class's own arena (one shared across classes grew with each).
-        let mut probe = graph.like();
         // Move forks keep their traced arity, which their `ForkOk` premise checks.
         let valid: Vec<u8> = parts.iter().map(|&d| graph.fork_ways(d)).collect();
         let values: Vec<Vec<u8>> = parts
@@ -135,19 +125,19 @@ fn configurations<A: GraphArith>(graph: &Graph<A>, oi: usize, out: &Roots, forks
                 };
                 // Dead for the whole outcome (above), or for this class.
                 if dead_everywhere.contains(&d) {
-                    return vec![crate::transpile::graph::ANY_VALID];
+                    return vec![ANY_VALID];
                 }
                 if valid[i] >= 2 {
-                    let raw: Vec<Vec<NodeId>> = (0..valid[i]).map(|v| roots_under(graph, &with(v | crate::transpile::graph::ANY_VALID), &need, &want, &mut probe)).collect();
+                    let raw: Vec<Vec<NodeId>> = (0..valid[i]).map(|v| roots_under(&with(v | ANY_VALID))).collect();
                     if raw.iter().all(|r| *r == raw[0]) {
-                        return vec![crate::transpile::graph::ANY_VALID];
+                        return vec![ANY_VALID];
                     }
                 }
                 if valid[i] <= 2 {
                     return (0..valid[i]).collect();
                 }
                 // Per fork, its values that agree.
-                let sigs: Vec<Vec<NodeId>> = (0..valid[i]).map(|v| roots_under(graph, &with(v), &need, &want, &mut probe)).collect();
+                let sigs: Vec<Vec<NodeId>> = (0..valid[i]).map(|v| roots_under(&with(v))).collect();
                 (0..valid[i]).filter(|&v| !sigs[..v as usize].contains(&sigs[v as usize])).collect()
             })
             .collect();
@@ -160,8 +150,8 @@ fn configurations<A: GraphArith>(graph: &Graph<A>, oi: usize, out: &Roots, forks
                 cfg[*d as usize] = values[i][(r % n) as usize];
                 r /= n;
             }
-            let map = graph.specialize_subset_into(&cfg, Some(&need), sp);
-            cands.push(Body { outcome: oi, splits: cfg, roots: out.map(|n| map[n as usize]) });
+            sp.under(&cfg, &cone);
+            cands.push(Body { outcome: oi, splits: cfg, roots: out.map(|n| sp.image(n)) });
         }
     }
     cands

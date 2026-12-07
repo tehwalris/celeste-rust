@@ -1390,21 +1390,22 @@ mod tests {
                 for c in 0..ways {
                     let mut splits = vec![OPEN; d.frame.forks as usize];
                     splits[fork as usize] = c;
-                    let mut g = d.graph.like();
-                    let map = d.graph.specialize_subset_into(&splits, None, &mut g);
+                    let mut g = crate::transpile::graph::Specialized::new(&d.graph);
+                    let cone = g.cone(&[covered, valid, v]);
+                    g.under(&splits, &cone);
                     // A lane spanning more values than the fork's arity is not
                     // covered (`ForkOk`).
-                    let vals = crate::transpile::eval::eval(&g, &cells, crate::transpile::eval::Lanes::One, None);
-                    if vals[map[covered as usize] as usize] != Val::Bool(Some(true)) {
+                    let vals = crate::transpile::eval::eval(&g.out, &cells, crate::transpile::eval::Lanes::One, None);
+                    if vals[g.image(covered) as usize] != Val::Bool(Some(true)) {
                         assert!(n > ways as u32, "ox {ox} [{lo}, {hi}] c {c}: {n} values, not covered by {ways}");
                         continue;
                     }
                     assert!(n <= ways as u32, "ox {ox} [{lo}, {hi}]: {n} values covered by {ways}");
                     let ok = (c as u32) < n;
-                    assert_eq!(vals[map[valid as usize] as usize], Val::Bool(Some(ok)), "ox {ox} [{lo}, {hi}] c {c}: validity");
+                    assert_eq!(vals[g.image(valid) as usize], Val::Bool(Some(ok)), "ox {ox} [{lo}, {hi}] c {c}: validity");
                     if ok {
                         let want = yv.round_fragment(c as u32).expect("a fragment");
-                        let Val::Num(got) = vals[map[v as usize] as usize] else { panic!("a number") };
+                        let Val::Num(got) = vals[g.image(v) as usize] else { panic!("a number") };
                         assert_eq!((got.lo.to_bits(), got.hi.to_bits()), (want.lo.to_bits(), want.hi.to_bits()), "ox {ox} [{lo}, {hi}] c {c}: the fragment");
                     }
                 }
