@@ -36,7 +36,7 @@ pub enum Command {
     /// fields. A reference successor the kernels miss is a SOUNDNESS gap; a
     /// kernel successor the reference never makes is a PRECISION gap. Every
     /// row, kernel successor and reference leaf must also convert alike on
-    /// the tracer's side and the reference's (`block::check_agreement`).
+    /// the tracer's side and the reference's (`ReferenceEngine::check_agreement`).
     /// With `--row`, the row's named fields and every kernel successor (its
     /// position and the fields that differ from the row) are printed too.
     Ref(RefArgs),

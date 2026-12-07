@@ -140,7 +140,7 @@ pub fn death_seg(line: &str) -> Option<usize> {
 /// FENCED (plans/correctness.md C9's code path): a database file that dies
 /// on PICO-8, or never exits there, BREAKS the chain: it restarts at the
 /// level after it (an IL load), and where that is `level` itself, `None`.
-/// (`check_uploads::boot`'s loop is the other one; they differ, and stay
+/// (`uploads::boot`'s loop is the other one; they differ, and stay
 /// apart until C9 is settled.)
 pub fn entry_jank(r: &Runner, cat: Cat, level: i16) -> Result<Option<usize>> {
     if level == 1 {

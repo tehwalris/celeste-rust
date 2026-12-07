@@ -38,7 +38,7 @@ pub struct FrameOutcome<A: GraphArith> {
     pub berries: Vec<usize>,
 }
 
-/// A traced frame in the ENGINE's numbering: everything `lower_frame` needs.
+/// A traced frame in the ENGINE's numbering: everything `lower` needs.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(bound = "")]
 pub struct Bound<A: GraphArith> {
@@ -157,9 +157,9 @@ pub fn bind<A: GraphArith>(f: &Frame<A>, g: &Graph<A>) -> Result<Bound<A>> {
         for (r, f) in roots.fields.iter_mut().zip(&mut fields) {
             if unknown(&graph, *r) {
                 *r = placeholder;
-                // Uniform, off the per-lane key fold (unknown BOOLEANS are stored
-                // uniform by `frame::out_fields`; a widening that stores a
-                // constant is the lowering's `konst_fields`).
+                // Uniform, off the per-lane key fold (unknown BOOLEANS are
+                // `End::unknown`; a widening that stores a constant is the
+                // lowering's `konst_fields`).
                 f.uniform = Some(AV::UNum);
             }
         }

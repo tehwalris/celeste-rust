@@ -141,7 +141,7 @@ pub enum Op<A: Arithmetic> {
     Same,
 }
 
-/// How a fork partitions its value (`trace::domain::Partition`).
+/// How a fork partitions its value.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Cut {
     /// At the integer floors: `flr` of each fragment is one number
@@ -186,9 +186,10 @@ pub enum Ty {
     Num,
     /// An interval: its two ends.
     Ival,
-    /// A boolean: its `val` plane, and a `known` plane (all-ones for an input).
+    /// A boolean: where it MUST hold, and where it MAY (an input decided on
+    /// every lane: one plane).
     Bool,
-    /// A boolean INPUT a lane may hold unknown: its `known` plane is read.
+    /// A boolean INPUT a lane may hold unknown: both planes are read.
     UBool,
 }
 
@@ -243,8 +244,8 @@ pub struct Graph<A: GraphArith> {
     nodes: Vec<Node<A>>,
     /// Parallel to `nodes`: each node's lane type (`type_of`).
     tys: Vec<Ty>,
-    /// Never iterated. Not
-    /// stored: a graph read back is only read (`add` asserts it).
+    /// Never iterated, not stored: a graph read back is only read (`add`
+    /// asserts it).
     #[serde(skip)]
     intern: rustc_hash::FxHashMap<Node<A>, NodeId>,
     /// Per fork `d`, its fragment count (absent = 2).
@@ -493,8 +494,7 @@ impl<A: GraphArith> Graph<A> {
     /// exact concretely and REFINE in Kleene (at `c` unknown: decided, not
     /// unknown): the value no longer reads `c`, and depends on it on no lane,
     /// so no error `c` would owe is lost (errors are derived from the folded
-    /// graph, `trace::error`), and a lane is only ever more decided
-    /// (`a_complement_rule_only_refines`).
+    /// graph, `trace::error`), and a lane is only ever more decided.
     pub fn fold(&mut self, op: Op<A>, args: impl Into<Args>) -> NodeId {
         self.folded(op, args.into())
     }

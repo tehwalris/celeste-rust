@@ -334,7 +334,7 @@ fn rule<A: GraphArith>(
         Op::Frag(Cut::Ints, c) => N(num(0).and_then(|iv| A::fragment(Cut::Ints, iv, *c, over).ok())),
         // Fragment 0 is never empty.
         Op::FragOk(_, 0) => B(Some(true)),
-        // The RESOLVED fork (the floors': the kernel's `zi_fork_flr`).
+        // The RESOLVED fork.
         Op::Frag(cut, c) | Op::FragOk(cut, c) => {
             let frag = matches!(op, Op::Frag(..));
             let Some(iv) = num(0) else { return if frag { N(None) } else { B(None) } };

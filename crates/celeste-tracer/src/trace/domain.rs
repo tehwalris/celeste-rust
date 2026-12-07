@@ -354,7 +354,7 @@ impl<A: GraphArith> Symbolic<A> {
     /// THE FORK TRIGGER: can ONE LANE hold this condition both ways? (Not
     /// whether it denotes a set: a set may still be one value per lane.)
     /// `TileFlagAt`/`Mget` are lane-decidable by instruction; `Flr` by assertion
-    /// (`zi_flr_ok`, its own error, so `Known(Flr(..))` must not fold away).
+    /// (its own error, so `Known(Flr(..))` must not fold away).
     pub fn lane_undecidable(&self, b: NodeId) -> bool {
         cone_any(&self.graph, &mut self.undecidable_memo.borrow_mut(), b, |_, node| match node.op {
             // THE source: an operand spans values, judged BENEATH the

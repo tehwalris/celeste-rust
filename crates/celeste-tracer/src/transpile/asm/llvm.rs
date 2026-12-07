@@ -825,7 +825,7 @@ impl Emit<'_, Fixed> {
         self.m_and(lo, hi)
     }
 
-    /// `zi_abs`: non-negative / non-positive / straddling.
+    /// `abs` of an interval: non-negative, non-positive or straddling 0.
     fn ival_abs(&mut self, a: [Num; 2]) -> [Num; 2] {
         let pos = self.cmp("sge", a[0], Num::I32(0));
         let neg = self.cmp("sle", a[1], Num::I32(0));
@@ -837,7 +837,7 @@ impl Emit<'_, Fixed> {
         [self.n_sel(pos, a[0], lo), self.n_sel(pos, a[1], hi)]
     }
 
-    /// `zi_fork_flr`: the `c`-th floor from the low end's, clipped, and
+    /// The fork's fragment `c`: the `c`-th floor from the low end's, clipped, and
     /// whether the interval reaches it.
     fn fork_flr(&mut self, a: [Num; 2], c: u8) -> ([Num; 2], Mask) {
         let fl = self.flr(a[0]);
@@ -853,7 +853,7 @@ impl Emit<'_, Fixed> {
         }
     }
 
-    /// `zi_cmp`: the compare `pred` of two intervals.
+    /// The compare `pred` of two intervals.
     fn ival_cmp(&mut self, op: &Op<Fixed>, pred: &str, a: [Num; 2], b: [Num; 2]) -> [Mask; 2] {
         let [must, may] = ival_ends(op, a, b);
         [self.cmp(pred, must.0, must.1), self.cmp(pred, may.0, may.1)]
@@ -961,7 +961,7 @@ impl Emit<'_, Fixed> {
             }
             Op::Eq => {
                 if self.wide(a[0]) || self.wide(a[1]) {
-                    // As `Graph::compare`: it holds on two points alike, and
+                    // As `eval` decides it: it holds on two points alike, and
                     // may unless they are disjoint.
                     let (x, y) = (self.as_ival(a[0])?, self.as_ival(a[1])?);
                     let xs = self.cmp("eq", x[0], x[1]);

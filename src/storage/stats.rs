@@ -86,8 +86,7 @@ registry! {
     LanesIn "lanes_in" Count LanesIn;
     OldIn "old_in" Count OldIn;
     Emissions "lanes_raw" Count Emissions;
-    // Out of grown states, into states not full (until 2026-12-07 into any:
-    // 1.1-6.6 times as many).
+    // Out of grown states, into states not full.
     RepushEdges "repush_edges" Count RepushEdges;
     Pushes "pushes" Count Pushes;
     Touched "touched" Count Touched;
