@@ -238,12 +238,6 @@ impl std::ops::Deref for Args {
     }
 }
 
-impl std::ops::DerefMut for Args {
-    fn deref_mut(&mut self) -> &mut [NodeId] {
-        &mut self.of[..self.n as usize]
-    }
-}
-
 /// Where each node of an arena is, by its hash: an open-addressed table of
 /// hashes and ids (`UNBUILT`: none), at most half full.
 #[derive(Clone, Default)]
@@ -566,12 +560,12 @@ impl<A: GraphArith> Graph<A> {
         if args.len() == 2 {
             if Self::commutes(&op) {
                 if args[0] > args[1] {
-                    args.swap(0, 1);
+                    args.of.swap(0, 1);
                 }
             } else if op == Op::Mul {
                 let konst = |g: &Graph<A>, a: NodeId| matches!(g.nodes[a as usize].op, Op::Const(..));
                 if konst(self, args[0]) && !konst(self, args[1]) {
-                    args.swap(0, 1);
+                    args.of.swap(0, 1);
                 }
             }
         }
