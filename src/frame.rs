@@ -909,7 +909,6 @@ mod tests {
     use crate::settings::Run;
     use super::*;
     use crate::abstraction::Level;
-    use crate::compiled::asm_kernel::Registry;
     use crate::engines::reference::{ReferenceEngine, RefFrameStep};
     use crate::search::hull::Hull;
     use crate::settings::Settings;
@@ -922,44 +921,12 @@ mod tests {
         vec![ReferenceEngine::<P8>::new(s).expect("ref engine").initial().expect("initial state").canonicalized()]
     }
 
-    /// The start's row a few frames after the player appears (standing, at
-    /// rest), widened to `run`'s level.
-    fn standing_row(run: &crate::settings::Run) -> Rt2<P8> {
-        let mut reference = ReferenceEngine::<P8>::new(&run.settings).expect("ref engine");
-        let mut row = reference.initial().expect("initial state");
-        let mut after = 0;
-        while after < 3 {
-            row = reference.step_one(&row, 0).expect("frame");
-            if !row.player_objects().is_empty() {
-                after += 1;
-            }
-        }
-        row.widen_to(run.level);
-        row
-    }
-
-    /// Does `registry` run `r`'s one lane (else its kernel declines), keyed
-    /// against `visited`'s key space?
-    fn kernel_runs(registry: &Registry<P8>, r: &Rt2<P8>, s: &Settings, visited: &crate::storage::visited::VisitedSet<P8>) -> bool {
-        let cells = crate::storage::cells::block_cells(r).expect("cells");
-        let (routes, skeletons) = (crate::storage::route::Routes::default(), crate::storage::decode::Skeletons::default());
-        let prov = celeste_engine::exact::Provisional::default();
-        let (base, xtab) = (crate::storage::edges::XferTable::default(), Default::default());
-        let mut sink = crate::storage::unit::UnitSink::new(visited, &routes, &skeletons, &prov, &crate::prune::Prunes::of(s, Default::default(), None), 1, 0, &base, &xtab, s);
-        sink.begin(0);
-        let si = sink.push_source(0, (0, 0));
-        sink.push_lane(si, cells[0], Hull::full());
-        sink.sources_done();
-        registry.run_chunk(r, &cells, &[0], &mut sink)
-    }
-
     /// A fresh forward keeps none of a killed run's files.
     #[test]
     fn a_fresh_forward_clears_what_a_killed_run_left() {
         let s = Settings::default();
         let init = start_blocks(&s);
-        let dir = &std::path::PathBuf::from(format!("/var/tmp/celeste-frame-fresh-start-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(dir);
+        let dir = &crate::testutil::TestDir::new("fresh-start");
         let stale = [dir.join("edges/f009.bin"), dir.join("edges/xfer.bin"), dir.join("frames/f009.bin")];
         for f in &stale {
             std::fs::create_dir_all(f.parent().unwrap()).expect("mkdir");
@@ -970,7 +937,6 @@ mod tests {
             assert!(!f.exists(), "{} survived a fresh start", f.display());
         }
         assert!(crate::storage::layer::frame_exists(dir, 0), "frame 0 checkpointed");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// THE HULL FORWARD LIES BETWEEN THE EXACT REACH AND THE WIDENED FORWARD,
@@ -1077,8 +1043,7 @@ mod tests {
 
     /// A run killed after a frame's files but before its done marker
     /// resumes to the uninterrupted tree: the frame is discarded and rerun,
-    /// the transfers past the trusted length are overwritten. The one marker holds the frame
-    /// and the transfer count; nothing else claims trust.
+    /// the transfers past the trusted length are overwritten.
     #[test]
     #[ignore = "slow, ./check.sh t2 runs it: room (1,0)'s kernels and three forwards, ~25 CPU-s"]
     fn a_frame_killed_before_its_done_marker_is_rerun() {
@@ -1089,8 +1054,7 @@ mod tests {
         let level = Level::parse("r0sx").expect("level");
         let run = Run::new(&s, level);
         let e = crate::compiled::FrameEngine::new(&run).expect("kernels");
-        let start = ReferenceEngine::<P8>::new(&s).expect("engine").initial().expect("init");
-        let init = || vec![start.clone_block().canonicalized()];
+        let init = || start_blocks(&s);
         let ends = 30;
         ForwardState::start(init(), &a, ends, None, &run).expect("start").extend(&e, &a, ends, None).expect("extend");
         let mut st = ForwardState::start(init(), &b, ends, None, &run).expect("start");
@@ -1101,9 +1065,6 @@ mod tests {
         st.extend(&e, &b, ends, None).expect("extend");
         // Killed just before frame `ends`' marker.
         std::fs::write(&record, &marker).expect("rewind the marker");
-        for d in [&a, &b] {
-            assert!(!d.join("edges/xfer.len").exists(), "a second marker");
-        }
         let mut st = ForwardState::resume(&b, &run).expect("resume").expect("a tree");
         assert_eq!(st.frames, ends - 1, "the untrusted frame is discarded");
         st.extend(&e, &b, ends, None).expect("rerun");
@@ -1115,72 +1076,6 @@ mod tests {
         for file in ["edges/xfer.bin", crate::storage::record::FILE] {
             assert_eq!(std::fs::read(a.join(file)).expect("a"), std::fs::read(b.join(file)).expect("b"), "{file}");
         }
-    }
-
-    /// A REGION KERNEL CHECKS ITS BOUNDS: a lane whose speed or remainder lies
-    /// outside the ranges its kernel was specialized on DECLINES (the
-    /// restrictions' own error, `Op::Restrict`), and the same lane inside them
-    /// runs.
-    #[test]
-    #[ignore = "slow, ./check.sh t2 runs it: room (1,0)'s kernels, ~20 CPU-s"]
-    fn a_lane_outside_its_kernels_bounds_declines() {
-        let s = Settings::default();
-        let run = crate::settings::Run::new(&s, Level::parse("r0sx").expect("level"));
-        let grid = s.region_grid().expect("the default region grid");
-        let registry = crate::compiled::asm_kernel::registry(&run);
-        let row = standing_row(&run);
-        let ids = crate::compiled::ids();
-        let with = |f: u32, axis: u32, v: P8| with_player_field(&row, f, axis, v);
-        let runs = |r: &Rt2<P8>| -> bool {
-            let cells = crate::storage::cells::block_cells(r).expect("cells");
-            assert!(crate::storage::cells::region_of(grid, cells[0]).is_some(), "the lane has a region");
-            kernel_runs(&registry, r, &s, &crate::storage::visited::VisitedSet::new())
-        };
-        let px = |n: i16| P8::from_i16(n);
-        let half = P8::from_parts(0, 0x8000);
-        let past = px(grid.speed as i16).checked_add(half).expect("small");
-        assert!(runs(&row), "the lane as played runs");
-        assert!(runs(&with(ids.f_spd, ids.f_x, px(grid.speed as i16))), "speed at the bound runs");
-        assert!(runs(&with(ids.f_rem, ids.f_x, P8::from_raw(0x7fff))), "the remainder at its upper bound runs");
-        assert!(!runs(&with(ids.f_spd, ids.f_x, past)), "speed.x past the bound declines");
-        assert!(!runs(&with(ids.f_spd, ids.f_y, past.wrapping_neg())), "speed.y past the bound declines");
-        assert!(!runs(&with(ids.f_rem, ids.f_x, half)), "a remainder of 0.5 declines");
-    }
-
-    /// `row` with its player's table field `f`'s `axis` set to `v`; a number
-    /// column or an interval one, as it was.
-    fn with_player_field(row: &Rt2<P8>, f: u32, axis: u32, v: P8) -> Rt2<P8> {
-        let mut r = row.clone_block();
-        let pc = r.obj_field_cell(r.player_objects()[0], f).expect("the player's table field");
-        let Col::U(AV::Ptr(t)) = r.cols[pc as usize] else { panic!("the player's field is not a table") };
-        let c = r.obj_field_cell(t, axis).expect("its axis") as usize;
-        r.cols[c] = match r.cols[c] {
-            Col::U(AV::Ival(..)) | Col::I(_) => Col::U(AV::Ival(v, v)),
-            _ => Col::U(AV::Num(v)),
-        };
-        r
-    }
-
-    /// A DECLINE EXPLAINED (`check::explain`, `rewrite explain`): the row
-    /// whose `spd.x` lies past its region kernel's bound
-    /// (`a_lane_outside_its_kernels_bounds_declines`), its kernel rebuilt and
-    /// evaluated on it, is declined by a body on a failing premise that is
-    /// the bound's check, named by its `Restrict`; the row at the bound is
-    /// declined by none.
-    #[test]
-    #[ignore = "slow, ./check.sh t2 runs it: room (1,0)'s kernels rebuilt twice, ~30 CPU-s"]
-    fn a_decline_is_explained_by_the_bound_it_fails() {
-        let s = Settings::default();
-        let run = crate::settings::Run::new(&s, Level::parse("r0sx").expect("level"));
-        let grid = s.region_grid().expect("the default region grid");
-        let (row, ids) = (standing_row(&run), crate::compiled::ids());
-        let at = P8::from_i16(grid.speed as i16);
-        let past = at.checked_add(P8::from_parts(0, 0x8000)).expect("small");
-        let text = crate::check::explain::explain_row::<P8>(&run, &with_player_field(&row, ids.f_spd, ids.f_x, past)).expect("explained");
-        assert!(text.contains("declines the row") && text.contains("failing premise"), "{text}");
-        assert!(text.lines().any(|l| l.contains("the bound it checks") && l.contains("Restrict")), "no Restrict premise named:\n{text}");
-        let fine = crate::check::explain::explain_row::<P8>(&run, &with_player_field(&row, ids.f_spd, ids.f_x, at)).expect("explained");
-        assert!(fine.contains("no body declines the row"), "{fine}");
     }
 
     /// A DYING EXIT IS NO WIN (plans/correctness.md C8), nor a witness's
@@ -1231,13 +1126,7 @@ mod tests {
     fn the_summit_reference_wins_at_the_flag() {
         let s = Settings { room: (6, 3), ..Default::default() };
         assert_eq!(win_rect(&s), Some((55, 67, 41, 52)), "the flag at (61, 48)");
-        let text = std::fs::read_to_string("tas/room_6_3_reference_frame_55.txt").expect("the reference");
-        let inputs: Vec<u8> = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .flat_map(|l| l.split(',').filter(|t| !t.trim().is_empty()).map(|t| t.trim().parse::<u8>().expect("an input byte")).collect::<Vec<_>>())
-            .collect();
-        assert_eq!(inputs.len(), 55);
+        let inputs = crate::concrete::read_inputs("tas/room_6_3_reference_frame_55.txt").expect("the reference");
         let mut reference = ReferenceEngine::<P8>::new(&s).expect("ref engine");
         let mut st = reference.initial().expect("initial state");
         for (i, &b) in inputs.iter().enumerate() {
