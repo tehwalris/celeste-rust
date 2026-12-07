@@ -8,6 +8,7 @@ use crate::search::hull::HullOf;
 use anyhow::Result;
 use rustc_hash::FxHashMap;
 
+use super::cells;
 use super::set::{Block, Change, PackedTable, PlainTable, RegionSet, Table, Upserted};
 use super::region_of;
 use crate::search::rem::Rem;
@@ -158,7 +159,7 @@ impl<N: Rem> VisitedSet<N> {
             let (region, ks) = (of_region[0].region, first..first + of_region.len());
             first = ks.end;
             anyhow::ensure!(runs.last().is_none_or(|r| r.region < region), "absorbed parts not by region");
-            anyhow::ensure!(((region / crate::storage::cells::SLOTS) as usize) < self.shapes.len(), "an absorbed region {region} of no numbered shape");
+            anyhow::ensure!(((region / cells::SLOTS) as usize) < self.shapes.len(), "an absorbed region {region} of no numbered shape");
             let mut blocks = self.set.table_mut(region).take_blocks().into_iter().peekable();
             let mut lo = None;
             loop {

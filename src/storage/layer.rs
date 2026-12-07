@@ -18,6 +18,7 @@ use celeste_engine::exact::{Key, KeyAdditions, KeySpace};
 use celeste_engine::runtime2::{mix64, Col, ColRepr, Rt2, Template, AV};
 use celeste_engine::shape::{Cell, Shape};
 
+use super::cells;
 use super::codec::{get_keys, get_u64s, get_varint, narrow, put_keys, put_u64s, put_varint, wide};
 use super::file::{self, At, Mapped, FORMAT_VERSION};
 use super::set::{PlainTable, RegionSet, Table};
@@ -36,7 +37,7 @@ impl<N: Arithmetic> Layer<N> {
     /// ascending, masks non-empty: checked).
     pub(crate) fn push_region(&mut self, region: u32, keys: Vec<Key>, masks: Vec<u64>) -> Result<()> {
         ensure!(masks.iter().all(|&m| m != 0), "region {region}: an entry without cells");
-        ensure!(region % crate::storage::cells::SLOTS != crate::storage::cells::NO_CELL_SLOT || masks.iter().all(|&m| m == 1), "region {region} (no player): a cell past 0");
+        ensure!(region % cells::SLOTS != cells::NO_CELL_SLOT || masks.iter().all(|&m| m == 1), "region {region} (no player): a cell past 0");
         self.set.push(region, PlainTable::from_sorted(keys, masks)?)
     }
 
@@ -72,10 +73,10 @@ impl<N: Arithmetic> Layer<N> {
         let content = space.content_hash();
         let (mut n, mut acc) = (0u64, 0u64);
         for (region, key, mask) in self.iter() {
-            let shape = *shapes.get((region / crate::storage::cells::SLOTS) as usize).ok_or_else(|| anyhow!("region {region} of no shape"))?;
+            let shape = *shapes.get((region / cells::SLOTS) as usize).ok_or_else(|| anyhow!("region {region} of no shape"))?;
             let kh = content.key(shape, key);
             for local in bits(mask) {
-                acc = acc.wrapping_add(mix64(kh ^ (crate::storage::cells::cell(region % crate::storage::cells::SLOTS, local) as u64) << 1));
+                acc = acc.wrapping_add(mix64(kh ^ (cells::cell(region % cells::SLOTS, local) as u64) << 1));
                 n += 1;
             }
         }
@@ -515,7 +516,7 @@ impl<N: Arithmetic> Tree<N> {
     }
 
     pub(crate) fn shape_of(&self, region: u32) -> Result<u64> {
-        self.shapes.get((region / crate::storage::cells::SLOTS) as usize).copied().ok_or_else(|| anyhow!("{}: region {region} of no shape", self.dir.display()))
+        self.shapes.get((region / cells::SLOTS) as usize).copied().ok_or_else(|| anyhow!("{}: region {region} of no shape", self.dir.display()))
     }
 
     /// A state as `(shape, key, cell)`.

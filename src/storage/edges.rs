@@ -12,6 +12,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use super::cells;
 use super::bundle::{self, Bundle};
 use super::file::{self, At, Mapped};
 use super::Sk;
@@ -274,7 +275,7 @@ pub struct Edge {
 /// The edges of bundle `b` of target region `region`: `f(source, target)` each.
 #[inline]
 pub(crate) fn expand(region: u32, b: &Bundle, mut f: impl FnMut(Sk, Sk)) {
-    bundle::edges(b.mask, region % crate::storage::cells::SLOTS, b.o, |c, _, s_cell| f(Sk::at(b.s_shape, b.s_key, s_cell), Sk { region, key: b.t_key, local: c as u8 }));
+    bundle::edges(b.mask, region % cells::SLOTS, b.o, |c, _, s_cell| f(Sk::at(b.s_shape, b.s_key, s_cell), Sk { region, key: b.t_key, local: c as u8 }));
 }
 
 #[derive(Default)]

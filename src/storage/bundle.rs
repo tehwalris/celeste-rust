@@ -16,6 +16,7 @@
 
 use anyhow::{anyhow, ensure, Result};
 
+use super::cells;
 use super::codec::{get_keys, get_u64s, get_varint, get_varint128, narrow, put_keys, put_u64s, put_varint, put_varint128, wide};
 use super::visited::Key;
 use crate::storage::cells::{GRID, NO_CELL};
@@ -77,8 +78,8 @@ pub(crate) fn source_cell(t: u32, o: u32) -> u32 {
 /// target cells whose source is in the source region, and `k`; `None`: none.
 #[inline]
 pub(crate) fn shift_into(t_slot: u32, s_slot: u32, o: u32) -> Option<(u64, i32)> {
-    debug_assert!(o < TO_NONE && t_slot != crate::storage::cells::NO_CELL_SLOT && s_slot != crate::storage::cells::NO_CELL_SLOT);
-    let (side, pr) = (crate::storage::cells::SIDE as i32, crate::storage::cells::PER_ROW);
+    debug_assert!(o < TO_NONE && t_slot != cells::NO_CELL_SLOT && s_slot != cells::NO_CELL_SLOT);
+    let (side, pr) = (cells::SIDE as i32, cells::PER_ROW);
     let (dx, dy) = ((o >> 11) as i32 - 1024, (o & 2047) as i32 - 1024);
     // A source cell is its target cell plus (ddx, ddy) in the regions' grids.
     let ddx = ((t_slot % pr) as i32 - (s_slot % pr) as i32) * side - dx;
@@ -140,7 +141,7 @@ pub(crate) fn get_off(b: &[u8], pos: &mut usize) -> u32 {
 #[inline]
 pub(crate) fn edges(mask: u64, t_slot: u32, o: u32, mut f: impl FnMut(u32, u32, u32)) {
     for c in super::layer::bits(mask) {
-        let t = crate::storage::cells::cell(t_slot, c);
+        let t = cells::cell(t_slot, c);
         f(c, t, source_cell(t, o));
     }
 }

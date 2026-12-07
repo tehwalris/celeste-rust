@@ -9,6 +9,7 @@ use celeste_core::arith::Arithmetic;
 use celeste_engine::runtime2::{Col, ColRepr, Rt2, Template, AV};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::cells;
 use super::decode::Skeletons;
 use super::route::{Chunk, Routes, UnitBundles};
 use super::visited::Key;
@@ -138,7 +139,7 @@ impl<N: Rem> Sources<N> {
     /// The unit's next source entry; its index.
     #[inline]
     pub(crate) fn push_source(&mut self, region: u32, key: Key) -> u32 {
-        let s = (region / crate::storage::cells::SLOTS, key);
+        let s = (region / cells::SLOTS, key);
         let n = self.unit_sources.len() as u32;
         let k = *self.src_idx.entry(s).or_insert(n);
         if k == n {
@@ -164,7 +165,7 @@ impl<N: Rem> Sources<N> {
         self.entry_next.resize(self.srcs.len(), (u32::MAX, 0, 0, 0));
         // Lanes of an entry are consecutive, its cells ascending.
         for (lane, &(entry, cell)) in self.lanes.iter().enumerate() {
-            let (slot, local) = crate::storage::cells::slot_local(cell);
+            let (slot, local) = cells::slot_local(cell);
             let x = &mut self.entry_next[entry as usize];
             if x.2 == 0 {
                 (x.1, x.3) = (slot, lane as u32);
@@ -181,7 +182,7 @@ impl<N: Rem> Sources<N> {
     /// The lane of source `s` at `cell` (of unit `unit`), and its entry.
     #[inline]
     fn lane(&self, unit: u32, s: u32, cell: u32) -> (u32, u32) {
-        let (slot, local) = crate::storage::cells::slot_local(cell);
+        let (slot, local) = cells::slot_local(cell);
         let mut e = self.src_first[s as usize];
         while e != u32::MAX {
             let (next, sl, mask, lane) = self.entry_next[e as usize];
@@ -402,7 +403,7 @@ impl<N: Rem> Pusher<N> {
     fn pushes(&mut self, src: &Sources<N>, xfers: &Xfers<N>, unit: u32, slot: u32, targets: &[(Key, u64)], bundles: &[super::bundle::Ub]) -> (Vec<(u32, u8, AccOf<N>)>, Vec<u32>) {
         let mut regions: Vec<u32> = Vec::new();
         use super::bundle::{shift, shift_into, source_cell, TO_NONE};
-        let none = crate::storage::cells::NO_CELL_SLOT;
+        let none = cells::NO_CELL_SLOT;
         // A slot per target cell reached (a bundle's cells are its target's).
         let (mut slots, mut offs) = (std::mem::take(&mut self.slots), std::mem::take(&mut self.offs));
         offs.clear();
@@ -447,7 +448,7 @@ impl<N: Rem> Pusher<N> {
                 assert!(left == 0, "unit {unit}: a bundle's source cells in no entry of the unit");
             } else {
                 for c in super::layer::bits(b.mask) {
-                    let (lane, e) = src.lane(unit, b.s, source_cell(crate::storage::cells::cell(slot, c), b.o));
+                    let (lane, e) = src.lane(unit, b.s, source_cell(cells::cell(slot, c), b.o));
                     if regions.last() != Some(&src.srcs[e as usize].0) {
                         regions.push(src.srcs[e as usize].0);
                     }
@@ -556,7 +557,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
     pub(crate) fn state_of(&self, lane: usize) -> super::Sk {
         let (entry, cell) = self.src.lanes[lane];
         let (region, key) = self.src.srcs[entry as usize];
-        super::Sk { region, key, local: crate::storage::cells::slot_local(cell).1 as u8 }
+        super::Sk { region, key, local: cells::slot_local(cell).1 as u8 }
     }
 
     /// The step the wave emits into (its states the layer of the one before).
@@ -617,7 +618,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
     pub(crate) fn targets(&mut self, shape: u64, need: u16, lanes: &[usize], t: &mut Targets) {
         for i in lanes_of(need) {
             let cell = t.cells[i];
-            let (slot, local) = crate::storage::cells::slot_local(cell);
+            let (slot, local) = cells::slot_local(cell);
             t.route[i] = self.routes.id(shape, slot);
             t.local[i] = local as u8;
             let (entry, s_cell) = self.src.lanes[lanes[i]];

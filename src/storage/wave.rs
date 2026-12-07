@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustc_hash::FxHashMap;
 
+use super::cells;
 use super::decode::Skeletons;
 use super::edges::XferTable;
 use super::hulls::Grown;
@@ -173,7 +174,7 @@ impl UnitSpec {
 
 /// Units of about `UNIT_LANES` lanes, never across a shape (entries set-wide).
 fn units_of<N: Rem>(layer: &Layer<N>) -> Vec<UnitSpec> {
-    let slots = crate::storage::cells::SLOTS;
+    let slots = cells::SLOTS;
     let mut out = Vec::new();
     let mut cur: Option<(u32, usize, usize, u32)> = None;
     let (mut e, mut st) = (0usize, 0usize);
@@ -260,8 +261,8 @@ fn join<N: Rem>(layer: &OldLayer<N>, by: &ByRegion, from: &[u32], sources: &[(u3
     let (mut shape, mut of_shape) = (u32::MAX, 0usize);
     for &r in from {
         let Ok(i) = by.binary_search_by_key(&r, |x| x.0) else { continue };
-        if shape != r / crate::storage::cells::SLOTS {
-            shape = r / crate::storage::cells::SLOTS;
+        if shape != r / cells::SLOTS {
+            shape = r / cells::SLOTS;
             of_shape = sources.partition_point(|s| s.0 < shape);
         }
         let (mut s, mut e) = (of_shape, by[i].1.start as usize);
@@ -368,7 +369,7 @@ fn run_unit<N: Rem>(sh: &Shared<N>, u: u32, entries: std::ops::Range<usize>, sta
         local += 1;
         let si = sink.src.push_source(region, key);
         for local in bits(mask) {
-            let cell = crate::storage::cells::cell(region % crate::storage::cells::SLOTS, local);
+            let cell = cells::cell(region % cells::SLOTS, local);
             sc.rows.push((key, cell));
             sc.cells.push(cell);
             sink.src.push_lane(si, cell, *hulls.get(state).ok_or_else(|| anyhow!("unit {u}: a state past the layer's hulls"))?);
@@ -376,7 +377,7 @@ fn run_unit<N: Rem>(sh: &Shared<N>, u: u32, entries: std::ops::Range<usize>, sta
         }
     }
     sink.src.done();
-    let shape = sh.cx.visited.shape_hash(region / crate::storage::cells::SLOTS);
+    let shape = sh.cx.visited.shape_hash(region / cells::SLOTS);
     let skel = layer.skeletons.get(&shape).ok_or_else(|| anyhow!("ROWS FROM KEYS: the frontier holds no skeleton of shape {shape:016x}"))?;
     let block = super::decode::decode_rows(sink.keys(), skel, &sc.rows)?;
     let skip = sh.cx.prunes.not_expanded(&block, sh.cx.frame - 1)?;
@@ -803,7 +804,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     collect();
     st.lap(S::EndAbsorb, &mut lap);
     let mut next = next_layer(new, frame, s.threads())?;
-    let mut shapes_in: Vec<u32> = next.new.set.tables().iter().map(|(r, _)| r / crate::storage::cells::SLOTS).collect();
+    let mut shapes_in: Vec<u32> = next.new.set.tables().iter().map(|(r, _)| r / cells::SLOTS).collect();
     shapes_in.dedup();
     for si in shapes_in {
         let h = visited.shape_hash(si);
@@ -841,9 +842,9 @@ fn mark_filter<N: Rem>(sealed: &mut [super::route::Sealed<N>], f: &crate::prune:
     let rows: Vec<Vec<(Key, u32)>> = sealed
         .iter()
         .map(|sl| {
-            let slot = sl.region % crate::storage::cells::SLOTS;
-            let new = sl.table.iter().flat_map(|(key, mask)| bits(mask).map(move |c| (key, crate::storage::cells::cell(slot, c))));
-            new.chain(sl.grown.iter().map(|g| (g.sk.key, crate::storage::cells::cell(slot, g.sk.local as u32)))).collect()
+            let slot = sl.region % cells::SLOTS;
+            let new = sl.table.iter().flat_map(|(key, mask)| bits(mask).map(move |c| (key, cells::cell(slot, c))));
+            new.chain(sl.grown.iter().map(|g| (g.sk.key, cells::cell(slot, g.sk.local as u32)))).collect()
         })
         .collect();
     let pieces: Vec<(usize, std::ops::Range<usize>)> = rows
@@ -853,7 +854,7 @@ fn mark_filter<N: Rem>(sealed: &mut [super::route::Sealed<N>], f: &crate::prune:
         .collect();
     let verdicts = crate::par::Pool::new(threads).map(pieces.len(), |k| {
         let (i, rg) = &pieces[k];
-        let skel = skeletons.get(visited.shape_hash(sealed[*i].region / crate::storage::cells::SLOTS))?;
+        let skel = skeletons.get(visited.shape_hash(sealed[*i].region / cells::SLOTS))?;
         f.allowed(&super::decode::decode_rows(&visited.keys, &skel, &rows[*i][rg.clone()])?, frame)
     })?;
     let mut ok: Vec<Vec<bool>> = rows.iter().map(|r| Vec::with_capacity(r.len())).collect();
@@ -995,7 +996,7 @@ fn run_repush<N: Rem>(sh: &Shared<N>, u: u32, li: usize, frame: u32, segs: &[(u3
         // The route (asked at the first push: one is made where there are),
         // the cells level -1 drops.
         let mut route = None;
-        let dropped = (0..64u32).filter(|&c| (t_slot != NO_CELL_SLOT || c == 0) && sink.minus_one_drop(t_shape, crate::storage::cells::cell(t_slot, c))).fold(0u64, |a, c| a | 1u64 << c);
+        let dropped = (0..64u32).filter(|&c| (t_slot != NO_CELL_SLOT || c == 0) && sink.minus_one_drop(t_shape, cells::cell(t_slot, c))).fold(0u64, |a, c| a | 1u64 << c);
         // Per target its FULL cells: pushed into, they grow no more.
         full.clear();
         if let Some(table) = visited.table(region) {
@@ -1091,13 +1092,13 @@ fn around(t: u32, s: u32) -> Option<usize> {
 /// they leave: between grid regions one shift of the grid a slot
 /// (`bundle::shift_into`), into or out of `NO_CELL` one an edge.
 fn shifts_of(t_slot: u32, o: u32, mut f: impl FnMut(Shift)) {
-    let none = t_slot == crate::storage::cells::NO_CELL_SLOT;
+    let none = t_slot == cells::NO_CELL_SLOT;
     let mut shift = |slot: u32, cells: u64, k: i32| f(Shift { slot, at: around(t_slot, slot).map_or(9, |at| at as u8), cells, k });
     if o < super::bundle::TO_NONE && !none {
         source_slots(t_slot, o, shift);
     } else {
         super::bundle::edges(if none { 1 } else { !0 }, t_slot, o, |c, _, s_cell| {
-            let (slot, local) = crate::storage::cells::slot_local(s_cell);
+            let (slot, local) = cells::slot_local(s_cell);
             shift(slot, 1 << c, local as i32 - c as i32);
         });
     }
@@ -1332,7 +1333,7 @@ pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start
     let mut skels: FxHashMap<u64, super::layer::SkelRecord<N>> = FxHashMap::default();
     for r in canon.iter_mut() {
         let keys: Vec<Key> = visited.keys.lookup_keys(r).into_iter().map(|k| k.expect("seeded codes")).collect();
-        let cells = crate::storage::cells::block_cells(r)?;
+        let cells = cells::block_cells(r)?;
         r.row_keys = keys.clone();
         let skel = celeste_engine::Template::of_block(r);
         super::decode::check_decodes(&visited.keys, &skel, r, &cells).context("frame 0")?;
@@ -1426,7 +1427,7 @@ mod tests {
             assert_eq!(sks.len(), 1, "room {:?}: frame 0 is one state", s.room);
             assert_eq!(
                 (celeste_engine::exact::exact_rows(row), sks[0].cell()),
-                (celeste_engine::exact::exact_rows(&start), crate::storage::cells::block_cells(&start).expect("cell")[0]),
+                (celeste_engine::exact::exact_rows(&start), cells::block_cells(&start).expect("cell")[0]),
                 "room {:?}: frame 0 is not the start",
                 s.room
             );
@@ -1452,7 +1453,7 @@ mod tests {
             let (dx, dy) = ((next() % 41) as i32 - 20, (next() % 41) as i32 - 20);
             // The offset code of (dx, dy), from a target cell whose source is
             // on the grid.
-            let g = crate::storage::cells::GRID;
+            let g = cells::GRID;
             let Some((t, sx, sy)) = (0..64).map(|c| cell(t_slot, c)).map(|t| (t, (t % g as u32) as i32 - dx, (t / g as u32) as i32 - dy)).find(|&(_, x, y)| (0..g).contains(&x) && (0..g).contains(&y)) else { continue };
             let o = offset((sy * g + sx) as u32, t);
             let mut seen = 0u64;
