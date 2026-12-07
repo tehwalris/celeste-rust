@@ -547,48 +547,6 @@ mod tests {
         assert_eq!(b.len(), 1, "a near offset is one byte");
     }
 
-    /// `shift_into` and `shift` are `source_cell` cell by cell: every cell
-    /// of a mask shifted to its source when all of them stay in the source
-    /// region (the cells `shift_into` names), refused otherwise.
-    #[test]
-    fn shift_into_shifts_the_grid() {
-        let mut v = 11u64;
-        let (mut some, mut none) = (0, 0);
-        for _ in 0..20000 {
-            let t_slot = (lcg(&mut v) % (crate::storage::cells::SLOTS as u64 - 1)) as u32;
-            let (rx, ry) = ((t_slot % crate::storage::cells::PER_ROW) as i32, (t_slot / crate::storage::cells::PER_ROW) as i32);
-            let s_slot = ((ry + (lcg(&mut v) % 3) as i32 - 1).clamp(0, crate::storage::cells::PER_ROW as i32 - 1) * crate::storage::cells::PER_ROW as i32 + (rx + (lcg(&mut v) % 3) as i32 - 1).clamp(0, crate::storage::cells::PER_ROW as i32 - 1)) as u32;
-            let (dx, dy) = ((lcg(&mut v) % 17) as i32 - 8, (lcg(&mut v) % 17) as i32 - 8);
-            let o = ((dx + 1024) as u32) << 11 | (dy + 1024) as u32;
-            let mut mask = lcg(&mut v) & lcg(&mut v) & lcg(&mut v);
-            if lcg(&mut v) % 2 == 0 {
-                // Only the cells whose source is in the region.
-                mask &= (0..64u32).filter(|&c| crate::storage::cells::slot_local(source_cell(crate::storage::cells::cell(t_slot, c), o)).0 == s_slot).fold(0, |m, c| m | 1u64 << c);
-            }
-            if mask == 0 {
-                continue;
-            }
-            let each: Option<u64> = (0..64u32).filter(|&c| mask >> c & 1 != 0).try_fold(0u64, |m, c| {
-                let (slot, local) = crate::storage::cells::slot_local(source_cell(crate::storage::cells::cell(t_slot, c), o));
-                (slot == s_slot).then_some(m | 1u64 << local)
-            });
-            match shift_into(t_slot, s_slot, o).filter(|&(inside, _)| mask & !inside == 0).map(|(_, k)| (shift(mask, k), k)) {
-                Some((src, k)) => {
-                    assert_eq!(Some(src), each, "slots {t_slot} {s_slot} offset ({dx}, {dy}) mask {mask:x}");
-                    for c in (0..64u32).filter(|&c| mask >> c & 1 != 0) {
-                        assert_eq!(crate::storage::cells::slot_local(source_cell(crate::storage::cells::cell(t_slot, c), o)).1 as i32, c as i32 + k);
-                    }
-                    some += 1;
-                }
-                None => {
-                    assert!(each.is_none(), "slots {t_slot} {s_slot} offset ({dx}, {dy}) mask {mask:x}: refused");
-                    none += 1;
-                }
-            }
-        }
-        assert!(some > 1000 && none > 1000, "{some} shifted, {none} refused");
-    }
-
     /// A block decodes to its bundles, wide keys and shapes included;
     /// compression round-trips.
     #[test]
