@@ -131,7 +131,7 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
   const said = h("p");
   const next = h("button.small", { click: () => lift(stage.top + 1) });
   const roll = h("button.small", { click: () => pickFrom(routes?.runs ?? [], "") }, icon("dice"), "Roll a run");
-  const home = h("button.small", { hidden: true, click: () => (put(ours, record), (home.hidden = true), lift(3), setPlaying(true)) }, "Back to our run");
+  const home = h("button.small", { hidden: true, click: goHome }, "Back to our run");
   const tabs = STEPS.map((s, i) => h(`button.tab.t${i}`, { "aria-pressed": false, click: () => lift(i) }, s.name));
   const strip = h("div.strip", { hidden: true }, h("div.tabs", {}, ...tabs), h("div.said", {}, said, h("div.actions", {}, next, roll, home)));
   const tell = () => heat && stage.top >= 0 && (said.textContent = STEPS[stage.top].tell(heat, Math.floor(at) + 1));
@@ -147,18 +147,29 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
     const on = strip.hidden;
     if (on) {
       every.textContent = "One moment";
-      await (loading ??= load());
-    }
+      try {
+        await (loading ??= load());
+      } catch {
+        loading = null;
+        every.textContent = "That did not load. Again!";
+        return;
+      }
+    } else if (run !== ours) goHome();
     every.textContent = on ? "Show just the run" : "Show every possibility";
     every.classList.toggle("on", on);
     strip.hidden = !on;
     lift(on ? 0 : -1);
-    if (run !== ours) put(ours, record);
     if (on) {
       at = first;
       scrollTo({ top: 0, behavior: "smooth" });
     }
     setSlow(on);
+    setPlaying(true);
+  }
+  function goHome() {
+    put(ours, record);
+    home.hidden = true;
+    lift(3);
     setPlaying(true);
   }
   function lift(i: number, words = "") {
