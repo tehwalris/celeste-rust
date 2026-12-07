@@ -353,15 +353,15 @@ struct UnitScratch {
 /// ONE KERNEL UNIT: its states DECODED, the cuts' (`Prunes::not_expanded`,
 /// decided here, fresh or resumed) left out, the rest through the engine
 /// with their hulls.
-#[allow(clippy::too_many_arguments)]
-fn run_unit<N: Rem>(engine: &dyn FrameStep<N>, u: u32, entries: std::ops::Range<usize>, state: usize, layer: &Layer<N>, hulls: &[HullOf<N>], starts: &[usize], shapes: &[u64], sink: &mut UnitSink<'_, N>, sc: &mut UnitScratch, layer_frame: u32, prunes: &Prunes<N>) -> Result<()> {
+fn run_unit<N: Rem>(sh: &Shared<N>, u: u32, entries: std::ops::Range<usize>, state: usize, sink: &mut UnitSink<'_, N>, sc: &mut UnitScratch) -> Result<()> {
+    let (layer, hulls) = (&sh.front.new, &sh.front.hulls[..]);
     let t_dec = sink.stats.tick_start();
     sink.begin(u);
     sc.rows.clear();
     sc.cells.clear();
     let mut state = state;
     let tables = layer.set.tables();
-    let (mut ti, mut local) = layer.set.locate(starts, entries.start)?;
+    let (mut ti, mut local) = layer.set.locate(&sh.plan.starts, entries.start)?;
     let mut region = tables[ti].0;
     for _ in entries {
         while local as usize >= tables[ti].1.len() {
@@ -381,10 +381,10 @@ fn run_unit<N: Rem>(engine: &dyn FrameStep<N>, u: u32, entries: std::ops::Range<
         }
     }
     sink.sources_done();
-    let shape = *shapes.get((region / crate::storage::cells::SLOTS) as usize).ok_or_else(|| anyhow!("a frontier region of no shape"))?;
+    let shape = sh.cx.visited.shape_hash(region / crate::storage::cells::SLOTS);
     let skel = layer.skeletons.get(&shape).ok_or_else(|| anyhow!("ROWS FROM KEYS: the frontier holds no skeleton of shape {shape:016x}"))?;
     let block = super::decode::decode_rows(sink.keys(), skel, &sc.rows)?;
-    let skip = prunes.not_expanded(&block, layer_frame)?;
+    let skip = sh.cx.prunes.not_expanded(&block, sh.cx.frame - 1)?;
     sc.live.clear();
     sc.live.extend((0..block.width).filter(|&l| !skip[l]));
     sink.stats.tick(S::PhDecode, t_dec);
@@ -392,7 +392,7 @@ fn run_unit<N: Rem>(engine: &dyn FrameStep<N>, u: u32, entries: std::ops::Range<
     // shapes have none.
     if !sc.live.is_empty() {
         let t_unit = sink.stats.tick_start();
-        engine.step(&block, &sc.cells, &sc.live, sink)?;
+        sh.engine.step(&block, &sc.cells, &sc.live, sink)?;
         sink.stats.tick(S::PhUnit, t_unit);
     }
     sink.end()
@@ -433,8 +433,6 @@ struct Shared<'a, N: Rem> {
     front: &'a Frontier<N>,
     pipe: &'a Pipe<'a, N>,
     routes: &'a Routes,
-    /// The tree's shapes by index (the frontier's).
-    shapes: &'a [u64],
     /// The old layers' entries by region (the re-pushes').
     index: &'a [ByRegion],
     spool: Option<&'a super::scratch::Scratch>,
@@ -457,7 +455,7 @@ fn worker<N: Rem>(sh: &Shared<N>, sink: &mut UnitSink<N>, sc: &mut super::edges:
         }
     }
     crate::compiled::asm_kernel::set_thread_stack(WORKER_STACK);
-    let (pipe, plan, frame) = (sh.pipe, sh.plan, sh.cx.frame);
+    let (pipe, plan) = (sh.pipe, sh.plan);
     let visited: &VisitedSet<N> = sh.cx.visited;
     let mut stop = Stop(&pipe.failed, false);
     let mut idle_spins = 0u32;
@@ -465,10 +463,10 @@ fn worker<N: Rem>(sh: &Shared<N>, sink: &mut UnitSink<N>, sc: &mut super::edges:
     let mut rs = RepushScratch::default();
     loop {
         if pipe.failed.load(Ordering::Acquire) {
-            stop.1 = true;
-            return Err(anyhow!("frame {frame}: another wave worker failed"));
+            break;
         }
-        if let Some(job) = pipe.pop_job() {
+        let job = pipe.jobs.lock().expect("the jobs").pop_front();
+        if let Some(job) = job {
             let t = Instant::now();
             let tp = sink.stats.tick_start();
             let rcx = RegionCtx { record: sh.cx.edges_dir.is_some(), remaps: &job.remaps, new_xfers: sh.xfers_before, spool: sh.spool };
@@ -494,13 +492,10 @@ fn worker<N: Rem>(sh: &Shared<N>, sink: &mut UnitSink<N>, sc: &mut super::edges:
             }
             let t = Instant::now();
             match &plan.units[u] {
-                UnitSpec::Kernel { entries, state, .. } => {
-                    run_unit(sh.engine, u as u32, entries.clone(), *state, &sh.front.new, &sh.front.hulls, &plan.starts, sh.shapes, sink, &mut us, frame - 1, sh.cx.prunes)?;
-                }
+                UnitSpec::Kernel { entries, state, .. } => run_unit(sh, u as u32, entries.clone(), *state, sink, &mut us)?,
                 UnitSpec::Repush { layer, frame: f, segs, .. } => {
                     let tr = sink.stats.tick_start();
-                    let files = sh.cx.edges.expect("re-push units without the tree's edge files");
-                    let n = run_repush(u as u32, &sh.front.old[*layer], &sh.index[*layer], files, *f, segs, visited, sh.cx.xfers, sink, &mut rs)?;
+                    let n = run_repush(sh, u as u32, *layer, *f, segs, sink, &mut rs)?;
                     sink.stats.add(S::RepushEdges, n);
                     sink.stats.tick(S::PhRepush, tr);
                 }
@@ -531,16 +526,6 @@ fn worker<N: Rem>(sh: &Shared<N>, sink: &mut UnitSink<N>, sc: &mut super::edges:
     Ok(())
 }
 
-/// What the pipeline leaves the frame's end.
-struct Piped<N: Rem> {
-    /// Per route its state (touched states, segments).
-    states: Vec<RouteState<N>>,
-    /// The frame's new transfers (global ids from the table's length on).
-    fresh: XferTable<N>,
-    /// The workers' stats, merged.
-    stats: Stats,
-}
-
 /// What the workers freed back to the OS (`par::collect_freed`), where the
 /// peak matters: it costs a small frame a fifth of its wall.
 fn collect() {
@@ -549,10 +534,18 @@ fn collect() {
     }
 }
 
+/// `--phases`: the memory at a boundary of frame `frame`.
+fn mem_phase(s: &crate::settings::Settings, frame: u32, what: &str) {
+    if s.phases {
+        crate::metrics::mem_phase(&format!("f{frame} {what}"));
+    }
+}
+
 /// THE PIPELINE of a wave: its units and region jobs on `workers` threads,
-/// one sink each (`UnitSink`), no barrier but its end; then the workers'
-/// transfers and stats collected.
-fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier<N>, plan: &Plan, prov: &Provisional<N>, spool: Option<&super::scratch::Scratch>) -> Result<Piped<N>> {
+/// one sink each (`UnitSink`), no barrier but its end. Per route its state
+/// (touched states, segments), the frame's new transfers (global ids from
+/// the table's length on), the workers' stats.
+fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier<N>, plan: &Plan, prov: &Provisional<N>, spool: Option<&super::scratch::Scratch>) -> Result<(Vec<RouteState<N>>, XferTable<N>, Stats)> {
     let s = &*engine.run().settings;
     let (visited, base): (&VisitedSet<N>, &XferTable<N>) = (cx.visited, cx.xfers);
     let workers = s.threads();
@@ -560,7 +553,7 @@ fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier
     // The visited set and the tree's transfer table are read only until the
     // frame's end; the gather numbers the workers' new pairs (`Gather::fresh`).
     let xtabs: Vec<std::sync::RwLock<Vec<Pair<N>>>> = (0..workers).map(|_| Default::default()).collect();
-    let xfers_before = base.pairs.len();
+    let xfers_before = base.pairs.len() as u32;
     let mut sinks: Vec<UnitSink<N>> = (0..workers).map(|w| UnitSink::new(visited, &routes, cx.skeletons, prov, cx.prunes, cx.frame, w as u32, base, &xtabs[w], s).observed_by(cx.check)).collect();
     let mut scratch: Vec<super::edges::SegEncoder> = (0..workers).map(|_| Default::default()).collect();
     let pipe: Pipe<N> = Pipe {
@@ -570,15 +563,13 @@ fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier
         upto: plan.slices.iter().map(|_| (0..workers).map(|_| AtomicUsize::new(0)).collect()).collect(),
         chunks: plan.slices.iter().map(|_| Default::default()).collect(),
         gathered: AtomicUsize::new(0),
-        gather: std::sync::Mutex::new(Gather { fresh: XferTable::default(), first: xfers_before as u32, merged: vec![0; workers], remaps: vec![Vec::new(); workers], routes: 0 }),
-        states: Default::default(),
+        gather: std::sync::Mutex::new(Gather { fresh: XferTable::default(), first: xfers_before, merged: vec![0; workers], remaps: vec![Vec::new(); workers], routes: Vec::new() }),
         jobs: Default::default(),
         jobs_left: AtomicUsize::new(0),
         failed: std::sync::atomic::AtomicBool::new(false),
     };
-    let shapes: Vec<u64> = visited.shapes().to_vec();
     let index = crate::par::map(&front.old, workers, by_region);
-    let sh = Shared { engine, cx, plan, front, pipe: &pipe, routes: &routes, shapes: &shapes, index: &index, spool, xfers_before: xfers_before as u32 };
+    let sh = Shared { engine, cx, plan, front, pipe: &pipe, routes: &routes, index: &index, spool, xfers_before };
     std::thread::scope(|scope| -> Result<()> {
         let handles: Vec<_> = sinks
             .iter_mut()
@@ -588,39 +579,20 @@ fn pipeline<N: Rem>(engine: &dyn FrameStep<N>, cx: &WaveCtx<N>, front: &Frontier
                 std::thread::Builder::new().stack_size(WORKER_STACK).spawn_scoped(scope, move || worker(sh, sink, sc)).expect("spawn wave worker")
             })
             .collect();
-        // The first failure's error (a worker that only stopped for it says so).
-        let mut first: Option<anyhow::Error> = None;
-        for h in handles {
-            match h.join().expect("wave worker panicked") {
-                Ok(()) => {}
-                Err(e) if first.is_none() || first.as_ref().is_some_and(|f| f.to_string().contains("another wave worker failed")) => first = Some(e),
-                Err(_) => {}
-            }
-        }
-        match first {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        let done: Vec<Result<()>> = handles.into_iter().map(|h| h.join().expect("wave worker panicked")).collect();
+        done.into_iter().collect()
     })?;
     collect();
-    if s.phases {
-        // The wave's anonymous peak (sampled) apart from the frame end's.
-        crate::metrics::mem_phase(&format!("f{} units and region jobs", cx.frame));
-    }
-    let Pipe { gather, states, .. } = pipe;
-    let Gather { fresh, .. } = gather.into_inner().expect("the gather");
-    let states: Vec<RouteState<N>> = states
-        .into_inner()
-        .expect("the routes")
-        .into_iter()
-        .map(|a| std::sync::Arc::try_unwrap(a).map_err(|_| anyhow::anyhow!("a route still shared")).and_then(|m| m.into_inner().map_err(|_| anyhow::anyhow!("a route lock poisoned"))))
-        .collect::<Result<_>>()?;
+    // The wave's anonymous peak (sampled) apart from the frame end's.
+    mem_phase(s, cx.frame, "units and region jobs");
+    let Gather { fresh, routes, .. } = pipe.gather.into_inner().expect("the gather");
+    let states: Vec<RouteState<N>> = routes.into_iter().map(|r| std::sync::Arc::into_inner(r).expect("a route still shared").into_inner().expect("a route")).collect();
     let mut stats = Stats::default();
     for sink in &mut sinks {
         sink.finish();
         stats.merge(&sink.stats);
     }
-    Ok(Piped { states, fresh, stats })
+    Ok((states, fresh, stats))
 }
 
 /// The new shapes of `states` numbered (in hash order): a route's with
@@ -792,11 +764,9 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     };
     let plan = Plan::of(&front, cx.edges);
     let prov = Provisional::default();
-    if s.phases {
-        crate::metrics::mem_phase(&format!("f{frame} start"));
-    }
+    mem_phase(s, frame, "start");
     let t_pipeline = Instant::now();
-    let Piped { mut states, fresh, stats } = pipeline(engine, &cx, &front, &plan, &prov, spool.as_deref())?;
+    let (mut states, fresh, stats) = pipeline(engine, &cx, &front, &plan, &prov, spool.as_deref())?;
     let WaveCtx { visited, xfers, prunes, edges_dir, skeletons, check, .. } = cx;
     st.add_time(S::Wave, t_pipeline.elapsed());
     st.merge(&stats);
@@ -828,9 +798,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     let mut new = seal(&mut states, &regions, &finals, visited, frame, workers)?;
     // The routes' touched tables, freed off their (exited) threads: back now.
     collect();
-    if s.phases {
-        crate::metrics::mem_phase(&format!("f{frame} the routes sealed (keys final, new and grown states)"));
-    }
+    mem_phase(s, frame, "the routes sealed (keys final, new and grown states)");
     for sl in &new {
         for (k, d) in [S::SealSort, S::SealCompare, S::SealTable].into_iter().zip(sl.t) {
             st.add_time(k, d);
@@ -882,9 +850,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     st.lap(S::EndLayer, &mut lap);
     let wins = layer_wins(visited, &next.new, frame, s, check)?;
     st.lap(S::EndWins, &mut lap);
-    if s.phases {
-        crate::metrics::mem_phase(&format!("f{frame} the next layer's wins decoded"));
-    }
+    mem_phase(s, frame, "the next layer's wins decoded");
     st.set(S::Kept, next.new.states());
     st.set(S::Grown, next.old_states() as u64);
     // The writers joined: the files are whole when the wave returns.
@@ -894,9 +860,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     }
     st.tick(S::PhEnd, tl);
     collect();
-    if s.phases {
-        crate::metrics::mem_phase(&format!("f{frame} the frame's end"));
-    }
+    mem_phase(s, frame, "the frame's end");
     st.add_time(S::Layer, t.elapsed());
     st.set_gb(S::RssEnd, crate::metrics::current_rss_gb());
     st.set_gb(S::RssFile, crate::metrics::current_file_rss_gb());
@@ -1056,15 +1020,17 @@ impl<N: Rem> Default for RepushScratch<N> {
 }
 
 /// ONE RE-PUSH UNIT: segments `segs` (target region, its segment) of the
-/// edge file of `layer`'s next frame `frame`, each read whole; their edges
-/// from the layer's old states (`index`) push the grown hulls
+/// edge file of the old layer `li`'s next frame `frame`, each read whole;
+/// their edges from the layer's old states push the grown hulls
 /// (`Hull::push_grown`: only where an image grows), level -1 dropping as at
 /// an emission. The pushes merge order-free, so it pushes what a read by
 /// source would. Returns the edges re-pushed.
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn run_repush<N: Rem>(u: u32, layer: &OldLayer<N>, by: &ByRegion, files: &super::edges::EdgeFiles, frame: u32, segs: &[(u32, u32)], visited: &VisitedSet<N>, base: &XferTable<N>, sink: &mut UnitSink<'_, N>, sc: &mut RepushScratch<N>) -> Result<u64> {
+fn run_repush<N: Rem>(sh: &Shared<N>, u: u32, li: usize, frame: u32, segs: &[(u32, u32)], sink: &mut UnitSink<'_, N>, sc: &mut RepushScratch<N>) -> Result<u64> {
     use crate::storage::cells::{NO_CELL_SLOT, SLOTS};
+    let (layer, by) = (&sh.front.old[li], &sh.index[li]);
+    let (visited, base): (&VisitedSet<N>, &XferTable<N>) = (sh.cx.visited, sh.cx.xfers);
+    let files = sh.cx.edges.expect("re-push units without the tree's edge files");
     sink.begin(u);
     sc.accs.clear();
     let mut edges = 0u64;
@@ -1286,13 +1252,8 @@ fn layer_wins<N: Rem>(visited: &VisitedSet<N>, next: &Layer<N>, frame: u32, s: &
             }
         }
         let mut wins: Vec<(u32, u64)> = Vec::new();
-        for (w, &(e, local)) in won.into_iter().zip(&at) {
-            if w {
-                match wins.last_mut() {
-                    Some(l) if l.0 == e => l.1 |= 1u64 << local,
-                    _ => wins.push((e, 1u64 << local)),
-                }
-            }
+        for (_, &(e, local)) in won.into_iter().zip(&at).filter(|x| x.0) {
+            add_cell(&mut wins, e, local);
         }
         Ok(wins)
     });
@@ -1301,6 +1262,14 @@ fn layer_wins<N: Rem>(visited: &VisitedSet<N>, next: &Layer<N>, frame: u32, s: &
         out.extend(p?);
     }
     Ok(out)
+}
+
+/// Cell `local` of entry `e` (the last of `out`, or the next) added to its cells.
+fn add_cell(out: &mut Vec<(u32, u64)>, e: u32, local: u32) {
+    match out.last_mut() {
+        Some(l) if l.0 == e => l.1 |= 1u64 << local,
+        _ => out.push((e, 1u64 << local)),
+    }
 }
 
 /// A region job: one route's chunks of one slice (in unit order), its remaps.
@@ -1312,17 +1281,17 @@ struct Job<N: Rem> {
 }
 
 /// The gather's: the new transfers (global ids `first` on), per worker its
-/// merged length and local -> global ids, the routes made so far.
+/// merged length and local -> global ids, the routes.
 struct Gather<N: Rem> {
     fresh: XferTable<N>,
     first: u32,
     merged: Vec<usize>,
     remaps: Vec<Vec<u32>>,
-    routes: usize,
+    routes: Vec<std::sync::Arc<std::sync::Mutex<RouteState<N>>>>,
 }
 
 /// The wave's pipeline: per slice its units left and chunks, the slices
-/// gathered, the routes, the jobs (by slice, heaviest first within one).
+/// gathered, the jobs (by slice, heaviest first within one).
 struct Pipe<'a, N: Rem> {
     xtabs: &'a [std::sync::RwLock<Vec<Pair<N>>>],
     next_unit: AtomicUsize,
@@ -1333,7 +1302,6 @@ struct Pipe<'a, N: Rem> {
     chunks: Vec<std::sync::Mutex<Vec<Chunk<N>>>>,
     gathered: AtomicUsize,
     gather: std::sync::Mutex<Gather<N>>,
-    states: std::sync::RwLock<Vec<std::sync::Arc<std::sync::Mutex<RouteState<N>>>>>,
     jobs: std::sync::Mutex<std::collections::VecDeque<Job<N>>>,
     jobs_left: AtomicUsize,
     /// A worker failed (an error or a panic): the others stop, so the
@@ -1342,10 +1310,6 @@ struct Pipe<'a, N: Rem> {
 }
 
 impl<N: Rem> Pipe<'_, N> {
-    fn pop_job(&self) -> Option<Job<N>> {
-        self.jobs.lock().expect("the jobs").pop_front()
-    }
-
     /// Nothing to take now: spin a little, then sleep a little.
     fn wait(&self, spins: &mut u32) {
         *spins += 1;
@@ -1371,7 +1335,7 @@ impl<N: Rem> Pipe<'_, N> {
             let mut chunks = std::mem::take(&mut *self.chunks[k].lock().expect("a slice's chunks"));
             let g = &mut *g;
             let upto: Vec<usize> = self.upto[k].iter().zip(&g.merged).map(|(u, &m)| u.load(Ordering::Acquire).max(m)).collect();
-            let tabs: Vec<std::sync::RwLockReadGuard<Vec<Pair<N>>>> = (0..g.merged.len()).map(|w| self.xtab(w)).collect();
+            let tabs: Vec<std::sync::RwLockReadGuard<Vec<Pair<N>>>> = self.xtabs.iter().map(|t| t.read().expect("a transfer table")).collect();
             let tails: Vec<&[Pair<N>]> = tabs.iter().enumerate().map(|(w, t)| &t[g.merged[w]..upto[w]]).collect();
             let first = g.first;
             for (w, ids) in g.fresh.merge(&tails).into_iter().enumerate() {
@@ -1381,13 +1345,9 @@ impl<N: Rem> Pipe<'_, N> {
             drop(tails);
             drop(tabs);
             let remaps = std::sync::Arc::new(g.remaps.clone());
-            {
-                let mut states = self.states.write().expect("the routes");
-                for (shape, slot) in routes.list().into_iter().skip(g.routes) {
-                    let region = visited.region(shape, slot);
-                    states.push(std::sync::Arc::new(std::sync::Mutex::new(RouteState::new(shape, slot, region))));
-                }
-                g.routes = states.len();
+            for (shape, slot) in routes.list().into_iter().skip(g.routes.len()) {
+                let region = visited.region(shape, slot);
+                g.routes.push(std::sync::Arc::new(std::sync::Mutex::new(RouteState::new(shape, slot, region))));
             }
             // One job a route: its chunks in unit order; heaviest first.
             chunks.sort_unstable_by_key(|c| std::cmp::Reverse((c.route, c.unit)));
@@ -1402,20 +1362,14 @@ impl<N: Rem> Pipe<'_, N> {
                 }
             }
             jobs.sort_by_key(|j| (std::cmp::Reverse(j.0), j.1));
-            let states = self.states.read().expect("the routes");
             let mut q = self.jobs.lock().expect("the jobs");
             self.jobs_left.fetch_add(jobs.len(), Ordering::AcqRel);
             for (_, r, chunks) in jobs {
-                q.push_back(Job { state: states[r as usize].clone(), slice: k as u32, chunks, remaps: remaps.clone() });
+                q.push_back(Job { state: g.routes[r as usize].clone(), slice: k as u32, chunks, remaps: remaps.clone() });
             }
             drop(q);
-            drop(states);
             self.gathered.store(k + 1, Ordering::Release);
         }
-    }
-
-    fn xtab(&self, w: usize) -> std::sync::RwLockReadGuard<'_, Vec<Pair<N>>> {
-        self.xtabs[w].read().expect("a transfer table")
     }
 }
 
@@ -1496,11 +1450,7 @@ pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start
             }
             *masks.last_mut().expect("pushed") |= 1u64 << sk.local;
             if w {
-                let e = (next.entries() + keys.len() - 1) as u32;
-                match wins.last_mut() {
-                    Some(l) if l.0 == e => l.1 |= 1u64 << sk.local,
-                    _ => wins.push((e, 1u64 << sk.local)),
-                }
+                add_cell(&mut wins, (next.entries() + keys.len() - 1) as u32, sk.local as u32);
             }
         }
         next.push_region(region, &keys, &masks)?;
@@ -1537,7 +1487,7 @@ pub fn one_frame<N: Rem>(engine: &dyn FrameStep<N>, rows: Vec<Rt2<N>>, frame: u3
     let mut xfers = XferTable::<N>::default();
     let skeletons = Skeletons::<N>::default();
     let s = &*engine.run().settings;
-    let start = seed(&mut visited, &rows, HullOf::<N>::full(), &s)?.frontier;
+    let start = seed(&mut visited, &rows, HullOf::<N>::full(), s)?.frontier;
     visited.forget_states();
     // The settings' cuts alone: no tree, so none of its prunes.
     let prunes = Prunes::of(s, Default::default(), None);
