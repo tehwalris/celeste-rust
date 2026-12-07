@@ -200,44 +200,6 @@ pub fn check_start(reference: &[String], ours: &[String]) -> Result<(Vec<String>
     Ok((diffs, only.into_iter().collect()))
 }
 
-/// The room-entry state of `level` after each category's boot chain
-/// (different plays of the rooms before it): per category J or the
-/// failure, and the fields that differ between the categories that got
-/// there (field -> the categories that differ from the first).
-#[allow(clippy::type_complexity)]
-pub fn vary(r: &Runner, level: i16, cats: &[Cat]) -> Result<(Vec<(Cat, String, Option<Vec<String>>)>, BTreeMap<String, std::collections::BTreeSet<String>>)> {
-    let mut runs = Vec::new();
-    for &c in cats {
-        let lines = match chain(r, c, level, &[], &[0], 1, false, true) {
-            Err(e) if e.downcast_ref::<tasdb::NoFile>().is_some() => {
-                runs.push((c, format!("no files ({e})"), None));
-                continue;
-            }
-            other => other?,
-        };
-        let (exits, bad, dump) = parse(&lines);
-        let k = level as usize - 2;
-        runs.push(match exits.get(k) {
-            Some(e) => (c, format!("J {} of {}", e.get("player_idx").map_or("", String::as_str), e.get("of").map_or("", String::as_str)), Some(dump).filter(|d| !d.is_empty())),
-            None => (c, format!("failed: {bad:?}"), None),
-        });
-    }
-    let mut differ: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
-    if let Some(first) = runs.iter().find_map(|(_, _, d)| d.clone()) {
-        for (c, _, d) in &runs {
-            let Some(d) = d else { continue };
-            for line in diff_dumps(d, &first)? {
-                differ.entry(line.split(':').next().unwrap_or("").to_string()).or_default().insert(c.to_string());
-            }
-        }
-    }
-    Ok((runs, differ))
-}
-
-/// Globals that only draw, sound or count time (`pico8::DUMP_GLOBALS`): no
-/// object's update reads them.
-pub const COSMETIC: &[&str] = &["frames", "seconds", "minutes", "music_timer", "sfx_timer", "new_bg", "flash_bg", "deaths", "shake"];
-
 #[cfg(test)]
 mod tests {
     use super::*;

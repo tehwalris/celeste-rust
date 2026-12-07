@@ -202,13 +202,6 @@ enum Command {
     /// search's settings (the category; `--balloon-seeds` for a room with
     /// balloons), not `--loading-jank` (what it enumerates).
     Room,
-    /// A WITNESS as the tools need it (`concrete::witness`), as JSON on
-    /// stdout: `--inputs` replayed on the reference engine (the minimal
-    /// cart) from the room's start, its balloons and chests seeded by
-    /// `--balloon-seeds` as the TAS tools seed them: the frame it leaves
-    /// the room (`exit`), and in a 100% category the chest seed lists to
-    /// try (`chest_seed_variants`).
-    Witness(run::WitnessArgs),
     /// A REAL PICO-8, headless: one room replayed, a room in real play
     /// through the chain of rooms before it, the start real play enters a
     /// room with, the probe goldens (`tools::pico8`, `tools::chain`).
@@ -575,7 +568,6 @@ fn main() -> Result<()> {
             })
         }
         Command::Run(a) => run::run(&cfg, a),
-        Command::Witness(a) => run::witness(&cfg, a),
         Command::Pico8(c) => pico8::run(&cfg, c),
         Command::Validate(c) => validate::run(c),
         Command::Golden(a) => validate::golden(a),

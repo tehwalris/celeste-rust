@@ -62,21 +62,6 @@ pub fn run(cfg: &Settings, a: Args) -> Result<()> {
     Ok(())
 }
 
-#[derive(clap::Args)]
-pub struct WitnessArgs {
-    /// The witness: comma-separated input bytes, or a `tas/` file, from the
-    /// room's load.
-    #[arg(long)]
-    inputs: String,
-}
-
-/// `witness`: `concrete::witness` of the inputs, as JSON on stdout.
-pub fn witness(cfg: &Settings, a: WitnessArgs) -> Result<()> {
-    let inputs = celeste_rust::concrete::read_inputs(&a.inputs)?;
-    println!("{}", serde_json::to_string(&celeste_rust::concrete::witness(&inputs, cfg)?)?);
-    Ok(())
-}
-
 /// One value as the PICO-8 replay's dump prints it (`tools::pico8`); a
 /// table of numbers inline.
 fn dump_value(st: &Rt2<Fixed>, c: u32) -> Option<String> {
