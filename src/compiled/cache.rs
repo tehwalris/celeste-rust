@@ -88,7 +88,8 @@ pub(crate) fn key<N: KernelLanes>(run: &crate::settings::Run) -> Result<Key> {
     // diagnostics and level -1 (a filter on the forward's rows: a search
     // with it loads the set one without it stored).
     let settings = crate::settings::Settings { threads: None, phases: false, level_minus_one: None, ..s.clone() };
-    let program = crate::trace::cart::sources(s)?;
+    let program = crate::trace::cart::program(s)?;
+    let program = program.code + &program.start;
     let text = format!(
         "kernel cache format {KERNEL_CACHE_FORMAT}\nsources {SOURCES}, debug assertions {}\n{}\narithmetic {}, level {level}\nsettings {settings:?}\nprogram {:016x} ({} bytes)\n",
         cfg!(debug_assertions),

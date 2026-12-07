@@ -16,6 +16,7 @@ use celeste_engine::runtime2::{Col, ColRepr, Template, AV};
 
 use crate::settings::Run;
 use crate::trace::lower::LoweredFrame;
+use crate::trace::start::Start;
 use crate::trace::walk::Region;
 use crate::transpile::asm::{Compiled, Loaded};
 use crate::transpile::garith::GraphArith;
@@ -24,9 +25,11 @@ use crate::transpile::graph::Ty;
 /// An arithmetic whose kernels this crate builds: the generic build
 /// compiled here, once for each (a storage edit does not compile it again).
 pub trait Traced: GraphArith {
-    /// `run`'s start room's frames, traced, bound and lowered
-    /// (`trace::lower::lattice_kernel_refs`).
-    fn frames(run: &Run) -> Result<Vec<(Option<Region>, LoweredFrame<Self>)>>;
+    /// `run`'s start (`trace::start`): all that its kernels are a function of.
+    fn start(run: &Run) -> Result<Start<Self>>;
+    /// The frames from `start`, traced, bound and lowered
+    /// (`trace::lower::lattice_kernel_refs`) on `threads` workers.
+    fn frames(start: &Start<Self>, threads: usize) -> Result<Vec<(Option<Region>, LoweredFrame<Self>)>>;
     /// Build the set's `si`-th frame (`build_one_shape`).
     fn build(r: &LoweredFrame<Self>, key: (u64, Option<Region>), si: usize) -> Result<(Recipe<Self>, Loaded, f64)>;
 }
@@ -34,8 +37,11 @@ pub trait Traced: GraphArith {
 macro_rules! traced {
     ($($N:ty),*) => {$(
         impl Traced for $N {
-            fn frames(run: &Run) -> Result<Vec<(Option<Region>, LoweredFrame<Self>)>> {
-                crate::trace::lower::lattice_kernel_refs(run)
+            fn start(run: &Run) -> Result<Start<Self>> {
+                Start::of(run)
+            }
+            fn frames(start: &Start<Self>, threads: usize) -> Result<Vec<(Option<Region>, LoweredFrame<Self>)>> {
+                crate::trace::lower::lattice_kernel_refs(start, threads)
             }
             fn build(r: &LoweredFrame<Self>, key: (u64, Option<Region>), si: usize) -> Result<(Recipe<Self>, Loaded, f64)> {
                 build_one_shape(r, key, si)

@@ -733,7 +733,7 @@ impl<N: KernelLanes> Registry<N> {
                 return Ok(Registry { kernels, grid: run.settings.region_grid(), set });
             }
         }
-        let mut refs = N::frames(run)
+        let mut refs = N::frames(&N::start(run)?, run.settings.threads())
             .context("retracing the start room for ASM kernels")?;
         let trace_s = t0.elapsed().as_secs_f64();
         let t_asm = std::time::Instant::now();
@@ -835,7 +835,7 @@ pub struct KernelCost {
 /// `build`, built ONE AT A TIME (`llc`'s wall time its own), in the set's
 /// order; `each` sees every kernel.
 pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::path::Path>, build: bool, mut each: impl FnMut(&KernelCost) -> Result<()>) -> Result<()> {
-    let refs = N::frames(run).context("retracing the start room for ASM kernels")?;
+    let refs = N::frames(&N::start(run)?, run.settings.threads()).context("retracing the start room for ASM kernels")?;
     if let Some(dir) = ir {
         std::fs::create_dir_all(dir)?;
     }
@@ -871,7 +871,7 @@ pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::
 /// no toolchain in it): its kernels, and their IR's digest in key order.
 pub(crate) fn ir_digest<N: KernelLanes>(run: &crate::settings::Run) -> Result<(usize, u64)> {
     use crate::storage::bench::bytes_hash;
-    let mut refs = N::frames(run).context("retracing the start room for ASM kernels")?;
+    let mut refs = N::frames(&N::start(run)?, run.settings.threads()).context("retracing the start room for ASM kernels")?;
     let pool = crate::par::Pool::new(run.settings.threads()).stack(128 * 1024 * 1024);
     let mut irs = pool.map_mut(&mut refs, |(_, r)| r.lowered.fused.len() as u64, |si, (region, r)| {
         let shape = r.frame.in_rt2.shape_hash();

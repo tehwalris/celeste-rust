@@ -58,21 +58,33 @@ pub const BUILTIN_LEVEL_4: &str = include_str!("../../../../lua/builtin_level_4.
 pub const MINIMAL_CART: &str = include_str!("../../../../lua/celeste-minimal.lua");
 const SPLIT_FRAME_UPDATE: &str = include_str!("../../../../lua/split-frame.lua");
 
-/// The cart's Lua under settings `s` (the room, the category's patches, the
+/// THE TRACED PROGRAM: its code, and the room's START, apart: the code is
+/// all a frame runs, so two programs of one code that start alike are one to
+/// a kernel (`start::Start`).
+pub struct Program {
+    /// The builtins and the cart (`_update` and everything it calls).
+    pub code: String,
+    /// What makes the start state: `_init()`, then the loading frame and the
+    /// float tool's seeds. No frame runs it.
+    pub start: String,
+}
+
+/// The program under settings `s` (the room, the category's patches, the
 /// loading frame, the balloon seeds, the split cart).
-pub fn sources(s: &crate::settings::Settings) -> Result<String> {
+pub fn program(s: &crate::settings::Settings) -> Result<Program> {
     let mut cart = MINIMAL_CART.to_string();
     if s.split_frame {
         cart = split_frame(&cart, SPLIT_FRAME_UPDATE)?;
     }
     let mut game = crate::game_runner::apply_start_room(&cart, s)?;
+    let mut start = "_init()".to_string();
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| match s.loading_jank {
         Some(j) => eprintln!("[start] the room as real play enters it: its loading frame from object {j}"),
         None => eprintln!("[start] IL load: no loading frame (no --loading-jank) - not real play where the room's objects move on it"),
     });
     if let Some(j) = s.loading_jank {
-        game = apply_loading_frame(&game, j, s.room)?;
+        start += &loading_frame(j, s.room);
     }
     if s.category.nodiag() {
         game = forbid_diagonal_dashes(&game)?;
@@ -90,14 +102,18 @@ pub fn sources(s: &crate::settings::Settings) -> Result<String> {
     if let Some(seeds) = &s.balloon_seeds {
         game = fix_balloon_seeds(&game, seeds, s.room)?;
     }
-    match s.arith {
-        crate::settings::Arith::Float(tool) => game = tool_seeds(&game, s.balloon_seeds.as_deref(), tool, s.room, s.loading_jank.is_some())?,
-        // A tool file's chests in 16.16 (`Settings::seed_chests`): UCT's
-        // seeds (the balloons are `fix_balloon_seeds`'s).
-        crate::settings::Arith::Fixed if s.seed_chests => game = tool_seeds(&game, s.balloon_seeds.as_deref(), crate::settings::FloatTool::Uct, s.room, false)?,
-        crate::settings::Arith::Fixed => {}
+    // A tool file's chests in 16.16 (`Settings::seed_chests`): UCT's seeds
+    // (the balloons are `fix_balloon_seeds`'s).
+    let tool = match s.arith {
+        crate::settings::Arith::Float(tool) => Some(tool),
+        crate::settings::Arith::Fixed => s.seed_chests.then_some(crate::settings::FloatTool::Uct),
+    };
+    if let Some(tool) = tool {
+        let (seeded, reseed) = tool_seeds(&game, s.balloon_seeds.as_deref(), tool, s.room)?;
+        game = seeded;
+        start += &reseed;
     }
-    Ok(format!("{BUILTIN_LEVEL_3}\n{BUILTIN_LEVEL_4}\n{game}\n"))
+    Ok(Program { code: format!("{BUILTIN_LEVEL_3}\n{BUILTIN_LEVEL_4}\n{game}\n"), start })
 }
 
 /// `--split-frame` (plans/architecture.md "The split frame"): one frame as
@@ -149,8 +165,9 @@ fn fix_balloon_seeds(game: &str, seeds: &str, (rx, ry): (i16, i16)) -> Result<St
 /// - Celia's BALLOONS: after the load (and its jank) each balloon's `offset`
 ///   is its seed and its `y` `start + sin(offset) * 2`, undoing the loading
 ///   frame's bob; only where the balloons are seeded.
-/// Chests take their seeds from `seeds` (every seed 0 without).
-fn tool_seeds(game: &str, seeds: Option<&str>, tool: crate::settings::FloatTool, (rx, ry): (i16, i16), jank: bool) -> Result<String> {
+/// Chests take their seeds from `seeds` (every seed 0 without). Returns the
+/// cart, and what the start runs after the load (`Program::start`).
+fn tool_seeds(game: &str, seeds: Option<&str>, tool: crate::settings::FloatTool, (rx, ry): (i16, i16)) -> Result<(String, String)> {
     use crate::settings::FloatTool;
     let texts: Vec<&str> = seeds.unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     // A seed as the tool reads it (`tonumber`), written back exactly.
@@ -161,7 +178,6 @@ fn tool_seeds(game: &str, seeds: Option<&str>, tool: crate::settings::FloatTool,
         })
     };
     let seeded: Vec<RoomObject> = room_objects((rx, ry)).into_iter().filter(|o| o.seeded).collect();
-    let mut game = game.to_string();
     // The chests: by their tile position (`start` is `x - 4`).
     let mut expr = "rnd(3)".to_string();
     for (i, o) in seeded.iter().enumerate().rev() {
@@ -177,7 +193,8 @@ fn tool_seeds(game: &str, seeds: Option<&str>, tool: crate::settings::FloatTool,
     }
     const SHAKE: &str = "this.x=this.start-1+rnd(3)";
     anyhow::ensure!(game.matches(SHAKE).count() == 1, "the chest's `{SHAKE}` was not found exactly once");
-    game = game.replacen(SHAKE, &format!("this.x=this.start-1+{expr}"), 1);
+    let game = game.replacen(SHAKE, &format!("this.x=this.start-1+{expr}"), 1);
+    let mut reseed = String::new();
     if tool == FloatTool::Celia && seeds.is_some() {
         let mut offset = "o.offset".to_string();
         for (i, o) in seeded.iter().enumerate().rev() {
@@ -185,15 +202,9 @@ fn tool_seeds(game: &str, seeds: Option<&str>, tool: crate::settings::FloatTool,
                 offset = format!("((o.x=={} and o.start=={}) and {} or {offset})", o.tx * 8, o.ty * 8, seed(i)?);
             }
         }
-        let reseed = format!(" for i=1,#objects do local o=objects[i] if o.type==balloon then o.offset={offset} o.y=o.start+sin(o.offset)*2 end end");
-        // After the load: after the loading frame's draw where there is one.
-        let call = format!("load_room({rx}, {ry})");
-        let at = if jank { "_draw()" } else { call.as_str() };
-        let pos = game.find(&call).ok_or_else(|| anyhow::anyhow!("Celia's seeds: the start room's `{call}` was not found"))?;
-        let end = pos + game[pos..].find(at).ok_or_else(|| anyhow::anyhow!("Celia's seeds: no `{at}` after the load"))? + at.len();
-        game.insert_str(end, &reseed);
+        reseed = format!(" for i=1,#objects do local o=objects[i] if o.type==balloon then o.offset={offset} o.y=o.start+sin(o.offset)*2 end end");
     }
-    Ok(game)
+    Ok((game, reseed))
 }
 
 /// The tiles `load_room` makes an object of, in the ORIGINAL cart, with the
@@ -264,14 +275,9 @@ pub fn celia_jank(room: (i16, i16)) -> Result<Option<usize>> {
 /// reports it), translated to the minimal cart's list (no `message`, no
 /// `flag`). Measured against a real PICO-8 chain field by field (`rewrite
 /// pico8 chain --modes`).
-fn apply_loading_frame(game: &str, j: usize, (rx, ry): (i16, i16)) -> Result<String> {
-    let first = minimal_index((rx, ry), j);
-    let call = format!("load_room({}, {})", rx, ry);
-    anyhow::ensure!(game.matches(&call).count() == 1, "--loading-jank: the start room's `{call}` was not found exactly once");
-    let frame = format!(
-        "{call} for i={first},#objects do local o=objects[i] if o.type == player or o.spd.x ~= 0 or o.spd.y ~= 0 then o.move(o.spd.x,o.spd.y) end if o.type.update~=nil then o.type.update(o) end end _draw()"
-    );
-    Ok(game.replacen(&call, &frame, 1))
+fn loading_frame(j: usize, room: (i16, i16)) -> String {
+    let first = minimal_index(room, j);
+    format!(" for i={first},#objects do local o=objects[i] if o.type == player or o.spd.x ~= 0 or o.spd.y ~= 0 then o.move(o.spd.x,o.spd.y) end if o.type.update~=nil then o.type.update(o) end end _draw()")
 }
 
 /// The minimal cart's index of room `(rx, ry)`'s first object updated by the
@@ -339,30 +345,35 @@ pub fn run_one<D: Domain>(it: &mut Interp<D>, chunk: &Block<D::A>, st: State<D>)
     Ok(s)
 }
 
-/// The cart's chunks under settings `s`: the toplevel, `_init()`, the button
-/// reset and one frame (`FRAME_CODE`).
+/// A program's chunks: the toplevel, the start, the button reset and one
+/// frame (`FRAME_CODE`).
 #[derive(Clone, Copy)]
 pub struct Chunks<A: Arithmetic> {
     pub top: &'static Block<A>,
-    pub init: &'static Block<A>,
+    pub start: &'static Block<A>,
     pub reset: &'static Block<A>,
     pub frame: &'static Block<A>,
 }
 
 impl<A: Arithmetic> Chunks<A> {
+    /// The chunks under settings `s`.
     pub fn parse(s: &crate::settings::Settings) -> Result<Chunks<A>> {
-        let top = ast::parse(&sources(s)?).context("the cart")?;
-        Ok(Chunks { top, init: ast::parse("_init()")?, reset: ast::parse("__reset_button_states()")?, frame: ast::parse(FRAME_CODE)? })
+        Chunks::of(&program(s)?)
+    }
+
+    pub fn of(p: &Program) -> Result<Chunks<A>> {
+        let top = ast::parse(&p.code).context("the cart")?;
+        Ok(Chunks { top, start: ast::parse(&p.start).context("the start")?, reset: ast::parse("__reset_button_states()")?, frame: ast::parse(FRAME_CODE)? })
     }
 }
 
 /// Room `room`'s START in `it`: the room's tiles in place, the
-/// toplevel run, the native `tile_flag_at` in place of the Lua one,
-/// `_init()` run.
+/// toplevel run, the native `tile_flag_at` in place of the Lua one, the
+/// start run.
 pub fn boot<D: Domain>(it: &mut Interp<D>, chunks: &Chunks<D::A>, room: (i16, i16)) -> Result<State<D>> {
     it.room = Some(celeste_core::room::Room::of(room));
     let st = fresh_state(&mut it.d);
     let mut st = run_one(it, chunks.top, st)?;
     inject_tile_flag_at(&mut st);
-    run_one(it, chunks.init, st)
+    run_one(it, chunks.start, st)
 }

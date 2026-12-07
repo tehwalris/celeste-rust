@@ -416,6 +416,9 @@ impl<A: GraphArith> NoPlayer<A> {
 #[cfg(test)]
 mod tests {
     use celeste_core::arith::Fixed;
+
+    use super::super::start::Start;
+
     /// A NO-PLAYER STATE IS ITS SHAPE AND ITS CONSTANTS' BITS: a double's -0
     /// and 0 (equal to the cart's `==`) are two states, and equal bits one.
     #[test]
@@ -437,9 +440,9 @@ mod tests {
         use crate::settings::Settings;
         let level = crate::abstraction::Level::parse("r0sx").expect("level");
         let chain = |s: Settings, max_nodes: Option<usize>| {
-            let (mut tr, start) = super::boot::<celeste_core::arith::Fixed>(&crate::settings::Run::new(&s, level)).expect("boot");
+            let (mut tr, start, base) = Start::<Fixed>::of(&crate::settings::Run::new(&s, level)).and_then(|s| s.boot()).expect("boot");
             tr.it.max_nodes = max_nodes.unwrap_or(tr.it.max_nodes);
-            let reps = super::Reps::new(&start, tr.it.room.expect("boot loads the room")).expect("the start's functions");
+            let reps = super::Reps::new(&base, tr.it.room.expect("boot loads the room")).expect("the start's functions");
             super::no_player_ranges(&mut tr.it, &tr.chunks, &reps, &start, level)
         };
         let unseeded = chain(Settings { room: (5, 0), ..Default::default() }, None).expect("an `rnd` draw ends the chain quietly");
@@ -461,7 +464,8 @@ mod tests {
         let s = crate::settings::Settings { room: (6, 1), ..Default::default() };
         let opts = crate::abstraction::Level { floors_near: true, ..crate::abstraction::Level::EXACT };
         let only = [super::Region { ix: 3, iy: 6 }, super::Region { ix: 4, iy: 6 }];
-        let lw: super::LatticeWalk<Fixed> = super::room_constant_lattice(&super::Walk { run: &crate::settings::Run::new(&s, opts), only: Some(&only) }).unwrap_or_else(|e| panic!("{e:#}"));
+        let start = Start::<Fixed>::of(&crate::settings::Run::new(&s, opts)).expect("the start");
+        let lw = super::room_constant_lattice(&super::Walk { start: &start, threads: s.threads(), only: Some(&only) }).unwrap_or_else(|e| panic!("{e:#}"));
         let mut traced = 0;
         for ((shape, region), f) in &lw.frames {
             let Some(r) = region else { continue };
@@ -484,7 +488,8 @@ mod tests {
         let s = crate::settings::Settings { room: (0, 3), category: crate::settings::Category::Gemskip100, loading_jank: Some(1), ..Default::default() };
         let opts = crate::abstraction::Level::parse("r0sx").expect("level");
         let only: Vec<super::Region> = (0..8).flat_map(|ix| (5..8).map(move |iy| super::Region { ix, iy })).collect();
-        let lw: super::LatticeWalk<Fixed> = super::room_constant_lattice(&super::Walk { run: &crate::settings::Run::new(&s, opts), only: Some(&only) }).unwrap_or_else(|e| panic!("{e:#}"));
+        let start = Start::<Fixed>::of(&crate::settings::Run::new(&s, opts)).expect("the start");
+        let lw = super::room_constant_lattice(&super::Walk { start: &start, threads: s.threads(), only: Some(&only) }).unwrap_or_else(|e| panic!("{e:#}"));
         let mut bounded = 0;
         for ((shape, region), f) in &lw.frames {
             let rep = &lw.reps[shape];
@@ -504,30 +509,21 @@ mod tests {
     }
 }
 
-/// The walk's tracer at `run`'s start room, every frame traced at its level.
-fn boot<A: GraphArith>(run: &crate::settings::Run) -> Result<(Tracer<A>, super::state::State<super::domain::Symbolic<A>>)> {
-    let chunks = super::cart::Chunks::parse(&run.settings)?;
-    let mut it = super::interp::Interp::new(super::domain::Symbolic::<A>::default());
-    it.d.level = run.level;
-    let start = super::cart::boot(&mut it, &chunks, run.settings.room)?;
-    Ok((Tracer { it, chunks }, start))
-}
-
 /// The per-shape constant lattice by FIXPOINT over (shape, region) nodes:
 /// trace forward from the spawn with each shape's known constants PINNED,
 /// INTERSECT each outcome's constants into its shape's lattice, re-trace a
 /// shape that shrinks. Monotone (constant -> abstract only), so it
 /// terminates. Every frame is traced at the run's level, the kernels'.
-pub fn room_constant_lattice<A: GraphArith>(walk: &Walk) -> Result<LatticeWalk<A>> {
-    let opts = walk.run.level;
-    let (Tracer { mut it, chunks }, start) = boot::<A>(walk.run)?;
-    let (mut w, mut frontier) = WalkState::start(&mut it, &chunks, &start, walk)?;
+pub fn room_constant_lattice<A: GraphArith>(walk: &Walk<A>) -> Result<LatticeWalk<A>> {
+    let opts = walk.start.level;
+    let (Tracer { mut it, chunks }, start, base) = walk.start.boot()?;
+    let (mut w, mut frontier) = WalkState::start(&mut it, &chunks, &start, &base, walk)?;
     // THE ROUNDS: each traces its frontier in parallel against a lattice
     // snapshot; results apply in node order between rounds. Each frame is
     // bound in the worker arena it was traced in. The run's `--threads`
     // workers, each holding its own copy of the tracer (a `Tracer` is
     // `Send`, not `Sync`).
-    let n_workers = walk.run.settings.threads();
+    let n_workers = walk.threads;
     let pool = crate::par::Pool::new(n_workers).stack(128 << 20);
     let mut tracers: Vec<Tracer<A>> = (0..n_workers).map(|_| Tracer { it: it.clone(), chunks }).collect();
     let (mut traces, mut round) = (0usize, 0usize);
@@ -593,13 +589,14 @@ impl<A: GraphArith> WalkState<A> {
         it: &mut super::interp::Interp<super::domain::Symbolic<A>>,
         chunks: &super::cart::Chunks<A>,
         start: &super::state::State<super::domain::Symbolic<A>>,
-        walk: &Walk,
+        base: &super::state::State<super::domain::Symbolic<A>>,
+        walk: &Walk<A>,
     ) -> Result<(Self, Vec<WalkNode>)> {
         use super::domain::Domain as _;
         use super::shapes;
-        let (s, opts) = (&*walk.run.settings, walk.run.level);
-        let mut reps = Reps::new(start, it.room.expect("boot loads the room"))?;
-        let no_player = match s.region_grid() {
+        let (grid, opts) = (walk.start.grid, walk.start.level);
+        let mut reps = Reps::new(base, it.room.expect("boot loads the room"))?;
+        let no_player = match grid {
             Some(_) => no_player_ranges(it, chunks, &reps, start, opts)?,
             None => NoPlayer::default(),
         };
@@ -636,7 +633,6 @@ impl<A: GraphArith> WalkState<A> {
         let lattice = std::collections::BTreeMap::from([(sk, shapes::field_constants(start, &it.d, &opts)?)]);
         let states = std::collections::BTreeMap::from([(sk, reps.state(&start_rep, &mut it.d)?)]);
         reps.blocks.insert(sk, start_rep);
-        let grid = s.region_grid();
         let start_regions = successor_regions(start, &mut it.d, grid, walk.only)?;
         let regions = std::collections::BTreeMap::from([(sk, start_regions.iter().copied().collect())]);
         let w = WalkState {
@@ -972,11 +968,11 @@ pub struct Tracer<A: GraphArith> {
     pub chunks: super::cart::Chunks<A>,
 }
 
-/// What a lattice walk runs under: the run's settings and, for a test,
+/// What a lattice walk runs under: its start, its workers and, for a test,
 /// `only` the player regions it traces (`None`: every region).
-pub struct Walk<'a> {
-    /// The run whose start room is walked, every frame traced at its level.
-    pub run: &'a crate::settings::Run,
+pub struct Walk<'a, A: GraphArith> {
+    pub start: &'a super::start::Start<A>,
+    pub threads: usize,
     pub only: Option<&'a [Region]>,
 }
 

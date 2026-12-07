@@ -53,7 +53,7 @@ pub fn explain_row<N: KernelLanes>(run: &Run, row: &Rt2<N>) -> Result<String> {
 
 /// `explain_row`'s rebuild and evaluation (a big-stack thread).
 fn rebuilt_explains<N: KernelLanes>(run: &Run, row: &Rt2<N>, key: (u64, Option<crate::trace::walk::Region>), digest: u64) -> Result<String> {
-    let refs = N::frames(run).context("retracing the start room for the explanation")?;
+    let refs = N::frames(&N::start(run)?, run.settings.threads()).context("retracing the start room for the explanation")?;
     let si = refs.iter().position(|(region, r)| (r.frame.in_rt2.shape_hash(), *region) == key).ok_or_else(|| anyhow::anyhow!("the walk traced no frame of shape {:#x} region {:?}", key.0, key.1))?;
     let r = &refs[si].1;
     let (fused, bodies) = (&r.lowered.fused, &r.lowered.bodies);

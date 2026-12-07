@@ -37,6 +37,7 @@ use anyhow::{anyhow, ensure, Result};
 use crate::settings::Settings;
 use crate::trace::heap::Value;
 use crate::trace::iface::{self, Conc};
+use crate::trace::start::Start;
 use crate::trace::walk::{room_constant_lattice, LatticeWalk, Region, ShapeKey, Walk};
 use crate::trace::widen::field;
 use celeste_engine::shape::JOINT;
@@ -575,9 +576,9 @@ fn parts<A: GraphArith>(ts: Vec<&Tuple<A>>) -> Vec<Vec<&Tuple<A>>> {
 
 fn reach<A: GraphArith>(run: &crate::settings::Run, depth: Option<u32>) -> Result<Level1> {
     let t = std::time::Instant::now();
-    let lw = room_constant_lattice::<A>(&Walk { run, only: None })?;
-    let t_walk = t.elapsed().as_secs_f64();
     let s = &*run.settings;
+    let lw = room_constant_lattice(&Walk { start: &Start::<A>::of(run)?, threads: s.threads(), only: None })?;
+    let t_walk = t.elapsed().as_secs_f64();
     let pool = crate::par::Pool::new(s.threads());
     let px = s.region_grid().ok_or_else(|| anyhow!("level -1 reads the regions' frames: not under --region off"))?.px;
     let slots = Slots::of(&lw)?;
@@ -948,10 +949,9 @@ pub(crate) fn tree_table(dir: &FsPath, fp: u64) -> Result<&'static CostToGo> {
     Ok(t)
 }
 
-/// The cache file under /var/tmp/celeste-l1-cache, keyed as the kernel
-/// cache keys a set (`compiled::cache::key`): on the sources compiled into
-/// the binary and its profile (a kernel set's hit is the table's), the
-/// cart's sources under the settings (`trace::cart::sources`) and
+/// The cache file under /var/tmp/celeste-l1-cache, keyed on the sources
+/// compiled into the binary and its profile (the kernel cache's), the
+/// program under the settings (`trace::cart::program`) and
 /// `Settings::cart_key` - and on THIS file, the builder (the kernels' sources
 /// are `crates/`'s: without it an edit here would read back the table the
 /// last edit built), and a table of one horizon (`CostToGo::bound`) on its
@@ -960,7 +960,8 @@ fn cache_file(s: &crate::settings::Settings, bound: Option<u32>) -> Result<(Path
     use std::hash::{Hash, Hasher};
     let dir = PathBuf::from("/var/tmp/celeste-l1-cache");
     let sources = crate::compiled::cache::SOURCES;
-    let lua = crate::trace::cart::sources(s)?;
+    let program = crate::trace::cart::program(s)?;
+    let lua = (program.code, program.start);
     // Not threads, the filter's horizon (but a table of one: `bound`) or diagnostics.
     let env = s.cart_key();
     let room = s.room;
