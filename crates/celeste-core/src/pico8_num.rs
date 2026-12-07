@@ -6,14 +6,16 @@
 // OVERFLOW IS AN ERROR: the game never leaves the 16.16 range, so where the
 // console would wrap (`+ - *`, unary minus, a literal's integer part) or
 // saturate (`/`, `abs`) the exact result does not exist. No `+ - * /`
-// OPERATORS: `checked_*` give the exact result or `None`; the console's own
+// OPERATORS: `Arithmetic`'s give the exact result or `None`; the console's own
 // `wrapping_*` / `saturating_*` are spelled out for the kernels (which
 // decline the lane where the checked operation fails, `Op::NoWrap`) and the
 // tests that pin them. `%` never overflows and keeps its operator.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::{fmt, ops::Rem, str::FromStr};
+use std::{cmp::Ordering, fmt, ops::Rem};
+
+use crate::arith::{Arithmetic, Interval};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Pico8Num(i32);
@@ -79,10 +81,10 @@ impl Pico8Num {
 
     /// A decimal literal's EXACT raw value, as the console reads it:
     /// multiplied by 65536 and TRUNCATED toward zero (the console then lets
-    /// an out-of-range integer part WRAP: `65535` is -1, which `FromStr`
-    /// refuses). In `i128` on the digits, not floating point (f32 has too
-    /// few bits, and Rust's float-to-int casts saturate), so it is exact for
-    /// any input length; `None` for a malformed literal or one past `i128`.
+    /// an out-of-range integer part WRAP: `65535` is -1, which `parse_literal`
+    /// refuses). In `i128` on the digits, not floating point (f32 has too few
+    /// bits, and Rust's float-to-int casts saturate), so it is exact for any
+    /// input length; `None` for a malformed literal or one past `i128`.
     fn parse_decimal(s: &str) -> Option<i128> {
         let (negative, digits) = match s.strip_prefix('-') {
             Some(rest) => (true, rest),
@@ -111,7 +113,7 @@ impl Pico8Num {
     }
 
     /// The console's reading of a literal, which WRAPS a whole part past the
-    /// range (`32768` reads as -32768, `65535` as -1; `FromStr` refuses
+    /// range (`32768` reads as -32768, `65535` as -1; `parse_literal` refuses
     /// those): for the tests that pin the console (`lua/probe`'s overflow
     /// corpora).
     pub fn wrapping_from_str(s: &str) -> Option<Self> {
@@ -123,55 +125,8 @@ impl Pico8Num {
         i32::try_from(raw).ok().map(Self)
     }
 
-    /// `+`, the exact sum: `None` where the console WRAPS it.
-    pub const fn checked_add(self, rhs: Self) -> Option<Self> {
-        match self.0.checked_add(rhs.0) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    /// `-`, the exact difference: `None` where the console WRAPS it.
-    pub const fn checked_sub(self, rhs: Self) -> Option<Self> {
-        match self.0.checked_sub(rhs.0) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    /// `*`, the 32-bit-shifted product floored (`>> 16`): `None` where the
-    /// console WRAPS it.
-    pub fn checked_mul(self, rhs: Self) -> Option<Self> {
-        Self::fit((self.0 as i64 * rhs.0 as i64) >> 16)
-    }
-
-    /// `/`, the quotient truncated toward zero: `None` where the console
-    /// SATURATES it, a zero divisor included.
-    pub fn checked_div(self, rhs: Self) -> Option<Self> {
-        if rhs.0 == 0 {
-            return None;
-        }
-        Self::fit(((self.0 as i64) << 16) / rhs.0 as i64)
-    }
-
-    /// Unary minus: `None` for `-32768`, which the console WRAPS to itself.
-    pub const fn checked_neg(self) -> Option<Self> {
-        match self.0.checked_neg() {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    /// `abs`: `None` for `-32768`, which the console SATURATES.
-    pub const fn checked_abs(self) -> Option<Self> {
-        match self.0.checked_abs() {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
     /// The console's `+`, which WRAPS. For the kernels' lanes (whose
-    /// `NoWrap` declines where `checked_add` fails) and the tests.
+    /// `NoWrap` declines where the exact sum does not fit) and the tests.
     pub const fn wrapping_add(self, rhs: Self) -> Self {
         Self(self.0.wrapping_add(rhs.0))
     }
@@ -218,18 +173,18 @@ impl Pico8Num {
         })
     }
 
-    /// The `x` whose `x * k` fits the 16.16 range (`checked_mul`), as `[lo,
+    /// The `x` whose `x * k` fits the 16.16 range (`Arithmetic::mul`), as `[lo,
     /// hi]`: every `x` for `|k| <= 1`. An interval multiplies without a wrap
     /// iff both its ends lie inside (the product is monotone in `x`). The
     /// kernels' check for it (`Op::NoWrap`) is those compares.
     pub fn mul_fits(k: Self) -> (Self, Self) {
-        Self::fitting(|x| x.checked_mul(k).is_some())
+        Self::fitting(|x| Self::mul(x, k).is_some())
     }
 
-    /// `mul_fits` for `x / k` (`checked_div`); `None` for `k == 0`, where
+    /// `mul_fits` for `x / k` (`Arithmetic::div`); `None` for `k == 0`, where
     /// no `x` does (the console saturates).
     pub fn div_fits(k: Self) -> Option<(Self, Self)> {
-        (k.0 != 0).then(|| Self::fitting(|x| x.checked_div(k).is_some()))
+        (k.0 != 0).then(|| Self::fitting(|x| Self::div(x, k).is_some()))
     }
 
     /// The `[lo, hi]` where a map of `x` fits: `fits(0)` holds, and moving
@@ -304,23 +259,168 @@ impl Rem for Pico8Num {
     }
 }
 
-impl FromStr for Pico8Num {
-    type Err = anyhow::Error;
+impl Arithmetic for Pico8Num {
+    type Lit = i32;
+    const NAME: &'static str = "fixed";
+    const RANGE_NOTE: &'static str = "the 16.16 range (PICO-8 would wrap or saturate; overflow is an error)";
+    const ROUND_BY_SHIFTED_FLOOR: bool = true;
 
-    /// A literal's exact value; one whose integer part leaves the 16.16
-    /// range (which the console WRAPS: `32768` is -32768) is an error.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let raw = Self::parse_decimal(s.trim()).ok_or_else(|| anyhow::anyhow!("{:?} is not a PICO-8 number literal", s))?;
-        i64::try_from(raw)
-            .ok()
-            .and_then(Self::fit)
-            .ok_or_else(|| anyhow::anyhow!("the literal {s:?} leaves the 16.16 range (PICO-8 would wrap it; overflow is an error)"))
+    fn from_i16(v: i16) -> Self {
+        Self::from_i16(v)
+    }
+    fn lit(v: Self) -> i32 {
+        v.0
+    }
+    fn from_lit(l: i32) -> Self {
+        Self(l)
+    }
+    fn as_i16(v: Self) -> Option<i16> {
+        v.as_i16()
+    }
+    /// The exact value; one whose integer part leaves the 16.16 range (which
+    /// the console WRAPS: `32768` is -32768) is an error.
+    fn parse_literal(text: &str) -> Result<Self> {
+        let raw = Self::parse_decimal(text.trim()).ok_or_else(|| anyhow::anyhow!("{text:?} is not a PICO-8 number literal"))?;
+        let fits = i32::try_from(raw).map_err(|_| anyhow::anyhow!("the literal {text:?} leaves the 16.16 range (PICO-8 would wrap it; overflow is an error)"))?;
+        Ok(Self(fits))
+    }
+
+    /// `None` where the console WRAPS it, as `sub` and `mul`.
+    fn add(a: Self, b: Self) -> Option<Self> {
+        a.0.checked_add(b.0).map(Self)
+    }
+    fn sub(a: Self, b: Self) -> Option<Self> {
+        a.0.checked_sub(b.0).map(Self)
+    }
+    /// The 32-bit-shifted product floored (`>> 16`).
+    fn mul(a: Self, b: Self) -> Option<Self> {
+        Self::fit((a.0 as i64 * b.0 as i64) >> 16)
+    }
+    /// The quotient truncated toward zero: `None` where the console SATURATES
+    /// it, a zero divisor included.
+    fn div(a: Self, b: Self) -> Option<Self> {
+        ((a.0 as i64) << 16).checked_div(b.0 as i64).and_then(Self::fit)
+    }
+    /// Never overflows: in `[0, |b|)`, or 0 for `b == 0` (the console's).
+    fn rem(a: Self, b: Self) -> Option<Self> {
+        Some(a % b)
+    }
+    /// `None` for `-32768`, which the console WRAPS to itself.
+    fn neg(a: Self) -> Option<Self> {
+        a.0.checked_neg().map(Self)
+    }
+    /// `None` for `-32768`, which the console SATURATES.
+    fn abs(a: Self) -> Option<Self> {
+        a.0.checked_abs().map(Self)
+    }
+    fn flr(a: Self) -> Self {
+        a.flr()
+    }
+    fn sin(a: Self) -> Option<Self> {
+        Some(a.pico8_sin())
+    }
+    fn min(a: Self, b: Self) -> Self {
+        Ord::min(a, b)
+    }
+    fn max(a: Self, b: Self) -> Self {
+        Ord::max(a, b)
+    }
+    fn lt(a: Self, b: Self) -> bool {
+        a < b
+    }
+    fn le(a: Self, b: Self) -> bool {
+        a <= b
+    }
+    fn num_eq(a: Self, b: Self) -> bool {
+        a == b
+    }
+    fn total_cmp(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+    fn below(x: Self) -> Option<Self> {
+        x.0.checked_sub(1).map(Self)
+    }
+    fn from_fixed_raw(raw: i32) -> Self {
+        Self(raw)
+    }
+    fn show(v: Self) -> String {
+        format!("{}", v.to_f64())
+    }
+    /// `printh(1/3)` prints `0.3333`.
+    fn printh(v: Self) -> Result<String> {
+        if let Some(i) = v.as_i16() {
+            return Ok(format!("{}", i));
+        }
+        let s = format!("{:.4}", v.to_f64());
+        Ok(s.trim_end_matches('0').trim_end_matches('.').to_string())
+    }
+    /// As PICO-8's `tostr(x, true)`: `0x0000.5555`.
+    fn hex(v: Self) -> String {
+        let raw = v.as_raw_u32();
+        format!("0x{:04x}.{:04x}", raw >> 16, raw & 0xffff)
+    }
+
+    /// The whole 16.16 range.
+    fn unknown() -> Interval<Self> {
+        Interval { lo: Self(i32::MIN), hi: Self(i32::MAX) }
+    }
+    /// Cut to `[b, b + 1 - eps]`, `b = flr(lo) + k`.
+    fn floor_fragment(i: Interval<Self>, k: u32) -> Interval<Self> {
+        let b = (i.lo.0 >> 16) + k as i32;
+        Interval::new(i.lo.max(Self(b << 16)), i.hi.min(Self(b << 16 | 0xffff)))
+    }
+    /// Cut to `[t - 1/2, t + 1/2 - eps]`, where `flr(x + 1/2) == t`.
+    fn round_fragment(i: Interval<Self>, k: u32) -> Result<Interval<Self>> {
+        let t = ((i.lo.0 as i64 + 0x8000) >> 16) + k as i64;
+        let (lo, hi) = ((t << 16) - 0x8000, (t << 16) + 0x7fff);
+        let clamp = |v: i64| Self(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        Ok(Interval::new(i.lo.max(clamp(lo)), i.hi.min(clamp(hi))))
+    }
+
+    type Raw = u32;
+    type Word = u64;
+    const FILE_TAG: u8 = 0;
+    fn raw(self) -> u32 {
+        self.as_raw_u32()
+    }
+    fn from_raw(r: u32) -> Option<Self> {
+        Some(Self(r as i32))
+    }
+    fn word(lo: u32, hi: u32) -> u64 {
+        (lo as u64) << 32 | hi as u64
+    }
+    fn fold(w: u64) -> u64 {
+        w
+    }
+    fn push_raw(r: u32, out: &mut Vec<u8>) {
+        out.extend_from_slice(&r.to_le_bytes());
+    }
+    fn whole_i16(self) -> Option<i16> {
+        Some(self.whole_part_as_i16())
+    }
+    fn to_f64(self) -> f64 {
+        self.0 as f64 / 65536.0
+    }
+    fn less_whole(self, whole: i16) -> u32 {
+        self.as_raw_u32().wrapping_sub((whole as i32 as u32) << 16)
+    }
+    fn plus_whole(r: u32, whole: i32) -> u32 {
+        r.wrapping_add((whole as u32) << 16)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::pico8_num::Pico8Num;
+    use super::*;
+
+    /// 16.16's round split: fragments at the half-integers.
+    #[test]
+    fn fixed_round_fragments_cut_at_the_half_integers() {
+        let iv = |lo: i32, hi: i32| Interval::new(Pico8Num(lo), Pico8Num(hi));
+        let i = iv(-0x8000, 0x1_7fff);
+        assert_eq!(i.rounds(), Some(2));
+        assert_eq!([0, 1].map(|k| Pico8Num::round_fragment(i, k).unwrap()), [iv(-0x8000, 0x7fff), iv(0x8000, 0x1_7fff)]);
+    }
 
     const fn int(v: i16) -> Pico8Num {
         Pico8Num::from_i16(v)
@@ -366,19 +466,19 @@ mod tests {
 
     /// `a + b`, `a - b`, `a * b`, `a / b`, `abs(a)` that fit.
     fn add(a: Pico8Num, b: Pico8Num) -> Pico8Num {
-        a.checked_add(b).expect("fits")
+        Pico8Num::add(a, b).expect("fits")
     }
     fn sub(a: Pico8Num, b: Pico8Num) -> Pico8Num {
-        a.checked_sub(b).expect("fits")
+        Pico8Num::sub(a, b).expect("fits")
     }
     fn mul(a: Pico8Num, b: Pico8Num) -> Pico8Num {
-        a.checked_mul(b).expect("fits")
+        Pico8Num::mul(a, b).expect("fits")
     }
     fn div(a: Pico8Num, b: Pico8Num) -> Pico8Num {
-        a.checked_div(b).expect("fits")
+        Pico8Num::div(a, b).expect("fits")
     }
     fn abs(a: Pico8Num) -> Pico8Num {
-        a.checked_abs().expect("fits")
+        <Pico8Num as Arithmetic>::abs(a).expect("fits")
     }
 
     #[test]
@@ -465,7 +565,7 @@ mod tests {
             ("0.05", 0x0000_0ccc),
             ("1.5", 0x0001_8000),
         ] {
-            let got: Pico8Num = text.parse().expect("a valid literal");
+            let got = Pico8Num::parse_literal(text).expect("a valid literal");
             assert_eq!(
                 got.to_bits(),
                 expected,
@@ -479,14 +579,14 @@ mod tests {
         // as -32768, `65535` as -1): an error here, as any overflow, and the
         // console's reading spelled out.
         for (text, console) in [("32768", 0x8000_0000_u32), ("65535", 0xffff_0000), ("-32768.00002", 0x7fff_ffff), ("40000.5", 0x9c40_8000)] {
-            let e = text.parse::<Pico8Num>().expect_err(text).to_string();
+            let e = Pico8Num::parse_literal(text).expect_err(text).to_string();
             assert!(e.contains("leaves the 16.16 range"), "{text}: {e}");
             assert_eq!(Pico8Num::wrapping_from_str(text).map(|n| n.to_bits()), Some(console), "{text}");
         }
-        assert_eq!(Pico8Num::wrapping_from_str("0.1"), "0.1".parse().ok(), "in range, the same");
-        assert!("".parse::<Pico8Num>().is_err());
-        assert!("1.2.3".parse::<Pico8Num>().is_err());
-        assert!("nope".parse::<Pico8Num>().is_err());
+        assert_eq!(Pico8Num::wrapping_from_str("0.1"), Pico8Num::parse_literal("0.1").ok(), "in range, the same");
+        assert!(Pico8Num::parse_literal("").is_err());
+        assert!(Pico8Num::parse_literal("1.2.3").is_err());
+        assert!(Pico8Num::parse_literal("nope").is_err());
     }
 
     /// The fitting endpoints of a multiply / divide by a constant `k` of
@@ -497,7 +597,7 @@ mod tests {
     #[test]
     fn the_fitting_endpoints_are_where_the_checked_multiply_and_divide_stop_fitting() {
         let raw = |v: i32| Pico8Num(v);
-        let fits = |div: bool, x: i32, k: i32| if div { raw(x).checked_div(raw(k)).is_some() } else { raw(x).checked_mul(raw(k)).is_some() };
+        let fits = |div: bool, x: i32, k: i32| if div { Pico8Num::div(raw(x), raw(k)).is_some() } else { Pico8Num::mul(raw(x), raw(k)).is_some() };
         let ks = [1, 2, 3, 0x7fff, 0x8000, 0xffff, 0x1_0000, 0x1_0001, 0x1_8000, 0x2_0000, 0x3_0000, 0x40_0000, i32::MAX];
         for k in ks.into_iter().flat_map(|k| [k, -k]).chain([i32::MIN]) {
             for div in [false, true] {
@@ -647,17 +747,17 @@ mod tests {
     /// the console's differs from the exact result (it wrapped or saturated).
     #[test]
     fn checked_operations_on_points_are_the_consoles_where_they_fit_and_none_where_it_wraps() {
-        use crate::arith::Interval as IV;
+        use Interval as IV;
         let pt = |v: i32| IV::point(Pico8Num(v));
         for &a in &EDGES {
             for &b in &EDGES {
                 for op in ['+', '-', '*', '/'] {
                     let (x, y) = (Pico8Num(a), Pico8Num(b));
                     let (console, point, checked) = match op {
-                        '+' => (x.wrapping_add(y), x.checked_add(y), pt(a).add(pt(b))),
-                        '-' => (x.wrapping_sub(y), x.checked_sub(y), pt(a).sub(pt(b))),
-                        '*' => (x.wrapping_mul(y), x.checked_mul(y), pt(a).mul(pt(b))),
-                        _ => (x.saturating_div(y), x.checked_div(y), pt(a).div(pt(b))),
+                        '+' => (x.wrapping_add(y), Pico8Num::add(x, y), pt(a).add(pt(b))),
+                        '-' => (x.wrapping_sub(y), Pico8Num::sub(x, y), pt(a).sub(pt(b))),
+                        '*' => (x.wrapping_mul(y), Pico8Num::mul(x, y), pt(a).mul(pt(b))),
+                        _ => (x.saturating_div(y), Pico8Num::div(x, y), pt(a).div(pt(b))),
                     };
                     assert_eq!(point.map(IV::point), checked, "{a:#x} {op} {b:#x}: the point and the interval operation agree");
                     match exact(op, a, b) {
@@ -674,10 +774,10 @@ mod tests {
             }
             // Negation wraps and `abs` saturates at MIN only.
             let x = Pico8Num(a);
-            assert_eq!(x.checked_neg(), (a != i32::MIN).then(|| x.wrapping_neg()), "-{a:#x}");
-            assert_eq!(x.checked_abs(), (a != i32::MIN).then(|| x.saturating_abs()), "abs({a:#x})");
-            assert_eq!(pt(a).neg(), x.checked_neg().map(IV::point), "-{a:#x}");
-            assert_eq!(pt(a).abs(), x.checked_abs().map(IV::point), "abs({a:#x})");
+            assert_eq!(<Pico8Num as Arithmetic>::neg(x), (a != i32::MIN).then(|| x.wrapping_neg()), "-{a:#x}");
+            assert_eq!(<Pico8Num as Arithmetic>::abs(x), (a != i32::MIN).then(|| x.saturating_abs()), "abs({a:#x})");
+            assert_eq!(pt(a).neg(), <Pico8Num as Arithmetic>::neg(x).map(IV::point), "-{a:#x}");
+            assert_eq!(pt(a).abs(), <Pico8Num as Arithmetic>::abs(x).map(IV::point), "abs({a:#x})");
             if a == i32::MIN {
                 assert_eq!((x.wrapping_neg().0, x.saturating_abs().0), (i32::MIN, i32::MAX), "the console wraps -MIN and saturates abs(MIN)");
             }
@@ -690,7 +790,7 @@ mod tests {
     /// pairs' results - every concrete value inside, both ends attained.
     #[test]
     fn checked_operations_on_intervals_hold_every_points_result_or_refuse() {
-        use crate::arith::Interval as IV;
+        use Interval as IV;
         let mut ivs = Vec::new();
         for &e in &EDGES {
             for w in 0..3 {

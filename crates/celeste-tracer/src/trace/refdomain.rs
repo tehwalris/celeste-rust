@@ -92,9 +92,9 @@ fn is_unknown<A: Arithmetic>(v: &Interval<A>) -> bool {
     *v == A::unknown()
 }
 
-/// How many distinct integer floors `v` spans (`Arithmetic::floors`).
+/// How many distinct integer floors `v` spans (`Interval::floors`).
 fn floor_span<A: Arithmetic>(v: &Interval<A>) -> Result<u32> {
-    A::floors(*v).ok_or_else(|| anyhow::anyhow!("{} spans more than 65536 floors", show(v)))
+    v.floors().ok_or_else(|| anyhow::anyhow!("{} spans more than 65536 floors", show(v)))
 }
 
 pub fn show<A: Arithmetic>(v: &Interval<A>) -> String {
@@ -266,7 +266,7 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
                 Ok((A::floor_fragment(*v, k), true))
             }
             Cut::Rounds => {
-                let n = A::rounds(*v)?.ok_or_else(|| anyhow::anyhow!("__split_by_round of {}: more than 65536 values", show(v)))?;
+                let n = v.rounds().ok_or_else(|| anyhow::anyhow!("__split_by_round of {}: more than 65536 values", show(v)))?;
                 let k = self.cursor.choose(n);
                 Ok((A::round_fragment(*v, k)?, true))
             }

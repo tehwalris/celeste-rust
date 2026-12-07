@@ -104,7 +104,7 @@ impl TestArith for Fixed {
         lo.flr().as_raw_u32() as i32 as i64 + ((c as i64) << 16) <= i32::MAX as i64
     }
     fn split_ok(i: Interval<Fixed>, ways: u8) -> bool {
-        Self::grid_ok(i.lo, ways - 1) && Fixed::floors(i).is_some_and(|n| n <= ways as u32)
+        Self::grid_ok(i.lo, ways - 1) && i.floors().is_some_and(|n| n <= ways as u32)
     }
 }
 
@@ -151,7 +151,7 @@ impl TestArith for Float {
         lo.value().floor().abs() + (c as f64) < (1u64 << 52) as f64
     }
     fn split_ok(i: Interval<Float>, ways: u8) -> bool {
-        Float::floors(i).is_some_and(|n| n <= ways as u32)
+        i.floors().is_some_and(|n| n <= ways as u32)
     }
 }
 
@@ -355,7 +355,7 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
             if !A::grid_ok(i.lo, *c) {
                 return None;
             }
-            let reached = *c == 0 || A::floors(i).is_none_or(|n| n > *c as u32);
+            let reached = *c == 0 || i.floors().is_none_or(|n| n > *c as u32);
             match node.op {
                 Op::FragOk(..) => V::B(reached, true),
                 _ if !reached => return None,
@@ -368,7 +368,7 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
         // `flr(x + 1/2)`; its premise also wants every cut it reads settled.
         Op::Frag(Cut::Rounds, c) | Op::FragOk(Cut::Rounds, c) => {
             let i = as_ival(arg(0)?);
-            let reached = A::rounds(i).ok()?.is_none_or(|n| (*c as u32) < n);
+            let reached = i.rounds().is_none_or(|n| (*c as u32) < n);
             match node.op {
                 Op::FragOk(Cut::Rounds, _) => V::B(reached, true),
                 _ if !reached => return None,
@@ -377,7 +377,7 @@ fn lane_value<A: TestArith>(g: &Graph<A>, out: &[Option<V<A>>], id: NodeId, row:
         }
         Op::ForkOk(Cut::Rounds, ways) => {
             let i = as_ival(arg(0)?);
-            let fits = A::rounds(i).ok()?.is_some_and(|n| n <= *ways as u32);
+            let fits = i.rounds().is_some_and(|n| n <= *ways as u32);
             V::B(fits && (0..*ways).all(|c| A::round_fragment(i, c as u32).is_ok()), true)
         }
         // Did the operation have an answer?

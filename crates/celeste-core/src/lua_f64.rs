@@ -23,14 +23,15 @@
 // glibc `sin`, the symbol LuaJIT calls in the tools (the LÖVE AppImage links
 // the system libm). Bit-exactness is relative to that libm.
 
-use crate::arith::Interval;
+use crate::arith::{round_of, Arithmetic, Interval};
 use anyhow::{bail, Result};
+use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
 /// A Lua number of the float tools: a FINITE `f64`. Equality and hashing are
 /// BIT identity (`-0.0` and `0.0` are different values to a key or a dedup,
-/// as their bits differ); the game's comparisons are `lt`, `le`, `eq_value`.
+/// as their bits differ); the game's comparisons are `Arithmetic`'s `lt`, `le`, `num_eq`.
 #[derive(Clone, Copy, Default)]
 pub struct LuaF64(f64);
 
@@ -85,15 +86,9 @@ extern "C" {
 }
 
 impl LuaF64 {
-    pub const ZERO: LuaF64 = LuaF64(0.0);
-
     /// A finite double; `None` for an infinity or NaN.
     pub fn new(v: f64) -> Option<Self> {
         v.is_finite().then_some(Self(v))
-    }
-
-    pub const fn from_i16(v: i16) -> Self {
-        Self(v as f64)
     }
 
     pub const fn value(self) -> f64 {
@@ -103,192 +98,204 @@ impl LuaF64 {
     pub const fn to_bits(self) -> u64 {
         self.0.to_bits()
     }
+}
 
-    /// The value as an `i16`, where it is an integer in range (`-0.0` is 0).
-    pub fn as_i16(self) -> Option<i16> {
-        let v = self.0;
-        (v == v.floor() && (i16::MIN as f64..=i16::MAX as f64).contains(&v)).then(|| v as i16)
+/// The first double `c` with `flr(fl(c + 1/2)) >= t`: the candidate `t - 1/2`,
+/// moved to its neighbours by the operation itself (one step at most for the
+/// cart's values: `0.5 - 2^-54` rounds up to 1, so the cut below 1 is there,
+/// not at 0.5). More than four steps raise.
+fn round_cut(t: f64) -> Result<f64> {
+    let mut c = t - 0.5;
+    for _ in 0..4 {
+        if round_of(c) < t {
+            c = c.next_up();
+        } else if round_of(c.next_down()) >= t {
+            c = c.next_down();
+        } else {
+            return Ok(c);
+        }
     }
+    bail!("the round split's cut for {t} does not settle near {}", t - 0.5)
+}
 
-    /// A cart literal as LuaJIT reads it (`lj_strscan`: correctly rounded):
-    /// decimal digits with at most one point (`.75`, `0.70710678118`,
-    /// `30`). Rust's `str::parse::<f64>` is correctly rounded too, so the two
-    /// agree on every such literal; anything else (an exponent, hex, `inf`)
-    /// is refused rather than guessed.
-    pub fn parse(text: &str) -> Result<Self> {
+impl Arithmetic for LuaF64 {
+    type Lit = u64;
+    const NAME: &'static str = "float";
+    const RANGE_NOTE: &'static str = "the finite doubles (an infinity or NaN; a non-finite result is an error)";
+    const ROUND_BY_SHIFTED_FLOOR: bool = false;
+
+    fn from_i16(v: i16) -> Self {
+        Self(v as f64)
+    }
+    fn lit(v: Self) -> u64 {
+        v.to_bits()
+    }
+    /// A graph literal is a finite double (`lit` made it).
+    fn from_lit(l: u64) -> Self {
+        Self::new(f64::from_bits(l)).expect("a graph literal is a finite double")
+    }
+    /// `-0.0` is 0.
+    fn as_i16(v: Self) -> Option<i16> {
+        (v.0 == v.0.floor() && (i16::MIN as f64..=i16::MAX as f64).contains(&v.0)).then(|| v.0 as i16)
+    }
+    /// As LuaJIT reads it (`lj_strscan`: correctly rounded): decimal digits
+    /// with at most one point (`.75`, `0.70710678118`, `30`). Rust's
+    /// `str::parse::<f64>` is correctly rounded too, so the two agree on every
+    /// such literal; anything else (an exponent, hex, `inf`) is refused rather
+    /// than guessed.
+    fn parse_literal(text: &str) -> Result<Self> {
         let s = text.trim();
         let (int, frac) = s.split_once('.').unwrap_or((s, ""));
         if (int.is_empty() && frac.is_empty()) || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
             bail!("{text:?} is not a decimal literal (the float arithmetic reads digits with at most one point)");
         }
-        let v: f64 = s.parse()?;
-        Self::new(v).ok_or_else(|| anyhow::anyhow!("the literal {text:?} is not a finite double"))
+        Self::new(s.parse()?).ok_or_else(|| anyhow::anyhow!("the literal {text:?} is not a finite double"))
     }
 
-    fn fin(v: f64) -> Option<Self> {
-        Self::new(v)
+    // One IEEE operation each, then `new` refuses a result that is not finite.
+    fn add(a: Self, b: Self) -> Option<Self> {
+        Self::new(a.0 + b.0)
     }
-
-    /// `a + b`, or `None` where it is not finite.
-    pub fn checked_add(self, b: Self) -> Option<Self> {
-        Self::fin(self.0 + b.0)
+    fn sub(a: Self, b: Self) -> Option<Self> {
+        Self::new(a.0 - b.0)
     }
-
-    pub fn checked_sub(self, b: Self) -> Option<Self> {
-        Self::fin(self.0 - b.0)
+    fn mul(a: Self, b: Self) -> Option<Self> {
+        Self::new(a.0 * b.0)
     }
-
-    pub fn checked_mul(self, b: Self) -> Option<Self> {
-        Self::fin(self.0 * b.0)
+    /// A zero divisor's is an infinity or NaN.
+    fn div(a: Self, b: Self) -> Option<Self> {
+        Self::new(a.0 / b.0)
     }
-
-    /// `a / b`: IEEE division; `None` for a zero divisor (an infinity or NaN).
-    pub fn checked_div(self, b: Self) -> Option<Self> {
-        Self::fin(self.0 / b.0)
+    /// As LuaJIT computes it: `a - floor(a / b) * b`, three IEEE operations in
+    /// that order (`vm_mod`; for `|a / b| >= 2^52` the quotient is already
+    /// integral and `floor` is the identity, the same value).
+    fn rem(a: Self, b: Self) -> Option<Self> {
+        let q = Self::div(a, b)?;
+        Self::sub(a, Self::mul(Self::flr(q), b)?)
     }
-
-    /// Lua's `a % b` as LuaJIT computes it: `a - floor(a / b) * b`, three
-    /// IEEE operations in that order (`vm_mod`; for `|a / b| >= 2^52` the
-    /// quotient is already integral and `floor` is the identity, the same
-    /// value). `None` for a zero divisor.
-    pub fn checked_rem(self, b: Self) -> Option<Self> {
-        let q = Self::fin(self.0 / b.0)?;
-        let f = q.0.floor();
-        let p = Self::fin(f * b.0)?;
-        Self::fin(self.0 - p.0)
+    /// Exact (`-0.0` for `0.0`).
+    fn neg(a: Self) -> Option<Self> {
+        Some(Self(-a.0))
     }
-
-    /// Unary minus: exact (`-0.0` for `0.0`).
-    pub fn neg(self) -> Self {
-        Self(-self.0)
-    }
-
     /// `math.abs`: exact.
-    pub fn abs(self) -> Self {
-        Self(self.0.abs())
+    fn abs(a: Self) -> Option<Self> {
+        Some(Self(a.0.abs()))
     }
-
     /// `math.floor`: exact.
-    pub fn flr(self) -> Self {
-        Self(self.0.floor())
+    fn flr(a: Self) -> Self {
+        Self(a.0.floor())
     }
-
-    /// The tools' `sin(x)`: `-math.sin((x * math.pi) * 2)`, the product
-    /// left to right as Lua evaluates it, then glibc's `sin`, then the
-    /// negation. `math.pi` is the double nearest pi. `None` only for a
-    /// non-finite product.
-    pub fn lua_sin(self) -> Option<Self> {
-        let turns = Self::fin(self.0 * std::f64::consts::PI)?;
-        let radians = Self::fin(turns.0 * 2.0)?;
-        Self::fin(-host_sin(radians.0))
+    /// The tools' `sin(x)`: `-math.sin((x * math.pi) * 2)`, the product left to
+    /// right as Lua evaluates it, then glibc's `sin`, then the negation.
+    /// `math.pi` is the double nearest pi. `None` only for a non-finite
+    /// product.
+    fn sin(a: Self) -> Option<Self> {
+        let turns = Self::new(a.0 * std::f64::consts::PI)?;
+        let radians = Self::new(turns.0 * 2.0)?;
+        Self::new(-host_sin(radians.0))
     }
-
     /// The tools' `min(a, b)`: `a` if `a < b`, else `b` (on equal values,
     /// `-0.0` and `0.0` included, the SECOND argument).
-    pub fn lua_min(self, b: Self) -> Self {
-        if self.0 < b.0 {
-            self
+    fn min(a: Self, b: Self) -> Self {
+        if a.0 < b.0 {
+            a
         } else {
             b
         }
     }
-
     /// The tools' `max(a, b)`: `a` if `a > b`, else `b`.
-    pub fn lua_max(self, b: Self) -> Self {
-        if self.0 > b.0 {
-            self
+    fn max(a: Self, b: Self) -> Self {
+        if a.0 > b.0 {
+            a
         } else {
             b
         }
     }
-
     /// IEEE `<` (finite values: a total preorder, `-0.0 == 0.0`).
-    pub fn lt(self, b: Self) -> bool {
-        self.0 < b.0
+    fn lt(a: Self, b: Self) -> bool {
+        a.0 < b.0
+    }
+    fn le(a: Self, b: Self) -> bool {
+        a.0 <= b.0
+    }
+    /// Lua's `==`: IEEE equality (`-0.0 == 0.0`).
+    fn num_eq(a: Self, b: Self) -> bool {
+        a.0 == b.0
+    }
+    fn total_cmp(a: &Self, b: &Self) -> Ordering {
+        a.0.total_cmp(&b.0)
+    }
+    fn below(x: Self) -> Option<Self> {
+        Self::new(x.0.next_down())
+    }
+    fn from_fixed_raw(raw: i32) -> Self {
+        Self(raw as f64 / 65536.0)
+    }
+    /// Shortest round-trip.
+    fn show(v: Self) -> String {
+        format!("{:?}", v.0)
+    }
+    /// LuaJIT's `tostring` (`%.14g`) is not modelled: nothing the float
+    /// tools run prints a number the search reads.
+    fn printh(v: Self) -> Result<String> {
+        bail!("printh of the double {}: LuaJIT's %.14g is not modelled", Self::show(v))
+    }
+    fn hex(v: Self) -> String {
+        format!("{:#018x}", v.to_bits())
     }
 
-    pub fn le(self, b: Self) -> bool {
-        self.0 <= b.0
-    }
-
-    /// Lua's `==` on numbers: IEEE equality (`-0.0 == 0.0`).
-    pub fn eq_value(self, b: Self) -> bool {
-        self.0 == b.0
-    }
-
-    /// The next double toward minus infinity (finite in, finite out; `None`
-    /// below `-f64::MAX`).
-    pub fn pred(self) -> Option<Self> {
-        Self::fin(self.0.next_down())
-    }
-
-    /// The next double toward plus infinity.
-    pub fn succ(self) -> Option<Self> {
-        Self::fin(self.0.next_up())
-    }
-
-    /// The double in `printh` style for messages: shortest round-trip.
-    pub fn show(self) -> String {
-        format!("{:?}", self.0)
-    }
-}
-
-/// What an interval of doubles is cut by.
-impl Interval<LuaF64> {
     /// Every finite double.
-    pub fn unknown() -> Self {
-        Self { lo: LuaF64(-f64::MAX), hi: LuaF64(f64::MAX) }
+    fn unknown() -> Interval<Self> {
+        Interval { lo: Self(-f64::MAX), hi: Self(f64::MAX) }
+    }
+    /// `[max(lo, b), min(hi, pred(b + 1))]`, `b = floor(lo) + k` (integers:
+    /// exact).
+    fn floor_fragment(i: Interval<Self>, k: u32) -> Interval<Self> {
+        let b = i.lo.0.floor() + k as f64;
+        Interval { lo: Self::max(i.lo, Self(b)), hi: Self::min(i.hi, Self((b + 1.0).next_down())) }
+    }
+    /// Between the exact cut points of the value and the next (unchecked: past
+    /// the last value it is inverted, as the kernels' unreached fragment).
+    fn round_fragment(i: Interval<Self>, k: u32) -> Result<Interval<Self>> {
+        let t = round_of(i.lo.0) + k as f64;
+        let (lo, hi) = (round_cut(t)?, round_cut(t + 1.0)?.next_down());
+        Ok(Interval { lo: Self::max(i.lo, Self(lo)), hi: Self::min(i.hi, Self(hi)) })
     }
 
-    /// How many integer floors the interval spans; `None` past 65536.
-    pub fn floors(self) -> Option<u32> {
-        let n = self.hi.0.floor() - self.lo.0.floor() + 1.0;
-        (n <= 65536.0).then_some(n as u32)
+    type Raw = u64;
+    type Word = u128;
+    const FILE_TAG: u8 = b'f';
+    fn raw(self) -> u64 {
+        self.to_bits()
     }
-
-    /// The part in the `k`-th floor: `[max(lo, b), min(hi, pred(b + 1))]`,
-    /// `b = floor(lo) + k` (integers: exact).
-    pub fn floor_fragment(self, k: u32) -> Self {
-        let b = self.lo.0.floor() + k as f64;
-        Self { lo: self.lo.lua_max(LuaF64(b)), hi: self.hi.lua_min(LuaF64((b + 1.0).next_down())) }
+    fn from_raw(r: u64) -> Option<Self> {
+        Self::new(f64::from_bits(r))
     }
-
-    /// `flr(fl(x + 1/2))`, as `move` computes the pixel amount.
-    fn round_of(x: f64) -> f64 {
-        (x + 0.5).floor()
+    fn word(lo: u64, hi: u64) -> u128 {
+        (lo as u128) << 64 | hi as u128
     }
-
-    /// The first double `c` with `flr(fl(c + 1/2)) >= t`: the candidate
-    /// `t - 1/2`, moved to its neighbours by the operation itself (one step
-    /// at most for the cart's values: `0.5 - 2^-54` rounds up to 1, so the
-    /// cut below 1 is there, not at 0.5). More than four steps raise.
-    fn round_cut(t: f64) -> Result<f64> {
-        let mut c = t - 0.5;
-        for _ in 0..4 {
-            if Self::round_of(c) < t {
-                c = c.next_up();
-            } else if Self::round_of(c.next_down()) >= t {
-                c = c.next_down();
-            } else {
-                return Ok(c);
-            }
-        }
-        bail!("the round split's cut for {t} does not settle near {}", t - 0.5)
+    fn fold(w: u128) -> u64 {
+        // Two words: the high one odd-multiplied, so (a, b) and (b, a) differ.
+        ((w >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ w as u64
     }
-
-    /// How many values `flr(fl(x + 1/2))` takes over the interval (it is
-    /// monotone in `x`); `None` past 65536.
-    pub fn rounds(self) -> Result<Option<u32>> {
-        let n = Self::round_of(self.hi.0) - Self::round_of(self.lo.0) + 1.0;
-        Ok((n <= 65536.0).then_some(n as u32))
+    fn push_raw(r: u64, out: &mut Vec<u8>) {
+        out.extend_from_slice(&r.to_le_bytes());
     }
-
-    /// The part where `flr(fl(x + 1/2))` takes its `k`-th value: between the
-    /// exact cut points of that value and the next.
-    pub fn round_fragment(self, k: u32) -> Result<Self> {
-        let t = Self::round_of(self.lo.0) + k as f64;
-        let (lo, hi) = (Self::round_cut(t)?, Self::round_cut(t + 1.0)?.next_down());
-        Ok(Self { lo: self.lo.lua_max(LuaF64(lo)), hi: self.hi.lua_min(LuaF64(hi)) })
+    fn whole_i16(self) -> Option<i16> {
+        let w = self.0.floor();
+        (i16::MIN as f64..=i16::MAX as f64).contains(&w).then(|| w as i16)
+    }
+    fn to_f64(self) -> f64 {
+        self.0
+    }
+    fn less_whole(self, whole: i16) -> u64 {
+        // Exact: an integer at most the value taken off it keeps every bit
+        // of its fraction.
+        (self.0 - whole as f64).to_bits()
+    }
+    fn plus_whole(r: u64, whole: i32) -> u64 {
+        // Exact: the sum is the value `less_whole` took it from.
+        (f64::from_bits(r) + whole as f64).to_bits()
     }
 }
 
@@ -312,10 +319,10 @@ mod tests {
             ("0.05", 0x3fa9_9999_9999_999a),
             ("30", 0x403e_0000_0000_0000),
         ] {
-            assert_eq!(LuaF64::parse(text).unwrap().to_bits(), bits, "{text}");
+            assert_eq!(LuaF64::parse_literal(text).unwrap().to_bits(), bits, "{text}");
         }
         for bad in ["", ".", "1e5", "0x10", "inf", "nan", "-1", "1.2.3"] {
-            assert!(LuaF64::parse(bad).is_err(), "{bad:?} refused");
+            assert!(LuaF64::parse_literal(bad).is_err(), "{bad:?} refused");
         }
     }
 
@@ -323,13 +330,13 @@ mod tests {
     /// divisor; on the cart's integers it is the usual remainder.
     #[test]
     fn rem_is_lua_floor_mod() {
-        assert_eq!(n(7.0).checked_rem(n(3.0)), Some(n(1.0)));
-        assert_eq!(n(-7.0).checked_rem(n(3.0)), Some(n(2.0)));
-        assert_eq!(n(7.0).checked_rem(n(-3.0)), Some(n(-2.0)));
-        assert_eq!(n(5.5).checked_rem(n(8.0)), Some(n(5.5)));
+        assert_eq!(LuaF64::rem(n(7.0), n(3.0)), Some(n(1.0)));
+        assert_eq!(LuaF64::rem(n(-7.0), n(3.0)), Some(n(2.0)));
+        assert_eq!(LuaF64::rem(n(7.0), n(-3.0)), Some(n(-2.0)));
+        assert_eq!(LuaF64::rem(n(5.5), n(8.0)), Some(n(5.5)));
         let (a, b) = (0.1f64, 0.03f64);
-        assert_eq!(n(a).checked_rem(n(b)).unwrap().to_bits(), (a - (a / b).floor() * b).to_bits());
-        assert_eq!(n(1.0).checked_rem(n(0.0)), None);
+        assert_eq!(LuaF64::rem(n(a), n(b)).unwrap().to_bits(), (a - (a / b).floor() * b).to_bits());
+        assert_eq!(LuaF64::rem(n(1.0), n(0.0)), None);
     }
 
     /// `min`/`max` return the second argument on equal values: `-0.0` and
@@ -337,30 +344,30 @@ mod tests {
     #[test]
     fn min_max_take_the_second_on_ties() {
         let (pz, nz) = (n(0.0), n(-0.0));
-        assert_eq!(pz.lua_min(nz).to_bits(), nz.to_bits());
-        assert_eq!(nz.lua_min(pz).to_bits(), pz.to_bits());
-        assert_eq!(pz.lua_max(nz).to_bits(), nz.to_bits());
-        assert_eq!(n(1.0).lua_min(n(2.0)), n(1.0));
-        assert_eq!(n(1.0).lua_max(n(2.0)), n(2.0));
+        assert_eq!(LuaF64::min(pz, nz).to_bits(), nz.to_bits());
+        assert_eq!(LuaF64::min(nz, pz).to_bits(), pz.to_bits());
+        assert_eq!(LuaF64::max(pz, nz).to_bits(), nz.to_bits());
+        assert_eq!(LuaF64::min(n(1.0), n(2.0)), n(1.0));
+        assert_eq!(LuaF64::max(n(1.0), n(2.0)), n(2.0));
     }
 
     /// `sin` is the tools' expression: negated, in turns, through libm.
     #[test]
     fn sin_is_negated_turns() {
-        assert_eq!(n(0.0).lua_sin().unwrap().to_bits(), (-0.0f64).to_bits());
-        assert_eq!(n(0.25).lua_sin(), Some(n(-1.0)));
-        assert_eq!(n(0.75).lua_sin(), Some(n(1.0)));
+        assert_eq!(LuaF64::sin(n(0.0)).unwrap().to_bits(), (-0.0f64).to_bits());
+        assert_eq!(LuaF64::sin(n(0.25)), Some(n(-1.0)));
+        assert_eq!(LuaF64::sin(n(0.75)), Some(n(1.0)));
         let x = 0.37f64;
-        assert_eq!(n(x).lua_sin().unwrap().to_bits(), (-((x * std::f64::consts::PI) * 2.0).sin()).to_bits());
+        assert_eq!(LuaF64::sin(n(x)).unwrap().to_bits(), (-((x * std::f64::consts::PI) * 2.0).sin()).to_bits());
     }
 
     /// Non-finite results are refused, never carried.
     #[test]
     fn non_finite_results_raise() {
         let big = n(f64::MAX);
-        assert_eq!(big.checked_add(big), None);
-        assert_eq!(big.checked_mul(n(2.0)), None);
-        assert_eq!(n(1.0).checked_div(n(0.0)), None);
+        assert_eq!(LuaF64::add(big, big), None);
+        assert_eq!(LuaF64::mul(big, n(2.0)), None);
+        assert_eq!(LuaF64::div(n(1.0), n(0.0)), None);
         assert_eq!(LuaF64::new(f64::NAN), None);
     }
 
@@ -395,22 +402,21 @@ mod tests {
     /// neighbours outside hold another.
     #[test]
     fn round_cuts_are_exact() {
-        let r = |x: f64| (x + 0.5).floor();
-        assert_eq!(Interval::round_cut(1.0).unwrap(), 0.5f64.next_down());
-        assert_eq!(Interval::round_cut(0.0).unwrap(), -0.5);
-        assert_eq!(Interval::round_cut(2.0).unwrap(), 1.5);
-        assert_eq!(Interval::round_cut(-3.0).unwrap(), -3.5);
+        assert_eq!(round_cut(1.0).unwrap(), 0.5f64.next_down());
+        assert_eq!(round_cut(0.0).unwrap(), -0.5);
+        assert_eq!(round_cut(2.0).unwrap(), 1.5);
+        assert_eq!(round_cut(-3.0).unwrap(), -3.5);
         let i = Interval::new(n(-0.5), n(0.5f64.next_down()));
-        let k = i.rounds().unwrap().unwrap();
+        let k = i.rounds().unwrap();
         assert_eq!(k, 2, "0.5 - 2^-54 already rounds to 1");
         for j in 0..k {
-            let f = i.round_fragment(j).unwrap();
-            assert_eq!(r(f.lo.0), r(f.hi.0));
+            let f = LuaF64::round_fragment(i, j).unwrap();
+            assert_eq!(round_of(f.lo.0), round_of(f.hi.0));
             if f.lo != i.lo {
-                assert!(r(f.lo.0.next_down()) < r(f.lo.0));
+                assert!(round_of(f.lo.0.next_down()) < round_of(f.lo.0));
             }
             if f.hi != i.hi {
-                assert!(r(f.hi.0.next_up()) > r(f.hi.0));
+                assert!(round_of(f.hi.0.next_up()) > round_of(f.hi.0));
             }
         }
     }
@@ -460,9 +466,9 @@ mod tests {
 
     #[test]
     fn as_i16_takes_integers_in_range() {
-        assert_eq!(n(-0.0).as_i16(), Some(0));
-        assert_eq!(n(127.0).as_i16(), Some(127));
-        assert_eq!(n(0.5).as_i16(), None);
-        assert_eq!(n(40000.0).as_i16(), None);
+        assert_eq!(LuaF64::as_i16(n(-0.0)), Some(0));
+        assert_eq!(LuaF64::as_i16(n(127.0)), Some(127));
+        assert_eq!(LuaF64::as_i16(n(0.5)), None);
+        assert_eq!(LuaF64::as_i16(n(40000.0)), None);
     }
 }

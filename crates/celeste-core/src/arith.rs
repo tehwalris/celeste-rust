@@ -97,6 +97,28 @@ impl<N: Arithmetic> Interval<N> {
             Self::new(zero, N::max(lo, hi))
         })
     }
+
+    /// How many integer floors it spans; `None` past 65536.
+    pub fn floors(self) -> Option<u32> {
+        self.integers(f64::floor)
+    }
+
+    /// How many values `flr(x + 1/2)` takes over it (`round_of`); `None` past
+    /// 65536.
+    pub fn rounds(self) -> Option<u32> {
+        self.integers(round_of)
+    }
+
+    fn integers(self, f: fn(f64) -> f64) -> Option<u32> {
+        let n = f(self.hi.to_f64()) - f(self.lo.to_f64()) + 1.0;
+        (n <= 65536.0).then_some(n as u32)
+    }
+}
+
+/// `flr(x + 1/2)`, as `move` computes the pixel amount: in doubles the sum
+/// rounds; 16.16's is exact in a double.
+pub fn round_of(x: f64) -> f64 {
+    (x + 0.5).floor()
 }
 
 /// THE ARITHMETIC, on its number type (`Fixed`: `Pico8Num`, `Float`:
@@ -147,10 +169,14 @@ pub trait Arithmetic: 'static + Copy + Default + Debug + Send + Sync + PartialEq
     /// The order of `<`, equal values by their bits (a double's `-0` below
     /// `0`).
     fn total_cmp(a: &Self, b: &Self) -> Ordering;
-    /// The largest value `rnd(x)` returns (`x > 0`): just below `x`.
-    fn rnd_top(x: Self) -> Option<Self>;
     /// The largest number below `x`.
     fn below(x: Self) -> Option<Self>;
+    /// The largest value `rnd(x)` returns (`x > 0`): just below `x`. The float
+    /// tools' is `math.random() * x`, `math.random()` in `[0, 1)`: `fl((1 -
+    /// 2^-53) x) < x` for every finite `x > 0`.
+    fn rnd_top(x: Self) -> Option<Self> {
+        Self::lt(Self::from_i16(0), x).then(|| Self::below(x)).flatten()
+    }
     /// A 16.16 constant (raw), exactly (every one is a double).
     fn from_fixed_raw(raw: i32) -> Self;
     fn show(v: Self) -> String;
@@ -161,14 +187,10 @@ pub trait Arithmetic: 'static + Copy + Default + Debug + Send + Sync + PartialEq
 
     /// The unknown number: every value (an operation on it stays unknown).
     fn unknown() -> Interval<Self>;
-    /// How many integer floors `i` spans; `None` past 65536.
-    fn floors(i: Interval<Self>) -> Option<u32>;
-    /// The part of `i` in its `k`-th floor (`k < floors(i)`).
+    /// The part of `i` in its `k`-th floor (`k < i.floors()`).
     fn floor_fragment(i: Interval<Self>, k: u32) -> Interval<Self>;
-    /// How many values `flr(x + 1/2)` takes over `i`; `None` past 65536.
-    fn rounds(i: Interval<Self>) -> Result<Option<u32>>;
     /// The part of `i` where `flr(x + 1/2)` takes its `k`-th value (`k <
-    /// rounds(i)`): `__split_by_round`'s fragments, its cut points exact in
+    /// i.rounds()`): `__split_by_round`'s fragments, its cut points exact in
     /// the arithmetic.
     fn round_fragment(i: Interval<Self>, k: u32) -> Result<Interval<Self>>;
 
@@ -207,325 +229,3 @@ pub type Fixed = Pico8Num;
 
 /// The Lua doubles of UniversalClassicTas and Celia's float mode.
 pub type Float = LuaF64;
-
-type P8 = Pico8Num;
-type Iv = Interval<Pico8Num>;
-
-impl Arithmetic for Fixed {
-    type Lit = i32;
-    const NAME: &'static str = "fixed";
-    const RANGE_NOTE: &'static str = "the 16.16 range (PICO-8 would wrap or saturate; overflow is an error)";
-    const ROUND_BY_SHIFTED_FLOOR: bool = true;
-
-    fn lit(v: P8) -> i32 {
-        v.as_raw_u32() as i32
-    }
-    fn from_lit(l: i32) -> P8 {
-        P8::from_raw(l)
-    }
-    fn from_i16(v: i16) -> P8 {
-        P8::from_i16(v)
-    }
-    fn as_i16(v: P8) -> Option<i16> {
-        v.as_i16()
-    }
-    fn parse_literal(text: &str) -> Result<P8> {
-        text.parse()
-    }
-    fn add(a: P8, b: P8) -> Option<P8> {
-        a.checked_add(b)
-    }
-    fn sub(a: P8, b: P8) -> Option<P8> {
-        a.checked_sub(b)
-    }
-    fn mul(a: P8, b: P8) -> Option<P8> {
-        a.checked_mul(b)
-    }
-    fn div(a: P8, b: P8) -> Option<P8> {
-        a.checked_div(b)
-    }
-    /// Never overflows: in `[0, |b|)`, or 0 for `b == 0` (the console's).
-    fn rem(a: P8, b: P8) -> Option<P8> {
-        Some(a % b)
-    }
-    fn neg(a: P8) -> Option<P8> {
-        a.checked_neg()
-    }
-    fn abs(a: P8) -> Option<P8> {
-        a.checked_abs()
-    }
-    fn flr(a: P8) -> P8 {
-        a.flr()
-    }
-    fn sin(a: P8) -> Option<P8> {
-        Some(a.pico8_sin())
-    }
-    fn min(a: P8, b: P8) -> P8 {
-        a.min(b)
-    }
-    fn max(a: P8, b: P8) -> P8 {
-        a.max(b)
-    }
-    fn lt(a: P8, b: P8) -> bool {
-        a < b
-    }
-    fn le(a: P8, b: P8) -> bool {
-        a <= b
-    }
-    fn num_eq(a: P8, b: P8) -> bool {
-        a == b
-    }
-    fn total_cmp(a: &P8, b: &P8) -> Ordering {
-        a.cmp(b)
-    }
-    fn rnd_top(x: P8) -> Option<P8> {
-        (x > P8::from_i16(0)).then(|| P8::from_raw(x.as_raw_u32() as i32 - 1))
-    }
-    fn below(x: P8) -> Option<P8> {
-        (x.as_raw_u32() as i32).checked_sub(1).map(P8::from_raw)
-    }
-    fn from_fixed_raw(raw: i32) -> P8 {
-        P8::from_raw(raw)
-    }
-    fn show(v: P8) -> String {
-        format!("{}", (v.to_bits() as i32) as f64 / 65536.0)
-    }
-    /// `printh(1/3)` prints `0.3333`.
-    fn printh(v: P8) -> Result<String> {
-        if let Some(i) = v.as_i16() {
-            return Ok(format!("{}", i));
-        }
-        let raw = v.as_raw_u32() as i32 as f64 / 65536.0;
-        let s = format!("{:.4}", raw);
-        Ok(s.trim_end_matches('0').trim_end_matches('.').to_string())
-    }
-    /// As PICO-8's `tostr(x, true)`: `0x0000.5555`.
-    fn hex(v: P8) -> String {
-        let raw = v.to_bits();
-        format!("0x{:04x}.{:04x}", raw >> 16, raw & 0xffff)
-    }
-
-    /// The whole 16.16 range.
-    fn unknown() -> Iv {
-        Iv::new(P8::from_raw(i32::MIN), P8::from_raw(i32::MAX))
-    }
-    /// 1 to 65536 (in `i32`: the unknown number's 65536 floors overflow an
-    /// `i16` difference).
-    fn floors(i: Iv) -> Option<u32> {
-        Some((i.hi.whole_part_as_i16() as i32 - i.lo.whole_part_as_i16() as i32 + 1) as u32)
-    }
-    fn floor_fragment(i: Iv, k: u32) -> Iv {
-        let base = i.lo.whole_part_as_i16() as i32 + k as i32;
-        // `[base, base + 1 - eps]`: a fragment spans exactly one floor.
-        let (floor, top) = (P8::from_raw(base << 16), P8::from_raw((base << 16) | 0xffff));
-        Iv::new(i.lo.max(floor), i.hi.min(top))
-    }
-    /// The floors of `x + 1/2`: exact in 16.16 (raw `i64`, no wrap).
-    fn rounds(i: Iv) -> Result<Option<u32>> {
-        let r = |v: P8| (v.to_bits() as i32 as i64 + 0x8000) >> 16;
-        let n = r(i.hi) - r(i.lo) + 1;
-        Ok((n <= 65536).then_some(n as u32))
-    }
-    /// `[t - 1/2, t + 1/2 - eps]` of `flr(x + 1/2) == t`, cut to `i`.
-    fn round_fragment(i: Iv, k: u32) -> Result<Iv> {
-        let t = ((i.lo.to_bits() as i32 as i64 + 0x8000) >> 16) + k as i64;
-        let (lo, hi) = ((t << 16) - 0x8000, (t << 16) + 0x7fff);
-        let clamp = |v: i64| P8::from_raw(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
-        Ok(Iv::new(i.lo.max(clamp(lo)), i.hi.min(clamp(hi))))
-    }
-    type Raw = u32;
-    type Word = u64;
-    const FILE_TAG: u8 = 0;
-    fn raw(self) -> u32 {
-        self.as_raw_u32()
-    }
-    fn from_raw(r: u32) -> Option<P8> {
-        Some(P8::from_raw(r as i32))
-    }
-    fn word(lo: u32, hi: u32) -> u64 {
-        (lo as u64) << 32 | hi as u64
-    }
-    fn fold(w: u64) -> u64 {
-        w
-    }
-    fn push_raw(r: u32, out: &mut Vec<u8>) {
-        out.extend_from_slice(&r.to_le_bytes());
-    }
-    fn to_f64(self) -> f64 {
-        self.as_raw_u32() as i32 as f64 / 65536.0
-    }
-    fn whole_i16(self) -> Option<i16> {
-        Some(self.whole_part_as_i16())
-    }
-    fn less_whole(self, whole: i16) -> u32 {
-        self.as_raw_u32().wrapping_sub((whole as i32 as u32) << 16)
-    }
-    fn plus_whole(r: u32, whole: i32) -> u32 {
-        r.wrapping_add((whole as u32) << 16)
-    }
-}
-
-type F = LuaF64;
-type FI = Interval<LuaF64>;
-
-impl Arithmetic for Float {
-    type Lit = u64;
-    const NAME: &'static str = "float";
-    const RANGE_NOTE: &'static str = "the finite doubles (an infinity or NaN; a non-finite result is an error)";
-    const ROUND_BY_SHIFTED_FLOOR: bool = false;
-
-    fn lit(v: F) -> u64 {
-        v.to_bits()
-    }
-    /// A graph literal is a finite double (`lit` made it).
-    fn from_lit(l: u64) -> F {
-        F::new(f64::from_bits(l)).expect("a graph literal is a finite double")
-    }
-    fn from_i16(v: i16) -> F {
-        F::from_i16(v)
-    }
-    fn as_i16(v: F) -> Option<i16> {
-        v.as_i16()
-    }
-    fn parse_literal(text: &str) -> Result<F> {
-        F::parse(text)
-    }
-    fn add(a: F, b: F) -> Option<F> {
-        a.checked_add(b)
-    }
-    fn sub(a: F, b: F) -> Option<F> {
-        a.checked_sub(b)
-    }
-    fn mul(a: F, b: F) -> Option<F> {
-        a.checked_mul(b)
-    }
-    fn div(a: F, b: F) -> Option<F> {
-        a.checked_div(b)
-    }
-    fn rem(a: F, b: F) -> Option<F> {
-        a.checked_rem(b)
-    }
-    fn neg(a: F) -> Option<F> {
-        Some(a.neg())
-    }
-    fn abs(a: F) -> Option<F> {
-        Some(a.abs())
-    }
-    fn flr(a: F) -> F {
-        a.flr()
-    }
-    fn sin(a: F) -> Option<F> {
-        a.lua_sin()
-    }
-    fn min(a: F, b: F) -> F {
-        a.lua_min(b)
-    }
-    fn max(a: F, b: F) -> F {
-        a.lua_max(b)
-    }
-    fn lt(a: F, b: F) -> bool {
-        a.lt(b)
-    }
-    fn le(a: F, b: F) -> bool {
-        a.le(b)
-    }
-    fn num_eq(a: F, b: F) -> bool {
-        a.eq_value(b)
-    }
-    fn total_cmp(a: &F, b: &F) -> Ordering {
-        a.value().total_cmp(&b.value())
-    }
-    /// `math.random() * x` with `math.random()` in `[0, 1)`: below `x`
-    /// (`fl((1 - 2^-53) x) < x` for every finite `x > 0`).
-    fn rnd_top(x: F) -> Option<F> {
-        (x.value() > 0.0).then(|| x.pred()).flatten()
-    }
-    fn below(x: F) -> Option<F> {
-        x.pred()
-    }
-    fn from_fixed_raw(raw: i32) -> F {
-        F::new(raw as f64 / 65536.0).expect("a 16.16 constant is a finite double")
-    }
-    fn show(v: F) -> String {
-        v.show()
-    }
-    /// LuaJIT's `tostring` (`%.14g`) is not modelled: nothing the float
-    /// tools run prints a number the search reads.
-    fn printh(v: F) -> Result<String> {
-        anyhow::bail!("printh of the double {}: LuaJIT's %.14g is not modelled", v.show())
-    }
-    fn hex(v: F) -> String {
-        format!("{:#018x}", v.to_bits())
-    }
-
-    fn unknown() -> FI {
-        FI::unknown()
-    }
-    fn floors(i: FI) -> Option<u32> {
-        i.floors()
-    }
-    fn floor_fragment(i: FI, k: u32) -> FI {
-        i.floor_fragment(k)
-    }
-    fn rounds(i: FI) -> Result<Option<u32>> {
-        i.rounds()
-    }
-    fn round_fragment(i: FI, k: u32) -> Result<FI> {
-        i.round_fragment(k)
-    }
-    type Raw = u64;
-    type Word = u128;
-    const FILE_TAG: u8 = b'f';
-    fn raw(self) -> u64 {
-        self.to_bits()
-    }
-    fn from_raw(r: u64) -> Option<F> {
-        F::new(f64::from_bits(r))
-    }
-    fn word(lo: u64, hi: u64) -> u128 {
-        (lo as u128) << 64 | hi as u128
-    }
-    fn fold(w: u128) -> u64 {
-        // Two words: the high one odd-multiplied, so (a, b) and (b, a) differ.
-        ((w >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ w as u64
-    }
-    fn push_raw(r: u64, out: &mut Vec<u8>) {
-        out.extend_from_slice(&r.to_le_bytes());
-    }
-    fn to_f64(self) -> f64 {
-        self.value()
-    }
-    fn whole_i16(self) -> Option<i16> {
-        let w = self.value().floor();
-        (i16::MIN as f64..=i16::MAX as f64).contains(&w).then(|| w as i16)
-    }
-    fn less_whole(self, whole: i16) -> u64 {
-        // Exact: an integer at most the value taken off it keeps every bit
-        // of its fraction.
-        (self.value() - whole as f64).to_bits()
-    }
-    fn plus_whole(r: u64, whole: i32) -> u64 {
-        // Exact: the sum is the value `less_whole` took it from.
-        (f64::from_bits(r) + whole as f64).to_bits()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 16.16's round split: fragments at the half-integers, `flr(x + 1/2)`
-    /// one value on each.
-    #[test]
-    fn fixed_round_fragments_cut_at_the_half_integers() {
-        let i = Iv::new(P8::from_raw(-0x8000), P8::from_raw(0x1_7fff));
-        assert_eq!(Fixed::rounds(i).unwrap(), Some(2));
-        assert_eq!(Fixed::round_fragment(i, 0).unwrap(), Iv::new(P8::from_raw(-0x8000), P8::from_raw(0x7fff)));
-        assert_eq!(Fixed::round_fragment(i, 1).unwrap(), Iv::new(P8::from_raw(0x8000), P8::from_raw(0x1_7fff)));
-        for k in 0..2 {
-            let f = Fixed::round_fragment(i, k).unwrap();
-            let r = |v: P8| v.checked_add(P8::from_raw(0x8000)).unwrap().flr();
-            assert_eq!(r(f.lo), r(f.hi), "one value of flr(x + 1/2) on fragment {k}");
-        }
-    }
-}

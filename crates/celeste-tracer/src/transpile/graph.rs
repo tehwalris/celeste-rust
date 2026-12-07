@@ -930,10 +930,10 @@ mod tests {
                 let exact = |v: i32| {
                     let (a, b) = if first { (p(k), p(v)) } else { (p(v), p(k)) };
                     match op {
-                        Op::Add => a.checked_add(b),
-                        Op::Sub => a.checked_sub(b),
-                        Op::Mul => a.checked_mul(b),
-                        _ => a.checked_div(b),
+                        Op::Add => Fixed::add(a, b),
+                        Op::Sub => Fixed::sub(a, b),
+                        Op::Mul => Fixed::mul(a, b),
+                        _ => Fixed::div(a, b),
                     }
                     .is_some()
                 };

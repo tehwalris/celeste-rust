@@ -484,7 +484,7 @@ pub(crate) mod tests {
         let (bottom, top) = ends::<N>();
         let pre = Interval::new(N::add(bottom, ox).unwrap(), N::add(top, ox).unwrap());
         let t = |v: (N, N)| (traced(v.0), traced(v.1));
-        (0..N::rounds(pre).unwrap().unwrap())
+        (0..pre.rounds().unwrap())
             .map(|w| {
                 let f = N::round_fragment(pre, w).unwrap().ends();
                 let k = N::flr(N::add(f.0, half::<N>()).unwrap());

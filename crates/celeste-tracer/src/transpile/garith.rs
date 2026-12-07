@@ -44,8 +44,8 @@ pub trait GraphArith: Arithmetic {
     /// past counting): fragment `c` is reached iff `c <= cells`.
     fn cells(cut: Cut, iv: Interval<Self>) -> i64 {
         let n = match cut.grid() {
-            Cut::Rounds => Self::rounds(iv).ok().flatten(),
-            _ => Self::floors(iv),
+            Cut::Rounds => iv.rounds(),
+            _ => iv.floors(),
         };
         n.map_or(i64::MAX, |k| k as i64 - 1)
     }
@@ -65,7 +65,10 @@ pub trait GraphArith: Arithmetic {
     fn console_abs(x: Interval<Self>) -> Option<Interval<Self>>;
     /// The whole numbers a coordinate interval covers, clipped to `-1 ..=
     /// size` (`mget`'s rectangle).
-    fn tile_span(iv: Interval<Self>, size: i32) -> (i32, i32);
+    fn tile_span(iv: Interval<Self>, size: i32) -> (i32, i32) {
+        let whole = |v: Self| v.to_f64().floor().clamp(-1.0, size as f64) as i32;
+        (whole(iv.lo), whole(iv.hi))
+    }
 
     /// The most cells of `grid` (the floors, the values of `flr(x + 1/2)`)
     /// a value of `iv` spans, at least 1, at most `u8::MAX`: a fork's arity.
@@ -127,7 +130,7 @@ impl GraphArith for Fixed {
             let hi = clamp((iv.hi.as_raw_u32() as i32 as i64).max(fh + c as i64 * step as i64));
             Interval::new(Pico8Num::from_raw(lo), Pico8Num::from_raw(hi.max(lo)))
         } else {
-            Interval::new(Pico8Num::from_raw(lo), Pico8Num::from_raw(lo))
+            Interval::point(Pico8Num::from_raw(lo))
         }
     }
 
@@ -137,11 +140,6 @@ impl GraphArith for Fixed {
             x.lo = Pico8Num::from_raw(i32::MIN + 1);
         }
         x.abs()
-    }
-
-    fn tile_span(iv: Interval<Self>, size: i32) -> (i32, i32) {
-        let (lo, hi) = (iv.lo.flr().whole_part_as_i16() as i32, iv.hi.flr().whole_part_as_i16() as i32);
-        (lo.clamp(-1, size), hi.clamp(-1, size))
     }
 
     fn alone_in_its_value(_v: Pico8Num) -> bool {
@@ -159,7 +157,7 @@ impl GraphArith for Fixed {
 /// above `v`'s, at least `v` (the cart's `max`, as the reference takes it).
 fn int_frag_low(v: LuaF64, c: u8) -> LuaF64 {
     let base = LuaF64::new(v.value().floor() + c as f64).expect("a floor near a finite double is finite");
-    v.lua_max(base)
+    Float::max(v, base)
 }
 
 impl GraphArith for Float {
@@ -175,7 +173,7 @@ impl GraphArith for Float {
     fn int_fragment(iv: Interval<Self>, c: u8, lenient: bool) -> Interval<Self> {
         let l = int_frag_low(iv.lo, c);
         if lenient {
-            let h = int_frag_low(iv.hi, c).lua_max(l);
+            let h = Self::max(int_frag_low(iv.hi, c), l);
             Interval::new(l, h)
         } else {
             Interval::point(l)
@@ -184,11 +182,6 @@ impl GraphArith for Float {
 
     fn console_abs(x: Interval<Self>) -> Option<Interval<Self>> {
         x.abs()
-    }
-
-    fn tile_span(iv: Interval<Self>, size: i32) -> (i32, i32) {
-        let w = |v: f64| v.floor().clamp(-1.0, size as f64) as i32;
-        (w(iv.lo.value()), w(iv.hi.value()))
     }
 
     fn alone_in_its_value(v: LuaF64) -> bool {

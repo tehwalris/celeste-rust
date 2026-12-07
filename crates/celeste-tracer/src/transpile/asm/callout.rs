@@ -3,17 +3,18 @@
 //! `call` through a function pointer in `AsmCtx`, the kernel's third
 //! argument. Operands are marshalled through a stack buffer and the wrappers
 //! compute the arithmetic's own operation lane by lane (`Pico8Num`'s
-//! saturating `/`, `%` and `sin`; `LuaF64::lua_sin`; the map), so the result
+//! saturating `/`, `%` and `sin`; `LuaF64::sin`; the map), so the result
 //! is the scalar operation's by construction. `llc` keeps what is live
 //! across the call (every vector and mask register is the caller's to save).
 //!
 //! The doubles' kernels (8 `f64` lanes) call their own `sin` (the tools'
-//! `LuaF64::lua_sin`, glibc's, lane by lane); the collision look-ups are
+//! `LuaF64::sin`, glibc's, lane by lane); the collision look-ups are
 //! one generic call-out per arithmetic's lanes (`CallLanes`), on whole-number
 //! coordinates and a box the lowering made whole.
 
 use std::os::raw::c_void;
 
+use celeste_core::arith::Arithmetic;
 use celeste_core::cart_data::CART;
 use celeste_core::room::Room;
 use celeste_core::lua_f64::LuaF64;
@@ -84,12 +85,12 @@ pub unsafe extern "C" fn co_sin(out: *mut i32, a: *const i32) {
     }
 }
 
-/// The tools' `sin`, lane by lane (`LuaF64::lua_sin`). A lane whose
+/// The tools' `sin`, lane by lane (`LuaF64::sin`). A lane whose
 /// argument is not finite is in error already (its operation's own); it
 /// gets NaN, which nothing reads.
 pub unsafe extern "C" fn co_fsin(out: *mut f64, a: *const f64) {
     for i in 0..8 {
-        let r = LuaF64::new(*a.add(i)).and_then(LuaF64::lua_sin);
+        let r = LuaF64::new(*a.add(i)).and_then(LuaF64::sin);
         *out.add(i) = r.map_or(f64::NAN, LuaF64::value);
     }
 }

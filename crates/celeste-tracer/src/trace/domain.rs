@@ -1114,7 +1114,7 @@ impl<A: GraphArith> Domain for Symbolic<A> {
         let iv = Interval::new(A::from_lit(lo), A::from_lit(hi));
         let what = if round { "__split_by_round" } else { "__split_by_flr" };
         let show = || format!("[{}, {}]", A::show(A::from_lit(lo)), A::show(A::from_lit(hi)));
-        let n = if round { A::rounds(iv)? } else { A::floors(iv) };
+        let n = if round { iv.rounds() } else { iv.floors() };
         let n = n.ok_or_else(|| anyhow::anyhow!("{what} of the literal {}: past 65536 integers", show()))?;
         // Too many is refused at trace time (else a body erroring on every lane).
         anyhow::ensure!(
@@ -1222,7 +1222,7 @@ mod tests {
                 let iv = Interval::new(f(lo), f(hi));
                 let cells = std::collections::HashMap::from([(0u32, Val::<Float>::Num(iv))]);
                 let yv = iv.add(Interval::point(f(ox))).expect("finite");
-                let n = yv.rounds().expect("rounds").expect("few");
+                let n = yv.rounds().expect("few");
                 for c in 0..ways {
                     let mut splits = vec![OPEN; d.frame.forks as usize];
                     splits[fork as usize] = c;
@@ -1240,7 +1240,7 @@ mod tests {
                     let ok = (c as u32) < n;
                     assert_eq!(vals[g.image(valid) as usize], Val::Bool(Some(ok)), "ox {ox} [{lo}, {hi}] c {c}: validity");
                     if ok {
-                        let want = yv.round_fragment(c as u32).expect("a fragment");
+                        let want = Float::round_fragment(yv, c as u32).expect("a fragment");
                         let Val::Num(got) = vals[g.image(v) as usize] else { panic!("a number") };
                         assert_eq!((got.lo.to_bits(), got.hi.to_bits()), (want.lo.to_bits(), want.hi.to_bits()), "ox {ox} [{lo}, {hi}] c {c}: the fragment");
                     }
@@ -1263,10 +1263,10 @@ mod tests {
         let iv = Interval::new(f(-0.5), f(0.5f64.next_down())).add(Interval::point(f(-0.65))).expect("finite");
         let lit = d.graph.leaf(Op::Const(Float::lit(iv.lo), Float::lit(iv.hi)));
         let frags = d.literal_fragments(&lit, true).expect("in range").expect("a split");
-        let n = iv.rounds().expect("rounds").expect("few");
+        let n = iv.rounds().expect("few");
         assert_eq!((frags.len(), n), (2, 2), "flr(x + 1/2) is -1 or 0 over [{:?}, {:?}]", iv.lo, iv.hi);
         for (k, v) in frags.iter().enumerate() {
-            let want = iv.round_fragment(k as u32).expect("a fragment");
+            let want = Float::round_fragment(iv, k as u32).expect("a fragment");
             assert_eq!(d.graph.get(*v).op, Op::Const(Float::lit(want.lo), Float::lit(want.hi)), "fragment {k}");
         }
         let point = d.graph.leaf(Op::Const(Float::lit(f(0.25)), Float::lit(f(0.25))));

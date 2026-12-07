@@ -136,7 +136,7 @@ lanes).
 - **min/max**: compare and select, the second operand on a tie (LuaJIT's
   `min`/`max`; `llc` may select `vminpd`, whose x86 semantics are exactly
   that, and the tie tests hold it to them).
-- **sin**: a per-lane call-out to the reference's `LuaF64::lua_sin` (the
+- **sin**: a per-lane call-out to the reference's `LuaF64::sin` (the
   same glibc symbol).
 - `NoWrap` is FINITE: an operation that can leave the finite doubles is
   its own error, and a lane in error is a fatal coverage gap.
