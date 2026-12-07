@@ -526,6 +526,11 @@ impl<A: GraphArith> Symbolic<A> {
         self.frame.facts.range(&self.graph, n)
     }
 
+    /// Does `n` provably lie in `[lo, hi]` (`eval::within`)?
+    pub fn within(&mut self, n: NodeId, lo: A, hi: A) -> bool {
+        crate::transpile::eval::within(&mut self.frame.facts, &self.graph, n, A::ival(lo, hi))
+    }
+
     /// Do the static ranges put every value of `n`'s EXACT result inside the
     /// arithmetic's range? Where true, `n` cannot overflow.
     pub fn bounded(&mut self, n: NodeId) -> bool {
@@ -934,7 +939,7 @@ impl<A: GraphArith> Domain for Symbolic<A> {
     }
     /// `Op::Pin`ned to it, unless the graph proves the input inside.
     fn read_literal(&mut self, v: &NodeId, lo: A, hi: A) -> Result<NodeId> {
-        if !crate::transpile::eval::within(&self.graph, *v, lo, hi) {
+        if !self.within(*v, lo, hi) {
             self.pin(*v, crate::transpile::graph::Pinned::Num(A::lit(lo), A::lit(hi)));
         }
         Ok(self.graph.leaf(Op::Const(A::lit(lo), A::lit(hi))))

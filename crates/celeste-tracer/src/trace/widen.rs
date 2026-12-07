@@ -16,7 +16,6 @@ use super::heap::Value;
 use super::iface::{self, Path, Step};
 use super::name::Name;
 use super::state::State;
-use crate::transpile::eval::within;
 use crate::transpile::garith::GraphArith;
 use crate::transpile::graph::{NodeId, Op};
 
@@ -253,7 +252,7 @@ fn bounds_inside<A: GraphArith>(d: &mut Symbolic<A>, v: NodeId, lo: A, hi: A) ->
 /// `v` in `[lo, hi]`: `None` if proved statically (`within`), else the
 /// per-lane condition.
 fn contain<A: GraphArith>(d: &mut Symbolic<A>, v: NodeId, (lo, hi): (A, A)) -> Option<NodeId> {
-    if within(&d.graph, v, lo, hi) {
+    if d.within(v, lo, hi) {
         return None;
     }
     Some(bounds_inside(d, v, lo, hi))
