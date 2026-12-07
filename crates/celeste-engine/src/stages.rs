@@ -19,16 +19,13 @@ macro_rules! stages {
 stages! {
     // `ReferenceEngine::step_reads`: the block into the interpreter's
     // heap, each fork path's copy of it, the interpreter, the leaves into
-    // blocks (`trace::block::to_rt2`'s walk, canonical renumbering and its
-    // shape's interning, strings), the heaps freed.
+    // blocks (`trace::block::to_rt2`; its shape's interning), the heaps freed.
     from_block,
     path_clone,
     exec,
     materialize,
-    to_block_convert,
-    to_block_canonical_ids,
+    to_block,
     to_block_intern,
-    to_block_strings,
     drop_leaves,
     drop_state,
     // `concrete::expand`: per successor its cell, the win test, its identity.
@@ -53,9 +50,6 @@ static CALLS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 thread_local! {
     static ACC: RefCell<([u64; N], [u64; N])> = const { RefCell::new(([0; N], [0; N])) };
-    /// The stages running, innermost last (a shape interned inside
-    /// `to_block_canonical_ids` is told apart: `Shape::intern`).
-    static CTX: RefCell<Vec<St>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn enable() {
@@ -83,39 +77,16 @@ pub fn count(s: St, n: u64) {
     }
 }
 
-/// A stage's clock, started (`None`: off); `stop` adds it.
-#[inline]
-pub fn start() -> Option<Instant> {
-    on().then(Instant::now)
-}
-
-#[inline]
-pub fn stop(s: St, t: Option<Instant>) {
-    if let Some(t) = t {
-        add(s, t.elapsed().as_nanos() as u64, 1);
-    }
-}
-
 /// `f` timed as stage `s`.
 #[inline]
 pub fn time<T>(s: St, f: impl FnOnce() -> T) -> T {
     if !on() {
         return f();
     }
-    CTX.with(|c| c.borrow_mut().push(s));
-    let t = start();
+    let t = Instant::now();
     let r = f();
-    stop(s, t);
-    CTX.with(|c| c.borrow_mut().pop());
+    add(s, t.elapsed().as_nanos() as u64, 1);
     r
-}
-
-/// The innermost stage running (`None`: none, or off).
-pub fn current() -> Option<St> {
-    if !on() {
-        return None;
-    }
-    CTX.with(|c| c.borrow().last().copied())
 }
 
 /// This thread's sums into the process's (at the end of a worker's task).

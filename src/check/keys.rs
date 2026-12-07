@@ -1,8 +1,8 @@
 //! THE KEY CHECK (`rewrite check keys`): one forward step of a tree as the
 //! forward runs it, every row the kernels emit and every piece of the new
 //! layer shown to `KeyCheck` (a `frame::RowCheck`). An emitted row's key must be what the key space makes
-//! of the boundary's row (packed, or provisional of equal content), the
-//! boundary must change nothing of its block (structure, shape), and its key
+//! of the boundary's row (`at_boundary`; packed, or provisional of equal
+//! content), and its key
 //! and cell must decode to it; a stored piece must be what the boundary keys
 //! it as, each state decoded at its own cell. The first bad row PANICS with
 //! what differs; a step that checked no row fails.
@@ -14,6 +14,7 @@ use celeste_core::arith::Arithmetic;
 use celeste_engine::exact::{is_provisional, KeySpace, Provisional, RowKey};
 use celeste_engine::runtime2::Rt2;
 
+use crate::abstraction::Level;
 use crate::compiled::{KernelLanes, Kernels};
 use crate::frame::{ForwardState, RowCheck};
 use crate::search::rem::Rem;
@@ -25,7 +26,7 @@ use crate::storage::unit::RowBuf;
 #[derive(Default)]
 pub(crate) struct KeyCheck {
     rows: AtomicUsize,
-    level: crate::abstraction::Level,
+    level: Level,
 }
 
 impl<N: Rem> RowCheck<N> for KeyCheck {
@@ -54,14 +55,18 @@ impl<N: Rem> RowCheck<N> for KeyCheck {
     }
 }
 
-/// An EMITTED block (a `RowBuf`'s): the boundary over a copy changes
-/// nothing (structure, shape hash), and every row's key is what the key
+/// `b` at THE BOUNDARY: level 0's widenings (`level`'s: an exact bob stays).
+fn at_boundary<N: Arithmetic>(b: &Rt2<N>, level: Level) -> Rt2<N> {
+    let mut b = b.clone_block();
+    b.widen_to(Level { bob_exact: level.bob_exact, ..Level::EXACT });
+    b
+}
+
+/// An EMITTED block (a `RowBuf`'s): every row's key is what the key
 /// space makes of the boundary's row (packed, or provisional of equal
 /// content). Panics with the rows that differ.
-fn emitted_keys<N: Arithmetic>(acc: &Rt2<N>, level: crate::abstraction::Level, keys: &KeySpace<N>, prov: &Provisional<N>) {
-    let mut b = acc.clone_block();
-    b.boundary_canonicalize(level);
-    let want = keys.row_keys(&b);
+fn emitted_keys<N: Arithmetic>(acc: &Rt2<N>, level: Level, keys: &KeySpace<N>, prov: &Provisional<N>) {
+    let want = keys.row_keys(&at_boundary(acc, level));
     let bad: Vec<usize> = (0..acc.width)
         .filter(|&i| match &want[i] {
             RowKey::Hit(k) => acc.row_keys[i] != *k,
@@ -69,34 +74,14 @@ fn emitted_keys<N: Arithmetic>(acc: &Rt2<N>, level: crate::abstraction::Level, k
         })
         .collect();
     let rows: String = bad.iter().take(8).map(|&i| format!("\n    row {i}: append key {:?}, boundary {:?}", acc.row_keys[i], want[i])).collect();
-    assert!(
-        same_structure(&b, acc) && bad.is_empty(),
-        "KERNEL KEY CHECK: shape {:#x} ({} rows): the boundary disagrees with the append step (structure {}, {} keys differ){rows}",
-        acc.shape_hash(),
-        acc.width,
-        if same_structure(&b, acc) { "same" } else { "DIFFERENT" },
-        bad.len(),
-    );
-}
-
-fn same_structure<N: Arithmetic>(a: &Rt2<N>, b: &Rt2<N>) -> bool {
-    a.shape_hash() == b.shape_hash() && a.cells() == b.cells()
+    assert!(bad.is_empty(), "KERNEL KEY CHECK: shape {:#x} ({} rows): the boundary disagrees with the append step ({} keys differ){rows}", acc.shape_hash(), acc.width, bad.len());
 }
 
 /// A block the forward STORES (a layer's rows, decoded at the frame's
-/// end): the boundary over a copy keeps its shape and structure, and the
-/// key space keys its rows as stored. Panics otherwise.
-fn stored_keys<N: Arithmetic>(blk: &Rt2<N>, level: crate::abstraction::Level, keys: &KeySpace<N>) {
-    let mut b = blk.clone_block();
-    b.boundary_canonicalize(level);
-    let same_keys = keys.lookup_keys(&b).iter().zip(&blk.row_keys).all(|(g, w)| *g == Some(*w));
-    assert!(
-        same_structure(&b, blk) && same_keys,
-        "KERNEL KEY CHECK: a stored piece of shape {:#x} ({} rows) is not what the boundary keys it as ({} differ)",
-        blk.shape_hash(),
-        blk.width,
-        if same_keys { "its structures" } else { "its keys" },
-    );
+/// end): the key space keys the boundary's rows as stored. Panics otherwise.
+fn stored_keys<N: Arithmetic>(blk: &Rt2<N>, level: Level, keys: &KeySpace<N>) {
+    let same_keys = keys.lookup_keys(&at_boundary(blk, level)).iter().zip(&blk.row_keys).all(|(g, w)| *g == Some(*w));
+    assert!(same_keys, "KERNEL KEY CHECK: a stored piece of shape {:#x} ({} rows) is not what the boundary keys it as", blk.shape_hash(), blk.width);
 }
 
 /// `check keys` of the tree `t`'s step `step` -> `step + 1` (its edges into

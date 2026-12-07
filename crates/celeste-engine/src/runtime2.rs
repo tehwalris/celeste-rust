@@ -89,6 +89,7 @@ impl<N: Arithmetic> ColRepr<N> {
             Col::U(v) => ColRepr::Uniform(*v),
             Col::N(_) => ColRepr::Num,
             Col::I(_) => ColRepr::Ival,
+            Col::V(vs) if vs.iter().all(|v| matches!(v, AV::Ival(..))) => ColRepr::Ival,
             Col::V(_) => ColRepr::Other,
         }
     }
@@ -263,17 +264,6 @@ impl<N: Arithmetic> Rt2<N> {
         Rt2 { width, shape, cols, strings, room, row_keys: Vec::new() }
     }
 
-    /// The block of `cells`, `cols` and `globals` in any numbering, made
-    /// CANONICAL (`canonical_ids`) and its shape interned (its pointers the
-    /// shape's: `Shape::points_as`); and each given cell's canonical id
-    /// (`NONE`: unreachable, dropped).
-    pub fn canonical_of(width: usize, cells: Vec<Cell>, cols: Vec<Col<N>>, globals: Vec<u32>, strings: Arc<[String]>, room: &'static Room) -> (Rt2<N>, Vec<u32>) {
-        let (cells, cols, globals, new_id) = canonical_ids(cells, &cols, &globals);
-        let shape = Shape::intern(cells, globals);
-        shape.points_as(cols.iter().map(|c| if let Col::U(AV::Ptr(t)) = c { *t } else { NONE }));
-        (Rt2::new(width, shape, cols, strings, room), new_id)
-    }
-
     #[inline]
     pub fn cells(&self) -> &[Cell] {
         self.shape.cells()
@@ -283,70 +273,6 @@ impl<N: Arithmetic> Rt2<N> {
     pub fn shape_hash(&self) -> u64 {
         self.shape.hash()
     }
-}
-
-/// CANONICAL ORDER: every cell renumbered by breadth-first discovery from the
-/// globals (an object's fields by name, whatever order they were made in) and
-/// the unreachable dropped, every pointer remapped - so isomorphic heaps are
-/// identical; a value column typed (`col_of`) and collapsed where uniform, a
-/// non-value cell's column `Nil`. Last, each old cell's new id (`NONE`:
-/// dropped).
-fn canonical_ids<N: Arithmetic>(mut cells: Vec<Cell>, cols: &[Col<N>], globals: &[u32]) -> (Vec<Cell>, Vec<Col<N>>, Vec<u32>, Vec<u32>) {
-    for c in &mut cells {
-        if let Cell::Obj(fields) = c {
-            fields.sort_by_key(|f| celeste_names::FIELD_NAMES[f.0 as usize]);
-        }
-    }
-    fn visit(t: u32, order: &mut Vec<u32>, new_id: &mut [u32]) {
-        if new_id[t as usize] == NONE {
-            new_id[t as usize] = order.len() as u32;
-            order.push(t);
-        }
-    }
-    // The live cells in discovery order, the queue of the search too.
-    let mut order: Vec<u32> = Vec::new();
-    let mut new_id = vec![NONE; cells.len()];
-    for &cell in globals.iter().filter(|&&c| c != NONE) {
-        visit(cell, &mut order, &mut new_id);
-    }
-    let mut next = 0;
-    while next < order.len() {
-        let c = order[next] as usize;
-        next += 1;
-        let mut visit = |t: u32| visit(t, &mut order, &mut new_id);
-        match &cells[c] {
-            Cell::Val => match &cols[c] {
-                Col::U(AV::Ptr(t)) => visit(*t),
-                Col::V(vs) => vs.iter().for_each(|v| if let AV::Ptr(t) = v { visit(*t) }),
-                Col::U(_) | Col::N(_) | Col::I(_) => {}
-            },
-            Cell::Obj(fields) => fields.iter().for_each(|f| visit(f.1)),
-            Cell::Arr(ts) | Cell::Clo { caps: ts, .. } => ts.iter().for_each(|&t| visit(t)),
-            Cell::Unk | Cell::Bi(_) => {}
-        }
-    }
-    let id = |t: u32| new_id[t as usize];
-    let value = |v: AV<N>| if let AV::Ptr(t) = v { AV::Ptr(id(t)) } else { v };
-    let new_cells = order
-        .iter()
-        .map(|&old| match &cells[old as usize] {
-            Cell::Obj(fields) => Cell::Obj(fields.iter().map(|&(k, t)| (k, id(t))).collect()),
-            Cell::Arr(items) => Cell::Arr(items.iter().map(|&t| id(t)).collect()),
-            Cell::Clo { f, caps } => Cell::Clo { f: *f, caps: caps.iter().map(|&t| id(t)).collect() },
-            c => c.clone(),
-        })
-        .collect();
-    let new_cols = order
-        .iter()
-        .map(|&old| match (&cells[old as usize], &cols[old as usize]) {
-            (Cell::Val, Col::U(v)) => Col::U(value(*v)),
-            (Cell::Val, Col::V(vs)) => collapse_uniform(col_of(vs.iter().map(|v| value(*v)).collect())),
-            (Cell::Val, col) => collapse_uniform(col.clone()),
-            _ => Col::U(AV::Nil),
-        })
-        .collect();
-    let new_globals = globals.iter().map(|&g| if g == NONE { NONE } else { id(g) }).collect();
-    (new_cells, new_cols, new_globals, new_id)
 }
 
 impl<N: Arithmetic> Rt2<N> {
@@ -393,29 +319,6 @@ impl<N: Arithmetic> Rt2<N> {
         Some((self.obj_field_cell(sub, names().x)?, self.obj_field_cell(sub, names().y)?))
     }
 
-    /// The block as it is, CANONICAL (`canonical_ids`; no widening), its row
-    /// keys cleared: what a key space keys (`exact::KeySpace::row_keys`,
-    /// `exact::exact_rows`).
-    pub fn canonical(&mut self) {
-        let full = |c: &Col<N>| match c {
-            Col::U(_) => true,
-            Col::V(v) => v.len() == self.width,
-            Col::N(v) => v.len() == self.width,
-            Col::I(v) => v.len() == self.width,
-        };
-        debug_assert!(self.cols.iter().all(full), "a column not at the block's width (a block decoded for some of its cells?)");
-        let (cells, cols, globals, _) = canonical_ids(self.cells().to_vec(), &self.cols, self.shape.globals());
-        self.shape = Shape::intern(cells, globals);
-        self.cols = cols;
-        self.row_keys.clear();
-    }
-
-    /// `canonical`, by value.
-    pub fn canonicalized(mut self) -> Self {
-        self.canonical();
-        self
-    }
-
     /// Keep only the given lanes (ascending) in every column and row key.
     pub fn retain_lanes(&mut self, keep: &[u32]) {
         fn pick<T: Copy>(vs: &mut Vec<T>, keep: &[u32]) {
@@ -438,12 +341,5 @@ impl<N: Arithmetic> Rt2<N> {
     /// A clone (its shape, strings and room shared).
     pub fn clone_block(&self) -> Rt2<N> {
         Rt2 { width: self.width, shape: self.shape.clone(), cols: self.cols.clone(), strings: self.strings.clone(), room: self.room, row_keys: self.row_keys.clone() }
-    }
-
-    /// The BOUNDARY: level-0 widenings (`level`'s: an exact bob stays) and the
-    /// canonical form.
-    pub fn boundary_canonicalize(&mut self, level: crate::widening::Level) {
-        self.widen_to(crate::widening::Level { bob_exact: level.bob_exact, ..crate::widening::Level::EXACT });
-        self.canonical();
     }
 }

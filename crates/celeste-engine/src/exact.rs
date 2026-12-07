@@ -871,7 +871,7 @@ impl<N: Arithmetic> KeySpace<N> {
         Ok(k)
     }
 
-    /// Every row's key of a CANONICAL block: packed where every code is in the
+    /// Every row's key of a block: packed where every code is in the
     /// dictionaries, else its exact content.
     pub fn row_keys(&self, rt2: &Rt2<N>) -> Vec<RowKey<N>> {
         let unknown;
@@ -904,7 +904,7 @@ impl<N: Arithmetic> KeySpace<N> {
             .collect()
     }
 
-    /// Every row's key of a CANONICAL block, `None` where a code is missing
+    /// Every row's key of a block, `None` where a code is missing
     /// (no state of the tree is that row).
     pub fn lookup_keys(&self, rt2: &Rt2<N>) -> Vec<Option<Key>> {
         self.row_keys(rt2)
@@ -916,7 +916,7 @@ impl<N: Arithmetic> KeySpace<N> {
             .collect()
     }
 
-    /// Add every code of the rows of `blocks` (CANONICAL) the dictionaries
+    /// Add every code of the rows of `blocks` the dictionaries
     /// lack - per field SORTED - and their shapes: frame 0's seeding.
     pub fn absorb(&mut self, blocks: &[&Rt2<N>]) -> KeyAdditions<N> {
         let mut adds = KeyAdditions::default();

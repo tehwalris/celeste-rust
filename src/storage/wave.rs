@@ -1322,16 +1322,16 @@ fn finalize_keys<N: Rem>(visited: &mut VisitedSet<N>, states: &[RouteState<N>], 
 /// (`backward::Seeds::load`, `known::Pruning::start`). Each row must decode
 /// to itself (`check_decodes`).
 pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start: HullOf<N>, s: &crate::settings::Settings) -> Result<Wave<N>> {
-    let mut canon: Vec<Rt2<N>> = blocks.iter().map(|b| b.clone_block().canonicalized()).collect();
-    let keys_added = visited.keys.absorb(&canon.iter().collect::<Vec<_>>());
-    let mut shapes: Vec<u64> = canon.iter().map(|r| r.shape_hash()).filter(|s| visited.shape_index(*s).is_none()).collect();
+    let mut blocks: Vec<Rt2<N>> = blocks.iter().map(Rt2::clone_block).collect();
+    let keys_added = visited.keys.absorb(&blocks.iter().collect::<Vec<_>>());
+    let mut shapes: Vec<u64> = blocks.iter().map(|r| r.shape_hash()).filter(|s| visited.shape_index(*s).is_none()).collect();
     shapes.sort_unstable();
     shapes.dedup();
     let numbered = shapes.into_iter().map(|h| (visited.add_shape(h), h)).collect();
     // Every row's state, checked to decode to the row; its win.
     let mut states: Vec<(Sk, bool)> = Vec::new();
     let mut skels: FxHashMap<u64, super::layer::SkelRecord<N>> = FxHashMap::default();
-    for r in canon.iter_mut() {
+    for r in blocks.iter_mut() {
         let keys: Vec<Key> = visited.keys.lookup_keys(r).into_iter().map(|k| k.expect("seeded codes")).collect();
         let cells = cells::block_cells(r)?;
         r.row_keys = keys.clone();
@@ -1373,7 +1373,7 @@ pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start
     drop(parts);
     ensure!(held == 0, "frame 0 into a visited set that held {held} of its states");
     for (h, rec) in skels {
-        next.skeletons.insert(h, std::sync::Arc::new(rec.template(canon[0].room)?));
+        next.skeletons.insert(h, std::sync::Arc::new(rec.template(blocks[0].room)?));
     }
     Ok(Wave { frontier: Frontier { new: next, hulls, old: Vec::new() }, wins, stats: Stats::default(), shapes: numbered, keys: keys_added })
 }
@@ -1415,10 +1415,9 @@ mod tests {
             Settings { room: (7, 0), loading_jank: Some(1), ..Default::default() },
         ];
         for s in cases {
-            let start = crate::engines::reference::ReferenceEngine::<Fixed>::new(&s).expect("engine").initial().expect("start").canonicalized();
+            let start = crate::engines::reference::ReferenceEngine::<Fixed>::new(&s).expect("engine").initial().expect("start");
             let mut view = start.clone_block();
             view.widen_to(crate::abstraction::Level::EXACT);
-            view.canonical();
             assert_ne!(celeste_engine::exact::exact_rows(&view), celeste_engine::exact::exact_rows(&start), "room {:?}: the start is its own view", s.room);
             let mut visited = VisitedSet::new();
             let wave = seed(&mut visited, std::slice::from_ref(&start), Hull::full(), &s).unwrap_or_else(|e| panic!("room {:?}: frame 0: {e:#}", s.room));

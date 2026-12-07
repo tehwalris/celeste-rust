@@ -278,8 +278,8 @@ code), each field's index in append-only bit runs of a 127-bit key that
 never moves as dictionaries grow. A shape needing more bits is fatal. The
 append step looks keys up read-only during a wave; a code they lack makes
 the key PROVISIONAL until the frame's end appends the new codes sorted.
-`check keys` compares every row's key with `Rt2::boundary_canonicalize`
-(`check::keys`, through the forward's one observer seam `frame::RowCheck`).
+`check keys` compares every row's key with its boundary widening's
+(`Rt2::widen_to`; `check::keys`, through the forward's one observer seam `frame::RowCheck`).
 
 The key holds NO POSITION: the position object's x/y contribute only their
 part past the cell's whole pixel (`Code::pos`). States sharing all but the

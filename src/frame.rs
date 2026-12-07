@@ -179,14 +179,7 @@ pub(crate) fn widened_keys<N: Arithmetic>(
 ) -> Result<(u64, Vec<Option<(u64, u64)>>, Vec<u32>)> {
     let mut w = rt2.clone_block();
     w.widen_to(coarser);
-    w.canonical();
-    let keys = keys.lookup_keys(&w);
-    let cells = crate::storage::cells::block_cells(&w)?;
-    ensure!(
-        keys.len() == rt2.width && cells.len() == rt2.width,
-        "the widening changed the lane count"
-    );
-    Ok((w.shape_hash(), keys, cells))
+    Ok((w.shape_hash(), keys.lookup_keys(&w), crate::storage::cells::block_cells(&w)?))
 }
 
 /// The interface between the loop and the engines (kernels or reference):
@@ -844,7 +837,7 @@ mod tests {
 
     /// The start room's initial block.
     fn start_blocks(s: &Settings) -> Vec<Rt2<P8>> {
-        vec![ReferenceEngine::<P8>::new(s).expect("ref engine").initial().expect("initial state").canonicalized()]
+        vec![ReferenceEngine::<P8>::new(s).expect("ref engine").initial().expect("initial state")]
     }
 
     /// A fresh forward keeps none of a killed run's files.

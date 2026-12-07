@@ -329,7 +329,7 @@ mod tests {
         let dir = crate::testutil::TestDir::new("reach");
         let run = crate::settings::Run::new(&s, crate::abstraction::Level::EXACT);
         let mut eng = ReferenceEngine::<Fixed>::new(&s).expect("engine");
-        let mut row = eng.initial().expect("initial").canonicalized();
+        let mut row = eng.initial().expect("initial");
         crate::frame::grow_tree(&dir, crate::frame::Grow::to(35), None, None, &run, || Ok(Box::new(crate::compiled::FrameEngine::new(&run)?)), || Ok(vec![row.clone_block()])).expect("forward");
         let tree = crate::storage::layer::Tree::<Fixed>::open(&dir, 35).expect("tree");
         let start = super::super::arcs::point(0);

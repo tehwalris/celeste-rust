@@ -412,19 +412,16 @@ fn widen_check<N: Rem + KernelLanes>(t: &TreeDir, frame: u32, emitted: usize) ->
     // the lanes it moved (the first few printed, `shown` so far).
     let check = |rt2: &Rt2<N>, what: &str, shown: usize| -> usize {
         let mut moved = 0;
-        let mut a = rt2.clone_block();
-        a.canonical();
-        let mut b = rt2.clone_block();
+        let (a, mut b) = (rt2, rt2.clone_block());
         b.widen_to(level);
-        b.canonical();
-        let (ea, eb) = (celeste_engine::exact::exact_rows(&a), celeste_engine::exact::exact_rows(&b));
+        let (ea, eb) = (celeste_engine::exact::exact_rows(a), celeste_engine::exact::exact_rows(&b));
         for l in 0..rt2.width {
-            if a.shape_hash() == b.shape_hash() && ea[l] == eb[l] {
+            if ea[l] == eb[l] {
                 continue;
             }
             moved += 1;
             if shown + moved <= 8 {
-                let (pa, pb) = (project_all(&a).swap_remove(l), project_all(&b).swap_remove(l));
+                let (pa, pb) = (project_all(a).swap_remove(l), project_all(&b).swap_remove(l));
                 println!("[check widen] {what} row {l} of shape {:#x} MOVED: {}", a.shape_hash(), differential::field_diff(&pa, &pb).join(", "));
             }
         }

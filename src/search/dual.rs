@@ -88,7 +88,7 @@ impl<X: Rem, F: Rem> Concrete for Pairs<'_, X, F> {
     }
 
     fn start(&self, (ex, ef): &mut Self::Engine) -> Result<(Pair<X, F>, bool)> {
-        Ok((Pair { fixed: Some(ex.initial()?.canonicalized()), float: ef.initial()?.canonicalized() }, false))
+        Ok((Pair { fixed: Some(ex.initial()?), float: ef.initial()? }, false))
     }
 
     fn successors(&self, (ex, ef): &mut Self::Engine, p: &Pair<X, F>, byte: u8, t: u32, _: &dyn Fn(&Key) -> bool, steps: &mut u64) -> Result<(Vec<Next<Self>>, u8)> {

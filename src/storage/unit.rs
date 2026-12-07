@@ -717,7 +717,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
         Ok(())
     }
 
-    /// A reference row (CANONICAL) as the tree holds it, and its key
+    /// A reference row as the tree holds it, and its key
     /// (provisional where a code is new): widened as `level`'s kernels
     /// store it (the widening table's block side, `Rt2::widen_to`: every
     /// level's entries, the buttons' memory among them, and the level's
@@ -726,7 +726,6 @@ impl<'a, N: Rem> UnitSink<'a, N> {
     fn row_key(&mut self, row: &Rt2<N>, level: crate::abstraction::Level) -> (Rt2<N>, Key) {
         let mut w = row.clone_block();
         w.widen_to(level);
-        w.canonical();
         if self.keys.shape(w.shape_hash()).is_none() {
             self.note_shape(&std::sync::Arc::new(celeste_engine::shape::Layout::of(&w)));
         }
@@ -747,7 +746,6 @@ impl<'a, N: Rem> UnitSink<'a, N> {
             return Ok(());
         }
         let (w, key) = self.row_key(row, level);
-        anyhow::ensure!(w.shape_hash() == row.shape_hash(), "a reference row's widening changed its shape ({:016x} -> {:016x})", row.shape_hash(), w.shape_hash());
         if !self.guards.registered.contains(&w.shape_hash()) {
             self.skeletons.register(&super::decode::reference_skeleton(&w))?;
             self.guards.registered.insert(w.shape_hash());

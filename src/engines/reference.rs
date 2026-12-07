@@ -131,7 +131,8 @@ impl<A: Arithmetic> ReferenceEngine<A> {
     }
 
     fn blocks(&self, leaves: &[State<RefDomain<A>>]) -> Result<Vec<Rt2<A>>> {
-        leaves.iter().map(|l| to_block(l, self.room())).collect()
+        use celeste_engine::stages::{time, St};
+        leaves.iter().map(|l| time(St::to_block, || to_block(l, self.room()))).collect()
     }
 
     /// One whole GAME frame: `step` once, or under the split frame
@@ -611,14 +612,7 @@ pub fn set_buttons<A: celeste_core::arith::Arithmetic>(st: &mut State<RefDomain<
 }
 
 /// A reference state as a one-lane block (no row keys) in a search from
-/// `room`, CANONICAL by construction: `block::to_rt2` makes it through
-/// `Rt2::canonical_of` (`canonical_ids` and the shape's interning) and
-/// changes only string ids after it, which `canonical_ids` does not read;
-/// and `canonical_ids` is idempotent - its objects' fields come out sorted
-/// by name, its BFS from the globals rediscovers its own numbering (every
-/// cell it keeps is reachable, children in their order), its columns come
-/// out compressed and collapsed. So `canonicalized()` on it is the identity
-/// (`a_blocks_canonical_form_is_to_blocks_own`).
+/// `room`.
 pub fn to_block<N: Arithmetic>(st: &State<RefDomain<N>>, room: &'static celeste_core::room::Room) -> Result<Rt2<N>> {
     block::to_rt2(
         st,
@@ -645,7 +639,7 @@ fn check_agreement<A: crate::transpile::garith::GraphArith>(rt2: &Rt2<A>, fn_inf
     use celeste_engine::runtime2::Col;
     for lane in 0..rt2.width {
         let reference = from_block(rt2, lane, fn_info, base)?;
-        let mut a: Rt2<A> = to_block(&reference, rt2.room)?;
+        let a: Rt2<A> = to_block(&reference, rt2.room)?;
         let mut d = Symbolic::<A>::default();
         let traced = block::from_block(&mut d, rt2, lane, fn_info, base)?;
         let g = &d.graph;
@@ -658,7 +652,7 @@ fn check_agreement<A: crate::transpile::garith::GraphArith>(rt2: &Rt2<A>, fn_inf
             Op::ConstBool(v) => Ok(AV::Bool(v)),
             ref other => bail!("lane {lane}: a traced boolean {other:?}, not a constant"),
         };
-        let mut b = to_rt2(&traced, rt2.room, num, boolean)?;
+        let b = to_rt2(&traced, rt2.room, num, boolean)?;
         let s = skeleton::<_, A>(&traced, rt2.room)?;
         let first = |x: &Rt2<A>, y: &Rt2<A>| (0..x.cells().len().max(y.cells().len())).find(|&c| x.cells().get(c) != y.cells().get(c) || x.cols.get(c) != y.cols.get(c));
         ensure!(
@@ -671,8 +665,6 @@ fn check_agreement<A: crate::transpile::garith::GraphArith>(rt2: &Rt2<A>, fn_inf
             s.cells() == a.cells() && s.shape.globals() == a.shape.globals() && pointers(&s) == pointers(&a) && s.shape_hash() == a.shape_hash(),
             "lane {lane}: the tracer's skeleton is not the reference block's shape"
         );
-        a.canonical();
-        b.canonical();
         ensure!(exact_rows(&a) == exact_rows(&b), "lane {lane}: the reference's block and the tracer's key differently");
     }
     Ok(())
@@ -730,39 +722,6 @@ mod tests {
     /// input on the buttons that run read must make the same successors,
     /// exactly. Checked for all 64 inputs at states along room (1,0)'s
     /// 99-frame exit.
-    /// `to_block`'s block is already canonical (its doc says why), so the
-    /// reference step takes it as it is: every successor along two routes
-    /// (one through objects, platforms and `rnd` forks), one input a class.
-    #[test]
-    fn a_blocks_canonical_form_is_to_blocks_own() {
-        let mut checked = 0;
-        for (settings, route) in [(crate::settings::Settings::default(), "tas/room_1_0_exit_frame_99.txt"), (crate::settings::Settings { room: (1, 2), ..Default::default() }, "tas/room_1_2_exit_frame_103.txt")] {
-            let inputs = crate::concrete::read_inputs(route).expect("the route's inputs");
-            let mut eng = ReferenceEngine::<Fixed>::new(&settings).expect("ref engine");
-            let mut row = eng.initial().expect("initial state");
-            for (f, &byte) in inputs.iter().enumerate() {
-                if f % 8 == 0 {
-                    let mut ran = crate::search::concrete::Covered::default();
-                    for b in 0..64u8 {
-                        if ran.covers(b) {
-                            continue;
-                        }
-                        let (succ, read) = eng.frame_reads(&row, b).expect("frame");
-                        ran.push(b, read);
-                        for s in succ {
-                            let c = s.clone_block().canonicalized();
-                            assert!(c.shape_hash() == s.shape_hash() && c.cols == s.cols && c.strings == s.strings, "{route} f{f} input {b}: canonicalizing to_block's block changed it");
-                            checked += 1;
-                        }
-                    }
-                }
-                let Some(next) = eng.frame(&row, byte).expect("frame").into_iter().next() else { break };
-                row = next;
-            }
-        }
-        assert!(checked > 100, "{checked} successors checked");
-    }
-
     #[test]
     fn inputs_agreeing_on_the_buttons_read_make_the_same_successors() {
         let inputs = crate::concrete::read_inputs("tas/room_1_0_exit_frame_99.txt").expect("the exit's inputs");
@@ -808,7 +767,6 @@ mod tests {
                 .map(|b| {
                     let mut w = b.clone_block();
                     w.widen_to(level);
-                    w.canonical();
                     (celeste_engine::exact::exact_rows(&w).swap_remove(0), crate::storage::cells::block_cells(&w).expect("cells")[0])
                 })
                 .collect()

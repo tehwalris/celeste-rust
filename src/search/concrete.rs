@@ -375,7 +375,7 @@ impl<N: Rem> Concrete for Single<'_, '_, N> {
     }
 
     fn start(&self, eng: &mut Self::Engine) -> Result<(Rt2<N>, u32)> {
-        let start = eng.initial()?.canonicalized();
+        let start = eng.initial()?;
         let cell = crate::storage::cells::block_cells(&start)?[0];
         Ok((start, cell))
     }
