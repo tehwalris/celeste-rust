@@ -1,6 +1,6 @@
 //! ONE DIFFERENTIAL HARNESS (the `rewrite check` group): an implementation
 //! held against an independent oracle over a sample. The sample is picked
-//! (`spread`, `stride`), each item runs in parallel with an oracle engine
+//! (`spread`), each item runs in parallel with an oracle engine
 //! per worker (`run`), an item the oracle cannot take is SKIPPED with its
 //! reason (`Ran::Skipped`: over the reference engine's path cap), the
 //! items' reports go out in item order, and the verdict is decided in one
@@ -15,17 +15,10 @@ pub enum Ran<T> {
     Skipped(String),
 }
 
-/// `n` of `len` items, evenly spaced (`k * len / n`): `check ref`'s rows,
-/// `check widen`'s emitted rows.
+/// `n` of `len` items, evenly spaced.
 pub fn spread(len: usize, n: usize) -> Vec<usize> {
     let n = n.min(len);
     (0..n).map(|k| k * len / n).collect()
-}
-
-/// `n` of `len` items, every `len / n`-th from the first: `check arcs`'
-/// records of a frame.
-pub fn stride(len: usize, n: usize) -> Vec<usize> {
-    (0..len).step_by((len / n.max(1)).max(1)).take(n).collect()
 }
 
 /// A worker's stack: the reference engine's interpreter recurses deeply
@@ -63,18 +56,11 @@ pub fn field_diff(a: &std::collections::BTreeMap<String, String>, b: &std::colle
 #[cfg(test)]
 mod tests {
     #[test]
-    fn samples_are_picked_as_the_checks_always_picked_them() {
+    fn a_check_that_disagrees_or_compared_nothing_fails() {
         assert_eq!(super::spread(10, 4), [0, 2, 5, 7]);
         assert_eq!(super::spread(3, 8), [0, 1, 2]);
-        assert_eq!(super::stride(10, 4), [0, 2, 4, 6]);
-        assert_eq!(super::stride(3, 8), [0, 1, 2]);
-        assert!(super::verdict(5, 1, || "bad".into()).is_err());
         assert!(super::verdict(5, 0, String::new).is_ok());
-    }
-
-    #[test]
-    fn a_check_that_compared_nothing_fails() {
-        let e = super::verdict(0, 0, String::new).expect_err("nothing compared passed");
-        assert!(e.to_string().contains("nothing compared"), "{e}");
+        assert!(super::verdict(5, 1, || "bad".into()).is_err());
+        assert!(super::verdict(0, 0, String::new).is_err());
     }
 }

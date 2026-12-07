@@ -13,7 +13,7 @@ use celeste_core::pico8_num::Pico8Num as P8;
 
 use super::backward::{backward, optimum, Seeds, Winning, BLOCK};
 use super::concrete::{concrete_search, inputs_text, NodeKeys, Side, Witness};
-use super::reach::{inside_w, ReachEdges};
+use super::reach::inside_w;
 use super::rem::{start_point, Rem};
 use super::result::{DualResult, LevelResult, Marks, SearchResult, Verdict};
 use crate::abstraction::Level;
@@ -358,7 +358,7 @@ impl<N: Rem> ArcPhase<N> {
         if scratch.exists() {
             std::fs::remove_dir_all(scratch)?;
         }
-        let w = backward(&seeds.store, &seeds.pairs, &seeds.wins, horizon, s.threads(), Some(scratch))?;
+        let w = backward(&seeds.store, seeds.store.pairs(), &seeds.wins, horizon, s.threads(), Some(scratch))?;
         crate::metrics::mem_phase("arc: backward");
         let tb = tb.elapsed().as_secs_f64();
         let start = w.index(seeds.start);
@@ -389,12 +389,10 @@ impl<N: Rem> ArcPhase<N> {
     /// next level's filter, and the UI's arc marks.
     fn reach(&self, threads: usize) -> Result<Vec<u32>> {
         let tr = std::time::Instant::now();
-        let mut g = ReachEdges::new(&self.seeds.store, &self.arcs.w, self.seeds.win_ids(), threads);
-        let last = inside_w(&self.arcs.w, &mut g, &self.seeds.pairs, self.arcs.start, start_point::<N>(), self.arcs.horizon, threads)?;
+        let last = inside_w(&self.seeds.store, &self.arcs.w, self.seeds.win_ids(), self.arcs.start, start_point::<N>(), self.arcs.horizon, threads)?;
         let reach_s = tr.elapsed().as_secs_f64();
-        eprintln!("[arc] reach {reach_s:.2} s ({} reached nodes' {} out-edges loaded)", g.sizes().0, g.sizes().1);
+        eprintln!("[arc] reach {reach_s:.2} s");
         super::events::record(super::events::Event::Reach(reach_s));
-        drop(g);
         crate::metrics::mem_phase("arc: reach");
         Ok(last)
     }

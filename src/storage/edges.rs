@@ -32,6 +32,11 @@ pub struct XferTable<N: Rem> {
     flushed: usize,
 }
 
+#[inline]
+fn pair_hash<N: Rem>(p: &Pair<N>) -> u64 {
+    celeste_engine::runtime2::mix64(p.0.hash() ^ p.1.hash().rotate_left(31))
+}
+
 fn xfer_path(dir: &Path) -> PathBuf {
     dir.join("xfer.bin")
 }
@@ -60,7 +65,7 @@ impl<N: Rem> XferTable<N> {
 
     #[inline]
     pub(crate) fn find(&self, p: &Pair<N>) -> Option<u32> {
-        self.index.find(N::pair_hash(p), |i| self.pairs[i as usize] == *p)
+        self.index.find(pair_hash::<N>(p), |i| self.pairs[i as usize] == *p)
     }
 
     /// `new` pairs (absent, distinct) appended, in their order.
@@ -70,8 +75,8 @@ impl<N: Rem> XferTable<N> {
             self.pairs.reserve_exact(new.len().max(self.pairs.len() / 8));
         }
         for p in new {
-            self.index.reserve(|i| N::pair_hash(&self.pairs[i as usize]));
-            let place = self.index.place(N::pair_hash(&p), |i| self.pairs[i as usize] == p);
+            self.index.reserve(|i| pair_hash::<N>(&self.pairs[i as usize]));
+            let place = self.index.place(pair_hash::<N>(&p), |i| self.pairs[i as usize] == p);
             debug_assert_eq!(place as usize, self.pairs.len(), "a new pair the table holds");
             self.pairs.push(p);
         }
@@ -353,7 +358,8 @@ impl EdgeFiles {
 /// global transfer table.
 pub struct EdgeStore<N: Rem> {
     files: EdgeFiles,
-    xfers: Vec<Pair<N>>,
+    /// Every transfer by id (`Seeds` shares it).
+    pub(crate) xfers: std::sync::Arc<Vec<Pair<N>>>,
     pub edges: u64,
     pub(crate) bytes: u64,
 }
@@ -368,7 +374,7 @@ impl<N: Rem> EdgeStore<N> {
             edges += file.head.segs.iter().map(|s| s.edges).sum::<u64>();
             bytes += file.file.len();
         }
-        let xfers = XferTable::<N>::load_pairs(dir)?;
+        let xfers = std::sync::Arc::new(XferTable::<N>::load_pairs(dir)?);
         Ok(EdgeStore { files, xfers, edges, bytes })
     }
 
@@ -380,7 +386,7 @@ impl<N: Rem> EdgeStore<N> {
         self.xfers.get(xfer as usize).copied()
     }
 
-    pub(crate) fn pairs(&self) -> &[Pair<N>] {
+    pub fn pairs(&self) -> &[Pair<N>] {
         &self.xfers
     }
 
@@ -547,8 +553,8 @@ mod tests {
     /// returned name the pairs, and the index finds them.
     #[test]
     fn a_slices_new_transfers_get_final_ids_in_value_order() {
-        let pair = |v: i32| {
-            let ax = crate::search::rem::AxisXfer { lo: 0, hi: 1 << 16, tag: 0, val: v };
+        let pair = |v: u64| {
+            let ax = crate::search::arcs::Transfer::of_key(crate::search::arcs::Seg { lo: 0, hi: 1 << 16 }, (1, v, 0));
             (ax, ax)
         };
         let mut t = XferTable::<P8>::default();

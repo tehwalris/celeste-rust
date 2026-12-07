@@ -202,8 +202,8 @@ struct Xfers<'a, N: Rem> {
     base: &'a super::edges::XferTable<N>,
     first_new: u32,
     ids: FxHashMap<Pair<N>, u32>,
-    /// Per local id its decoded transfers (the pushes').
-    pairs: Vec<crate::search::rem::Xfer<N>>,
+    /// Per local id its pair (the pushes').
+    pairs: Vec<Pair<N>>,
     cache: Vec<(crate::compiled::asm_kernel::RawWords<N>, u32)>,
     /// The worker's table of local transfers (the gather reads it), its length.
     tab: &'a std::sync::RwLock<Vec<Pair<N>>>,
@@ -250,16 +250,16 @@ impl<'a, N: Rem> Xfers<'a, N> {
         self.tab.write().expect("a transfer table").push(t);
         self.len += 1;
         self.ids.insert(t, id);
-        self.pairs.push(N::xfer(&t));
+        self.pairs.push(t);
         id
     }
 
-    /// Transfer `x`'s decoded pair (the pushes').
+    /// Transfer `x`'s pair (the pushes').
     #[inline]
-    fn get(&self, x: u32) -> crate::search::rem::Xfer<N> {
+    fn get(&self, x: u32) -> Pair<N> {
         match x.checked_sub(self.first_new) {
             Some(l) => self.pairs[l as usize],
-            None => N::xfer(&self.base.pairs[x as usize]),
+            None => self.base.pairs[x as usize],
         }
     }
 }

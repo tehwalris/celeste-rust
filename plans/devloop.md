@@ -27,7 +27,7 @@ byte-identical, or re-pins them on evidence.
   `[gate]` line, and its UI export.
 - **The float and dual gates** (t2), and the float twins' frames (t1).
 - **The differential checks against the reference engine**:
-  - t1: `check ref`, `check arcs` (and `check arcs --fault action` must fail),
+  - t1: `check ref`, `check arcs` (and `check arcs --fault` must fail),
     `check keys` and `check widen`; `keycheck-r60s`, the fixture whose keys
     hold a JOINT field (room (6,0)'s ten platforms, `shape::JOINT`), every
     row's key recomputed at the boundary;
@@ -113,7 +113,7 @@ them from its records (and refuse them as flags).
 | frame-f10, -f42n | the same in float |
 | keycheck-r10, -r42n, -f42n | `check keys`: every emitted row's key recomputed from its fields, and decoded back; every stored row's key the boundary's; the f/h/e lines against the frame pins |
 | refcheck-r10, -r42x, -f10, -f42x | `check ref`: 32 rows through the kernels and the reference engine; the converters agree |
-| arccheck-, arcfault- (r10, f10; arccheck also r42x, f42x) | `check arcs`: 32 recorded transfers against the reference; with `--fault action` it must fail |
+| arccheck-, arcfault- (r10, f10; arccheck also r42x, f42x) | `check arcs`: 32 recorded transfers against the reference; with `--fault` it must fail |
 | widen-r10, -r62h, -r42n, -f10, -f42n | `check widen`: the widening table's two sides agree on every stored row and 64 rows' emissions |
 | backward-r10arc, -f10arc | one arc backward step, W f45 of h56 |
 | replay-r42n, -f42n | `check replay`: the tree replayed from its recorded graph under its prunes (level -1: r42n) reaches exactly its states, and its frontiers by content (states, layers, hulls), at every frame |

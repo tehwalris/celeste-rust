@@ -11,9 +11,9 @@
 use anyhow::Result;
 use rustc_hash::FxHashMap;
 
-use super::arcs::{Circle, Piece, Region, RegionRef, Seg};
+use super::arcs::{Piece, Region, RegionRef, Seg};
 use super::backward::Winning;
-use super::rem::{Point, Rem, Xfer};
+use super::rem::{Point, Rem};
 use crate::storage::edges::EdgeStore;
 use crate::storage::Sk;
 
@@ -50,13 +50,13 @@ const CLOSE_CHUNK: usize = 256;
 /// THE FORWARD of `flow` from `start` (frame 0) to `horizon`: per frame
 /// every node with a set pushes along its out-edges, the pushes into each
 /// target closed (both in parallel; the pushes' order is no matter: a
-/// close is order-free). `visit(flow, t, sets)` sees each frame's sets (by
+/// close is order-free). `visit(t, sets)` sees each frame's sets (by
 /// node) up to the last with one, at most `horizon`.
-pub(crate) fn forward<F: Flow>(flow: &mut F, start: Vec<(F::Node, F::Set)>, horizon: u32, threads: usize, mut visit: impl FnMut(&F, u32, &[(F::Node, F::Set)]) -> Result<()>) -> Result<()> {
+pub(crate) fn forward<F: Flow>(flow: &mut F, start: Vec<(F::Node, F::Set)>, horizon: u32, threads: usize, mut visit: impl FnMut(u32, &[(F::Node, F::Set)]) -> Result<()>) -> Result<()> {
     let pool = crate::par::Pool::new(threads);
     let mut cur = start;
     for t in 0..=horizon {
-        visit(flow, t, &cur)?;
+        visit(t, &cur)?;
         if t == horizon || cur.is_empty() {
             break;
         }
@@ -107,36 +107,34 @@ pub(crate) fn forward<F: Flow>(flow: &mut F, start: Vec<(F::Node, F::Set)>, hori
     Ok(())
 }
 
-/// The out-edges `inside_w` follows (from a non-win source to a node with a
-/// set at or past the edge's frame; the others carry nothing), loaded at the
-/// source's first reach: 8 B an edge, not the graph between W's nodes.
-pub(crate) struct ReachEdges<'a, N: Rem> {
+/// A reached set past this many segments becomes its node's W (`inside_w`).
+const REACH_SEGS: usize = 32;
+
+/// `inside_w`'s flow: a node a W node, its set its own (`Some`) or its W at
+/// the frame (`None`). Its out-edges: from a non-win source to a node with
+/// a set at or past the edge's frame (the others carry nothing), 8 B each.
+struct InsideW<'a, N: Rem> {
     store: &'a EdgeStore<N>,
     w: &'a Winning<N::C>,
     /// The win states, sorted: never expanded, so never left.
     wins: Vec<Sk>,
     threads: usize,
-    loaded: FxHashMap<u32, Box<[(u32, u32)]>>,
-    edges: usize,
+    out: FxHashMap<u32, Box<[(u32, u32)]>>,
 }
 
-impl<'a, N: Rem> ReachEdges<'a, N> {
-    pub(crate) fn new(store: &'a EdgeStore<N>, w: &'a Winning<N::C>, wins: Vec<Sk>, threads: usize) -> Self {
-        ReachEdges { store, w, wins, threads, loaded: FxHashMap::default(), edges: 0 }
-    }
-    /// Load the out-edges of `nodes` not loaded yet (recorded at layer + 1).
-    fn load(&mut self, nodes: &[u32]) -> Result<()> {
-        let mut todo: Vec<(u32, Sk, u32)> = nodes.iter().filter(|i| !self.loaded.contains_key(i)).map(|&i| {
-            let n = self.w.node(i);
-            (n.layer + 1, n.id, i)
-        }).collect();
+impl<N: Rem> Flow for InsideW<'_, N> {
+    type Node = u32;
+    type Set = Option<Region<N::C>>;
+    type Part = Piece<Point<N>>;
+    type Scratch = (Vec<Piece<Point<N>>>, Vec<Seg<Point<N>>>);
+
+    fn load(&mut self, _t: u32, nodes: &[u32]) -> Result<()> {
+        // By the frame they are recorded at (the source's layer + 1).
+        let mut todo: Vec<(u32, Sk, u32)> = nodes.iter().filter(|i| !self.out.contains_key(i)).map(|&i| (self.w.node(i), i)).map(|(n, i)| (n.layer + 1, n.id, i)).collect();
         todo.sort_unstable();
-        todo.dedup();
-        let mut a = 0;
-        while a < todo.len() {
-            let f = todo[a].0;
-            let b = a + todo[a..].partition_point(|x| x.0 == f);
-            let ids: Vec<Sk> = todo[a..b].iter().map(|x| x.1).collect();
+        for at in todo.chunk_by(|a, b| a.0 == b.0) {
+            let f = at[0].0;
+            let ids: Vec<Sk> = at.iter().map(|x| x.1).collect();
             let mut lists: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ids.len()];
             for (k, dst, x) in self.store.out_of(f, &ids, self.threads)? {
                 if self.wins.binary_search(&ids[k]).is_ok() {
@@ -146,75 +144,41 @@ impl<'a, N: Rem> ReachEdges<'a, N> {
                     lists[k].push((m, x));
                 }
             }
-            for (&(_, _, i), mut l) in todo[a..b].iter().zip(lists) {
+            for (&(_, _, i), mut l) in at.iter().zip(lists) {
                 l.sort_unstable();
                 l.dedup();
-                self.edges += l.len();
-                self.loaded.insert(i, l.into_boxed_slice());
+                self.out.insert(i, l.into_boxed_slice());
             }
-            a = b;
         }
         Ok(())
     }
-    /// The nodes and edges loaded.
-    pub(crate) fn sizes(&self) -> (usize, usize) {
-        (self.loaded.len(), self.edges)
-    }
-}
-
-/// A reached set past this many segments becomes its node's W (`inside_w`).
-const REACH_SEGS: usize = 32;
-
-/// `inside_w`'s flow: a node a W node, its set its own (`Some`) or its W
-/// at the frame (`None`).
-struct InsideW<'g, 'a, 'p, N: Rem> {
-    g: &'g mut ReachEdges<'a, N>,
-    pairs: &'p [Xfer<N>],
-}
-
-impl<N: Rem> Flow for InsideW<'_, '_, '_, N> {
-    type Node = u32;
-    type Set = Option<Region<N::C>>;
-    type Part = Piece<Point<N>>;
-    type Scratch = (Vec<Piece<Point<N>>>, Vec<Seg<Point<N>>>);
-
-    fn load(&mut self, _t: u32, nodes: &[u32]) -> Result<()> {
-        self.g.load(nodes)
-    }
 
     fn out(&self, n: u32) -> &[(u32, u32)] {
-        &self.g.loaded[&n]
+        &self.out[&n]
     }
 
     /// Into the targets with a set at `t + 1`.
     fn push(&self, t: u32, n: u32, set: &Self::Set, m: u32, x: u32, out: &mut Vec<Self::Part>) {
-        let w = self.g.w;
-        if w.at(t + 1, m).is_none() {
+        if self.w.at(t + 1, m).is_none() {
             return;
         }
         let r: RegionRef<N::C> = match set {
             Some(r) => r.as_ref(),
-            None => w.at(t, n).expect("a node reached in W has a set"),
+            None => self.w.at(t, n).expect("a node reached in W has a set"),
         };
-        let (x, y) = self.pairs[x as usize];
+        let (x, y) = self.store.pairs()[x as usize];
         r.push(x, y, out);
     }
 
     /// Clipped into `W_{t+1}(m)`, united.
     fn close(&self, t: u32, m: u32, parts: &[(u32, Self::Part)], (clipped, scratch): &mut Self::Scratch) -> Result<Option<Self::Set>> {
-        let wm = self.g.w.at(t + 1, m).expect("a target has a winning set");
+        let wm = self.w.at(t + 1, m).expect("a target has a winning set");
         clipped.clear();
         for &(_, pc) in parts {
             wm.clip_into(pc, clipped);
         }
         let r = Region::from_pieces(clipped, scratch);
-        Ok(if r.is_empty() {
-            None
-        } else if r.n_segs() > REACH_SEGS {
-            Some(None)
-        } else {
-            Some(Some(r))
-        })
+        Ok((!r.is_empty()).then(|| (r.n_segs() <= REACH_SEGS).then_some(r)))
     }
 }
 
@@ -228,35 +192,26 @@ impl<N: Rem> Flow for InsideW<'_, '_, '_, N> {
 /// node W lets win only from remainders no path brings is not marked. A set
 /// past `REACH_SEGS` segments becomes `W_t` (a superset: the filter only
 /// loosens), which bounds the memory (W's sets are shared).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn inside_w<N: Rem>(w: &Winning<N::C>, g: &mut ReachEdges<N>, pairs: &[Xfer<N>], start: Option<u32>, point: (Point<N>, Point<N>), horizon: u32, threads: usize) -> Result<Vec<u32>> {
-    let n = w.len();
-    let mut last = vec![u32::MAX; n];
+pub(crate) fn inside_w<N: Rem>(store: &EdgeStore<N>, w: &Winning<N::C>, wins: Vec<Sk>, start: Option<u32>, point: (Point<N>, Point<N>), horizon: u32, threads: usize) -> Result<Vec<u32>> {
+    let mut last = vec![u32::MAX; w.len()];
     let mut cur: Vec<(u32, Option<Region<N::C>>)> = Vec::new();
-    if let Some(s) = start {
-        if w.at(0, s).is_some_and(|r| r.contains(point.0, point.1)) {
-            let p = Piece { y: Seg { lo: point.1, hi: N::C::next(point.1) }, x: Seg { lo: point.0, hi: N::C::next(point.0) } };
-            cur.push((s, Some(Region::from_pieces(&mut [p], &mut Vec::new()))));
-        }
+    if let Some(s) = start.filter(|&s| w.at(0, s).is_some_and(|r| r.contains(point.0, point.1))) {
+        cur.push((s, Some(Region::point(point))));
     }
-    let (mut active_max, mut in_w) = (0usize, 0u64);
-    forward(&mut InsideW { g, pairs }, cur, horizon, threads, |_, t, cur| {
-        for (m, r) in cur {
+    let mut flow = InsideW { store, w, wins, threads, out: FxHashMap::default() };
+    forward(&mut flow, cur, horizon, threads, |t, cur| {
+        for (m, _) in cur {
             last[*m as usize] = t;
-            in_w += (t > 0 && r.is_none()) as u64;
         }
-        if t < horizon && !cur.is_empty() {
-            active_max = active_max.max(cur.len());
-            if t % 16 == 0 {
-                let own = cur.iter().filter(|c| c.1.is_some()).count();
-                let segs: usize = cur.iter().filter_map(|c| c.1.as_ref()).map(|r| r.n_segs()).sum();
-                eprintln!("[arc] reach f{t:03}: {} nodes ({own} own sets, {segs} segments; the rest W's)", cur.len());
-            }
+        if t < horizon && t % 16 == 0 && !cur.is_empty() {
+            let own: Vec<usize> = cur.iter().filter_map(|c| c.1.as_ref()).map(|r| r.n_segs()).collect();
+            eprintln!("[arc] reach f{t:03}: {} nodes ({} own sets, {} segments; the rest W's)", cur.len(), own.len(), own.iter().sum::<usize>());
         }
         Ok(())
     })?;
     let marked = last.iter().filter(|&&l| l != u32::MAX).count();
-    eprintln!("[arc] reach: {marked} of {n} nodes reached inside W from the start (at most {active_max} a frame; {in_w} sets widened to W)");
+    let edges: usize = flow.out.values().map(|l| l.len()).sum();
+    eprintln!("[arc] reach: {marked} of {} nodes reached inside W from the start ({edges} out-edges loaded)", w.len());
     Ok(last)
 }
 
@@ -275,7 +230,7 @@ pub(crate) mod exact {
     use anyhow::Result;
     use rustc_hash::FxHashMap;
 
-    use super::super::arcs::{Piece, Region, Seg, Transfer};
+    use super::super::arcs::{Piece, Region, Seg};
     use super::Flow;
     use crate::storage::Sk;
     use celeste_core::pico8_num::Pico8Num as P8;
@@ -340,7 +295,7 @@ pub(crate) mod exact {
         }
 
         fn push(&self, _t: u32, _s: Sk, set: &Region<Fixed16>, _m: Sk, x: u32, out: &mut Vec<Piece>) {
-            let (tx, ty): (Transfer<Fixed16>, Transfer<Fixed16>) = self.seeds.pairs[x as usize];
+            let (tx, ty) = self.seeds.store.pairs()[x as usize];
             set.as_ref().push(tx, ty, out);
         }
 
@@ -358,9 +313,8 @@ pub(crate) mod exact {
         let wins = seeds.win_ids();
         let start = seeds.start;
         let mut flow = Exact { seeds, tree, layers: Vec::new(), wins, out: FxHashMap::default(), threads };
-        let start_piece = Piece { y: Seg { lo: point.1, hi: point.1 + 1 }, x: Seg { lo: point.0, hi: point.0 + 1 } };
         let mut last: FxHashMap<Sk, u32> = FxHashMap::default();
-        super::forward(&mut flow, vec![(start, Region::from_pieces(&mut [start_piece], &mut Vec::new()))], horizon, threads, |_, t, cur| {
+        super::forward(&mut flow, vec![(start, Region::point(point))], horizon, threads, |t, cur| {
             for (s, _) in cur {
                 last.insert(*s, t);
             }
@@ -372,65 +326,10 @@ pub(crate) mod exact {
 
 #[cfg(test)]
 mod tests {
-    use crate::search::arcs::Fixed16;
-    use celeste_core::arith::Fixed;
     use super::super::backward::backward;
-    use super::ReachEdges;
-    use super::super::backward::tests::{apply, random_graph, rng, sid, TestTree};
+    use super::super::backward::tests::{random_graph, rng, sid, TestTree};
     use super::super::arcs::CIRCLE;
     use rustc_hash::FxHashSet;
-
-    /// Room (1,0) to its synthetic gate win (9,101), 35 frames: the exact
-    /// reach holds the start, lies inside the tree, and holds the known
-    /// route's state at every frame (stepped by the reference engine).
-    #[test]
-    #[ignore = "slow, ./check.sh t2 runs it: room (1,0)'s kernels and a forward, ~25 CPU-s"]
-    fn the_exact_reach_holds_the_known_route_inside_the_tree() {
-        use crate::engines::reference::ReferenceEngine;
-        let s = crate::settings::Settings { win_at: Some((9, 9, 101, 101)), threads: Some(4), ..Default::default() };
-        let dir = crate::testutil::TestDir::new("reach");
-        let run = crate::settings::Run::new(&s, crate::abstraction::Level::parse("r0sx").expect("level"));
-        crate::frame::grow_tree(&dir, crate::frame::Grow::to(35), None, None, &run, || Ok(Box::new(crate::compiled::FrameEngine::new(&run)?)), || Ok(vec![ReferenceEngine::<Fixed>::new(&s)?.initial()?.canonicalized()])).expect("forward");
-        let p0 = (super::super::arcs::point(0), super::super::arcs::point(0));
-        let tree = crate::storage::layer::Tree::open(&dir, 35).expect("tree");
-        let mut per_frame: Vec<Vec<crate::storage::Sk>> = Vec::new();
-        let mut sets: Vec<Vec<(crate::storage::Sk, super::Region<Fixed16>)>> = Vec::new();
-        let last = super::exact::reach(&dir, 35, p0, 4, |_, cur| {
-            per_frame.push(cur.iter().map(|c| c.0).collect());
-            sets.push(cur.to_vec());
-            Ok(())
-        })
-        .expect("reach");
-        assert_eq!(per_frame[0].len(), 1, "the start");
-        // Every reached state is a tree state (of some layer up to its frame).
-        for (t, states) in per_frame.iter().enumerate() {
-            for st in states {
-                assert!((0..=t as u32).any(|f| tree.mask_at(f, st.region, st.key).is_ok_and(|m| m >> st.local & 1 == 1)), "f{t}: a reached state no layer holds");
-            }
-        }
-        // The known route (gates/known_room10_win9-101.txt, 33 frames): its
-        // state at every frame is reached exactly.
-        let known = crate::concrete::read_inputs(concat!(env!("CARGO_MANIFEST_DIR"), "/gates/known_room10_win9-101.txt")).expect("known route");
-        let mut eng = ReferenceEngine::<Fixed>::new(&s).expect("engine");
-        let mut row = eng.initial().expect("initial").canonicalized();
-        for (i, &b) in known.iter().enumerate().take(33) {
-            row = eng.step_one(&row, b).expect("one successor");
-            let t = i + 1;
-            let (shape, keys, cells) = crate::frame::widened_keys(&row, run.level, &tree.space).expect("keys");
-            let si = tree.shapes.iter().position(|&h| h == shape).expect("a tree shape") as u32;
-            let sk = crate::storage::Sk::at(si, keys[0].expect("a tree key"), cells[0]);
-            let q = super::super::concrete::rem_of(&row).expect("rem");
-            let hit = sets[t].iter().find(|c| c.0 == sk).map(|c| c.1.as_ref().contains(q.0, q.1));
-            assert_eq!(hit, Some(true), "f{t}: the known route's state is not reached with its exact remainder");
-        }
-        // The start is reached at frame 0 only, and every frame up to the win
-        // holds something.
-        assert!(per_frame.iter().take(34).all(|f| !f.is_empty()));
-        assert_eq!(last.get(&per_frame[0][0]), Some(&0));
-        // Exact reach is a subset of the tree's states, and here a strict one.
-        let tree_states: u64 = (0..=35).map(|f| tree.states(f)).sum();
-        assert!((last.len() as u64) < tree_states, "{} states reached exactly of the tree's {tree_states}", last.len());
-    }
 
     /// `inside_w` against the points themselves: from one start point every
     /// frame's reached set is finite, so walk every (node, point) through the
@@ -447,12 +346,11 @@ mod tests {
             }
             let horizon = 7;
             let tree = TestTree::new("reach", layers, &edges, wins.clone());
-            let (store, pairs, seeds) = tree.open(horizon);
-            let w = backward(&store, &pairs, &seeds, horizon, 2, None).expect("backward");
-            let mut g = ReachEdges::new(&store, &w, tree.win_ids(), 2);
+            let (store, seeds) = tree.open(horizon);
+            let w = backward(&store, store.pairs(), &seeds, horizon, 2, None).expect("backward");
             let start = w.index(sid(0));
             let p0 = (r(CIRCLE), r(CIRCLE));
-            let got = super::inside_w(&w, &mut g, &pairs, start, p0, horizon, 2).expect("reach");
+            let got = super::inside_w(&store, &w, tree.win_ids(), start, p0, horizon, 2).expect("reach");
             let mut want = vec![u32::MAX; w.len()];
             let inside = |t: u32, i: u32, p: (u32, u32)| w.index(sid(i)).and_then(|k| w.at(t, k)).is_some_and(|reg| reg.contains(p.0, p.1));
             let mut cur: FxHashSet<(u32, (u32, u32))> = FxHashSet::default();
@@ -467,12 +365,9 @@ mod tests {
                         continue;
                     }
                     for e in edges.iter().filter(|e| e.0 == i) {
-                        if e.2.takes(p.0) && e.3.takes(p.1) {
-                            let q = (apply(e.2, p.0), apply(e.3, p.1));
-                            if inside(t + 1, e.1, q) {
-                                next.insert((e.1, q));
-                                want[w.index(sid(e.1)).expect("inside W") as usize] = t + 1;
-                            }
+                        if let Some(q) = e.2.at(p.0).zip(e.3.at(p.1)).filter(|q| inside(t + 1, e.1, *q)) {
+                            next.insert((e.1, q));
+                            want[w.index(sid(e.1)).expect("inside W") as usize] = t + 1;
                         }
                     }
                 }

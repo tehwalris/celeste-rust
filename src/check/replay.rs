@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::prune::TreeL1;
 use crate::search::reach::Flow;
-use crate::search::rem::{Rem, Xfer};
+use crate::search::rem::Rem;
 use crate::storage::edges::EdgeStore;
 use crate::storage::hulls::Grown;
 use crate::storage::layer::Tree;
@@ -51,7 +51,6 @@ pub struct Frame {
 struct Replay<'a, N: Rem> {
     store: &'a EdgeStore<N>,
     tree: &'a Tree<N>,
-    xfers: Vec<Xfer<N>>,
     l1: Option<TreeL1>,
     threads: usize,
     hulls: FxHashMap<Sk, (HullOf<N>, u32)>,
@@ -96,7 +95,7 @@ impl<N: Rem> Flow for Replay<'_, N> {
             return;
         }
         let mut acc = AccOf::<N>::default();
-        if hull.push(&self.xfers[x as usize], &mut acc) {
+        if hull.push(&self.store.pairs()[x as usize], &mut acc) {
             out.push(acc);
         }
     }
@@ -148,12 +147,10 @@ pub fn replay<N: Rem>(dir: &std::path::Path, to: u32, threads: usize) -> Result<
     for f in 1..=to {
         ensure!(store.has_frame(f), "{}: no recorded edges at frame {f}", dir.display());
     }
-    let xfers: Vec<Xfer<N>> = store.pairs().iter().map(N::xfer).collect();
     let n = to as usize + 2;
     let mut flow = Replay {
         store: &store,
         tree: &tree,
-        xfers,
         l1: TreeL1::read(dir)?,
         threads,
         hulls: FxHashMap::default(),
@@ -165,7 +162,7 @@ pub fn replay<N: Rem>(dir: &std::path::Path, to: u32, threads: usize) -> Result<
     };
     let starts: Vec<(Sk, HullOf<N>)> = tree.layer(0, None, threads)?.states_iter().map(|s| (s, start)).collect();
     flow.made(0, &starts);
-    crate::search::reach::forward(&mut flow, starts, to, threads, |_, _, _| Ok(()))?;
+    crate::search::reach::forward(&mut flow, starts, to, threads, |_, _| Ok(()))?;
     if let Some(e) = flow.error.take() {
         return Err(e);
     }

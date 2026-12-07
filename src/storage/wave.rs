@@ -1049,7 +1049,7 @@ fn run_repush<N: Rem>(sh: &Shared<N>, u: u32, li: usize, frame: u32, segs: &[(u3
                         edges += 1;
                         let [hull, was] = layer.hulls[first as usize + (grown & ((1u64 << s_local) - 1)).count_ones() as usize];
                         let acc = cache.get(hull, was, group.x, |a| {
-                            hull.push_grown(&was, &N::xfer(&base.pairs[group.x as usize]), a);
+                            hull.push_grown(&was, &base.pairs[group.x as usize], a);
                         });
                         if acc.is_empty() {
                             continue;

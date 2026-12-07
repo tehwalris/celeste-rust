@@ -25,7 +25,7 @@
 //! code. Only `A::Rounds`, `A::MaxRound` and the walls do (unpinned).
 
 use super::arcs::{region_hash, Circle, Interner, Region, RegionArena, RegionRef};
-use super::rem::{Rem, Xfer};
+use super::rem::{Pair, Rem};
 use crate::storage::codec::{get_sk, get_varint, put_sk, put_varint};
 use crate::storage::edges::EdgeStore;
 use crate::storage::scratch::Words;
@@ -399,7 +399,7 @@ fn seek<A, B>(v: &[((u64, u64), A, B)], j: usize, k: (u64, u64)) -> usize {
 
 /// BACKWARD: `W_t` for `t = horizon` down to 0 from the win states `wins`
 /// (id, layer); with `spill`, scratch files go there.
-pub(crate) fn backward<N: Rem>(store: &EdgeStore<N>, pairs: &[Xfer<N>], wins: &[(Sk, u32)], horizon: u32, threads: usize, spill: Option<&std::path::Path>) -> anyhow::Result<Winning<N::C>> {
+pub(crate) fn backward<N: Rem>(store: &EdgeStore<N>, pairs: &[Pair<N>], wins: &[(Sk, u32)], horizon: u32, threads: usize, spill: Option<&std::path::Path>) -> anyhow::Result<Winning<N::C>> {
     let mut b = Backward::new(store, pairs, wins, horizon, threads);
     if let Some(dir) = spill {
         b = b.spill_to(dir)?;
@@ -415,7 +415,7 @@ pub struct Backward<'a, N: Rem> {
     store: &'a EdgeStore<N>,
     /// Per target region the first frame with edges into it.
     first: FxHashMap<u32, u32>,
-    pairs: &'a [Xfer<N>],
+    pairs: &'a [Pair<N>],
     horizon: u32,
     threads: usize,
     /// The ARENA of sets, equal sets once. Index 0: the whole torus.
@@ -440,7 +440,7 @@ pub struct Backward<'a, N: Rem> {
 
 impl<'a, N: Rem> Backward<'a, N> {
     /// `W_horizon`: the win nodes present by the horizon.
-    pub fn new(store: &'a EdgeStore<N>, pairs: &'a [Xfer<N>], wins: &[(Sk, u32)], horizon: u32, threads: usize) -> Self {
+    pub fn new(store: &'a EdgeStore<N>, pairs: &'a [Pair<N>], wins: &[(Sk, u32)], horizon: u32, threads: usize) -> Self {
         assert!(horizon < WIN as u32, "a horizon past {WIN}");
         let mut sets = Interner::default();
         assert_eq!(sets.intern(Region::<N::C>::full().as_ref()), 0, "the whole torus is set 0");
@@ -983,8 +983,8 @@ pub struct Seeds<N: Rem> {
     pub(crate) start: Sk,
     pub wins: Vec<(Sk, u32)>,
     pub store: EdgeStore<N>,
-    /// The transfer table, decoded.
-    pub pairs: Vec<Xfer<N>>,
+    /// The store's transfers, by id.
+    pub pairs: std::sync::Arc<Vec<Pair<N>>>,
     /// The tree's shapes by index, and its key space.
     pub(crate) shapes: Vec<u64>,
     pub space: celeste_engine::exact::KeySpace<N>,
@@ -1007,8 +1007,7 @@ impl<N: Rem> Seeds<N> {
             let rows = tree.states(f);
             anyhow::ensure!(rows == 0 || store.has_frame(f), "{}: no edges for f{f}, which kept {rows} states", dir.display());
         }
-        let pairs = store.pairs().iter().map(N::xfer).collect();
-        Ok(Seeds { start, wins, store, pairs, shapes: tree.shapes, space: tree.space })
+        Ok(Seeds { start, wins, pairs: store.xfers.clone(), store, shapes: tree.shapes, space: tree.space })
     }
 
     /// The win states, sorted.
@@ -1030,7 +1029,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::search::arcs::Fixed16;
     use celeste_core::arith::Fixed;
-    use crate::search::rem::{AxisXfer, Pair};
     use crate::search::arcs::{point, Act, Seg, Transfer, CIRCLE};
 
     /// `seek` is the linear walk: from every start and for every key, over
@@ -1057,26 +1055,9 @@ pub(crate) mod tests {
         move |m| ((crate::testutil::lcg(&mut s) >> 33) as u32) % m
     }
 
-    /// A transfer's image of a point of its guard.
-    pub(crate) fn apply(t: Transfer<Fixed16>, p: u32) -> u32 {
-        match t.act {
-            Act::Mono(d) => (p as i64 + d as i64) as u32,
-            Act::Const(c) => c,
-        }
-    }
-
     /// Node `k`'s state (increasing in `k`, across regions and keys).
     pub(crate) fn sid(k: u32) -> Sk {
         Sk { region: 1 + (k >> 6), key: (0, ((k >> 3) & 7) as u64), local: (k & 7) as u8 }
-    }
-
-    /// A transfer as the tree's table stores it (a translation as the
-    /// rotation it is mod 1).
-    pub(crate) fn axis(t: Transfer<Fixed16>) -> AxisXfer {
-        match t.act {
-            Act::Mono(d) => AxisXfer { lo: t.guard.lo, hi: t.guard.hi, tag: 0, val: d.rem_euclid(CIRCLE as i32) },
-            Act::Const(c) => AxisXfer { lo: t.guard.lo, hi: t.guard.hi, tag: 1, val: c as i32 },
-        }
     }
 
     /// A graph over nodes `0..` with `layers` (node 0 the start, layer 0)
@@ -1094,7 +1075,7 @@ pub(crate) mod tests {
             use std::sync::atomic::{AtomicU32, Ordering};
             static SEQ: AtomicU32 = AtomicU32::new(0);
             let dir = crate::testutil::TestDir::new(&format!("arcdp-{name}-{}", SEQ.fetch_add(1, Ordering::Relaxed)));
-            let mut pairs: Vec<Pair<celeste_core::pico8_num::Pico8Num>> = edges.iter().map(|e| (axis(e.2), axis(e.3))).collect();
+            let mut pairs: Vec<Pair<Fixed>> = edges.iter().map(|e| (e.2, e.3)).collect();
             pairs.sort_unstable();
             pairs.dedup();
             let mut frames: std::collections::BTreeMap<u32, Vec<(Sk, Sk, u32)>> = Default::default();
@@ -1103,7 +1084,7 @@ pub(crate) mod tests {
                     continue;
                 }
                 assert!(layers[b as usize] <= layers[a as usize] + 1, "an edge into a later layer");
-                let k = pairs.binary_search(&(axis(x), axis(y))).expect("listed") as u32;
+                let k = pairs.binary_search(&(x, y)).expect("listed") as u32;
                 frames.entry(layers[a as usize] + 1).or_default().push((sid(a), sid(b), k));
             }
             let frames: Vec<(u32, Vec<(Sk, Sk, u32)>)> = frames.into_iter().collect();
@@ -1111,12 +1092,11 @@ pub(crate) mod tests {
             TestTree { dir, layers, wins }
         }
 
-        /// The store up to `horizon`, its transfers, and its win seeds.
-        pub(crate) fn open(&self, horizon: u32) -> (EdgeStore<Fixed>, Vec<(Transfer<Fixed16>, Transfer<Fixed16>)>, Vec<(Sk, u32)>) {
-            let store = EdgeStore::<celeste_core::pico8_num::Pico8Num>::open(&self.dir, horizon).expect("open");
-            let pairs = store.pairs().iter().map(<celeste_core::pico8_num::Pico8Num as Rem>::xfer).collect();
+        /// The store up to `horizon`, and its win seeds.
+        pub(crate) fn open(&self, horizon: u32) -> (EdgeStore<Fixed>, Vec<(Sk, u32)>) {
+            let store = EdgeStore::open(&self.dir, horizon).expect("open");
             let wins = self.wins.iter().map(|&k| (sid(k), self.layers[k as usize])).collect();
-            (store, pairs, wins)
+            (store, wins)
         }
 
         pub(crate) fn win_ids(&self) -> Vec<Sk> {
@@ -1206,8 +1186,8 @@ pub(crate) mod tests {
         let still = Transfer { guard: Seg { lo: 0, hi: 1 << 16 }, act: Act::Mono(0) };
         let tree = TestTree::new("corridor", vec![0, 1], &[(0, 0, below, still), (0, 1, above, still)], vec![1]);
         let opt = |h: u32, rem: i32| {
-            let (store, pairs, wins) = tree.open(h);
-            let w = backward(&store, &pairs, &wins, h, 2, None).expect("backward");
+            let (store, wins) = tree.open(h);
+            let w = backward(&store, store.pairs(), &wins, h, 2, None).expect("backward");
             optimum(&w, w.index(sid(0)), (point(rem), point(0)), h)
         };
         // rem -0.1 + 0.6 crosses at once: a win at frame 1.
@@ -1232,16 +1212,16 @@ pub(crate) mod tests {
             let horizon = 4 + r(6);
             let want = definition(&layers, &edges, &wins, horizon);
             let tree = TestTree::new("def", layers.clone(), &edges, wins.clone());
-            let (store, pairs, seeds) = tree.open(horizon);
+            let (store, seeds) = tree.open(horizon);
             // Rounds of a few in-edges, a target at a time: the step's
             // sets folded round by round.
-            let mut b = Backward::new(&store, &pairs, &seeds, horizon, 2).with_rounds(1 + r(4) as usize);
+            let mut b = Backward::new(&store, store.pairs(), &seeds, horizon, 2).with_rounds(1 + r(4) as usize);
             for t in (0..horizon).rev() {
                 b.step(t).expect("a step");
             }
             let w = b.finish().expect("backward");
             let spilled = tree.dir.join("spill");
-            assert_eq!(w.len(), backward(&store, &pairs, &seeds, horizon, 2, Some(&spilled)).expect("backward").len(), "rounds or not, spilled or not, the same support");
+            assert_eq!(w.len(), backward(&store, store.pairs(), &seeds, horizon, 2, Some(&spilled)).expect("backward").len(), "rounds or not, spilled or not, the same support");
             assert!(!spilled.exists(), "the scratch files are gone once mapped");
             for i in 0..n {
                 let node = w.index(sid(i));
@@ -1272,8 +1252,8 @@ pub(crate) mod tests {
             let tree = TestTree::new("opt", layers, &edges, wins);
             let ws: Vec<Winning<Fixed16>> = (0..=horizon)
                 .map(|h| {
-                    let (store, pairs, seeds) = tree.open(h);
-                    backward(&store, &pairs, &seeds, h, 2, None).expect("backward")
+                    let (store, seeds) = tree.open(h);
+                    backward(&store, store.pairs(), &seeds, h, 2, None).expect("backward")
                 })
                 .collect();
             let w = &ws[horizon as usize];
