@@ -1,8 +1,10 @@
-// The room at a frame: our run as the game drew it, the database's player as a
-// gray ghost, and what the search tried.
+// The room at a frame, as the sheets its card is cut from: the far rock, the
+// ground, the game's things, our player, the database's as a gray ghost.
 
-import type { Heat, Replay, Site } from "./data.ts";
-import { CLEAR, COLOURS, SIDE, Screen, bytes, parse, type Call } from "./screen.ts";
+import type { Run, Site } from "./data.ts";
+import type { Sheet } from "./diorama.ts";
+import { swatch, type Papers } from "./paper.ts";
+import { CLEAR, COLOURS, SIDE, Screen, parse, type Call } from "./screen.ts";
 
 /** A frozen frame draws nothing: the one before stays. */
 const held = (draws: string[]): Call[][] => {
@@ -10,88 +12,86 @@ const held = (draws: string[]): Call[][] => {
   return draws.map((d) => (d ? (last = parse(d)) : last));
 };
 
-/** The game's clouds and snow, which it scatters at random and the replay
- *  leaves out: the same ones every time, so that any frame can be drawn. */
-const random = (i: number) => Math.abs(Math.sin(i * 12.9898) * 43758.5453) % 1;
-const clouds = (f: number, pink: boolean): Call[] =>
-  Array.from({ length: 17 }, (_, i) => {
-    const w = 32 + 32 * random(i);
-    const x = Math.floor((random(i + 20) * 128 + (1 + 4 * random(i + 40)) * f) % (128 + w)) - Math.floor(w);
-    const y = Math.floor(random(i + 60) * 120);
-    return ["r", x, y, x + Math.floor(w), y + Math.floor(4 + (1 - w / 64) * 12), pink ? 14 : 1];
-  });
-const snow = (f: number): Call[] =>
-  Array.from({ length: 25 }, (_, i) => {
-    const speed = 0.25 + 5 * random(i + 80);
-    const x = Math.floor((random(i + 110) * 132 + speed * f) % 132) - 4;
-    const y = Math.floor(random(i + 140) * 128 + 3 * Math.sin(speed * f * 0.05 + i));
-    const size = random(i + 170) > 0.8 ? 1 : 0;
-    return ["r", x, y, x + size, y + size, 6 + (i % 2)];
-  });
+export interface Frame {
+  objects: Sheet;
+  player: Sheet;
+  ghost: Sheet;
+  /** All that stands at the front. */
+  front: Sheet;
+}
 
-const [BLUE, ORANGE] = [COLOURS[12], COLOURS[9]];
+/** A frame's calls that draw its player, and the rest. */
+function part(calls: Call[]): { player: Call[]; rest: Call[] } {
+  const [a, b] = ["<", ">"].map((m) => calls.findIndex((c) => c[0] === m));
+  return a < 0 ? { player: [], rest: calls } : { player: calls.slice(a + 1, b), rest: [...calls.slice(0, a), ...calls.slice(b + 1)] };
+}
 
 export class Picture {
-  /** The frame both runs are out of the room. */
+  /** The frame the run is out of the room, and the other is too. */
   readonly end: number;
-  private readonly ours: { all: Call[]; room: Call[]; player: Call[] }[];
-  private readonly theirs: Call[][];
-  private readonly layers: { all: Screen; player: Screen; ghost: Screen };
-  private heat: { reached: Uint8Array; pace: Uint8Array } | null = null;
-  private readonly onPace = new Uint8Array(SIDE * SIDE);
+  readonly far: Sheet;
+  readonly ground: Sheet;
+  /** Where its player is, frame by frame: its sprite's middle. */
+  readonly path: [number, number][] = [];
+  private readonly run: ReturnType<typeof part>[];
+  private readonly ghost: Call[][];
+  private readonly screen: Screen;
 
-  constructor(site: Site, level: number, replay: Replay) {
-    this.ours = held(replay.ours.draws).map((all) => {
-      const [a, b] = ["<", ">"].map((m) => Math.max(0, all.findIndex((c) => c[0] === m)));
-      return { all, room: [...all.slice(0, a), ...all.slice(b)], player: all.slice(a, b) };
-    });
-    this.theirs = held(replay.record?.draws ?? []);
-    this.end = Math.max(this.ours.length, this.theirs.length);
-    const screen = () => new Screen(site.art, site.rooms[level - 1]);
-    this.layers = { all: screen(), player: screen(), ghost: screen() };
+  /** `run`, and `other` as its ghost. */
+  constructor(site: Site, level: number, papers: Papers, run: Run, other: Run | null) {
+    this.screen = new Screen(site.art, site.rooms[level - 1]);
+    this.run = held(run.draws).map(part);
+    for (const { player } of this.run) {
+      const body = player.findLast((c) => c[0] === "s");
+      this.path.push(body ? [body[2] + 4, body[3] + 4] : (this.path.at(-1) ?? [0, 0]));
+    }
+    // (The database's run is told by its player's calls alone.)
+    this.ghost = held(other?.draws ?? []).map((calls) => (calls[0]?.[0] === "r" ? part(calls).player : calls));
+    this.end = Math.max(this.run.length, this.ghost.length);
+    const colours = swatch(papers, COLOURS);
+    this.far = this.cut([["m", 4]], colours);
+    this.ground = this.cut([["m", 2], ["m", 8]], colours);
   }
 
-  set tried(h: Heat | null) {
-    this.heat = h && { reached: bytes(h.reached), pace: bytes(h.on_pace) };
+  /** What `calls` draw, in `colours` (0 to 1); `gray`: as a ghost. */
+  private cut(calls: Call[], colours?: number[][], gray = false): Sheet {
+    const px = this.screen.draw(calls).px;
+    const out = new Uint8Array(4 * px.length);
+    px.forEach((c, i) => {
+      if (c === CLEAR) return;
+      const [r, g, b] = colours ? colours[c & 15].map((v) => 255 * v) : COLOURS[c & 15];
+      const y = 120 + 0.5 * (0.3 * r + 0.59 * g + 0.11 * b);
+      out.set(gray ? [y, y, y, 255] : [r, g, b, 255], 4 * i);
+    });
+    return out;
   }
 
   /** Frame `f`, from the room's load. */
-  paint(f: number, image: ImageData) {
-    const gone = f >= this.ours.length;
-    const our = this.ours[Math.min(f, this.ours.length - 1)];
-    // The first call fills the sky.
-    const [sky, ...room] = gone ? our.room : our.all;
-    const all = this.layers.all.draw(this.heat ? [sky, ...room] : [sky, ...clouds(f, sky?.[5] === 2), ...room, ...snow(f)]).px;
-    const player = this.layers.player.draw(gone ? [] : our.player).px;
-    const ghost = this.layers.ghost.draw(this.theirs[f] ?? []).px;
-    // The search counts the room's first frame 1. Past frames' places on pace
-    // stay, as the trail that leads here.
-    const now = f + 1;
-    if (this.heat) {
-      this.onPace.fill(0);
-      const p = this.heat.pace;
-      for (let i = 0; i < p.length; i += 4) {
-        const at = p[i + 1] * SIDE + p[i];
-        if (p[i + 2] <= now) this.onPace[at] = Math.max(this.onPace[at], now <= p[i + 3] ? 2 : 1);
-      }
-    }
-    for (let i = 0; i < all.length; i++) {
-      let [r, g, b] = COLOURS[all[i] & 15];
-      const mix = ([x, y, z]: number[], a: number) => ([r, g, b] = [r + (x - r) * a, g + (y - g) * a, b + (z - b) * a]);
-      if (this.heat && player[i] === CLEAR) {
-        const dim = 0.4 * (0.3 * r + 0.59 * g + 0.11 * b);
-        [r, g, b] = [dim, dim, dim];
-        const first = this.heat.reached[i];
-        // The newest the brightest.
-        if (first && first <= now) mix(BLUE, 0.35 + 0.5 * 0.85 ** (now - first));
-        if (this.onPace[i]) mix(ORANGE, this.onPace[i] === 2 ? 1 : 0.75);
-      }
-      if (ghost[i] !== CLEAR && player[i] === CLEAR) {
-        const c = COLOURS[ghost[i]];
-        const gray = 110 + 0.5 * (0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]);
-        mix([gray, gray, gray * 1.05], 0.85);
-      }
-      image.data.set([r, g, b, 255], 4 * i);
-    }
+  at(f: number): Frame {
+    const { player: calls, rest } = this.run[Math.min(f, this.run.length - 1)];
+    // The first call fills the sky; the tiles are sheets of their own.
+    const objects = this.cut(rest.slice(1).filter((c) => c[0] !== "m"));
+    const player = this.cut(f < this.run.length ? calls : []);
+    const ghost = this.cut(this.ghost[f] ?? [], undefined, true);
+    const front = this.ground.slice();
+    for (let i = 3; i < front.length; i += 4) front[i] = Math.max(front[i], objects[i], player[i]);
+    return { objects, player, ghost, front };
   }
+}
+
+/** A whole room flat: the map's picture. */
+export function flat(site: Site, level: number, poster: string | undefined, papers: Papers): ImageData {
+  const calls = parse(poster ?? "r0,0,127,127,0;m4;m2;m8");
+  const paper = swatch(papers, COLOURS);
+  const image = new ImageData(SIDE, SIDE);
+  const screen = new Screen(site.art, site.rooms[level - 1]);
+  const tiles = screen.draw([["m", 4], ["m", 2], ["m", 8]]).px.slice();
+  const things = screen.draw(calls.filter((c, i) => i && c[0] !== "m")).px;
+  for (let i = 0; i < tiles.length; i++) {
+    const k = Math.min(1, Math.max(0, Math.floor(i / SIDE) / SIDE + ((i % SIDE) + Math.floor(i / SIDE)) % 2 * 0.12 - 0.06));
+    const sky = papers.high.map((v, j) => v + (papers.low[j] - v) * k);
+    const c = things[i] !== CLEAR ? COLOURS[things[i] & 15].map((v) => v / 255) : tiles[i] !== CLEAR ? paper[tiles[i] & 15] : sky;
+    image.data.set([...c.map((v) => 255 * v), 255], 4 * i);
+  }
+  return image;
 }

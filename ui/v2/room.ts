@@ -1,122 +1,210 @@
-// A room's page: the run plays at once, the database's as its ghost.
+// A room's page: a postcard that pops up. The run plays at once, the
+// database's as its ghost; under it, what the search tried, and other runs.
 
-import { CATEGORIES, FPS, LEVELS, loadHeat, nameOf, seconds, type Category, type Entry, type Heat, type Replay, type Site } from "./data.ts";
-import { h, icon } from "./dom.ts";
-import { Picture } from "./picture.ts";
+import { CATEGORIES, FPS, LEVELS, loadHeat, nameOf, seconds, type Category, type Entry, type Heat, type Replay, type Run, type Site } from "./data.ts";
+import { h, icon, postmark } from "./dom.ts";
+import { loadInk } from "./field.ts";
+import { lay, papersOf } from "./paper.ts";
+import { Picture, flat } from "./picture.ts";
+import { routesOf, type Route, type Routes } from "./routes.ts";
 import { SIDE } from "./screen.ts";
-import { timeline } from "./timeline.ts";
+import { Stage } from "./stage.ts";
+import { timeline, type Timeline } from "./timeline.ts";
 
 /** The jump into the room is shown from this many frames before it ends. */
 const LEAD = 10;
 /** The last frame stays this long, seconds. */
 const HOLD = 1.2;
 const SLOW = 4;
+/** A tap finds a run that passes this near, pixels. */
+const NEAR = 5;
 
 const count = new Intl.NumberFormat("en");
+const frames = (n: number) => `${n} frame${n === 1 ? "" : "s"}`;
 
 /** The page's sentences. */
-function story(c: Category, level: number, replay: Replay, entry: Entry): string[] {
-  const { ours, record } = replay;
+function story(c: Category, level: number, { ours, record }: Replay, entry: Entry): string[] {
   const berry = c === "100" ? " with the strawberry" : "";
   const gain = record && record.frames - ours.frames;
-  const frames = (n: number) => `${n} frame${n === 1 ? "" : "s"}`;
   const against = !record ? "." : gain ? `: ${frames(gain)} faster than the best run in the community's database, the gray ghost.` : record.draws.length ? ", as fast as the best run in the community's database (the gray ghost, where they part)." : ", and is the best run in the community's database.";
   return [
     `This run leaves ${nameOf(level)}${berry} after ${frames(ours.frames)} (${seconds(ours.frames)})${against}`,
-    `A program searched every way to play the room, in a model of the game, and found nothing faster.${entry[2] ? " You can watch it do so." : ""}`,
+    `A program searched every way to play the room, in a model of the game, and found nothing faster.${entry.tried ? " You can watch it do so." : ""}`,
     "The replay is a recording of the real game, running on a real PICO-8.",
   ];
 }
 
-/** The page into `root` (`found`: null where the room has no run yet); what it returns
- *  stops it. */
-export function roomPage(root: HTMLElement, site: Site, c: Category, level: number, found: Replay | null): () => void {
+/** The page into `root` (`found`: null where the room has no run yet); what it
+ *  returns ends it. */
+export function roomPage(root: HTMLElement, site: Site, c: Category, level: number, found: Replay | null): () => Promise<void> {
   const entry = site.runs[c]?.[level];
   const cat = CATEGORIES.find((x) => x.id === c)!;
+  const papers = papersOf(level);
+  lay(papers);
   const step = (d: number) => {
     const there = LEVELS.filter((l) => site.runs[c]?.[l] && (l - level) * d > 0);
     const to = there.at(d < 0 ? -1 : 0);
     const what = d < 0 ? "Previous" : "Next";
     return to ? h("a.icon", { href: `#${c}/${to}`, "aria-label": `${what} room: ${nameOf(to)}` }, icon(d < 0 ? "back" : "next")) : h("span.icon");
   };
-  const header = h("header.bar", {}, h("a.home", { href: `#${c}` }, icon("back"), "All rooms"), h("h1", {}, nameOf(level), h("small", {}, cat.label)), h("nav", { "aria-label": "Rooms" }, step(-1), step(1)));
+  const header = h("header.bar", {}, h("a.home", { href: `#${c}` }, icon("back"), "All rooms"), h("nav", { "aria-label": "Rooms" }, step(-1), step(1)));
+  const title = h("h1.peak", {}, h("span", {}, nameOf(level)));
   if (!entry || !found) {
-    root.replaceChildren(header, h("p.empty", {}, "There is no run for this room yet."));
-    return () => {};
+    root.replaceChildren(header, title, h("p.empty", {}, "There is no run for this room yet."));
+    return async () => {};
   }
-  const replay: Replay = found;
-  const picture = new Picture(site, level, replay);
-  const first = Math.max(0, replay.start - LEAD);
-  const image = new ImageData(SIDE, SIDE);
+  const { start, ours, record } = found;
+  const first = Math.max(0, start - LEAD);
 
-  const canvas = h("canvas", { width: SIDE, height: SIDE, role: "img", "aria-label": `Replay of ${nameOf(level)}, ${cat.label}` });
+  const canvas = h("canvas.card", { role: "img", "aria-label": `Replay of ${nameOf(level)}, ${cat.label}` });
+  const stage = new Stage(canvas, papers, (level - 1) / (LEVELS.length - 1), tick, tap, () => setTimeout(plain));
   const clock = h("output.clock", { "aria-hidden": true });
-  const lines = timeline(replay, first, picture.end, (f) => (setPlaying(false), seek(f)));
-  const playing = h("button.play", { click: () => setPlaying(!runs) });
-  const slow = h("button.pill", { "aria-pressed": false, click: () => setSlow(!isSlow) }, "Slow motion");
+  const playing = h("button.mark", { click: () => setPlaying(!runs) });
+  const ring = postmark(`Celeste Classic  ·  ${nameOf(level)}  ·  ${cat.label}  ·  `.toUpperCase());
+  const slow = h("button.tag", { "aria-pressed": false, click: () => setSlow(!isSlow) }, "Slow motion");
+  const meter = h("div.meter", {}, h("div.row", {}, clock, slow));
+  const save = h("a.action", { download: `TAS${level}.tas` }, icon("save"), "Download TAS");
 
-  let [at, runs, isSlow, heat] = [first, false, false, null as Heat | null];
-  let [frame, last, hold] = [0, 0, 0];
-
-  const seek = (f: number) => {
-    at = f;
-    show();
-  };
+  // What plays.
+  let [at, runs, isSlow, hold, shown] = [first, false, false, 0, -1];
+  let [run, other]: [Run, Run | null] = [ours, null];
+  let picture: Picture;
+  let lines: Timeline | null = null;
+  function put(next: Run, ghost: Run | null) {
+    [run, other] = [next, ghost?.draws.length ? ghost : null];
+    picture = new Picture(site, level, papers, run, other);
+    stage.sheet("far", picture.far);
+    stage.sheet("ground", picture.ground);
+    const t = timeline(run, other, start, first, picture.end, (f) => (setPlaying(false), seek(f)));
+    lines ? lines.root.replaceWith(t.root) : meter.append(t.root);
+    lines = t;
+    save.href = URL.createObjectURL(new Blob([run.tas], { type: "text/plain" }));
+    seek(first);
+  }
+  function seek(f: number) {
+    [at, shown] = [f, -1];
+    stage.wake();
+  }
   function show() {
     const f = Math.floor(at);
-    picture.paint(f, image);
-    canvas.getContext("2d")!.putImageData(image, 0, 0);
-    lines.at(f);
-    const n = Math.max(0, f - replay.start);
-    clock.replaceChildren(h("b", {}, String(Math.min(n, replay.ours.frames))), ` / ${replay.ours.frames}`);
-    clock.classList.toggle("done", n >= replay.ours.frames);
-    if (heat) tell(heat, f + 1);
+    stage.frame = Math.min(at + 1, ours.draws.length);
+    if (f === shown) return;
+    shown = f;
+    for (const [name, px] of Object.entries(picture.at(f))) stage.sheet(name, px);
+    stage.card?.thread(picture.path.slice(start, Math.min(f, picture.path.length - 1) + 1));
+    lines!.at(f);
+    const n = Math.min(Math.max(0, f - start), run.frames);
+    clock.replaceChildren(h("b", {}, String(n)), `of ${run.frames}`);
+    clock.classList.toggle("done", n === run.frames);
+    tell();
   }
   function setPlaying(on: boolean) {
-    runs = on;
+    [runs, hold] = [on, 0];
     if (on && at >= picture.end) at = first;
-    last = performance.now();
-    hold = 0;
-    playing.replaceChildren(icon(on ? "pause" : "play"));
+    playing.replaceChildren(ring, icon(on ? "pause" : "play"));
     playing.setAttribute("aria-label", on ? "Pause" : "Play");
-    if (on) frame = requestAnimationFrame(tick);
-    else cancelAnimationFrame(frame);
+    stage.wake();
   }
   function setSlow(on: boolean) {
     isSlow = on;
     slow.setAttribute("aria-pressed", String(on));
   }
-  function tick(now: number) {
-    const dt = Math.min(0.1, (now - last) / 1000);
-    last = now;
-    if (at >= picture.end) {
+  function tick(dt: number): boolean {
+    if (runs && at >= picture.end) {
       hold += dt;
       if (hold > HOLD) [at, hold] = [first, 0];
-    } else at = Math.min(picture.end, at + (dt * FPS) / (isSlow ? SLOW : 1));
+    } else if (runs) at = Math.min(picture.end, at + (dt * FPS) / (isSlow ? SLOW : 1));
     show();
-    frame = requestAnimationFrame(tick);
+    return runs;
   }
 
-  // What the search tried.
-  const [met, left] = [h("span"), h("span")];
-  const legend = h("dl.legend", { hidden: true }, h("div.met", {}, h("dt", {}, "Reached so far"), h("dd", {}, met)), h("div.left", {}, h("dt", {}, "Still on record pace"), h("dd", {}, left)));
-  const tell = (x: Heat, f: number) =>
-    [x.met[Math.min(f, x.met.length - 1)], x.left[f] ?? 0].forEach((n, i) => [met, left][i].replaceChildren(h("b", {}, count.format(n)), n === 1 ? "situation" : "situations"));
-  const every = h("button.every", { click: () => void toggle() }, "Show every possibility");
-  let loaded: Promise<Heat> | null = null;
-  async function toggle() {
-    const on = !heat;
+  // What the search tried: the tissues, and under the last the other runs.
+  let heat: Heat | null = null;
+  let routes: Routes | null = null;
+  let note = "";
+  const STEPS: { name: string; next?: string; tell: (x: Heat, f: number) => string }[] = [
+    { name: "Anywhere", next: "Peel it off", tell: (x, f) => `Everywhere you could be by now. The warmer, the more ways to be there: ${count.format(x.met[Math.min(f, x.met.length - 1)])} situations so far.` },
+    { name: "Maybe", next: "Peel it off", tell: (x, f) => `Where you could still tie the record, going by the pixels you see: ${count.format(x.maybe[f] ?? 0)} situations.` },
+    { name: "Really", next: "Peel it off", tell: (x, f) => `But the game knows your place finer than a pixel, and that rules most of them out. Really still in time: ${count.format(x.left[f] ?? 0)}.` },
+    { name: "Runs", tell: () => note || (routes ? `${ways(routes)} Roll one, or tap the card to see one that passes there.` : "One way through that works.") },
+  ];
+  const said = h("p");
+  const next = h("button.small", { click: () => lift(stage.top + 1) });
+  const roll = h("button.small", { click: () => pickFrom(routes?.runs ?? [], "") }, icon("dice"), "Roll a run");
+  const home = h("button.small", { hidden: true, click: goHome }, "Back to our run");
+  const tabs = STEPS.map((s, i) => h(`button.tab.t${i}`, { "aria-pressed": false, click: () => lift(i) }, s.name));
+  const strip = h("div.strip", { hidden: true }, h("div.tabs", {}, ...tabs), h("div.said", {}, said, h("div.actions", {}, next, roll, home)));
+  const tell = () => heat && stage.top >= 0 && (said.textContent = STEPS[stage.top].tell(heat, Math.floor(at) + 1));
+  const every = h("button.pull", { click: () => void open() }, "Show every possibility");
+  let loading: Promise<unknown> | null = null;
+  async function load() {
+    const [x, ink, found] = await Promise.all([loadHeat(c, level), loadInk(c, level, ours.draws.length + 2), entry!.routes ? routesOf(c, level, ours.frames) : null]);
+    [heat, routes] = [x, found];
+    stage.card?.ink(ink);
+    stage.card?.hairs(routes?.runs.map((r) => r.path.slice(start).flatMap((p) => (p ? [p] : []))) ?? []);
+  }
+  async function open() {
+    const on = strip.hidden;
+    if (on) {
+      every.textContent = "One moment";
+      try {
+        await (loading ??= load());
+      } catch {
+        loading = null;
+        every.textContent = "That did not load. Again!";
+        return;
+      }
+    } else if (run !== ours) goHome();
     every.textContent = on ? "Show just the run" : "Show every possibility";
     every.classList.toggle("on", on);
-    heat = on ? await (loaded ??= loadHeat(c, level)) : null;
-    picture.tried = heat;
-    legend.hidden = !on;
+    strip.hidden = !on;
+    lift(on ? 0 : -1);
+    if (on) {
+      at = first;
+      scrollTo({ top: 0, behavior: "smooth" });
+    }
     setSlow(on);
-    if (on) [at] = [first];
-    if (!runs) setPlaying(true);
+    setPlaying(true);
+  }
+  /** Flat, there is nowhere to lay a tissue. */
+  function plain() {
+    if (!strip.hidden) void open();
+    every.hidden = true;
+  }
+  function goHome() {
+    put(ours, record);
+    home.hidden = true;
+    lift(3);
+    setPlaying(true);
+  }
+  function lift(i: number, words = "") {
+    [stage.top, note] = [i, words];
+    tabs.forEach((t, k) => t.setAttribute("aria-pressed", String(k === i)));
+    next.textContent = STEPS[i]?.next ?? "";
+    next.hidden = !next.textContent;
+    roll.hidden = i !== 3 || !routes;
+    tell();
+    stage.wake();
+  }
+  /** One of `from`, another than plays now, `how` it was found. */
+  function pickFrom(from: Route[], how: string) {
+    const pool = from.length > 1 ? from.filter((r) => r !== run) : from;
+    const r = pool[Math.floor(Math.random() * pool.length)];
+    if (!r || !routes) return;
+    home.hidden = false;
+    put(r, ours);
+    lift(3, `Run ${routes.runs.indexOf(r) + 1} of ${routes.runs.length}${how}. Our own is its ghost.`);
+    setPlaying(true);
+  }
+  function tap(x: number, y: number) {
+    if (stage.top < 0 || !routes || x < 0 || y < 0 || x > SIDE || y > SIDE) return;
+    const far = routes.runs.map((r) => Math.min(...r.path.map((p, f) => (f < start || !p ? Infinity : Math.hypot(p[0] + 0.5 - x, p[1] + 0.5 - y)))));
+    const least = Math.max(NEAR / 4, Math.min(...far));
+    if (least > NEAR) lift(3, "No run this fast was found that passes there.");
+    else pickFrom(routes.runs.filter((_, i) => far[i] <= least), ", through where you tapped");
   }
 
-  // The page as it is - the speed, what the search tried - as a video.
+  // The page as it is - the run, the speed, the tissue - as a video.
   const video = h("div.video", { hidden: true });
   const share = h("button.action", { click: () => void film() }, icon("share"), h("span", {}, "Share as video"));
   async function film() {
@@ -125,12 +213,13 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
     share.disabled = true;
     try {
       const { makeVideo } = await import("./video.ts");
-      const { ours, record, start } = replay;
-      const ghost = record?.draws.length ? record : null;
-      const lines: [string, string][] = heat ? [["#29adff", "Reached so far"], ["#ffa300", "Still on record pace"]] : [["#ff004d", `This run: ${ours.frames} frames`], ...(ghost ? [["#83769c", `The best before: ${ghost.frames} frames`] as [string, string]] : [])];
+      const look = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name);
+      const rows: [string, string][] = [["#ff3347", `This run: ${frames(run.frames)}`], ...(other && other.frames > run.frames ? [["#83769c", `The best before: ${frames(other.frames)}`] as [string, string]] : [])];
       const still = (i: number) => {
-        seek(first + i);
-        return { game: canvas, title: nameOf(level), category: cat.label, clock: String(Math.min(ours.frames, Math.max(0, first + i - start))), lines };
+        at = first + i;
+        show();
+        stage.draw();
+        return { game: stage.canvas, title: nameOf(level), category: cat.label, clock: String(Math.min(run.frames, Math.max(0, first + i - start))), lines: rows, colour: look("--table"), ink: look("--ink") };
       };
       const blob = await makeVideo(picture.end - first + 1, still, isSlow ? SLOW : 1, (p) => (label.textContent = `Making the video: ${Math.round(100 * p)}%`));
       const file = new File([blob], `celeste-${nameOf(level).replace(" ", "")}-${c}.mp4`, { type: blob.type });
@@ -138,7 +227,7 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
       const can = navigator.canShare?.({ files: [file] });
       video.replaceChildren(
         h("video", { src: url, controls: true, playsinline: true, loop: true }),
-        h("div.actions", {}, can && h("button.action.main", { click: () => void navigator.share({ files: [file] }).catch(() => {}) }, icon("share"), "Share"), h("a.action", { href: url, download: file.name }, icon("save"), "Save")),
+        h("div.actions", {}, can && h("button.action", { click: () => void navigator.share({ files: [file] }).catch(() => {}) }, icon("share"), "Share"), h("a.action", { href: url, download: file.name }, icon("save"), "Save")),
       );
       video.hidden = false;
       video.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -149,22 +238,31 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
     share.disabled = false;
   }
 
-  const file = `TAS${level}.tas`;
-  const save = h("a.action", { download: file, href: URL.createObjectURL(new Blob([replay.ours.tas], { type: "text/plain" })) }, icon("save"), "Download TAS");
-
+  const art = h("canvas", { width: SIDE, height: SIDE, "aria-hidden": true });
+  art.getContext("2d")!.putImageData(flat(site, level, entry.poster, papers), 0, 0);
+  const stamp = h("div.stamp", {}, art, h("b", {}, String(ours.frames)), h("span", {}, cat.label));
   root.replaceChildren(
     header,
     h("main.room", {},
-      h("section.stage", {}, canvas, h("div.controls", {}, playing, clock, slow), lines.root),
-      h("section.about", {}, entry[2] && every, legend, ...story(c, level, replay, entry).map((s) => h("p", {}, s)), h("div.actions", {}, share, save), video, h("p.more", {}, h("a", { href: "#how" }, "How it works, and what it can't show"))),
+      h("section.stage", {}, title, stage.canvas),
+      h("section.desk", {},
+        strip,
+        h("div.post", {}, playing, meter),
+        entry.tried && every,
+        h("article.back", {}, h("div.words", {}, ...story(c, level, found, entry).map((s) => h("p", {}, s))), h("div.side", {}, stamp, share, save, h("a.more", { href: "#how" }, "How it works, and what it can't show"))),
+        video,
+      ),
     ),
   );
-  // Every pixel of the game a whole number of the screen's.
-  const stage = canvas.parentElement!;
+  put(ours, record);
+  // (At once: there is a card before anything moves.)
+  stage.fit();
+  show();
+  stage.draw();
+  // The name as wide as the card.
   const fit = () => {
-    stage.style.removeProperty("--game");
-    const d = devicePixelRatio;
-    stage.style.setProperty("--game", `${Math.max(1, Math.floor((stage.clientWidth * d) / SIDE)) * (SIDE / d)}px`);
+    title.style.fontSize = "100px";
+    title.style.fontSize = `${Math.min(220, (90 * stage.canvas.clientWidth) / (title.firstElementChild as HTMLElement).offsetWidth)}px`;
   };
   fit();
   addEventListener("resize", fit);
@@ -178,11 +276,21 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
     e.preventDefault();
   };
   addEventListener("keydown", keys);
-  show();
   setPlaying(!matchMedia("(prefers-reduced-motion: reduce)").matches);
   return () => {
-    setPlaying(false);
     removeEventListener("keydown", keys);
     removeEventListener("resize", fit);
+    return stage.stop();
   };
+}
+
+/** How many runs there are. */
+function ways({ ways, runs }: Routes): string {
+  const n = count.format(runs.length);
+  if (!ways) return `${n} different runs, all exactly this fast.`;
+  if (BigInt(ways) <= runs.length) return `There ${runs.length === 1 ? "is just one way" : `are exactly ${n} ways`} to move this fast.`;
+  // One too long to read, in words.
+  const names = ["", "", "", "billion", "trillion", "quadrillion", "quintillion", "sextillion", "septillion", "octillion", "nonillion", "decillion"];
+  const groups = Math.floor((ways.length - 1) / 3);
+  return `There are ${names[groups] ? `about ${ways.slice(0, ways.length - 3 * groups)} ${names[groups]}` : count.format(BigInt(ways))} ways to move this fast. Here are ${n}.`;
 }

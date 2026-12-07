@@ -4,8 +4,8 @@
 import { BufferTarget, CanvasSource, Mp4OutputFormat, Output, getFirstEncodableVideoCodec } from "mediabunny";
 import { FPS } from "./data.ts";
 
-/** 4:5, what phones share; the game at 8x. */
-const [WIDTH, HEIGHT, GAME, MARGIN, TOP] = [1080, 1350, 1024, 28, 196];
+/** 4:5, what phones share. */
+const [WIDTH, HEIGHT, GAME, MARGIN, TOP] = [1080, 1350, 1000, 40, 186];
 
 export interface Still {
   game: HTMLCanvasElement;
@@ -14,26 +14,27 @@ export interface Still {
   clock: string;
   /** Under the game: a colour, a line. */
   lines: [string, string][];
+  /** The page's, and its ink. */
+  colour: string;
+  ink: string;
 }
 
 function draw(ctx: CanvasRenderingContext2D, s: Still) {
-  const text = (t: string, x: number, y: number, size: number, colour: string, align: CanvasTextAlign = "left") => {
-    ctx.font = `700 ${size}px system-ui, sans-serif`;
-    [ctx.fillStyle, ctx.textAlign] = [colour, align];
+  const text = (t: string, x: number, y: number, font: string, align: CanvasTextAlign = "left") => {
+    [ctx.font, ctx.fillStyle, ctx.textAlign] = [font, s.ink, align];
     ctx.fillText(t, x, y);
   };
-  ctx.fillStyle = "#0b0c15";
+  ctx.fillStyle = s.colour;
   ctx.fillRect(0, 0, WIDTH, HEIGHT);
-  ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(s.game, MARGIN, TOP, GAME, GAME);
-  text(s.title, MARGIN, 96, 76, "#fff1e8");
-  text(`Celeste Classic ${s.category}`, MARGIN, 158, 40, "#a3a6bf");
-  text(s.clock, WIDTH - MARGIN, 150, 140, "#ffa300", "right");
+  ctx.drawImage(s.game, MARGIN, TOP, GAME, (GAME * s.game.height) / s.game.width);
+  text(s.title, MARGIN, 124, "110px Cut");
+  text(`Celeste Classic ${s.category}`, MARGIN, 176, "600 38px Jost, sans-serif");
+  text(s.clock, WIDTH - MARGIN, 150, "140px Cut", "right");
   s.lines.forEach(([colour, line], i) => {
-    const y = TOP + GAME + 52 + 48 * i;
+    const y = HEIGHT - 40 - 46 * (s.lines.length - 1 - i);
     ctx.fillStyle = colour;
-    ctx.fillRect(MARGIN, y - 28, 30, 30);
-    text(line, MARGIN + 46, y, 36, "#fff1e8");
+    ctx.fillRect(MARGIN, y - 27, 30, 30);
+    text(line, MARGIN + 46, y, "600 34px Jost, sans-serif");
   });
 }
 

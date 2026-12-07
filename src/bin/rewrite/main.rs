@@ -356,6 +356,18 @@ pub enum SiteCommand {
         #[arg(long)]
         out: std::path::PathBuf,
     },
+    /// Other runs as fast as the optimum of a finished search, sampled from
+    /// all of them, each played on a real PICO-8. Its horizon must be its
+    /// optimum, its room's replay there.
+    Routes {
+        #[arg(long)]
+        search_dir: std::path::PathBuf,
+        #[arg(long)]
+        out: std::path::PathBuf,
+        /// PICO-8s at a time.
+        #[arg(long, default_value_t = 8)]
+        jobs: usize,
+    },
     /// A folder the public may see: the page, and of the data the runs that
     /// are the community database's own files as fetched now. The others are
     /// withheld whole, and nothing overrides it. Nothing is uploaded.
@@ -598,6 +610,7 @@ fn main() -> Result<()> {
         ),
         Command::Site(SiteCommand::Replay { files, out, jobs }) => celeste_rust::site::replays(&files, &out, jobs),
         Command::Site(SiteCommand::Heat { search_dir, out }) => celeste_rust::site::heat(&search_dir, &out, &cfg),
+        Command::Site(SiteCommand::Routes { search_dir, out, jobs }) => celeste_rust::site::routes(&search_dir, &out, &cfg, jobs),
         Command::Site(SiteCommand::Publish { data, page, out }) => celeste_rust::site::publish(&data, &page, &out),
         Command::Room => {
             let mut room = serde_json::to_value(celeste_rust::starts::starts(&cfg)?)?;

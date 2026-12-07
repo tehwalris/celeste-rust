@@ -2,7 +2,8 @@
 //! the runs that are public already, in a new folder. A run is public when it
 //! is, input by input and seed by seed, the file the community database
 //! holds at this moment (blank inputs at its end aside); one that is not is
-//! withheld WHOLE, its heat too (the places on record pace are the route).
+//! withheld WHOLE: its heat too (the places on record pace are the route), and
+//! the other runs as fast.
 //! Nothing overrides this, and data of any map but the released game's is
 //! refused. Nothing is uploaded.
 
@@ -22,11 +23,11 @@ fn run(tas: &str) -> Result<(Vec<String>, Vec<u8>)> {
     Ok((crate::concrete::parse_tas(tas)?.0.unwrap_or_default(), inputs(tas)?))
 }
 
-/// Why a room's replay (or heat) may not be public; `None`: it may.
-/// `published`: the database's file.
-fn withheld(replay: &Value, heat: Option<&Value>, published: Option<&str>) -> Result<Option<&'static str>> {
+/// Why a room's replay (or its `others`: heat, routes) may not be public;
+/// `None`: it may. `published`: the database's file.
+fn withheld(replay: &Value, others: &[Value], published: Option<&str>) -> Result<Option<&'static str>> {
     let of = |v: &Value| v["map"].as_str() == Some(GAME);
-    if !of(replay) || heat.is_some_and(|h| !of(h)) {
+    if !of(replay) || !others.iter().all(of) {
         return Ok(Some("not the released game's map"));
     }
     let Some(published) = published else { return Ok(Some("the database has no run of this room")) };
@@ -47,10 +48,10 @@ fn build(data: &Path, out: &Path, sprites: Vec<String>, published: impl Fn(Cat, 
     for cat in CATEGORIES {
         let dbcat: Cat = cat.parse().map_err(|e: String| anyhow::anyhow!(e))?;
         for level in 1..=LEVELS {
-            let files = ["json", "heat.json"].map(|ext| path(data, cat, level, ext));
+            let files = ["json", "heat.json", "routes.json", "field.gz"].map(|ext| path(data, cat, level, ext));
             let Some(replay) = read(&files[0])? else { continue };
-            let heat = read(&files[1])?;
-            if let Some(why) = withheld(&replay, heat.as_ref(), published(dbcat, level)?.as_deref())? {
+            let others: Vec<Value> = [read(&files[1])?, read(&files[2])?].into_iter().flatten().collect();
+            if let Some(why) = withheld(&replay, &others, published(dbcat, level)?.as_deref())? {
                 println!("WITHHELD {cat} {level}: {why}");
                 continue;
             }
@@ -92,7 +93,7 @@ mod tests {
     #[test]
     fn a_run_the_database_does_not_hold_is_withheld() {
         let file = "[0.5]0,16,2,2,0";
-        let why = |r: &Value, h: Option<&Value>, db: Option<&str>| withheld(r, h, db).expect("readable");
+        let why = |r: &Value, h: Option<&Value>, db: Option<&str>| withheld(r, h.map_or(&[], std::slice::from_ref), db).expect("readable");
         assert_eq!(why(&replay(file, Some(file)), None, Some(file)), None);
         assert_eq!(why(&replay("[0.5]0,16,2,2", None), None, Some("[0.5]0,16,2,2,0,0,0\n")), None, "blank inputs at the end");
         for other in ["[0.5]0,16,2,2,1", "[0.5]0,16,2", "[0.5]0,0,16,2,2", "[0.25]0,16,2,2,0", "[]0,16,2,2,0", "[0.5]0,16,2,2,0,0,4"] {
@@ -106,11 +107,11 @@ mod tests {
         mine.as_object_mut().expect("an object").remove("map");
         assert!(why(&mine, None, Some(file)).is_some(), "a file that does not say its map");
         assert!(why(&replay(file, None), Some(&json!({})), Some(file)).is_some(), "a heat that does not");
-        assert!(withheld(&json!({ "map": GAME }), None, Some(file)).is_err(), "no file to compare");
+        assert!(withheld(&json!({ "map": GAME }), &[], Some(file)).is_err(), "no file to compare");
     }
 
     /// A withheld run leaves nothing in the folder: no replay, no heat, no
-    /// line of the index.
+    /// other run as fast, no line of the index.
     #[test]
     fn a_withheld_run_leaves_no_trace() {
         let dir = crate::testutil::TestDir::new("site-publish");
@@ -118,12 +119,14 @@ mod tests {
         let (public, private) = ("[]0,16,2", "[]0,16,34");
         for (level, tas) in [(3, public), (7, private)] {
             super::super::write(&path(&data, "100", level, "json"), &replay(tas, None)).unwrap();
-            super::super::write(&path(&data, "100", level, "heat.json"), &json!({ "map": GAME, "frames": 3, "on_pace": "0badcafe" })).unwrap();
+            super::super::write(&path(&data, "100", level, "heat.json"), &json!({ "map": GAME, "frames": 3, "left": [1, 1, 1] })).unwrap();
+            super::super::write(&path(&data, "100", level, "routes.json"), &json!({ "map": GAME, "runs": [{ "tas": tas }] })).unwrap();
+            super::super::save(&path(&data, "100", level, "field.gz"), &[0x0b, 0xad]).unwrap();
         }
         build(&data, &out, vec![], |_, _| Ok(Some(public.to_string()))).unwrap();
         let mut files: Vec<String> = std::fs::read_dir(out.join("100")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         files.sort();
-        assert_eq!(files, ["3.heat.json", "3.json"]);
+        assert_eq!(files, ["3.field.gz", "3.heat.json", "3.json", "3.routes.json"]);
         let site = read(&out.join("site.json")).unwrap().unwrap();
         assert_eq!(site["runs"]["100"].as_object().unwrap().keys().collect::<Vec<_>>(), ["3"]);
         // Nothing to compare with, nothing published.

@@ -23,17 +23,25 @@ export interface Replay {
   record: Run | null;
 }
 
+/** What the search tried: per frame the situations met so far, those that
+ *  could roughly still make it, those that really can. */
 export interface Heat {
   frames: number;
-  reached: string;
-  on_pace: string;
   met: number[];
+  maybe: number[];
   left: number[];
 }
 
-/** A run in the index: its frames, the database's, whether there is a heat
- *  file, the draw calls of its first frame. */
-export type Entry = [frames: number, record: number | null, heat: boolean, poster: string];
+/** A run in the index: its frames, the database's, whether what the search
+ *  tried is there, how many other runs as fast are, the draw calls of its
+ *  first frame. */
+export interface Entry {
+  frames: number;
+  record: number | null;
+  tried: boolean;
+  routes: number;
+  poster: string;
+}
 
 export interface Site {
   art: Art;
@@ -41,18 +49,29 @@ export interface Site {
   runs: Partial<Record<Category, Record<number, Entry>>>;
 }
 
-async function load<T>(file: string): Promise<T> {
+async function get(file: string): Promise<Response> {
   const r = await fetch(`data/${file}`);
   if (!r.ok) throw new Error(`${file}: ${r.status}`);
-  return r.json();
+  return r;
+}
+const load = async <T>(file: string): Promise<T> => (await get(file)).json();
+
+/** A gzipped file's bytes. */
+export async function gunzip(file: string): Promise<Uint8Array> {
+  const r = await get(file);
+  return new Uint8Array(await new Response(r.body!.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
 }
 
 export async function loadSite(): Promise<Site> {
-  const s = await load<{ sprites: string[]; flags: number[]; rooms: string[]; runs: Site["runs"] }>("site.json");
-  return { art: { sheet: Uint8Array.from(s.sprites.join(""), (c) => parseInt(c, 16)), flags: s.flags }, rooms: s.rooms.map(bytes), runs: s.runs };
+  type Row = [number, number | null, boolean, number, string];
+  const s = await load<{ sprites: string[]; flags: number[]; rooms: string[]; runs: Record<Category, Record<string, Row>> }>("site.json");
+  const entry = ([frames, record, tried, routes, poster]: Row): Entry => ({ frames, record, tried, routes, poster });
+  const runs = Object.entries(s.runs).map(([c, of]) => [c, Object.fromEntries(Object.entries(of).map(([l, r]) => [l, entry(r)]))]);
+  return { art: { sheet: Uint8Array.from(s.sprites.join(""), (c) => parseInt(c, 16)), flags: s.flags }, rooms: s.rooms.map(bytes), runs: Object.fromEntries(runs) };
 }
 
 export const loadReplay = (c: Category, level: number) => load<Replay>(`${c}/${level}.json`);
+export const loadRoutes = (c: Category, level: number) => load<{ ways: string | null; scenes: string[]; runs: { tas: string; player: string; scenes: number[] }[] }>(`${c}/${level}.routes.json`);
 export const loadHeat = (c: Category, level: number) => load<Heat>(`${c}/${level}.heat.json`);
 
 export const LEVELS = Array.from({ length: 31 }, (_, i) => i + 1);

@@ -2,13 +2,16 @@
 
 import { CATEGORIES, loadReplay, loadSite, nameOf } from "./data.ts";
 import { h, icon } from "./dom.ts";
+import { loadFont } from "./font.ts";
 import how from "./how.html?raw";
 import { mapPage } from "./map.ts";
+import { lay, papersOf } from "./paper.ts";
 import { roomPage } from "./room.ts";
 
 const root = document.getElementById("app")!;
 const site = loadSite();
-let leave = () => {};
+const font = loadFont();
+let leave = async () => {};
 /** Where the map was scrolled to. */
 let scroll = 0;
 /** A page that loads after another was asked for is not shown. */
@@ -17,7 +20,8 @@ let asked = 0;
 function howPage() {
   const text = h("main.how");
   text.innerHTML = how;
-  root.replaceChildren(h("header.bar", {}, h("a.home", { href: "#any" }, icon("back"), "All rooms"), h("h1", {}, "How it works"), h("span")), text);
+  lay(papersOf(11));
+  root.replaceChildren(h("header.bar", {}, h("a.home", { href: "#any" }, icon("back"), "All rooms")), h("h1.peak.long", {}, "How it works"), text);
 }
 
 async function go() {
@@ -29,10 +33,10 @@ async function go() {
   if (map()) scroll = scrollY;
   try {
     const data = await site;
-    const replay = data.runs[category]?.[level] ? await loadReplay(category, level) : null;
+    await font;
+    const [replay] = await Promise.all([data.runs[category]?.[level] ? loadReplay(category, level) : null, leave()]);
+    leave = async () => {};
     if (turn !== asked) return;
-    leave();
-    leave = () => {};
     const text = id === "how";
     const stay = map() && !level && !text;
     if (text) howPage();

@@ -508,7 +508,10 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
                 let (rc, ..) = search(l1, Some(opt))?.context("the search at the optimum timed out")?;
                 anyhow::ensure!(rc == 0, "the search at the optimum failed (exit {rc})");
             }
-            rewrite(cx, [OsStr::new("site"), "heat".as_ref(), "--search-dir".as_ref(), tree.as_ref(), "--out".as_ref(), SITE.as_ref()])
+            for what in ["heat", "routes"] {
+                rewrite(cx, [OsStr::new("site"), what.as_ref(), "--search-dir".as_ref(), tree.as_ref(), "--out".as_ref(), SITE.as_ref()])?;
+            }
+            Ok(())
         };
         if let Err(ex) = data() {
             res.set("site_error", format!("{ex:#}").chars().take(200).collect::<String>());

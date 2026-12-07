@@ -42,6 +42,8 @@ bincode = "1.3"
 memmap2 = "0.9"
 # The edge blocks at rest (`storage::bundle`), zstd -1 each.
 zstd = "0.13"
+# What the site fetches (`site::heat`): browsers open gzip.
+flate2 = "1"
 
 [features]
 # The kernel cache keyed on every source file (build.rs): `./check.sh all`.

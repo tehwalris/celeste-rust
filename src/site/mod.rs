@@ -2,14 +2,15 @@
 //! community's best replayed on a real PICO-8 as draw calls, and what the
 //! search tried. Every frame is a game frame, counted from the room's load.
 //!
-//! `OUT/CAT/LEVEL.json` (`Replay`), `OUT/CAT/LEVEL.heat.json` (`heat::Heat`,
-//! where a search's tree was there to read) and `OUT/site.json` (`Site`), made
-//! from them. OUT holds private runs and the game's graphics: never the
+//! `OUT/CAT/LEVEL.json` (`Replay`); where a search's tree was there to read,
+//! `LEVEL.heat.json` and `LEVEL.field.gz` (`heat`) and `LEVEL.routes.json`
+//! (`routes`); and `OUT/site.json` (`Site`), made from them. OUT holds private runs and the game's graphics: never the
 //! repository. What of it the public may see: `publish`.
 
 mod heat;
 pub(crate) mod marks;
 mod publish;
+mod routes;
 
 pub use publish::publish;
 
@@ -61,27 +62,33 @@ struct Site {
     flags: Vec<u8>,
     /// Per level its 16x16 tiles, two hex digits each.
     rooms: Vec<String>,
-    /// Per category and level the run's frames, the record's, whether there
-    /// is a heat file, and the draw calls of the first frame with its player.
-    runs: BTreeMap<&'static str, BTreeMap<i16, (u64, Option<u64>, bool, String)>>,
+    /// Per category and level the run's frames, the record's, whether what
+    /// the search tried is there, how many other runs as fast are, and the
+    /// draw calls of the first frame with its player.
+    runs: BTreeMap<&'static str, BTreeMap<i16, (u64, Option<u64>, bool, usize, String)>>,
 }
 
 /// The rooms of the game, the title aside.
 const LEVELS: i16 = 31;
 
-/// The file in real play (the category's boot chain): its frames before the
-/// player's first, its screens from the room's load to the exit.
+/// The file in real play (the category's boot chain): `screens`.
 fn play(cat: Cat, level: i16, tas: &str) -> Result<(u32, Vec<draws::Frame>)> {
     let (seeds, inputs) = crate::concrete::parse_tas(tas)?;
     let mut r = pico8::Runner::new(None, None)?;
     r.draws = true;
     let lines = chain::chain(&r, cat, level, &seeds.unwrap_or_default(), &inputs, 1, false, false)?;
-    let (summary, exit) = chain::summary("boot", &lines, level as usize);
+    screens(cat, &lines, level as usize)
+}
+
+/// The last of a chain's `rooms` rooms: its frames before the player's first,
+/// its screens from the room's load to the exit (with the berry, in 100%).
+fn screens(cat: Cat, lines: &[String], rooms: usize) -> Result<(u32, Vec<draws::Frame>)> {
+    let (summary, exit) = chain::summary("boot", lines, rooms);
     let exit = exit.with_context(|| summary.clone())?;
     let num = |k: &str| -> Result<u32> { exit.get(k).and_then(|v| v.parse().ok()).with_context(|| format!("{summary}: no {k}")) };
     let (start, count) = (num("start")?, num("count")?);
     anyhow::ensure!(!cat.search()?.hundred() || exit.get("berry").is_some_and(|b| b == "true"), "{summary}: without the berry");
-    let frames: Vec<draws::Frame> = draws::frames(&lines)?.into_iter().filter(|f| f.f < start + count).collect();
+    let frames: Vec<draws::Frame> = draws::frames(lines)?.into_iter().filter(|f| f.f < start + count).collect();
     let first = frames.first().context("no frame drawn")?.f;
     Ok((start - first, frames))
 }
@@ -141,8 +148,17 @@ pub fn heat(dir: &Path, out: &Path, cfg: &Settings) -> Result<()> {
     let res = SearchResult::read(dir)?;
     let tree = dir.join(&res.levels.first().context("a search without a level")?.dir);
     let cat = Cat::try_from(crate::search::tree::TreeDir::open(&tree, cfg)?.run.settings.category)?;
-    let heat = heat::heat(dir, &res, cfg.threads())?;
-    write(&path(out, cat.name(), tasdb::level_of(res.room), "heat.json"), &heat)?;
+    let (heat, field) = heat::heat(dir, &res, cfg.threads())?;
+    let level = tasdb::level_of(res.room);
+    save(&path(out, cat.name(), level, "field.gz"), &field)?;
+    write(&path(out, cat.name(), level, "heat.json"), &heat)?;
+    index(out, draws::graphics()?)
+}
+
+/// OTHER RUNS AS FAST (`routes`) as the search in `dir` found, and the site's
+/// index.
+pub fn routes(dir: &Path, out: &Path, cfg: &Settings, jobs: usize) -> Result<()> {
+    routes::routes(dir, out, cfg, jobs)?;
     index(out, draws::graphics()?)
 }
 
@@ -150,11 +166,15 @@ fn path(out: &Path, cat: &str, level: i16, ext: &str) -> PathBuf {
     out.join(cat).join(format!("{level}.{ext}"))
 }
 
-/// Whole or not at all: the page and other exports read these files meanwhile.
 fn write(path: &Path, value: &impl Serialize) -> Result<()> {
+    save(path, serde_json::to_string(value)?.as_bytes())
+}
+
+/// Whole or not at all: the page and other exports read these files meanwhile.
+fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::create_dir_all(path.parent().expect("a directory"))?;
-    std::fs::write(&tmp, serde_json::to_string(value)?).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
 }
 
@@ -183,7 +203,9 @@ fn index(out: &Path, sprites: Vec<String>) -> Result<()> {
             // (A run that dashes at once freezes its first frames.)
             let poster = ours["draws"].as_array().and_then(|d| d.iter().skip(start).filter_map(|d| d.as_str()).find(|d| !d.is_empty()));
             let (Some(frames), Some(poster)) = (ours["frames"].as_u64(), poster) else { anyhow::bail!("{cat} {level}: no replay") };
-            runs.entry(*cat).or_default().insert(level, (frames, r["record"]["frames"].as_u64(), heat.is_some(), poster.to_string()));
+            let routes = read(&path(out, cat, level, "routes.json"))?.map_or(0, |r| r["runs"].as_array().map_or(0, Vec::len));
+            let tried = heat.is_some() && path(out, cat, level, "field.gz").exists();
+            runs.entry(*cat).or_default().insert(level, (frames, r["record"]["frames"].as_u64(), tried, routes, poster.to_string()));
         }
     }
     write(&out.join("site.json"), &Site { sprites, flags: cart.flag_bytes()[..128].to_vec(), rooms: (1..=LEVELS).map(tiles).collect(), runs })
