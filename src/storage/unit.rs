@@ -394,7 +394,7 @@ impl<N: Rem> Pusher<N> {
     /// hull)`, the cells nothing reached left out; and the source regions
     /// the bundles' edges leave (sorted, distinct).
     #[inline(never)]
-    fn pushes(&mut self, src: &Sources<N>, xfers: &Xfers<N>, unit: u32, slot: u32, targets: &[(Key, u64)], bundles: &[super::bundle::Ub]) -> (Vec<(u32, u8, AccOf<N>)>, Vec<u32>) {
+    fn pushes(&mut self, src: &Sources<N>, xfers: &Xfers<N>, unit: u32, slot: u32, targets: &[(Key, u64)], bundles: &[super::bundle::Record]) -> (Vec<(u32, u8, AccOf<N>)>, Vec<u32>) {
         let mut regions: Vec<u32> = Vec::new();
         use super::bundle::{shift, shift_into, source_cell, TO_NONE};
         let none = cells::NO_CELL_SLOT;

@@ -191,7 +191,7 @@ impl<N: Rem> VisitedSet<N> {
                     .iter()
                     .map(|&o| {
                         let o: super::hulls::Grown<N> = o.into();
-                        Change { key: o.sk.key, cell: o.sk.local, info: Some(StateInfo { hull: o.hull, layer: o.layer }), new: false }
+                        Change { key: o.sk.key, cell: o.sk.local, info: StateInfo { hull: o.hull, layer: o.layer }, new: false }
                     })
                     .peekable();
                 let mut hulls = p.hulls[states].iter();
@@ -202,7 +202,7 @@ impl<N: Rem> VisitedSet<N> {
                         while let Some(g) = grown.next_if(|g| (g.key, g.cell) < (key, cell)) {
                             out.push(g);
                         }
-                        out.push(Change { key, cell, info: Some(StateInfo { hull: *hulls.next().expect("counted above"), layer: p.layer }), new: true });
+                        out.push(Change { key, cell, info: StateInfo { hull: *hulls.next().expect("counted above"), layer: p.layer }, new: true });
                     }
                 }
                 out.extend(grown);

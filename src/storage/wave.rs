@@ -262,11 +262,9 @@ fn worker<N: Rem>(sh: &Shared<N>, sink: &mut UnitSink<N>, sc: &mut super::edges:
             let t = Instant::now();
             let tp = sink.stats.tick_start();
             let rcx = RegionCtx { record: sh.cx.edges_dir.is_some(), remaps: &job.remaps, new_xfers: sh.cx.xfers.pairs.len() as u32, spool: sh.spool };
-            let cs: Vec<&Chunk<N>> = job.chunks.iter().collect();
             let mut route = job.state.lock().expect("a route");
-            let r = super::route::run_route(&mut route, job.slice, &cs, &rcx, sc);
+            let r = super::route::run_route(&mut route, job.slice, &job.chunks, &rcx, sc);
             drop(route);
-            drop(cs);
             drop(job);
             pipe.jobs_left.fetch_sub(1, Ordering::AcqRel);
             r?;
@@ -434,12 +432,12 @@ fn seal<N: Rem>(states: &mut [RouteState<N>], regions: &[Option<u32>], finals: &
 /// transfers flushed, the `waited` segments (of their regions) made final
 /// after the others; its bytes.
 #[allow(clippy::too_many_arguments)]
-fn edge_file_writer(dir: std::path::PathBuf, frame: u32, flush: super::edges::Flush, mut segs: Vec<super::edges::Segment>, waited: Vec<(u32, super::edges::Segment)>, src_index: Vec<(u32, Vec<u32>)>, finals: std::sync::Arc<FxHashMap<Key, Key>>, spool: Option<std::sync::Arc<super::scratch::Scratch>>, threads: usize) -> Result<std::thread::JoinHandle<Result<u64>>> {
+fn edge_file_writer(dir: std::path::PathBuf, frame: u32, flush: super::edges::Flush, mut segs: Vec<super::edges::Segment>, waited: Vec<(u32, super::edges::Segment)>, src_index: Vec<(u32, Vec<u32>)>, finals: FxHashMap<Key, Key>, spool: Option<super::scratch::Scratch>, threads: usize) -> Result<std::thread::JoinHandle<Result<u64>>> {
     Ok(std::thread::Builder::new().name("edge file".into()).spawn(move || -> Result<u64> {
         flush.write(&dir)?;
         segs.extend(crate::par::Pool::new(threads).map(waited.len(), |k| super::route::reencode(&waited[k].1, waited[k].0, &finals))?);
         drop(waited);
-        super::edges::write_file(&super::edges::file_path(&dir, frame), frame, segs, src_index, spool.as_deref())
+        super::edges::write_file(&super::edges::file_path(&dir, frame), frame, segs, src_index, spool.as_ref())
     })?)
 }
 
@@ -518,10 +516,10 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     st.set(S::OldIn, front.old_states() as u64);
     st.set_gb(S::RssStart, crate::metrics::current_rss_gb());
     // The segments wait in the SPOOL, not in memory.
-    let spool: Option<std::sync::Arc<super::scratch::Scratch>> = match cx.edges_dir {
+    let spool = match cx.edges_dir {
         Some(dir) => {
             std::fs::create_dir_all(dir)?;
-            Some(std::sync::Arc::new(super::scratch::Scratch::create(&dir.join(format!("f{frame:03}.spool")))?))
+            Some(super::scratch::Scratch::create(&dir.join(format!("f{frame:03}.spool")))?)
         }
         None => None,
     };
@@ -530,7 +528,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     let prov = Provisional::default();
     mem_phase(s, frame, "start");
     let t_pipeline = Instant::now();
-    let (mut states, fresh, stats) = pipeline(engine, &cx, &front, olds.as_ref(), &plan, &prov, spool.as_deref())?;
+    let (mut states, fresh, stats) = pipeline(engine, &cx, &front, olds.as_ref(), &plan, &prov, spool.as_ref())?;
     let WaveCtx { visited, xfers, prunes, edges_dir, skeletons, check, .. } = cx;
     st.add_time(S::Wave, t_pipeline.elapsed());
     st.merge(&stats);
@@ -549,7 +547,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     let tl = st.tick_start();
     let mut adds = KeyAdditions::default();
     let mut lap = Lap::start();
-    let finals = std::sync::Arc::new(finalize_keys(visited, &states, &prov, &mut adds));
+    let finals = finalize_keys(visited, &states, &prov, &mut adds);
     st.lap(S::EndKeys, &mut lap);
     drop(prov);
     st.set(S::KeyBits, visited.keys.max_bits() as u64);
@@ -591,7 +589,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
         waited.extend(r.prov.into_iter().map(|s| (region, s.1)));
     }
     let edge_file = match edges_dir {
-        Some(dir) => Some(edge_file_writer(dir.to_path_buf(), frame, xfers.take_flush(), segs, waited, src_index, finals.clone(), spool.clone(), s.threads())?),
+        Some(dir) => Some(edge_file_writer(dir.to_path_buf(), frame, xfers.take_flush(), segs, waited, src_index, finals, spool, s.threads())?),
         None => None,
     };
     if let Some(f) = prunes.ladder {
@@ -606,7 +604,7 @@ pub(crate) fn run_wave<N: Rem>(engine: &dyn FrameStep<N>, front: Frontier<N>, cx
     drop(parts);
     ensure!(up.held_new == 0, "frame {frame}: {} of the next layer's states the visited set held already", up.held_new);
     for (k, n) in [(S::AbsorbAdded, up.added), (S::AbsorbKept, up.kept), (S::AbsorbDecoded, up.decoded), (S::AbsorbMade, up.made)] {
-        st.set(k, n as u64);
+        st.set(k, n);
     }
     collect();
     st.lap(S::EndAbsorb, &mut lap);

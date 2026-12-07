@@ -11,7 +11,7 @@ use anyhow::{ensure, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::RwLock;
 
-use super::bundle::{self, Ub};
+use super::bundle::{self, Record};
 use super::edges::{SegEncoder, Segment};
 use super::index::Index;
 use super::set::{PackedTable, PlainTable};
@@ -224,7 +224,7 @@ pub(crate) struct Chunk<N: Rem> {
     pub(crate) targets: Vec<(Key, u64)>,
     pub(crate) pushes: Vec<(u32, u8, AccOf<N>)>,
     pub(crate) sources: std::sync::Arc<[(u32, Key)]>,
-    pub(crate) bundles: Vec<Ub>,
+    pub(crate) bundles: Vec<Record>,
     pub(crate) src_regions: Vec<u32>,
 }
 
@@ -336,10 +336,10 @@ impl UnitBundles {
     /// the cells `drop(route, key, cell)` says cleared first (refused
     /// targets; a bundle left without cells goes).
     #[allow(clippy::type_complexity)]
-    pub(crate) fn drain(&mut self, drop: Option<&dyn Fn(u32, Key, u32) -> bool>) -> Vec<(u32, Vec<(Key, u64)>, Vec<Ub>)> {
-        let mut out: Vec<(u32, Vec<(Key, u64)>, Vec<Ub>)> = Vec::with_capacity(self.n);
+    pub(crate) fn drain(&mut self, drop: Option<&dyn Fn(u32, Key, u32) -> bool>) -> Vec<(u32, Vec<(Key, u64)>, Vec<Record>)> {
+        let mut out: Vec<(u32, Vec<(Key, u64)>, Vec<Record>)> = Vec::with_capacity(self.n);
         for (route, met) in &self.routes[..self.n] {
-            let (mut targets, mut bundles): (Vec<(Key, u64)>, Vec<Ub>) = (Vec::new(), Vec::with_capacity(met.len()));
+            let (mut targets, mut bundles): (Vec<(Key, u64)>, Vec<Record>) = (Vec::new(), Vec::with_capacity(met.len()));
             self.by_key.reset(met.len());
             self.by_bundle.reset(met.len());
             for &Met { t_key, mut mask, s, x, o } in met {
@@ -362,7 +362,7 @@ impl UnitBundles {
                 let b = self.by_bundle.place(h, same);
                 match bundles.get_mut(b as usize) {
                     Some(b) => b.mask |= mask,
-                    None => bundles.push(Ub { t, s, x, o, mask }),
+                    None => bundles.push(Record { t, s, x, o, mask }),
                 }
             }
             if !bundles.is_empty() {
@@ -378,7 +378,7 @@ impl UnitBundles {
 /// its touched states; with `cx.record`, the slice's segment (some bundles
 /// wait: `RouteState::prov`).
 #[inline(never)]
-pub(crate) fn run_route<N: Rem>(st: &mut RouteState<N>, slice: u32, chunks: &[&Chunk<N>], cx: &RegionCtx, enc: &mut SegEncoder) -> Result<()> {
+pub(crate) fn run_route<N: Rem>(st: &mut RouteState<N>, slice: u32, chunks: &[Chunk<N>], cx: &RegionCtx, enc: &mut SegEncoder) -> Result<()> {
     let mut waits = false;
     for c in chunks {
         for run in c.pushes.chunk_by(|a, b| a.0 == b.0) {
@@ -528,7 +528,7 @@ pub(crate) fn reencode(seg: &Segment, region: u32, finals: &FxHashMap<Key, Key>)
     let blk = bundle::Block::open(&raw)?;
     let final_key = |k: &Key| finals.get(k).map(|&k| (k, 0)).ok_or_else(|| anyhow::anyhow!("a provisional target key without its final key"));
     let targets = blk.t_keys.iter().map(final_key).collect::<Result<Vec<_>>>()?;
-    let mut bundles: Vec<Ub> = Vec::with_capacity(blk.records_len());
+    let mut bundles: Vec<Record> = Vec::with_capacity(blk.records_len());
     blk.records(|r| bundles.push(*r));
     let part = bundle::Part { targets: &targets, sources: &blk.sources, bundles: &bundles, new_x: u32::MAX, x_ids: &[] };
     let again = Segment::encode(region, &[part], |_| true, &mut SegEncoder::default())?;
