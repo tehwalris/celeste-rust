@@ -25,6 +25,9 @@ export class Stage {
   private readonly off = new AbortController();
   /** Whether it is to be open: 1, or 0. */
   private opened = 1;
+  /** Its pixels a CSS pixel; how many frames of late came late. */
+  private sharp = Math.min(2.5, devicePixelRatio);
+  private late = 0;
   private asked = 0;
   private last = 0;
 
@@ -38,11 +41,7 @@ export class Stage {
       console.warn(e);
       canvas.classList.add("flat");
     }
-    const sizes = new ResizeObserver(() => {
-      const d = this.card ? Math.min(2.5, devicePixelRatio) : SIDE / canvas.clientWidth;
-      [canvas.width, canvas.height] = [canvas.clientWidth, this.card ? canvas.clientHeight : canvas.clientWidth].map((v) => Math.round(v * d));
-      this.wake();
-    });
+    const sizes = new ResizeObserver(() => this.fit());
     sizes.observe(canvas);
     const { signal } = this.off;
     signal.addEventListener("abort", () => sizes.disconnect());
@@ -73,6 +72,12 @@ export class Stage {
     }, { signal });
   }
 
+  private fit() {
+    const d = this.card ? this.sharp : SIDE / this.canvas.clientWidth;
+    [this.canvas.width, this.canvas.height] = [this.canvas.clientWidth, this.canvas.clientHeight].map((v) => Math.round(v * d));
+    this.wake();
+  }
+
   sheet(name: string, px: Sheet) {
     this.card ? this.card.sheet(name, px) : this.sheets.set(name, px);
   }
@@ -100,6 +105,12 @@ export class Stage {
     // (A frame's time can be before `wake`'s.)
     const dt = Math.max(0, Math.min(0.1, (now - this.last) / 1000));
     [this.last, this.asked] = [now, 0];
+    // Too much for this phone: less sharp.
+    this.late = Math.max(0, this.late + (dt > 0.03 ? 1 : -1));
+    if (this.late > 20 && this.sharp > 1) {
+      [this.sharp, this.late] = [Math.max(1, this.sharp * 0.75), 0];
+      this.fit();
+    }
     const { pose, lean, top } = this;
     let moving = pose.open < 0.6 || this.tick(dt);
     const ease = (v: number, to: number, rate: number) => {

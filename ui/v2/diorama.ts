@@ -301,13 +301,16 @@ export class Diorama {
    *  `ghost`; `front`: all that stands at the front, for its shadow. */
   sheet(name: string, px: Sheet) {
     const gl = this.gl;
-    const box = [SIDE, SIDE, 0, 0];
-    for (let i = 3; i < px.length; i += 4)
-      if (px[i]) {
-        const [x, y] = [(i >> 2) % SIDE, (i >> 2) / SIDE | 0];
-        [box[0], box[1], box[2], box[3]] = [Math.min(box[0], x - 1), Math.min(box[1], y - 1), Math.max(box[2], x + 2), Math.max(box[3], y + 2)];
-      }
-    this.boxes.set(name, box);
+    let [x0, y0, x1, y1] = [SIDE, SIDE, 0, 0];
+    for (let y = 0, i = 3; y < SIDE; y++)
+      for (let x = 0; x < SIDE; x++, i += 4)
+        if (px[i]) {
+          if (x <= x0) x0 = x - 1;
+          if (x >= x1 - 1) x1 = x + 2;
+          if (y <= y0) y0 = y - 1;
+          y1 = y + 2;
+        }
+    this.boxes.set(name, [x0, y0, x1, y1]);
     this.bind(name, 0);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, SIDE, SIDE, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
     gl.generateMipmap(gl.TEXTURE_2D);
