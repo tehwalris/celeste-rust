@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use celeste_engine::runtime2::{Rt2, AV};
 
 use crate::compiled::{KernelLanes, Kernels};
@@ -40,14 +40,7 @@ pub fn explain_row<N: KernelLanes>(run: &Run, row: &Rt2<N>) -> Result<String> {
     let kernels = Kernels::<N>::new(run)?;
     let digest = kernels.digest_of(key).ok_or_else(|| anyhow::anyhow!("shape {:#x} region {region:?}: no kernel of the set ({}) takes the row: a miss, not a decline", row.shape_hash(), run.level))?;
     // The walk recurses deeply (as the kernel build does).
-    std::thread::scope(|sc| {
-        std::thread::Builder::new()
-            .stack_size(256 << 20)
-            .spawn_scoped(sc, || rebuilt_explains::<N>(run, row, key, digest))
-            .context("spawn the explanation")?
-            .join()
-            .map_err(|_| anyhow::anyhow!("the explanation panicked"))?
-    })
+    Ok(crate::par::Pool::new(1).stack(256 << 20).map(1, |_| rebuilt_explains::<N>(run, row, key, digest))?.remove(0))
 }
 
 /// `explain_row`'s rebuild and evaluation (a big-stack thread).

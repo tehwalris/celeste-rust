@@ -73,9 +73,12 @@ pub(super) fn search<C: Concrete>(c: &C, frames: u32, bound: u32, prefer: Option
     let (start, start_label) = c.start(&mut engines[0])?;
     let t0 = std::time::Instant::now();
     crate::metrics::mem_phase(&format!("{name}: engines up"));
+    let found = |path: Vec<(u8, C::Label)>| {
+        let (inputs, labels): (Vec<u8>, Vec<C::Label>) = path.into_iter().unzip();
+        Ok(Some(Path { inputs, labels: std::iter::once(start_label).chain(labels).collect() }))
+    };
     if let Some(path) = dfs_at_bound(c, &mut engines[0], &start, frames, bound, prefer)? {
-        let (inputs, labels) = path.into_iter().unzip::<_, _, Vec<u8>, Vec<C::Label>>();
-        return Ok(Some(Path { inputs, labels: std::iter::once(start_label).chain(labels).collect() }));
+        return found(path);
     }
     // BREADTH-FIRST: the first layer with a win is the optimum.
     let mut t = std::time::Instant::now();
@@ -94,20 +97,16 @@ pub(super) fn search<C: Concrete>(c: &C, frames: u32, bound: u32, prefer: Option
         return Ok(None);
     };
     ensure!(at >= bound, "a {name} win at f{at} before the bound f{bound}: a backward lost a path");
-    let (parent, byte, label, _) = wins.into_iter().next().expect("a win");
-    let (mut inputs, mut labels) = (vec![byte], vec![label]);
-    let mut p = parent;
+    let (mut parent, byte, label, _) = wins.into_iter().next().expect("a win");
+    let mut path = vec![(byte, label)];
     for layer in ls.back.iter().rev() {
-        let (pp, b, l) = layer[p as usize];
-        inputs.push(b);
-        labels.push(l);
-        p = pp;
+        let (p, b, l) = layer[parent as usize];
+        path.push((b, l));
+        parent = p;
     }
-    inputs.reverse();
-    labels.push(start_label);
-    labels.reverse();
-    eprintln!("[{name}] a win at f{} after {steps} steps, {:.1} s", inputs.len(), t0.elapsed().as_secs_f64());
-    Ok(Some(Path { inputs, labels }))
+    path.reverse();
+    eprintln!("[{name}] a win at f{at} after {steps} steps, {:.1} s", t0.elapsed().as_secs_f64());
+    found(path)
 }
 
 /// THE FAST PATH of the concrete search: depth-first for a win AT the

@@ -2,12 +2,10 @@
 //! "Checks"; `check known`, and `search --prefer` when it wins by the
 //! horizon): a wrong pruning step drops real winners silently, so the route
 //! is stepped through the reference engine and checked at every step `s`:
-//! * EVERY PRUNE of the level's forward (`prune::Prunes::each`, the list
-//!   its forward cuts by, from the tree's record and settings and the
-//!   ladder's marks), each by its projection of the level's row (the state
-//!   widened as the tree holds it): every FILTER keeps it at every step
-//!   past the start, its winning leaf too; every CUT expands it at every
-//!   step before its exit. (A mid-frame row also carries the split frame's
+//! * EVERY PRUNE of the level's forward (`prune::Prunes::each`), by its
+//!   projection of the level's row (the state widened as the tree holds it):
+//!   every FILTER keeps it at every step past the start, its winning leaf
+//!   too; every CUT expands it at every step before its exit. (A mid-frame row also carries the split frame's
 //!   cut widening, which `Rt2::widen_to` does not: of the floors' `state`
 //!   and `collideable`, which no cut reads; the ladder admits mid-frame
 //!   rows by construction, and level -1 decides by the shape and the cell,
