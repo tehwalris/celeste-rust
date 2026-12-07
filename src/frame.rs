@@ -695,7 +695,7 @@ struct FrameIn<N: Rem> {
 /// `frames` merged into `visited` at once (`VisitedSet::absorb`: by region,
 /// a region's in frame order; a state stored twice an error).
 fn absorb_frames<N: Rem>(visited: &mut crate::storage::visited::VisitedSet<N>, frames: &[FrameIn<N>], threads: usize) -> Result<()> {
-    use crate::storage::visited::Part;
+    use crate::storage::{set::Table, visited::Part};
     let empty = crate::storage::set::PlainTable::default();
     let mut parts: Vec<Part<N, crate::storage::hulls::Grown<N>>> = Vec::new();
     for fr in frames {

@@ -577,7 +577,7 @@ pub(crate) fn sealed<N: Rem>(touch: Touch<N>, parts: Vec<SealPart<N>>) -> Result
         grown.extend(p.grown);
         t_compare += p.t;
     }
-    let table = PlainTable::from_sorted(&keys, &masks)?;
+    let table = PlainTable::from_sorted(keys, masks)?;
     Ok(Sealed { region: touch.region, table, hulls, grown, t: [touch.t_sort, t_compare, t.elapsed()], waited: touch.waited })
 }
 

@@ -15,6 +15,7 @@ use super::decode::Skeletons;
 use super::edges::XferTable;
 use super::hulls::Grown;
 use super::layer::{bits, Layer};
+use super::set::Table;
 use super::route::{Chunk, RegionCtx, RouteState, Routes};
 use super::unit::UnitSink;
 use super::visited::{Key, VisitedSet};
@@ -917,7 +918,7 @@ fn mark_filter<N: Rem>(sealed: &mut [super::route::Sealed<N>], f: &crate::prune:
                 masks.push(kept);
             }
         }
-        sl.table = super::set::PlainTable::from_sorted(&keys, &masks)?;
+        sl.table = super::set::PlainTable::from_sorted(keys, masks)?;
         sl.hulls = hulls;
         let mut k = n_new;
         sl.grown.retain(|_| {
@@ -1453,7 +1454,7 @@ pub(crate) fn seed<N: Rem>(visited: &mut VisitedSet<N>, blocks: &[Rt2<N>], start
                 add_cell(&mut wins, (next.entries() + keys.len() - 1) as u32, sk.local as u32);
             }
         }
-        next.push_region(region, &keys, &masks)?;
+        next.push_region(region, keys, masks)?;
         i = j;
     }
     let hulls = vec![start; next.states() as usize];

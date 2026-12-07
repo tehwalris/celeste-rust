@@ -20,7 +20,7 @@ use celeste_engine::shape::{Cell, Shape};
 
 use super::codec::{get_varint, get_varint128, narrow, put_varint, put_varint128, wide};
 use super::file::{self, At, Mapped, FORMAT_VERSION};
-use super::set::{PlainTable, RegionSet};
+use super::set::{PlainTable, RegionSet, Table};
 use super::Sk;
 
 #[derive(Clone)]
@@ -39,7 +39,7 @@ impl<N: Arithmetic> Default for Layer<N> {
 impl<N: Arithmetic> Layer<N> {
     /// Append region `region`'s entries (after every region held; keys
     /// ascending, masks non-empty: checked).
-    pub(crate) fn push_region(&mut self, region: u32, keys: &[Key], masks: &[u64]) -> Result<()> {
+    pub(crate) fn push_region(&mut self, region: u32, keys: Vec<Key>, masks: Vec<u64>) -> Result<()> {
         ensure!(masks.iter().all(|&m| m != 0), "region {region}: an entry without cells");
         ensure!(region % crate::storage::cells::SLOTS != crate::storage::cells::NO_CELL_SLOT || masks.iter().all(|&m| m == 1), "region {region} (no player): a cell past 0");
         self.set.push(region, PlainTable::from_sorted(keys, masks)?)
@@ -435,7 +435,7 @@ impl<N: Arithmetic> FrameFile<N> {
         for (i, p) in parts.into_iter().enumerate() {
             let p = p?;
             let base = layer.entries() as u32;
-            layer.push_region(self.header.regions[i].region, &p.keys, &p.masks).with_context(|| self.path().display().to_string())?;
+            layer.push_region(self.header.regions[i].region, p.keys, p.masks).with_context(|| self.path().display().to_string())?;
             wins.extend(p.wins.into_iter().map(|(e, m)| (base + e, m)));
         }
         ensure!(layer.set.tables().len() == n, "{}: an empty region", self.path().display());
@@ -674,7 +674,7 @@ mod tests {
             let j = i + entries[i..].iter().take_while(|e| e.0 == r).count();
             let keys: Vec<Key> = entries[i..j].iter().map(|e| e.1).collect();
             let masks: Vec<u64> = entries[i..j].iter().map(|e| e.2).collect();
-            l.push_region(r, &keys, &masks).unwrap();
+            l.push_region(r, keys, masks).unwrap();
             i = j;
         }
         l
