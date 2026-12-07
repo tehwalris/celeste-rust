@@ -308,6 +308,8 @@ pub struct FrameScratch<A: GraphArith> {
     /// bounded input, the only source of a static range) and `Op::Pin` (an input
     /// the body reads as a constant), each charged to every outcome.
     pub assumptions: Vec<NodeId>,
+    /// Is one a restriction (anything has a static range)?
+    ranged: bool,
     /// What the frame's graph is known to compute (`transpile::eval`): the
     /// static ranges.
     facts: crate::transpile::eval::Facts<'static, A>,
@@ -400,14 +402,10 @@ impl<A: GraphArith> Symbolic<A> {
         self.frame.facts.fits(&self.graph, n)
     }
 
-    /// Does anything give this frame a static range (a restriction)?
-    fn has_ranges(&self) -> bool {
-        self.frame.assumptions.iter().any(|a| matches!(self.graph.get(*a).op, Op::Restrict(..)))
-    }
-
     /// THE RANGE ASSUMPTION: `x` restricted to `[lo, hi]` (`Op::Restrict`),
     /// its own error charged to every outcome. Read it in `x`'s place.
     pub fn restrict(&mut self, x: NodeId, lo: A::Lit, hi: A::Lit) -> NodeId {
+        self.frame.ranged = true;
         self.assume(Op::Restrict(lo, hi), x)
     }
 
@@ -820,7 +818,7 @@ impl<A: GraphArith> Domain for Symbolic<A> {
             _ => {}
         }
         // Decided by the static ranges.
-        if self.has_ranges() {
+        if self.frame.ranged {
             if let Some(r) = self.frame.facts.compare(&self.graph, &g, *a, *b) {
                 return Ok(self.graph.leaf(Op::ConstBool(r)));
             }
