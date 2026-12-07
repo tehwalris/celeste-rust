@@ -18,7 +18,7 @@ use super::name::Name;
 use super::state::State;
 
 /// One step of a path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Step {
     Key(Name),
     /// A slot of the ARRAY part, zero-based.
@@ -58,7 +58,8 @@ pub fn key(k: &str) -> Step {
 }
 
 /// A scalar outside any domain: what a slot concretely holds.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(bound = "")]
 pub enum Conc<A: GraphArith> {
     Num(A),
     Bool(bool),

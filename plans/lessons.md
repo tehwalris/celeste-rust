@@ -122,6 +122,13 @@ sounds like one of these. The full write-ups are in git history.
     +4.9%, constants +31-52%, reloads +11-32%. It stays as a pass over the
     text: in the emitter every emission site would have to invalidate what
     a register holds, and one that forgot would drop a needed reload.
+- **The walk led to the objects** (2026-12-07, not kept): what makes a walk
+  trace a node again is the player meeting an object (a floor's `state`, a
+  spring's `delay` no constant any more), so new nodes were traced nearest
+  the objects not met yet first. Beside following a dropped constant up at
+  once (`WalkState::frontier`): (3,0) `r0sx` 2,090 -> 1,706 traces, (2,0)
+  385 -> 381, (3,0) `r0sxfn` 1,035 -> 1,069, (5,3) `r0sx` 740 -> 791, for 25
+  lines.
 - **A fresh probe arena per configuration in `decided_roots`** (audit,
   2026-10-22): the kernel build's user instructions moved +0.00% (r10),
   +0.01% (r62h) and +0.19% (r60s). The build is the TRACER's (r62h profile:

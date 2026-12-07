@@ -6,7 +6,7 @@
 use anyhow::{bail, ensure, Result};
 
 use super::domain::Domain;
-use super::heap::{Heap, Root, ScopeId, Shape, TableId, Value};
+use super::heap::{Heap, Root, ScopeId, Shape, SlotKey, TableId, Value};
 use super::name::Name;
 
 #[derive(Clone)]
@@ -149,8 +149,8 @@ impl<D: Domain> State<D> {
         let r = self.roots();
         self.heap.gc(&r);
     }
-    pub fn shape(&self) -> Result<Shape> {
-        self.heap.shape(&self.roots())
+    pub fn shape(&self) -> Shape {
+        self.heap.shape_and_order(&self.roots()).0
     }
 
     /// The DECISIONS this state's path took, as one condition: where an
@@ -172,20 +172,20 @@ impl<D: Domain> State<D> {
 /// the separating decision (`State::path`), else `t.guard`; the merged guard
 /// is the OR, which needs the guards disjoint (`State::guard`).
 pub fn merge<D: Domain>(d: &mut D, t: &State<D>, f: &State<D>) -> Result<Option<Merged<D>>> {
-    if same_heap(t, f) {
-        return merge_inner(d, t, f, Sides::Same, None, &[]);
+    if aligned(t, f) {
+        return merge_inner(d, t, f, Sides::Aligned, None, &[]);
     }
-    merge_inner(d, t, f, Sides::Canon(&Canon::of(t)?, &Canon::of(f)?), None, &[])
+    merge_inner(d, t, f, Sides::Canon(&Canon::of(t), &Canon::of(f)), None, &[])
 }
 
 /// `merge` on a GIVEN condition instead of the separating decision: what a
 /// literal split's fragments rejoin on (`Interp::rejoin_fragments`), whose
 /// paths do not diverge at a decision.
 pub fn merge_on<D: Domain>(d: &mut D, t: &State<D>, f: &State<D>, cond: D::Bool, held: &[Root]) -> Result<Option<Merged<D>>> {
-    if same_heap(t, f) {
-        return merge_inner(d, t, f, Sides::Same, Some(cond), held);
+    if aligned(t, f) {
+        return merge_inner(d, t, f, Sides::Aligned, Some(cond), held);
     }
-    merge_inner(d, t, f, Sides::Canon(&Canon::of(t)?, &Canon::of(f)?), Some(cond), held)
+    merge_inner(d, t, f, Sides::Canon(&Canon::of(t), &Canon::of(f)), Some(cond), held)
 }
 
 /// `merge` with the sides already paired: `Interp::collapse` tries many pairs
@@ -207,32 +207,40 @@ fn same_room<D: Domain>(t: &State<D>, f: &State<D>) -> bool {
     room(t) == room(f)
 }
 
-/// How a merge pairs its two sides' objects: by their `Canon`s, or - where
-/// both hold the same heap by id (`same_heap`) - each object with itself.
+/// How a merge pairs its two sides' objects: each with itself where the two
+/// are `aligned`, else by their `Canon`s.
 #[derive(Clone, Copy)]
 pub enum Sides<'c> {
-    Same,
+    Aligned,
     Canon(&'c Canon, &'c Canon),
 }
 
-/// The two states hold the same heap, object by object BY ID, with the same
-/// roots (they forked and neither wrote since): the merge skips the `Canon`s.
-pub fn same_heap<D: Domain>(t: &State<D>, f: &State<D>) -> bool {
-    t.globals == f.globals && t.scope == f.scope && t.stack == f.stack && t.frag == f.frag && t.heap.same_as(&f.heap)
+/// Do two states hold the same objects BY ID, but for their numbers and
+/// booleans? Two forks of one state that only wrote data do; their shapes and
+/// canonical orders are then equal, and a merge needs neither. (Where every
+/// object both hold is alike, or reachable from neither's roots, so is
+/// everything reachable: a root is in both, and what an object refers to is
+/// in each heap that holds it.)
+pub fn aligned<D: Domain>(t: &State<D>, f: &State<D>) -> bool {
+    if t.globals != f.globals || t.scope != f.scope || t.stack != f.stack {
+        return false;
+    }
+    let unlike: Vec<Root> = t.heap.differing(&f.heap).into_iter().filter(|r| !t.heap.alike(&f.heap, *r)).collect();
+    unlike.is_empty() || !t.heap.reachable(&t.roots()).order.iter().any(|r| unlike.contains(r))
 }
 
 /// What a merge compares and pairs a state by: its shape, and the canonical
-/// BFS order of its reachable objects (independent of allocation history
-/// and of garbage).
+/// order of its reachable objects.
+#[derive(PartialEq)]
 pub struct Canon {
     shape: Shape,
     order: Vec<Root>,
 }
 
 impl Canon {
-    pub fn of<D: Domain>(s: &State<D>) -> Result<Canon> {
-        let (shape, order) = s.heap.shape_and_order(&s.roots())?;
-        Ok(Canon { shape, order })
+    pub fn of<D: Domain>(s: &State<D>) -> Canon {
+        let (shape, order) = s.heap.shape_and_order(&s.roots());
+        Canon { shape, order }
     }
 
     pub fn shape(&self) -> &Shape {
@@ -262,8 +270,10 @@ fn merge_inner<D: Domain>(
     if t.frag != f.frag {
         return Ok(None);
     }
-    if matches!(sides, Sides::Canon(ct, cf) if ct.shape != cf.shape) {
-        return Ok(None);
+    match sides {
+        Sides::Canon(ct, cf) if ct.shape != cf.shape => return Ok(None),
+        Sides::Canon(..) => {}
+        Sides::Aligned => debug_assert!(Canon::of(t) == Canon::of(f), "aligned states are of one shape, numbered alike"),
     }
     // Two rooms are two successors, whatever their shapes.
     if !same_room(t, f) {
@@ -288,50 +298,31 @@ fn merge_inner<D: Domain>(
     // scope to return to, a half-built table) stays valid. Canonical order
     // only PAIRS the two sides.
     let (t_order, f_order): (&[Root], &[Root]) = match sides {
-        Sides::Same => (&[], &[]),
+        Sides::Aligned => (&[], &[]),
         Sides::Canon(ct, cf) => (&ct.order, &cf.order),
     };
-    if t_order.len() != f_order.len() {
-        // Equal shapes guarantee this; if not, the shape misses something.
-        bail!("merge: canonical orders disagree after equal shapes");
-    }
+    // Equal shapes guarantee this; if not, the shape misses something.
+    ensure!(t_order.len() == f_order.len(), "merge: canonical orders disagree after equal shapes");
+    // The pairs whose slots may differ (one both sides hold alike joins to
+    // itself), in canonical order.
+    let written = t.heap.differing(&f.heap);
+    let pairs: Vec<(Root, Root)> = match sides {
+        Sides::Aligned if written.is_empty() => Vec::new(),
+        Sides::Aligned => t.heap.reachable(&t.roots()).order.into_iter().filter(|r| written.contains(r)).map(|r| (r, r)).collect(),
+        Sides::Canon(..) => t_order.iter().copied().zip(f_order.iter().copied()).filter(|(a, b)| a != b || written.contains(a)).collect(),
+    };
 
     // A condition that reads an unknown atom cannot be selected on (its lanes
     // would decline the `Known` premise), nor one reading an input the trace
     // refuses merges on: two successors. A rejoin (`merge_on`) reports it.
     let refuse_selects = !rejoin && (d.reads_unknown_atom(cond) || d.reads_merge_refused(cond));
     let mut joined = Joined { writes: Vec::new(), selects: false, first_select: None };
-    for (rt, rf) in t_order.iter().zip(f_order.iter()) {
-        match (rt, rf) {
-            (Root::Table(a), Root::Table(b)) => {
-                let (ta, tb) = (&t.heap.tables[a], &f.heap.tables[b]);
-                for (k, va) in &ta.hash {
-                    let vb = tb.hash.get(k).ok_or_else(|| {
-                        anyhow::anyhow!("merge: key {:?} missing after equal shapes", k)
-                    })?;
-                    joined.slot(d, cond,*rt, || SlotKey::Hash(*k), va, vb)?;
-                }
-                for (i, va) in ta.arr.iter().enumerate() {
-                    joined.slot(d, cond,*rt, || SlotKey::Arr(i), va, &tb.arr[i])?;
-                }
-                for (k, va) in &ta.ints {
-                    let vb = tb.ints.get(k).ok_or_else(|| {
-                        anyhow::anyhow!("merge: index {} missing after equal shapes", k)
-                    })?;
-                    joined.slot(d, cond,*rt, || SlotKey::Int(*k), va, vb)?;
-                }
+    for (rt, rf) in pairs {
+        for ((k, a), (l, b)) in t.heap.slots(rt).into_iter().zip(f.heap.slots(rf)) {
+            ensure!(k == l, "merge: {k:?} against {l:?} after equal shapes");
+            if a != b {
+                joined.slot(d, cond, rt, k, a, b)?;
             }
-            (Root::Scope(a), Root::Scope(b)) => {
-                // Equal shapes declare the same locals.
-                let (sa, sb) = (&t.heap.scopes[a], &f.heap.scopes[b]);
-                for ((i, va), (_, vb)) in sa.declared().zip(sb.declared()) {
-                    joined.slot(d, cond, *rt, || SlotKey::Var(i, sa.locals[i]), va, vb)?;
-                }
-            }
-            // A closure is immutable; it is in the order only so its scope
-            // is visited.
-            (Root::Closure(_), Root::Closure(_)) => {}
-            _ => bail!("merge: canonical orders disagree in kind after equal shapes"),
         }
         if refuse_selects && joined.selects {
             return Ok(None);
@@ -342,21 +333,11 @@ fn merge_inner<D: Domain>(
     if selects && refuse_selects {
         return Ok(None);
     }
-    // The merge happens: t's heap, collected, with the joined slots written.
+    // The merge happens: t's heap with the joined slots written.
     let mut heap = t.heap.clone();
-    heap.gc(&t.roots());
+    heap.tidy(&[&t.roots()[..], held].concat());
     for (root, key, v) in writes {
-        match (root, key) {
-            (Root::Table(a), SlotKey::Hash(k)) => {
-                heap.tables.get_mut(&a).unwrap().hash.insert(k, v);
-            }
-            (Root::Table(a), SlotKey::Arr(i)) => heap.tables.get_mut(&a).unwrap().arr[i] = v,
-            (Root::Table(a), SlotKey::Int(k)) => {
-                heap.tables.get_mut(&a).unwrap().ints.insert(k, v);
-            }
-            (Root::Scope(a), SlotKey::Var(i, _)) => heap.declare(a, i, v),
-            (root, key) => bail!("merge: slot {} written into {root:?}", key.at(root)),
-        }
+        heap.write(root, key, v);
     }
     // The arc capture, per case: selected like the heap's values (refused
     // on an undecided condition); literal-split fragments must agree on it.
@@ -397,31 +378,6 @@ fn merge_inner<D: Domain>(
     Ok(Some(Merged { state, cond: cond.clone(), selects, first_select }))
 }
 
-/// A slot of a merge, in `t`'s numbering.
-enum SlotKey {
-    Hash(Name),
-    Arr(usize),
-    Int(i16),
-    /// A local's slot, and its name.
-    Var(usize, Name),
-}
-
-impl SlotKey {
-    fn at(&self, root: Root) -> String {
-        let id = match root {
-            Root::Table(a) => a as u64,
-            Root::Scope(a) => a as u64,
-            Root::Closure(a) => a as u64,
-        };
-        match self {
-            SlotKey::Hash(k) => format!("table {id} [{k:?}]"),
-            SlotKey::Arr(i) => format!("table {id} [{i}]"),
-            SlotKey::Int(k) => format!("table {id} [int {k}]"),
-            SlotKey::Var(_, k) => format!("local {k:?}"),
-        }
-    }
-}
-
 /// A merge's joined slots before the heap is copied: those whose join
 /// differs from `t`'s value, and whether a select survived.
 struct Joined<D: Domain> {
@@ -432,36 +388,24 @@ struct Joined<D: Domain> {
 }
 
 impl<D: Domain> Joined<D> {
-    #[allow(clippy::too_many_arguments)]
-    fn slot(
-        &mut self,
-        d: &mut D,
-        cond: &D::Bool,
-        root: Root,
-        key: impl FnOnce() -> SlotKey,
-        a: &Value<D>,
-        b: &Value<D>,
-    ) -> Result<()> {
+    /// The slot `key` of `t`'s object `root`, `a` there and `b` in `f`.
+    fn slot(&mut self, d: &mut D, cond: &D::Bool, root: Root, key: SlotKey, a: &Value<D>, b: &Value<D>) -> Result<()> {
         let j = join(d, cond, a, b)?;
         // Only the selects THIS merge made read `cond`'s value bit: a select an
         // earlier merge left in a slot both sides share reads its own condition.
-        let sel = a != b && d.is_select(&j);
-        let first = sel && self.first_select.is_none();
-        let changed = j != *a;
-        if first || changed {
-            let key = key();
-            if first {
-                let show = |d: &D, v: &Value<D>| match v {
+        if d.is_select(&j) {
+            self.selects = true;
+            self.first_select.get_or_insert_with(|| {
+                let show = |v: &Value<D>| match v {
                     Value::Num(n) => d.describe(n),
                     other => format!("{other:?}"),
                 };
-                self.first_select = Some(format!("{} = {} against {}", key.at(root), show(d, a), show(d, b)));
-            }
-            if changed {
-                self.writes.push((root, key, j));
-            }
+                format!("{root:?} {key:?} = {} against {}", show(a), show(b))
+            });
         }
-        self.selects |= sel;
+        if j != *a {
+            self.writes.push((root, key, j));
+        }
         Ok(())
     }
 }
@@ -552,7 +496,7 @@ mod tests {
             ref v => panic!("expected a number, got {:?}", v),
         };
         assert_eq!(d.graph.get(x).op, Op::Sel);
-        assert_eq!(d.graph.get(x).args, vec![cond, a, b]);
+        assert_eq!(d.graph.get(x).args[..], [cond, a, b]);
     }
 
     /// The merge selects on the separating DECISION `c`, not on the guards
@@ -579,7 +523,7 @@ mod tests {
         let m = merge(&mut d, &t, &f).unwrap().expect("same shape merges");
         assert_eq!(m.cond, c, "siblings share a split: the select condition is the branch condition");
         let Some(&Value::Num(x)) = m.state.global("x") else { panic!("expected a number") };
-        assert_eq!(d.graph.get(x).args, vec![c, b, a]);
+        assert_eq!(d.graph.get(x).args[..], [c, b, a]);
         assert_eq!(m.state.guard, d.or(&tg, &fg), "the guard is still the OR of both sides");
         assert_eq!(m.state.path, vec![(g, true)], "the merged path is the common prefix");
 
@@ -621,7 +565,7 @@ mod tests {
         let mut f = s.clone();
         // One arm allocated a temporary nothing points at.
         let _garbage = f.heap.new_table();
-        assert_ne!(s.heap.tables.len(), f.heap.tables.len());
+        assert_ne!(s.heap.tables.iter().count(), f.heap.tables.iter().count());
 
         let sym = d.graph.leaf(Op::Cell(1));
         let zero = d.num(P8::from_i16(0));

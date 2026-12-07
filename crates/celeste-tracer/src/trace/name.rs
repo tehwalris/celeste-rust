@@ -6,8 +6,22 @@ use std::sync::{Mutex, OnceLock};
 /// and a table's slots walked, as the frozen tables' texts are
 /// (`celeste_names`: every global and field the cart stores to; the order a
 /// trace's numbering follows); any other name comes after them.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(from = "String", into = "String")]
 pub struct Name(u32);
+
+/// (A name is stored as its text: its id is a process's own.)
+impl From<String> for Name {
+    fn from(text: String) -> Name {
+        Name::of(&text)
+    }
+}
+
+impl From<Name> for String {
+    fn from(n: Name) -> String {
+        n.text().to_string()
+    }
+}
 
 /// The frozen names, sorted.
 fn frozen() -> &'static [&'static str] {
@@ -34,6 +48,10 @@ impl Name {
             others.len() - 1
         });
         Name((frozen().len() + i) as u32)
+    }
+
+    pub fn id(self) -> u32 {
+        self.0
     }
 
     pub fn text(self) -> &'static str {

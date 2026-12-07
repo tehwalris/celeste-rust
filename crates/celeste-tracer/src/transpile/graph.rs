@@ -26,14 +26,16 @@ pub const ANY_VALID: u8 = 0x80;
 
 /// What a `Pin` reads its input as: a number (a point, or a literal
 /// interval `[lo, hi]`, as literals: `Arithmetic::Lit`) or a boolean.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(bound = "")]
 pub enum Pinned<A: Arithmetic> {
     Num(A::Lit, A::Lit),
     Bool(bool),
 }
 
 /// The op vocabulary: one variant per MEANING, not per emitted form.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(bound = "")]
 pub enum Op<A: Arithmetic> {
     // Leaves.
     /// A literal: low and high bounds as `A::Lit` (raw 16.16, a double's
@@ -142,7 +144,7 @@ pub enum Op<A: Arithmetic> {
 }
 
 /// How a fork partitions its value (`trace::domain::Partition`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Cut {
     /// At the integer floors: `flr` of each fragment is one number
     /// (`__split_by_flr`).
@@ -166,7 +168,7 @@ impl Cut {
 }
 
 /// Which undecided boolean an `Op::UnknownBool` is.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Unknown {
     /// A fresh atom of this frame (`Symbolic::unknown_bool_atom`), by the
     /// order minted.
@@ -198,21 +200,56 @@ impl Ty {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(bound = "")]
 pub struct Node<A: Arithmetic> {
     pub op: Op<A>,
-    pub args: Vec<NodeId>,
+    pub args: Args,
+}
+
+/// A node's operands, in the node (no operation has more than `TileFlagAt`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Args {
+    n: u8,
+    of: [NodeId; 5],
+}
+
+impl<T: AsRef<[NodeId]>> From<T> for Args {
+    fn from(a: T) -> Args {
+        a.as_ref().iter().copied().collect()
+    }
+}
+
+impl FromIterator<NodeId> for Args {
+    fn from_iter<I: IntoIterator<Item = NodeId>>(it: I) -> Args {
+        let mut args = Args::default();
+        for a in it {
+            args.of[args.n as usize] = a;
+            args.n += 1;
+        }
+        args
+    }
+}
+
+impl std::ops::Deref for Args {
+    type Target = [NodeId];
+    fn deref(&self) -> &[NodeId] {
+        &self.of[..self.n as usize]
+    }
 }
 
 /// A hash-consed arena: same op over same operand ids is the same node. A
 /// TYPED one: each node's lane type (`Ty`), from its op's signature
 /// (`Graph::type_of`) and, for a cell, the cell's recorded kind.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(bound = "")]
 pub struct Graph<A: GraphArith> {
     nodes: Vec<Node<A>>,
     /// Parallel to `nodes`: each node's lane type.
     tys: Vec<Ty>,
-    /// rustc-hash 2 (1.1's Fx made probing dominate). Never iterated.
+    /// rustc-hash 2 (1.1's Fx made probing dominate). Never iterated. Not
+    /// stored: a graph read back is only read (`add` asserts it).
+    #[serde(skip)]
     intern: rustc_hash2::FxHashMap<Node<A>, NodeId>,
     /// Per fork `d`, its fragment count (absent = 2).
     fork_ways: Vec<u8>,
@@ -220,7 +257,7 @@ pub struct Graph<A: GraphArith> {
     /// rebuild (undeclared: a number). A tracer's arena renumbers its cells
     /// every frame (`iface::symbolize`), so a kind may change: the nodes are
     /// retyped.
-    cell_kinds: rustc_hash::FxHashMap<u32, Ty>,
+    cell_kinds: std::collections::BTreeMap<u32, Ty>,
 }
 
 /// The most fragments one fork can have (a byte names a fragment).
@@ -340,24 +377,24 @@ impl<A: GraphArith> Graph<A> {
         self.fork_ways[d as usize] = self.fork_ways[d as usize].max(ways);
     }
 
-    pub fn add(&mut self, op: Op<A>, args: Vec<NodeId>) -> NodeId {
+    pub fn add(&mut self, op: Op<A>, args: impl Into<Args>) -> NodeId {
         if let Op::ForkValid(cut, _) | Op::FragOk(cut, _) | Op::ForkOk(cut, _) = op {
             assert_eq!(cut, cut.grid(), "{op:?}: a validity op is over the grid");
         }
-        let node = Node { op, args };
+        let node = Node { op, args: args.into() };
         if let Some(id) = self.intern.get(&node) {
             return *id;
         }
         let id = self.nodes.len() as NodeId;
-        let ty = self.type_of(&node.op, &node.args);
+        assert_eq!(self.nodes.len(), self.intern.len(), "a graph read back is only read");
+        self.tys.push(self.type_of(&node.op, &node.args));
         self.nodes.push(node.clone());
-        self.tys.push(ty);
         self.intern.insert(node, id);
         id
     }
 
     pub fn leaf(&mut self, op: Op<A>) -> NodeId {
-        self.add(op, Vec::new())
+        self.add(op, Args::default())
     }
 
     pub fn get(&self, id: NodeId) -> &Node<A> {
@@ -386,16 +423,40 @@ impl<A: GraphArith> Graph<A> {
 
     /// The nodes `roots` read, ascending; costs the cone, not the arena.
     pub fn cone(&self, roots: &[NodeId]) -> Vec<NodeId> {
-        let mut seen: rustc_hash::FxHashSet<NodeId> = Default::default();
-        let mut stack: Vec<NodeId> = roots.to_vec();
-        while let Some(n) = stack.pop() {
-            if seen.insert(n) {
-                stack.extend(self.get(n).args.iter().copied());
+        self.cone_with(roots, |_| None)
+    }
+
+    /// `cone`, a node also reading the one `also` gives.
+    pub fn cone_with(&self, roots: &[NodeId], also: impl Fn(NodeId) -> Option<NodeId>) -> Vec<NodeId> {
+        // A bit a node, and the words that hold one.
+        thread_local!(static SEEN: std::cell::RefCell<(Vec<u64>, Vec<usize>)> = Default::default());
+        SEEN.with_borrow_mut(|(seen, used)| {
+            seen.resize(seen.len().max(self.len().div_ceil(64)), 0);
+            let mut stack: Vec<NodeId> = roots.to_vec();
+            let mut n_seen = 0;
+            while let Some(n) = stack.pop() {
+                let (w, bit) = (n as usize / 64, 1u64 << (n % 64));
+                if seen[w] & bit == 0 {
+                    if seen[w] == 0 {
+                        used.push(w);
+                    }
+                    seen[w] |= bit;
+                    n_seen += 1;
+                    stack.extend(self.get(n).args.iter());
+                    stack.extend(also(n));
+                }
             }
-        }
-        let mut out: Vec<NodeId> = seen.into_iter().collect();
-        out.sort_unstable();
-        out
+            used.sort_unstable();
+            let mut out = Vec::with_capacity(n_seen);
+            for w in used.drain(..) {
+                let mut bits = std::mem::take(&mut seen[w]);
+                while bits != 0 {
+                    out.push((w * 64) as NodeId + bits.trailing_zeros());
+                    bits &= bits - 1;
+                }
+            }
+            out
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -427,30 +488,13 @@ impl<A: GraphArith> Graph<A> {
             if need.is_some_and(|n| !n[i]) {
                 continue;
             }
-            let args: Vec<NodeId> = node.args.iter().map(|a| map[*a as usize]).collect();
+            let args: Args = node.args.iter().map(|a| map[*a as usize]).collect();
             map[i] = match special(i as NodeId, node, &args, out) {
                 Some(n) => n,
                 None => out.fold(node.op.clone(), args),
             };
         }
         map
-    }
-
-    /// Rebuild into `out` with forks RESOLVED per `splits` (`OPEN` leaves one
-    /// standing), over a SUBSET (`rebuild_into`'s `need`), folding as it
-    /// goes; returns old -> new. `out` is shared and hash-consed, so
-    /// configurations computing the same thing share node ids.
-    pub fn specialize_subset_into(&self, splits: &[u8], need: Option<&[bool]>, out: &mut Graph<A>) -> Vec<NodeId> {
-        out.fork_ways = self.fork_ways.clone();
-        self.rebuild_into(need, out, |_, node, args, out| {
-            let s = |d: u8| splits[d as usize];
-            Some(match node.op {
-                Op::Fork(cut, d) if s(d) != OPEN => out.fold(Op::Frag(cut, s(d) & !ANY_VALID), vec![args[0]]),
-                Op::ForkValid(_, d) if s(d) != OPEN && s(d) & ANY_VALID != 0 => out.leaf(Op::ConstBool(true)),
-                Op::ForkValid(grid, d) if s(d) != OPEN => out.fold(Op::FragOk(grid, s(d)), vec![args[0]]),
-                _ => return None,
-            })
-        })
     }
 
     /// Is operand order meaningless (a canonical order, since interning is the
@@ -469,16 +513,20 @@ impl<A: GraphArith> Graph<A> {
     /// so no error `c` would owe is lost (errors are derived from the folded
     /// graph, `trace::error`), and a lane is only ever more decided
     /// (`a_complement_rule_only_refines`).
-    pub fn fold(&mut self, op: Op<A>, mut args: Vec<NodeId>) -> NodeId {
+    pub fn fold(&mut self, op: Op<A>, args: impl Into<Args>) -> NodeId {
+        self.folded(op, args.into())
+    }
+
+    fn folded(&mut self, op: Op<A>, mut args: Args) -> NodeId {
         if args.len() == 2 {
             if Self::commutes(&op) {
                 if args[0] > args[1] {
-                    args.swap(0, 1);
+                    args.of.swap(0, 1);
                 }
             } else if op == Op::Mul {
                 let konst = |g: &Graph<A>, a: NodeId| matches!(g.nodes[a as usize].op, Op::Const(..));
                 if konst(self, args[0]) && !konst(self, args[1]) {
-                    args.swap(0, 1);
+                    args.of.swap(0, 1);
                 }
             }
         }
@@ -651,6 +699,120 @@ impl<A: GraphArith> Graph<A> {
         opposite && nx.args == ny.args
     }
 
+}
+
+/// A GRAPH UNDER FORK CONFIGURATIONS, imaged into one arena: each fork
+/// resolved as the configuration says (its fragment; `OPEN` leaves it
+/// standing), folding as it goes. The arena is hash-consed, so
+/// configurations computing the same thing share nodes. A node's image
+/// depends only on what a configuration says of the forks it READS: it is
+/// folded once per such reading, whatever else the configurations differ in.
+pub struct Specialized<'g, A: GraphArith> {
+    of: &'g Graph<A>,
+    pub out: Graph<A>,
+    /// Per node of `of`, its class (the nodes that read the same forks) and
+    /// its place there.
+    place: Vec<(u32, u32)>,
+    classes: Vec<Class>,
+    cones: u32,
+}
+
+#[derive(Default)]
+struct Class {
+    forks: Vec<u8>,
+    nodes: usize,
+    /// Per reading of its forks, where its nodes' images start in `images`,
+    /// and the last cone imaged there.
+    readings: rustc_hash2::FxHashMap<Vec<u8>, (usize, u32)>,
+    images: Vec<NodeId>,
+    /// Where the images of the configuration asked for last start.
+    now: usize,
+}
+
+/// The nodes some roots read, by class (`Specialized::cone`).
+pub struct Cone {
+    id: u32,
+    nodes: Vec<(u32, Vec<NodeId>)>,
+}
+
+impl<'g, A: GraphArith> Specialized<'g, A> {
+    pub fn new(of: &'g Graph<A>) -> Self {
+        let mut s = Specialized { of, out: of.like(), place: Vec::with_capacity(of.len()), classes: Vec::new(), cones: 0 };
+        let mut index: rustc_hash2::FxHashMap<[u64; 4], u32> = Default::default();
+        let mut reads: Vec<[u64; 4]> = Vec::new();
+        for node in &of.nodes {
+            let mut r = [0; 4];
+            if let Op::Fork(_, d) | Op::ForkValid(_, d) = node.op {
+                r[d as usize / 64] |= 1 << (d % 64);
+            }
+            for a in node.args.iter() {
+                let of_arg = reads[s.place[*a as usize].0 as usize];
+                r.iter_mut().zip(of_arg).for_each(|(x, y)| *x |= y);
+            }
+            let c = *index.entry(r).or_insert_with(|| {
+                reads.push(r);
+                let forks = (0..=u8::MAX).filter(|d| r[*d as usize / 64] >> (d % 64) & 1 == 1).collect();
+                s.classes.push(Class { forks, ..Default::default() });
+                s.classes.len() as u32 - 1
+            });
+            let class = &mut s.classes[c as usize];
+            s.place.push((c, class.nodes as u32));
+            class.nodes += 1;
+        }
+        s
+    }
+
+    /// The nodes `roots` read.
+    pub fn cone(&mut self, roots: &[NodeId]) -> Cone {
+        let mut nodes: Vec<Vec<NodeId>> = vec![Vec::new(); self.classes.len()];
+        let need = self.of.reachable(roots);
+        for n in (0..need.len()).filter(|n| need[*n]) {
+            nodes[self.place[n].0 as usize].push(n as NodeId);
+        }
+        self.cones += 1;
+        Cone { id: self.cones, nodes: (0..).zip(nodes).filter(|(_, n)| !n.is_empty()).collect() }
+    }
+
+    /// `cone` under the configuration `cfg` (`image`).
+    pub fn under(&mut self, cfg: &[u8], cone: &Cone) {
+        // Its nodes not imaged under their reading of `cfg` yet, in order (an
+        // operand before its user).
+        let mut todo: Vec<NodeId> = Vec::new();
+        for (c, nodes) in &cone.nodes {
+            let c = &mut self.classes[*c as usize];
+            let end = c.images.len();
+            let reading = c.readings.entry(c.forks.iter().map(|d| cfg[*d as usize]).collect()).or_insert((end, 0));
+            c.now = reading.0;
+            if c.now == end {
+                c.images.resize(end + c.nodes, UNBUILT);
+            }
+            if std::mem::replace(&mut reading.1, cone.id) != cone.id {
+                todo.extend(nodes.iter().filter(|n| c.images[c.now + self.place[**n as usize].1 as usize] == UNBUILT));
+            }
+        }
+        todo.sort();
+        for n in todo {
+            let node = self.of.get(n);
+            let args: Args = node.args.iter().map(|a| self.image(*a)).collect();
+            let s = |d: u8| cfg[d as usize];
+            let m = match node.op {
+                Op::Fork(cut, d) if s(d) != OPEN => self.out.fold(Op::Frag(cut, s(d) & !ANY_VALID), args),
+                Op::ForkValid(_, d) if s(d) != OPEN && s(d) & ANY_VALID != 0 => self.out.leaf(Op::ConstBool(true)),
+                Op::ForkValid(grid, d) if s(d) != OPEN => self.out.fold(Op::FragOk(grid, s(d)), args),
+                _ => self.out.fold(node.op.clone(), args),
+            };
+            let (c, i) = self.place[n as usize];
+            let c = &mut self.classes[c as usize];
+            c.images[c.now + i as usize] = m;
+        }
+    }
+
+    /// Node `n`'s image under the last configuration its cone was asked for.
+    pub fn image(&self, n: NodeId) -> NodeId {
+        let (c, i) = self.place[n as usize];
+        let c = &self.classes[c as usize];
+        c.images[c.now + i as usize]
+    }
 }
 
 #[cfg(test)]
@@ -1004,7 +1166,7 @@ mod tests {
     fn specializing_the_button_forks_collapses_the_configurations_that_agree() {
         // `input` is Sel(right, 1, Sel(left, -1, 0)) over two buttons: with
         // right = true, {left,right} and {right} share a node.
-        let mut d = crate::trace::domain::Symbolic::default();
+        let mut d = crate::trace::domain::Symbolic::<Fixed>::default();
         let left = d.both_values("left");
         let right = d.both_values("right");
         // Its coverage premise (`trace::error`) holds on every lane.
@@ -1020,22 +1182,23 @@ mod tests {
         let inner = g.add(Op::Sel, vec![left, neg, zero]);
         let input = g.add(Op::Sel, vec![right, one, inner]);
 
-        let mut shared = Graph::<Fixed>::default();
-        let sig = |l: u8, r: u8, shared: &mut Graph<Fixed>| {
-            let map = d.graph.specialize_subset_into(&[l, r], None, shared);
-            (map[input as usize], map[left as usize], map[right as usize])
+        let mut shared = Specialized::new(&d.graph);
+        let cone = shared.cone(&[input, left, right]);
+        let mut sig = |l: u8, r: u8| {
+            shared.under(&[l, r], &cone);
+            (shared.image(input), shared.image(left), shared.image(right))
         };
-        let r_only = sig(0, 1, &mut shared);
-        let both = sig(1, 1, &mut shared);
+        let r_only = sig(0, 1);
+        let both = sig(1, 1);
         assert_eq!(r_only.0, both.0, "right dominates left; these are one configuration");
-        let l_only = sig(1, 0, &mut shared);
-        let none = sig(0, 0, &mut shared);
+        let l_only = sig(1, 0);
+        let none = sig(0, 0);
         assert_ne!(l_only.0, none.0);
         assert_ne!(l_only.0, both.0);
         // Each configuration resolves a button to a constant.
         for (cfg, want) in [(none, (false, false)), (l_only, (true, false)), (both, (true, true))] {
-            assert_eq!(shared.get(cfg.1).op, Op::ConstBool(want.0), "left");
-            assert_eq!(shared.get(cfg.2).op, Op::ConstBool(want.1), "right");
+            assert_eq!(shared.out.get(cfg.1).op, Op::ConstBool(want.0), "left");
+            assert_eq!(shared.out.get(cfg.2).op, Op::ConstBool(want.1), "right");
         }
     }
 

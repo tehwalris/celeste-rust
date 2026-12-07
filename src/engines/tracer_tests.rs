@@ -64,7 +64,7 @@ mod block {
         let start = eng.start_state();
         crate::engines::reference::to_block(start, eng.room()).expect("the start converts");
         let mut st = start.clone();
-        let rebind: Vec<_> = st.heap.closures.values().flat_map(|cl| cl.body.captures.iter().map(|c| (cl.env, *c))).collect();
+        let rebind: Vec<_> = st.heap.closures.iter().flat_map(|(_, cl)| cl.body.captures.iter().map(|c| (cl.env, *c))).collect();
         assert!(!rebind.is_empty(), "the start's objects hold closures with captures");
         let globals = st.globals;
         for (env, cap) in rebind {
@@ -251,10 +251,9 @@ mod widen {
 
 mod walk {
     /// THE WALK IS THE SAME ON ANY NUMBER OF WORKERS (`--threads`): room
-    /// (1,0)'s walk on 1 worker and on 8 reaches the same lattice, the same
-    /// representatives (each shape's constants; per node its input shape,
-    /// slots, cells and bounds) and the same start, and its kernel set -
-    /// built without the cache, which would skip the walk - the same text
+    /// (1,0)'s walk on 1 worker and on 8 comes to the same bytes (every
+    /// frame's graph, outcomes and input slots, the start), and its kernel set
+    /// - built without the cache, which would skip the walk - to the same text
     /// and key layouts. What the walk's rounds and the build's pools hand
     /// out is merged by index (`par::Pool`), and each job traces in a fresh
     /// arena.
@@ -265,23 +264,14 @@ mod walk {
             let s = crate::settings::Settings { threads: Some(threads), ..Default::default() };
             let run = crate::settings::Run::new(&s, crate::abstraction::Level::parse("r0sx").expect("level"));
             let start = crate::trace::start::Start::<celeste_core::arith::Fixed>::of(&run).expect("the start");
-            let lw = crate::trace::walk::room_constant_lattice(&crate::trace::walk::Walk { start: &start, threads, only: None }).unwrap_or_else(|e| panic!("{e:#}"));
-            let reps: std::collections::BTreeMap<_, _> = lw.reps.iter().map(|(k, st)| (*k, crate::trace::shapes::field_constants(st, &lw.tracer.it.d, &run.level).expect("constants"))).collect();
-            let nodes: Vec<_> = lw
-                .frames
-                .iter()
-                .map(|(node, f)| (*node, f.frame.in_rt2.shape_hash(), f.frame.iface.slots.clone(), f.frame.in_cells.clone(), f.bounds.clone(), f.frame.outs.len(), f.frame.fork_ways.clone()))
-                .collect();
+            let walked = celeste_tracer::recipe::Traced::walk(&start, threads).unwrap_or_else(|e| panic!("{e:#}"));
             let kernels = crate::compiled::asm_kernel::Registry::<celeste_core::arith::Fixed>::build_with(&run, None).unwrap_or_else(|e| panic!("{e:#}"));
-            ((lw.lattice, reps, nodes, lw.start_key, lw.start_ivals, lw.ival_extra), (kernels.len(), kernels.text_digest(), kernels.key_layouts()))
+            (walked.frames.len(), bincode::serialize(&walked).expect("bytes"), (kernels.len(), kernels.text_digest()), kernels.key_layouts())
         };
         let (one, eight) = (at(1), at(8));
-        assert!(one.0 .2.len() > 100, "the walk reached {} (shape, region) nodes", one.0 .2.len());
-        assert!(one.0 .0 == eight.0 .0, "the lattice differs at 1 and 8 workers");
-        assert!(one.0 .1 == eight.0 .1, "the representatives' constants differ");
-        assert!(one.0 .2 == eight.0 .2, "a node's input shape, slots, cells, bounds or outcomes differ");
-        assert!(one.0 .3 == eight.0 .3 && one.0 .4 == eight.0 .4 && one.0 .5 == eight.0 .5, "the start differs");
-        assert_eq!((one.1 .0, one.1 .1), (eight.1 .0, eight.1 .1), "the kernel sets' sizes and texts");
-        assert!(one.1 .2 == eight.1 .2, "the kernels' key layouts differ");
+        assert!(one.0 > 100, "the walk reached {} (shape, region) nodes", one.0);
+        assert!(one.1 == eight.1, "the walks differ at 1 and 8 workers");
+        assert_eq!(one.2, eight.2, "the kernel sets' sizes and texts");
+        assert!(one.3 == eight.3, "the kernels' key layouts differ");
     }
 }

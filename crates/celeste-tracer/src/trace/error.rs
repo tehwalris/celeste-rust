@@ -74,7 +74,7 @@ pub fn of<A: GraphArith>(d: &mut Symbolic<A>, roots: &[NodeId]) -> NodeId {
 /// outcomes: each node's set of sources below it, interned (a cone walk per
 /// outcome would be outcomes x graph).
 pub fn for_outcomes<A: GraphArith>(d: &mut Symbolic<A>, outcomes: &[Vec<NodeId>]) -> Vec<NodeId> {
-    let sites: Vec<NodeId> = d.frame.evaluated.values().copied().collect();
+    let sites: Vec<NodeId> = d.frame.evaluated.values().collect();
     // Every outcome reads every restriction; the pins are charged once for the
     // frame.
     let assumed: Vec<NodeId> = d.frame.assumptions.iter().copied().filter(|a| matches!(d.graph.get(*a).op, Op::Restrict(..))).collect();
@@ -108,7 +108,7 @@ pub fn for_outcomes<A: GraphArith>(d: &mut Symbolic<A>, outcomes: &[Vec<NodeId>]
             continue;
         }
         let mut u = sets[first as usize].clone();
-        for a in args {
+        for a in args.iter() {
             for (w, x) in u.iter_mut().zip(&sets[set_of[*a as usize] as usize]) {
                 *w |= x;
             }
@@ -121,7 +121,7 @@ pub fn for_outcomes<A: GraphArith>(d: &mut Symbolic<A>, outcomes: &[Vec<NodeId>]
             (sets.len() - 1) as u32
         });
     }
-    let at: Vec<Option<NodeId>> = sources.iter().map(|(n, _)| d.frame.evaluated.get(n).copied()).collect();
+    let at: Vec<Option<NodeId>> = sources.iter().map(|(n, _)| d.frame.evaluated.get(*n)).collect();
     outcomes
         .iter()
         .map(|roots| {

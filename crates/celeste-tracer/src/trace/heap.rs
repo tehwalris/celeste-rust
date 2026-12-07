@@ -5,10 +5,8 @@
 //! Every lexical scope is a heap object and a closure captures it by id, so
 //! writing through an upvalue needs no capture analysis.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-
-use anyhow::Result;
 
 use super::ast::{Body, Local, Locals};
 use super::domain::Domain;
@@ -167,26 +165,6 @@ impl<D: Domain> Scope<D> {
     }
 }
 
-impl<D: Domain> PartialEq for Table<D> {
-    fn eq(&self, o: &Self) -> bool {
-        self.hash == o.hash && self.arr == o.arr && self.ints == o.ints
-    }
-}
-
-impl<D: Domain> PartialEq for Scope<D> {
-    fn eq(&self, o: &Self) -> bool {
-        self.parent == o.parent && self.locals == o.locals && self.vars == o.vars
-    }
-}
-
-impl<D: Domain> Heap<D> {
-    /// Every object alike BY ID: two heaps of one fork that neither side has
-    /// written to since (`state::same_heap`).
-    pub fn same_as(&self, o: &Self) -> bool {
-        self.tables == o.tables && self.scopes == o.scopes && self.closures == o.closures
-    }
-}
-
 /// A closure object: its function body and captured scope, both immutable.
 #[derive(Clone)]
 pub struct Closure<D: Domain> {
@@ -194,18 +172,81 @@ pub struct Closure<D: Domain> {
     pub env: ScopeId,
 }
 
-impl<D: Domain> PartialEq for Closure<D> {
-    fn eq(&self, o: &Self) -> bool {
-        std::ptr::eq(self.body, o.body) && self.env == o.env
+/// Objects by id, COPY ON WRITE: a clone shares every object until one side
+/// writes it, so a fork costs what its two sides write.
+#[derive(Clone)]
+pub struct Objects<T>(Arc<Vec<(u32, Arc<T>)>>);
+
+impl<T> Default for Objects<T> {
+    fn default() -> Self {
+        Objects(Default::default())
+    }
+}
+
+impl<T> Objects<T> {
+    fn find(&self, id: u32) -> Option<usize> {
+        self.0.binary_search_by_key(&id, |o| o.0).ok()
+    }
+
+    pub fn get(&self, id: &u32) -> Option<&T> {
+        Some(&self.0[self.find(*id)?].1)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &T)> {
+        self.0.iter().map(|(id, o)| (*id, &**o))
+    }
+
+    /// The ids of the objects both hold and one has written since they were
+    /// one.
+    fn differing(&self, o: &Self) -> Vec<u32> {
+        if Arc::ptr_eq(&self.0, &o.0) {
+            return Vec::new();
+        }
+        let mut theirs = o.0.iter().peekable();
+        let mut out = Vec::new();
+        for (id, x) in &*self.0 {
+            while theirs.next_if(|y| y.0 < *id).is_some() {}
+            if theirs.next_if(|y| y.0 == *id).is_some_and(|y| !Arc::ptr_eq(x, &y.1)) {
+                out.push(*id);
+            }
+        }
+        out
+    }
+}
+
+impl<T: Clone> Objects<T> {
+    pub fn get_mut(&mut self, id: &u32) -> Option<&mut T> {
+        let i = self.find(*id)?;
+        Some(Arc::make_mut(&mut Arc::make_mut(&mut self.0)[i].1))
+    }
+
+    /// A new object: its id is past every one before.
+    fn push(&mut self, id: u32, o: T) {
+        Arc::make_mut(&mut self.0).push((id, Arc::new(o)));
+    }
+
+    fn retain(&mut self, live: impl Fn(u32) -> bool) {
+        if !self.0.iter().all(|o| live(o.0)) {
+            Arc::make_mut(&mut self.0).retain(|o| live(o.0));
+        }
+    }
+}
+
+impl<T> std::ops::Index<&u32> for Objects<T> {
+    type Output = T;
+    fn index(&self, id: &u32) -> &T {
+        self.get(id).expect("a live object")
     }
 }
 
 #[derive(Clone, Default)]
 pub struct Heap<D: Domain> {
-    pub tables: BTreeMap<TableId, Table<D>>,
-    pub scopes: BTreeMap<ScopeId, Scope<D>>,
-    pub closures: BTreeMap<ClosureId, Closure<D>>,
+    pub tables: Objects<Table<D>>,
+    pub scopes: Objects<Scope<D>>,
+    pub closures: Objects<Closure<D>>,
     next: u32,
+    /// The objects past which a merge collects the heap (`tidy`).
+    tidy_at: usize,
 }
 
 impl<D: Domain> Heap<D> {
@@ -217,20 +258,20 @@ impl<D: Domain> Heap<D> {
 
     pub fn new_table(&mut self) -> TableId {
         let id = self.fresh();
-        self.tables.insert(id, Table::default());
+        self.tables.push(id, Table::default());
         id
     }
 
     pub fn new_closure(&mut self, body: &'static Body<D::A>, env: ScopeId) -> ClosureId {
         let id = self.fresh();
-        self.closures.insert(id, Closure { body, env });
+        self.closures.push(id, Closure { body, env });
         id
     }
 
     /// A scope of `locals`, none declared yet.
     pub fn new_scope(&mut self, parent: Option<ScopeId>, locals: Locals) -> ScopeId {
         let id = self.fresh();
-        self.scopes.insert(id, Scope { locals, vars: vec![None; locals.len()], parent });
+        self.scopes.push(id, Scope { locals, vars: vec![None; locals.len()], parent });
         id
     }
 
@@ -255,56 +296,146 @@ impl<D: Domain> Heap<D> {
         self.scopes.get_mut(&scope).expect("a live scope").vars[slot] = Some(v);
     }
 
-    /// Drop everything unreachable from `roots`: two states that did the same
-    /// thing by different routes leave different garbage, and merging
-    /// compares SHAPES.
+    /// Drop everything unreachable from `roots`.
     pub fn gc(&mut self, roots: &[Root]) {
-        let (live_t, live_s, live_c) = self.reachable(roots);
-        self.tables.retain(|k, _| live_t.contains(k));
-        self.scopes.retain(|k, _| live_s.contains(k));
-        self.closures.retain(|k, _| live_c.contains(k));
+        let live = self.reachable(roots);
+        let live = |id: u32| live.number(id).is_some();
+        self.tables.retain(live);
+        self.scopes.retain(live);
+        self.closures.retain(live);
     }
 
-    pub fn reachable(&self, roots: &[Root]) -> (BTreeSet<TableId>, BTreeSet<ScopeId>, BTreeSet<ClosureId>) {
-        let mut live: (BTreeSet<TableId>, BTreeSet<ScopeId>, BTreeSet<ClosureId>) = Default::default();
-        self.visit(roots, |r| match r {
-            Root::Table(t) => live.0.insert(t),
-            Root::Scope(s) => live.1.insert(s),
-            Root::Closure(c) => live.2.insert(c),
-        });
-        live
+    /// `gc` where the heap has doubled since the last one.
+    pub fn tidy(&mut self, roots: &[Root]) {
+        let len = |h: &Self| h.tables.0.len() + h.scopes.0.len() + h.closures.0.len();
+        if len(self) > self.tidy_at {
+            self.gc(roots);
+            self.tidy_at = 2 * len(self);
+        }
     }
 
-    /// Every object reachable from `roots`, BREADTH-FIRST (the canonical
-    /// order `shape_and_order` numbers objects by): `first` is told of each
-    /// and says whether it is new (an object seen before is not entered).
-    /// The ONE place that knows what an object refers to (with `push_value`).
-    fn visit(&self, roots: &[Root], mut first: impl FnMut(Root) -> bool) {
-        let mut queue: Vec<Root> = roots.to_vec();
+    /// Every object reachable from `roots`, in canonical order.
+    pub fn reachable(&self, roots: &[Root]) -> Reached {
+        let mut out = Reached { order: Vec::new(), numbers: vec![0; self.next as usize] };
+        roots.iter().for_each(|r| out.see(*r));
         let mut i = 0;
-        while i < queue.len() {
-            let r = queue[i];
+        while let Some(&r) = out.order.get(i) {
             i += 1;
-            if !first(r) {
-                continue;
-            }
             match r {
-                Root::Closure(c) => queue.extend(self.closures.get(&c).map(|cl| Root::Scope(cl.env))),
-                Root::Table(t) => {
-                    for v in self.tables.get(&t).into_iter().flat_map(|tab| tab.values()) {
-                        push_value(v, &mut queue);
-                    }
-                }
+                Root::Closure(c) => out.see(Root::Scope(self.closures[&c].env)),
+                Root::Table(t) => self.tables[&t].values().for_each(|v| out.see_value(v)),
                 Root::Scope(s) => {
-                    if let Some(sc) = self.scopes.get(&s) {
-                        for v in sc.vars.iter().flatten() {
-                            push_value(v, &mut queue);
-                        }
-                        queue.extend(sc.parent.map(Root::Scope));
-                    }
+                    let sc = &self.scopes[&s];
+                    sc.vars.iter().flatten().for_each(|v| out.see_value(v));
+                    sc.parent.into_iter().for_each(|p| out.see(Root::Scope(p)));
                 }
             }
         }
+        out
+    }
+
+    /// The objects both heaps hold BY ID that one has written since the two
+    /// were one.
+    pub fn differing(&self, o: &Self) -> Vec<Root> {
+        let tables = self.tables.differing(&o.tables).into_iter().map(Root::Table);
+        let scopes = self.scopes.differing(&o.scopes).into_iter().map(Root::Scope);
+        tables.chain(scopes).chain(self.closures.differing(&o.closures).into_iter().map(Root::Closure)).collect()
+    }
+
+    /// Is object `r` the same in both heaps, but for its numbers and booleans?
+    pub fn alike(&self, o: &Self, r: Root) -> bool {
+        let data = |a: &Value<D>, b: &Value<D>| matches!((a, b), (Value::Num(_), Value::Num(_)) | (Value::Bool(_), Value::Bool(_)));
+        let (mine, theirs) = (self.slots(r), o.slots(r));
+        let slots = || mine.len() == theirs.len() && mine.iter().zip(&theirs).all(|((k, a), (l, b))| k == l && (data(a, b) || a == b));
+        match r {
+            Root::Table(_) => slots(),
+            Root::Scope(s) => self.scopes[&s].parent == o.scopes[&s].parent && slots(),
+            Root::Closure(c) => std::ptr::eq(self.closures[&c].body, o.closures[&c].body) && self.closures[&c].env == o.closures[&c].env,
+        }
+    }
+
+    /// The id the next object will have (`drop_scopes`).
+    pub fn mark(&self) -> u32 {
+        self.next
+    }
+
+    /// Drop the scopes made since the `mark`, all of them left: unless a
+    /// closure made since may hold one.
+    pub fn drop_scopes(&mut self, mark: u32) {
+        let made = |id: Option<u32>| id.is_some_and(|id| id >= mark);
+        if made(self.scopes.0.last().map(|s| s.0)) && !made(self.closures.0.last().map(|c| c.0)) {
+            let scopes = Arc::make_mut(&mut self.scopes.0);
+            scopes.truncate(scopes.partition_point(|s| s.0 < mark));
+        }
+    }
+
+    /// The slots of object `r`, in order (a closure has none: it is immutable).
+    pub fn slots(&self, r: Root) -> Vec<(SlotKey, &Value<D>)> {
+        match r {
+            Root::Table(t) => {
+                let t = &self.tables[&t];
+                let (hash, arr, ints) = (t.hash.iter().map(|(k, v)| (SlotKey::Hash(*k), v)), t.arr.iter().enumerate().map(|(i, v)| (SlotKey::Arr(i), v)), t.ints.iter().map(|(k, v)| (SlotKey::Int(*k), v)));
+                hash.chain(arr).chain(ints).collect()
+            }
+            Root::Scope(s) => {
+                let s = &self.scopes[&s];
+                s.declared().map(|(i, v)| (SlotKey::Var(i, s.locals[i]), v)).collect()
+            }
+            Root::Closure(_) => Vec::new(),
+        }
+    }
+
+    /// Write the slot `k` of object `r` (one it has).
+    pub fn write(&mut self, r: Root, k: SlotKey, v: Value<D>) {
+        if let (Root::Scope(s), SlotKey::Var(i, _)) = (r, k) {
+            return self.declare(s, i, v);
+        }
+        let Root::Table(t) = r else { unreachable!("{k:?} is no slot of {r:?}") };
+        let t = self.tables.get_mut(&t).expect("a live table");
+        match k {
+            SlotKey::Hash(k) => drop(t.hash.insert(k, v)),
+            SlotKey::Arr(i) => t.arr[i] = v,
+            SlotKey::Int(k) => drop(t.ints.insert(k, v)),
+            SlotKey::Var(..) => unreachable!("a local of a table"),
+        }
+    }
+}
+
+/// A slot of an object (`Heap::slots`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SlotKey {
+    Hash(Name),
+    Arr(usize),
+    Int(i16),
+    /// A local's slot, and its name.
+    Var(usize, Name),
+}
+
+/// The objects reachable from some roots (`Heap::reachable`), BREADTH-FIRST:
+/// the CANONICAL order, independent of allocation history and of garbage; an
+/// object's NUMBER is its place in it, from 1 (by id; 0: not reached. An id
+/// is one object's, of whatever kind).
+pub struct Reached {
+    pub order: Vec<Root>,
+    numbers: Vec<u32>,
+}
+
+impl Reached {
+    pub fn number(&self, id: u32) -> Option<u32> {
+        self.numbers.get(id as usize).copied().filter(|n| *n > 0)
+    }
+
+    fn see(&mut self, r: Root) {
+        let (Root::Table(id) | Root::Scope(id) | Root::Closure(id)) = r;
+        let n = &mut self.numbers[id as usize];
+        if *n == 0 {
+            self.order.push(r);
+            *n = self.order.len() as u32;
+        }
+    }
+
+    fn see_value<D: Domain>(&mut self, v: &Value<D>) {
+        refers(v).into_iter().for_each(|r| self.see(r));
     }
 }
 
@@ -315,113 +446,79 @@ pub enum Root {
     Scope(ScopeId),
 }
 
-/// The objects a value refers to: the ONE place that knows which value kinds
-/// are references, so `gc` and `shape_and_order` cannot disagree.
-pub fn push_value<D: Domain>(v: &Value<D>, stack: &mut Vec<Root>) {
+/// The object a value refers to: the ONE place that knows which value kinds
+/// are references.
+pub fn refers<D: Domain>(v: &Value<D>) -> Option<Root> {
     match v {
-        Value::Table(t) => stack.push(Root::Table(*t)),
-        Value::Func(c) => stack.push(Root::Closure(*c)),
-        _ => {}
+        Value::Table(t) => Some(Root::Table(*t)),
+        Value::Func(c) => Some(Root::Closure(*c)),
+        _ => None,
     }
 }
 
 /// The part of a state that decides whether two states can MERGE: structure,
 /// not data (which objects exist, their keys, array lengths and closure
-/// bodies).
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub enum Slot {
-    Nil,
-    Num,
-    Bool,
-    Str(String),
-    Table(u32),
-    /// The CANONICAL closure number, as `Table`.
-    Func(u32),
-    Builtin(&'static str),
-}
+/// bodies), as words: each reachable object in canonical order, a reference
+/// by its number, a string and a builtin by its address (an AST never moves).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Shape(Vec<u32>);
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
-pub struct Shape {
-    /// Canonical (BFS-numbered) tables: keys and slot kinds of all THREE
-    /// parts (string, array, integer).
-    pub tables: Vec<(Vec<(Name, Slot)>, Vec<Slot>, Vec<(i16, Slot)>)>,
-    pub scopes: Vec<(Vec<(Name, Slot)>, Option<u32>)>,
-    /// Canonical (BFS-numbered) closures: their body (by address: an AST
-    /// never moves), and the canonical number of the scope they captured.
-    pub closures: Vec<(usize, u32)>,
+impl Shape {
+    fn address<T: ?Sized>(&mut self, p: *const T) {
+        let a = p as *const u8 as usize as u64;
+        self.0.extend([a as u32, (a >> 32) as u32]);
+    }
+
+    fn slots<'v, D: Domain>(&mut self, at: &Reached, slots: impl ExactSizeIterator<Item = (u32, &'v Value<D>)>) where D: 'v {
+        self.0.push(slots.len() as u32);
+        for (key, v) in slots {
+            let number = |id: &u32| at.numbers[*id as usize] << 3;
+            self.0.push(key);
+            self.0.push(match v {
+                Value::Nil => 0,
+                Value::Num(_) => 1,
+                Value::Bool(_) => 2,
+                Value::Str(_) => 3,
+                Value::Builtin(_) => 4,
+                Value::Table(t) => 5 | number(t),
+                Value::Func(c) => 6 | number(c),
+            });
+            match v {
+                Value::Str(s) => self.address(Arc::as_ptr(s)),
+                Value::Builtin(n) => self.address(n.as_ptr()),
+                _ => {}
+            }
+        }
+    }
 }
 
 impl<D: Domain> Heap<D> {
-    /// Canonicalize from `roots` in BFS order, so two heaps that allocated the
-    /// same structure in a different ORDER compare equal.
-    pub fn shape(&self, roots: &[Root]) -> Result<Shape> {
-        Ok(self.shape_and_order(roots)?.0)
-    }
-
-    /// `shape`, and the canonical BFS order of the reachable objects it was
-    /// numbered by - the order a merge pairs the two sides' objects in.
-    pub fn shape_and_order(&self, roots: &[Root]) -> Result<(Shape, Vec<Root>)> {
-        let mut t_num: BTreeMap<TableId, u32> = BTreeMap::new();
-        let mut s_num: BTreeMap<ScopeId, u32> = BTreeMap::new();
-        let mut c_num: BTreeMap<ClosureId, u32> = BTreeMap::new();
-        let mut order: Vec<Root> = Vec::new();
-        self.visit(roots, |r| {
-            // The next number, on first sight.
-            let number = |m: &mut BTreeMap<u32, u32>, id: u32| {
-                let k = m.len() as u32;
-                match m.entry(id) {
-                    std::collections::btree_map::Entry::Vacant(e) => {
-                        e.insert(k);
-                        true
-                    }
-                    std::collections::btree_map::Entry::Occupied(_) => false,
-                }
-            };
-            let new = match r {
-                Root::Table(t) => number(&mut t_num, t),
-                Root::Scope(s) => number(&mut s_num, s),
-                Root::Closure(c) => number(&mut c_num, c),
-            };
-            if new {
-                order.push(r);
-            }
-            new
-        });
-        let slot = |v: &Value<D>| -> Slot {
-            match v {
-                Value::Nil => Slot::Nil,
-                Value::Num(_) => Slot::Num,
-                Value::Bool(_) => Slot::Bool,
-                Value::Str(s) => Slot::Str(s.to_string()),
-                Value::Table(t) => Slot::Table(t_num[t]),
-                Value::Func(c) => Slot::Func(c_num[c]),
-                Value::Builtin(n) => Slot::Builtin(n),
-            }
-        };
-        let mut shape = Shape::default();
-        for r in &order {
+    /// The shape from `roots`, and the canonical order it numbers objects by
+    /// (the order a merge pairs the two sides' objects in).
+    pub fn shape_and_order(&self, roots: &[Root]) -> (Shape, Vec<Root>) {
+        let at = self.reachable(roots);
+        let mut s = Shape(Vec::with_capacity(16 * at.order.len()));
+        for r in &at.order {
             match r {
                 Root::Table(t) => {
-                    let tab = &self.tables[t];
-                    shape.tables.push((
-                        tab.hash.iter().map(|(k, v)| (*k, slot(v))).collect(),
-                        tab.arr.iter().map(slot).collect(),
-                        tab.ints.iter().map(|(k, v)| (*k, slot(v))).collect(),
-                    ));
+                    let t = &self.tables[t];
+                    s.slots(&at, t.hash.iter().map(|(k, v)| (k.id(), v)));
+                    s.slots(&at, t.arr.iter().map(|v| (0, v)));
+                    s.slots(&at, t.ints.iter().map(|(k, v)| (*k as u32, v)));
                 }
-                Root::Scope(s) => {
-                    let sc = &self.scopes[s];
-                    shape.scopes.push((
-                        sc.declared().map(|(i, v)| (sc.locals[i], slot(v))).collect(),
-                        sc.parent.map(|p| s_num[&p]),
-                    ));
+                Root::Scope(sc) => {
+                    let sc = &self.scopes[sc];
+                    let declared: Vec<_> = sc.declared().map(|(i, v)| (sc.locals[i].id(), v)).collect();
+                    s.slots(&at, declared.into_iter());
+                    s.0.push(sc.parent.map_or(0, |p| at.numbers[p as usize]));
                 }
                 Root::Closure(c) => {
-                    let cl = &self.closures[c];
-                    shape.closures.push((cl.body as *const _ as usize, s_num[&cl.env]));
+                    let c = &self.closures[c];
+                    s.address(c.body);
+                    s.0.push(at.numbers[c.env as usize]);
                 }
             }
         }
-        Ok((shape, order))
+        (s, at.order)
     }
 }

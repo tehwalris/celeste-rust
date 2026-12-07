@@ -10,7 +10,7 @@ use anyhow::{bail, Result};
 use celeste_core::arith::Arithmetic;
 use crate::transpile::garith::GraphArith;
 use crate::transpile::eval::Known;
-use crate::transpile::graph::{Cut, Graph, NodeId, Op, Ty, Unknown};
+use crate::transpile::graph::{Args, Cut, Graph, NodeId, Op, Ty, Unknown, UNBUILT};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Arith {
@@ -357,12 +357,31 @@ pub struct Symbolic<A: GraphArith> {
     atom_memo: rustc_hash::FxHashMap<NodeId, bool>,
     /// `unknown_select`'s memo: structural, like `lane_memo`.
     select_memo: rustc_hash::FxHashMap<NodeId, bool>,
-    /// These three depend on the input cells' types (the graph's
+    /// These four depend on the input cells' types (the graph's
     /// `cell_kind`; dropped by `forget_intervals`).
     undecidable_memo: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, bool>>,
     beneath_memo: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, bool>>,
     /// `may_answers`'s memo: `(may_true, may_false)`.
     may_memo: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, (NodeId, NodeId)>>,
+    /// `first_undecided`'s memo, node by node (`UNBUILT`: none).
+    first_memo: std::cell::RefCell<Vec<[NodeId; 2]>>,
+}
+
+/// A node a node, for some (`FrameScratch::evaluated`).
+#[derive(Default, Clone)]
+pub struct Sites(Vec<NodeId>);
+
+impl Sites {
+    pub fn get(&self, n: NodeId) -> Option<NodeId> {
+        self.0.get(n as usize).copied().filter(|at| *at != UNBUILT)
+    }
+    pub fn insert(&mut self, n: NodeId, at: NodeId) {
+        self.0.resize(self.0.len().max(n as usize + 1), UNBUILT);
+        self.0[n as usize] = at;
+    }
+    pub fn values(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.0.iter().copied().filter(|at| *at != UNBUILT)
+    }
 }
 
 /// What ONE trace accumulates. `frame::trace` replaces it wholesale at its
@@ -383,7 +402,7 @@ pub struct FrameScratch<A: GraphArith> {
     pub escaped: rustc_hash::FxHashMap<NodeId, NodeId>,
     /// WHERE each node with an own error was evaluated (the OR of its path
     /// guards).
-    pub evaluated: rustc_hash::FxHashMap<NodeId, NodeId>,
+    pub evaluated: Sites,
     /// The frame's INPUT ASSUMPTIONS, in the order made: `Op::Restrict` (a
     /// bounded input, the only source of a static range) and `Op::Pin` (an input
     /// the body reads as a constant), each charged to every outcome.
@@ -413,6 +432,7 @@ impl<A: GraphArith> Symbolic<A> {
         self.undecidable_memo.get_mut().clear();
         self.beneath_memo.get_mut().clear();
         self.may_memo.get_mut().clear();
+        self.first_memo.get_mut().clear();
     }
 
     /// THE FORK TRIGGER: can ONE LANE hold this condition both ways? (Not
@@ -451,6 +471,23 @@ impl<A: GraphArith> Symbolic<A> {
         go(self, &mut self.undecidable_memo.borrow_mut(), b)
     }
 
+    /// The first nodes `n` reads (the lowest) that a lane can hold both ways:
+    /// a select, by its condition; a comparison or an unknown atom.
+    pub fn first_undecided(&self, n: NodeId) -> [Option<NodeId>; 2] {
+        let mut memo = self.first_memo.borrow_mut();
+        for m in memo.len() as NodeId..=n {
+            let node = self.graph.get(m);
+            let mut first = node.args.iter().fold([UNBUILT; 2], |[s, t], a| [s.min(memo[*a as usize][0]), t.min(memo[*a as usize][1])]);
+            match node.op {
+                Op::Sel if self.lane_undecidable(node.args[0]) => first[0] = first[0].min(m),
+                Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::UnknownBool(_) if self.lane_undecidable(m) => first[1] = first[1].min(m),
+                _ => {}
+            }
+            memo.push(first);
+        }
+        memo[n as usize].map(|m| (m != UNBUILT).then_some(m))
+    }
+
     /// Does `n` denote a SET of values, judged STOPPING at operators a lane
     /// decides itself (`Flr`, `TileFlagAt`, `Mget`)? How comparison operands are
     /// judged, without spurious forks.
@@ -487,6 +524,11 @@ impl<A: GraphArith> Symbolic<A> {
     /// The static range of `n`, from the restrictions (`transpile::eval`).
     pub fn range_of(&mut self, n: NodeId) -> Option<A::Ival> {
         self.frame.facts.range(&self.graph, n)
+    }
+
+    /// Does `n` provably lie in `[lo, hi]` (`eval::within`)?
+    pub fn within(&mut self, n: NodeId, lo: A, hi: A) -> bool {
+        crate::transpile::eval::within(&mut self.frame.facts, &self.graph, n, A::ival(lo, hi))
     }
 
     /// Do the static ranges put every value of `n`'s EXACT result inside the
@@ -619,8 +661,8 @@ impl<A: GraphArith> Symbolic<A> {
             Op::And | Op::Or => {
                 let parts: Vec<(NodeId, NodeId)> = args.iter().map(|a| self.may_answers(*a)).collect();
                 let (join_t, join_f) = if op == Op::And { (Op::And, Op::Or) } else { (Op::Or, Op::And) };
-                let t = self.graph.fold(join_t, parts.iter().map(|p| p.0).collect());
-                let f = self.graph.fold(join_f, parts.iter().map(|p| p.1).collect());
+                let t = self.graph.fold(join_t, parts.iter().map(|p| p.0).collect::<Args>());
+                let f = self.graph.fold(join_f, parts.iter().map(|p| p.1).collect::<Args>());
                 (t, f)
             }
             _ => (yes, yes),
@@ -796,7 +838,7 @@ impl<A: GraphArith> Symbolic<A> {
                 stack.extend(args.iter().filter(|a| !done.contains_key(a)).map(|a| (*a, false)));
                 continue;
             }
-            let new_args: Vec<NodeId> = args.iter().map(|a| done[a]).collect();
+            let new_args: Args = args.iter().map(|a| done[a]).collect();
             let out = if new_args == args { n } else { self.graph.fold(op, new_args) };
             done.insert(n, out);
         }
@@ -897,7 +939,7 @@ impl<A: GraphArith> Domain for Symbolic<A> {
     }
     /// `Op::Pin`ned to it, unless the graph proves the input inside.
     fn read_literal(&mut self, v: &NodeId, lo: A, hi: A) -> Result<NodeId> {
-        if !crate::transpile::eval::within(&self.graph, *v, lo, hi) {
+        if !self.within(*v, lo, hi) {
             self.pin(*v, crate::transpile::graph::Pinned::Num(A::lit(lo), A::lit(hi)));
         }
         Ok(self.graph.leaf(Op::Const(A::lit(lo), A::lit(hi))))
@@ -1074,8 +1116,8 @@ impl<A: GraphArith> Domain for Symbolic<A> {
     }
 
     fn evaluated_at(&mut self, n: &NodeId, at: &NodeId) {
-        let at = match self.frame.evaluated.get(n) {
-            Some(before) => self.graph.fold(Op::Or, vec![*before, *at]),
+        let at = match self.frame.evaluated.get(*n) {
+            Some(before) => self.graph.fold(Op::Or, vec![before, *at]),
             None => *at,
         };
         self.frame.evaluated.insert(*n, at);
@@ -1390,21 +1432,22 @@ mod tests {
                 for c in 0..ways {
                     let mut splits = vec![OPEN; d.frame.forks as usize];
                     splits[fork as usize] = c;
-                    let mut g = d.graph.like();
-                    let map = d.graph.specialize_subset_into(&splits, None, &mut g);
+                    let mut g = crate::transpile::graph::Specialized::new(&d.graph);
+                    let cone = g.cone(&[covered, valid, v]);
+                    g.under(&splits, &cone);
                     // A lane spanning more values than the fork's arity is not
                     // covered (`ForkOk`).
-                    let vals = crate::transpile::eval::eval(&g, &cells, crate::transpile::eval::Lanes::One, None);
-                    if vals[map[covered as usize] as usize] != Val::Bool(Some(true)) {
+                    let vals = crate::transpile::eval::eval(&g.out, &cells, crate::transpile::eval::Lanes::One, None);
+                    if vals[g.image(covered) as usize] != Val::Bool(Some(true)) {
                         assert!(n > ways as u32, "ox {ox} [{lo}, {hi}] c {c}: {n} values, not covered by {ways}");
                         continue;
                     }
                     assert!(n <= ways as u32, "ox {ox} [{lo}, {hi}]: {n} values covered by {ways}");
                     let ok = (c as u32) < n;
-                    assert_eq!(vals[map[valid as usize] as usize], Val::Bool(Some(ok)), "ox {ox} [{lo}, {hi}] c {c}: validity");
+                    assert_eq!(vals[g.image(valid) as usize], Val::Bool(Some(ok)), "ox {ox} [{lo}, {hi}] c {c}: validity");
                     if ok {
                         let want = yv.round_fragment(c as u32).expect("a fragment");
-                        let Val::Num(got) = vals[map[v as usize] as usize] else { panic!("a number") };
+                        let Val::Num(got) = vals[g.image(v) as usize] else { panic!("a number") };
                         assert_eq!((got.lo.to_bits(), got.hi.to_bits()), (want.lo.to_bits(), want.hi.to_bits()), "ox {ox} [{lo}, {hi}] c {c}: the fragment");
                     }
                 }

@@ -11,10 +11,10 @@ use celeste_core::arith::Arithmetic;
 use super::ast::{Block, Expr, For, Op, Split, Stmt, Var};
 use super::domain::{refuse_unknown, Arith, Cmp, Domain, Fun1, Fun2};
 use super::game::{AXES, MOVE_STEP, PLAYER, ROOM};
-use super::heap::{push_value, Root, TableId, Value};
+use super::heap::{refers, Root, SlotKey, TableId, Value};
 use super::iface;
 use super::name::Name;
-use super::state::{merge_canon, split, Canon, Sides, State};
+use super::state::{aligned, merge_canon, split, Canon, Sides, State};
 use crate::transpile::graph::Cut;
 
 #[derive(Clone)]
@@ -102,7 +102,7 @@ impl<D: Domain> Interp<D> {
     }
 
     pub fn exec_block(&mut self, block: &Block<D::A>, mut st: State<D>) -> Result<Outcome<D>> {
-        let outer = st.scope;
+        let (outer, mark) = (st.scope, st.heap.mark());
         if !block.locals.is_empty() {
             st.scope = st.heap.new_scope(Some(outer), block.locals);
         }
@@ -150,6 +150,7 @@ impl<D: Domain> Interp<D> {
         }
         for (s, _) in &mut live {
             s.scope = outer;
+            s.heap.drop_scopes(mark);
         }
         Ok(live)
     }
@@ -230,16 +231,15 @@ impl<D: Domain> Interp<D> {
         if outs.len() < 2 {
             return Ok(outs);
         }
-        let mut pairing = Pairing::new(outs.len());
+        let mut pairing = Pairing::of(&outs);
         'again: loop {
             let states: Vec<&State<D>> = outs.iter().map(|o| &o.0).collect();
-            pairing.prepare(&states)?;
             let pairs = super::state::merge_order(&states, |i, j| pairing.may_merge(i, j) && joinable(self, &outs[i].1, &outs[j].1));
             for (i, j) in pairs {
                 // Joinable values that refer to an object are one id.
                 let values = value(&outs[i].1).zip(value(&outs[j].1));
                 let mut held = self.held.clone();
-                values.iter().for_each(|(v, _)| push_value(v, &mut held));
+                held.extend(values.iter().filter_map(|(v, _)| refers(v)));
                 let Some(m) = merge_canon(&mut self.d, &outs[i].0, &outs[j].0, pairing.sides(i, j), &held)? else {
                     pairing.refuse(i, j);
                     continue;
@@ -379,12 +379,13 @@ impl<D: Domain> Interp<D> {
 
     /// `Flow::Break` passes THROUGH: the caller ends the loop.
     fn for_body(&mut self, f: &For<D::A>, iv: &D::Num, mut s: State<D>) -> Result<Outcome<D>> {
-        let outer = s.scope;
+        let (outer, mark) = (s.scope, s.heap.mark());
         s.scope = s.heap.new_scope(Some(outer), f.var);
         s.heap.declare(s.scope, 0, Value::Num(iv.clone()));
         let mut out = self.exec_block(&f.body, s)?;
         for (s, _) in &mut out {
             s.scope = outer;
+            s.heap.drop_scopes(mark);
         }
         Ok(out)
     }
@@ -477,7 +478,7 @@ impl<D: Domain> Interp<D> {
             let mut next = Vec::new();
             for (st, vs) in cur {
                 let held = self.held.len();
-                vs.iter().for_each(|v| push_value(v, &mut self.held));
+                self.held.extend(vs.iter().filter_map(refers));
                 let outs = self.eval(a, st);
                 self.held.truncate(held);
                 for (st, v) in outs? {
@@ -677,7 +678,7 @@ impl<D: Domain> Interp<D> {
             other => bail!("calling a non-function: {:?}", other),
         };
         let closure = st.heap.closures.get(c).ok_or_else(|| anyhow!("calling a collected closure #{}", c))?;
-        let (body, env) = (closure.body, closure.env);
+        let (body, env, mark) = (closure.body, closure.env, st.heap.mark());
         let frame = st.heap.new_scope(Some(env), body.locals);
         for (i, slot) in body.params.iter().enumerate() {
             st.heap.declare(frame, *slot, args.get(i).cloned().unwrap_or(Value::Nil));
@@ -691,6 +692,7 @@ impl<D: Domain> Interp<D> {
         for (mut s, flow) in self.exec_block(&body.block, st)? {
             s.stack.pop();
             s.scope = outer;
+            s.heap.drop_scopes(mark);
             out.push(match flow {
                 Flow::Return(v) => (s, v),
                 Flow::Normal => (s, Value::Nil),
@@ -711,48 +713,39 @@ impl<D: Domain> Interp<D> {
     /// Heap booleans and the returned value holding an atom minted at or
     /// after `since` become that atom's fork of both values.
     fn fork_escaped_atoms(&mut self, mut s: State<D>, v: Value<D>, since: u32) -> (State<D>, Value<D>) {
+        let d = &mut self.d;
+        // What `v` becomes; its origin is named when a fork is minted.
+        let swap = |d: &mut D, v: &Value<D>, origin: &dyn Fn(&D) -> String| match v {
+            Value::Bool(b) => d.escaped_atom(b, since, origin).map(Value::Bool),
+            _ => None,
+        };
         // Only what the caller can reach: fork ids are scarce.
         let mut roots = s.roots();
-        super::heap::push_value(&v, &mut roots);
-        let (tables, scopes, _) = s.heap.reachable(&roots);
-        let d = &mut self.d;
-        // The origin is named when a fork is minted (a table's key, `x`/`y`).
-        let swap = |d: &mut D, x: &mut Value<D>, origin: &dyn Fn(&D) -> String| {
-            if let Value::Bool(b) = x {
-                if let Some(f) = d.escaped_atom(b, since, origin) {
-                    *b = f;
-                }
-            }
-        };
+        roots.extend(refers(&v));
+        let mut reached = s.heap.reachable(&roots).order;
+        reached.sort();
         let [px, py] = AXES.map(Name::of);
-        for (_, t) in s.heap.tables.iter_mut().filter(|(id, _)| tables.contains(id)) {
-            let num = |k: Name| match t.hash.get(&k) {
-                Some(Value::Num(n)) => Some(n.clone()),
-                _ => None,
-            };
+        for r in reached {
+            let slots = s.heap.slots(r);
+            let num = |k: Name| slots.iter().find_map(|s| if let (SlotKey::Hash(h), Value::Num(n)) = s { (*h == k).then(|| n.clone()) } else { None });
             let at = (num(px), num(py));
-            for (k, x) in t.hash.iter_mut() {
-                swap(&mut *d, x, &|d: &D| match &at {
-                    (Some(x), Some(y)) => format!("{k} at x {} y {}", d.describe(x), d.describe(y)),
-                    _ => k.to_string(),
-                });
-            }
-            for x in t.arr.iter_mut() {
-                swap(&mut *d, x, &|_: &D| "[array]".to_string());
-            }
-            for x in t.ints.values_mut() {
-                swap(&mut *d, x, &|_: &D| "[int]".to_string());
-            }
-        }
-        for (_, sc) in s.heap.scopes.iter_mut().filter(|(id, _)| scopes.contains(id)) {
-            for (k, x) in sc.locals.iter().zip(&mut sc.vars) {
-                if let Some(x) = x {
-                    swap(&mut *d, x, &|_: &D| k.to_string());
-                }
+            let new: Vec<(SlotKey, Value<D>)> = slots
+                .iter()
+                .filter_map(|(k, x)| {
+                    let origin = |d: &D| match (k, &at) {
+                        (SlotKey::Hash(k), (Some(x), Some(y))) => format!("{k} at x {} y {}", d.describe(x), d.describe(y)),
+                        (SlotKey::Hash(k) | SlotKey::Var(_, k), _) => k.to_string(),
+                        (SlotKey::Arr(_), _) => "[array]".to_string(),
+                        (SlotKey::Int(_), _) => "[int]".to_string(),
+                    };
+                    Some((*k, swap(d, x, &origin)?))
+                })
+                .collect();
+            for (k, x) in new {
+                s.heap.write(r, k, x);
             }
         }
-        let mut v = v;
-        swap(&mut *d, &mut v, &|_: &D| "[returned]".to_string());
+        let v = swap(d, &v, &|_: &D| "[returned]".to_string()).unwrap_or(v);
         (s, v)
     }
 
@@ -782,7 +775,7 @@ impl<D: Domain> Interp<D> {
             for (s, v) in states {
                 let cond = self.d.undecided_atom()?;
                 let mut held = self.held.clone();
-                push_value(&v, &mut held);
+                held.extend(refers(&v));
                 let m = super::state::merge_on(&mut self.d, &acc.0, &s, cond.clone(), &held)?
                     .ok_or_else(|| anyhow!("literal split {id}: its fragments end in different shapes"))?;
                 anyhow::ensure!(
@@ -1116,50 +1109,39 @@ enum Key {
 /// never merge, and a refused pair stays refused (`merge` is a function of
 /// the two states), so each pair is tried once.
 struct Pairing {
-    /// Per outcome: its id, and its shape hash and `Canon` once computed.
-    keys: Vec<(usize, Option<(u64, Canon)>)>,
-    /// Every outcome holds the first one's heap: pair by object, no `Canon`.
-    same: bool,
-    /// Whether `same` can still hold.
-    same_possible: bool,
+    /// Per outcome: its id, and its GROUP, of the outcomes `aligned` with it.
+    /// (A merge's is its first side's, whose structure it keeps.)
+    keys: Vec<(usize, usize)>,
+    /// Per group its outcomes' canon, where there are several.
+    canons: Vec<Canon>,
     next: usize,
     refused: std::collections::HashSet<(usize, usize)>,
 }
 
 impl Pairing {
-    fn new(n: usize) -> Self {
-        Pairing { keys: (0..n).map(|i| (i, None)).collect(), same: false, same_possible: true, next: n, refused: Default::default() }
-    }
-
-    fn prepare<D: Domain>(&mut self, states: &[&State<D>]) -> Result<()> {
-        use std::hash::{Hash, Hasher};
-        self.same = self.same_possible && states.iter().skip(1).all(|s| super::state::same_heap(states[0], s));
-        self.same_possible = self.same;
-        if self.same || states.len() < 2 {
-            return Ok(());
-        }
-        for (k, s) in self.keys.iter_mut().zip(states) {
-            if k.1.is_none() {
-                let canon = Canon::of(s)?;
-                let mut h = rustc_hash::FxHasher::default();
-                canon.shape().hash(&mut h);
-                k.1 = Some((h.finish(), canon));
+    fn of<D: Domain, T>(outs: &Multi<D, T>) -> Self {
+        let mut first: Vec<&State<D>> = Vec::new();
+        let keys = outs.iter().enumerate().map(|(i, (s, _))| {
+            let group = first.iter().position(|g| aligned(g, s)).unwrap_or(first.len());
+            if group == first.len() {
+                first.push(s);
             }
-        }
-        Ok(())
+            (i, group)
+        }).collect();
+        let canons = if first.len() > 1 { first.into_iter().map(Canon::of).collect() } else { Vec::new() };
+        Pairing { keys, canons, next: outs.len(), refused: Default::default() }
     }
 
     fn may_merge(&self, i: usize, j: usize) -> bool {
-        let alike = self.same || matches!((&self.keys[i].1, &self.keys[j].1), (Some((a, _)), Some((b, _))) if a == b);
-        alike && !self.refused.contains(&(self.keys[i].0, self.keys[j].0))
+        let ((a, g), (b, h)) = (self.keys[i], self.keys[j]);
+        (g == h || self.canons[g].shape() == self.canons[h].shape()) && !self.refused.contains(&(a, b))
     }
 
     /// How outcomes `i` and `j` pair, for `merge_canon`.
     fn sides(&self, i: usize, j: usize) -> Sides<'_> {
-        match (&self.keys[i].1, &self.keys[j].1) {
-            _ if self.same => Sides::Same,
-            (Some((_, a)), Some((_, b))) => Sides::Canon(a, b),
-            _ => unreachable!("`prepare` computed every canon of a differing frontier"),
+        match (self.keys[i].1, self.keys[j].1) {
+            (g, h) if g == h => Sides::Aligned,
+            (g, h) => Sides::Canon(&self.canons[g], &self.canons[h]),
         }
     }
 
@@ -1167,14 +1149,12 @@ impl Pairing {
         self.refused.insert((self.keys[i].0, self.keys[j].0));
     }
 
-    /// Outcomes `i < j` merged into `merged`, which goes last.
+    /// Outcomes `i < j` merged into one, which goes last.
     fn replace(&mut self, i: usize, j: usize) {
         self.keys.remove(j);
-        self.keys.remove(i);
-        self.keys.push((self.next, None));
+        let (_, group) = self.keys.remove(i);
+        self.keys.push((self.next, group));
         self.next += 1;
-        // The merged heap is collected: recheck.
-        self.same_possible = true;
     }
 }
 

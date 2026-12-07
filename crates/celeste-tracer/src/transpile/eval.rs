@@ -616,18 +616,11 @@ pub fn literal<A: GraphArith>(g: &Graph<A>, op: &Op<A>, args: &[NodeId]) -> Know
     rule(lanes, None, g, op, args, arg, known)
 }
 
-/// Does `v` provably lie in `[lo, hi]`? Its range, and through select arms
+/// Does `v` provably lie in `bound`? Its range by `f`, and through select arms
 /// on `x op k` (`k` a literal) with what each answer says about `x` (so a
 /// wrap `x < -16 ? 128 : ...` is bounded). `false` if unsure.
-pub fn within<A: GraphArith>(g: &Graph<A>, v: NodeId, lo: A, hi: A) -> bool {
-    within_under(g, v, A::ival(lo, hi), &mut Vec::new())
-}
-
-fn within_under<A: GraphArith>(g: &Graph<A>, v: NodeId, bound: A::Ival, narrowed: &mut Vec<(NodeId, A::Ival)>) -> bool {
-    let mut f = Facts::default();
-    f.narrowed = narrowed.clone();
-    let k = f.of(g, v);
-    let (lo, hi) = A::bounds(bound);
+pub fn within<A: GraphArith>(f: &mut Facts<A>, g: &Graph<A>, v: NodeId, bound: A::Ival) -> bool {
+    let (k, (lo, hi)) = (f.of(g, v), A::bounds(bound));
     if f.unreached.contains(&v) || k.num().is_some_and(|iv| A::le(lo, A::bounds(iv).0) && A::le(A::bounds(iv).1, hi)) {
         return true;
     }
@@ -637,15 +630,13 @@ fn within_under<A: GraphArith>(g: &Graph<A>, v: NodeId, bound: A::Ival, narrowed
     }
     let (c, t, e) = (node.args[0], node.args[1], node.args[2]);
     let Some((x, yes, no)) = comparison_facts(g, c) else {
-        return within_under(g, t, bound, narrowed) && within_under(g, e, bound, narrowed);
+        return within(f, g, t, bound) && within(f, g, e, bound);
     };
-    narrowed.push((x, yes));
-    let a = within_under(g, t, bound, narrowed);
-    narrowed.pop();
-    narrowed.push((x, no));
-    let b = within_under(g, e, bound, narrowed);
-    narrowed.pop();
-    a && b
+    let arm = |n: NodeId, fact: A::Ival| {
+        let narrowed = [&f.narrowed[..], &[(x, fact)]].concat();
+        within(&mut Facts { narrowed, ..Facts::default() }, g, n, bound)
+    };
+    arm(t, yes) && arm(e, no)
 }
 
 /// `c` as `x op k` (`k` a literal point, either side): `x` and where it lies

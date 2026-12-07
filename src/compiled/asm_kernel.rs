@@ -718,7 +718,8 @@ impl<N: KernelLanes> Registry<N> {
                 return Ok(registry(kernels, KernelSet { hit: true, load_s, ..Default::default() }));
             }
         }
-        let mut refs = N::frames(&start, threads).context("retracing the start room for ASM kernels")?;
+        let walked = super::cache::walk(&start, threads, store).context("tracing the start room for ASM kernels")?;
+        let mut refs = N::lower(walked, threads)?;
         let trace_s = t0.elapsed().as_secs_f64();
         let t_asm = std::time::Instant::now();
         // The shapes in parallel on the run's `--threads` workers, the
@@ -726,9 +727,9 @@ impl<N: KernelLanes> Registry<N> {
         // deeply.
         let pool = crate::par::Pool::new(threads).stack(128 * 1024 * 1024);
         let n_workers = pool.workers(refs.len());
-        let built = pool.map_mut(&mut refs, |(_, r)| r.lowered.fused.len() as u64, |si, (region, r)| {
+        let built = pool.map_mut(&mut refs, |r| r.fused.len() as u64, |si, r| {
             let t = std::time::Instant::now();
-            let (mut recipe, ll) = N::emit(r, (r.frame.in_rt2.shape_hash(), *region), si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
+            let (mut recipe, ll) = N::emit(r, si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
             let emit_s = t.elapsed().as_secs_f64();
             let name = recipe.compiled.name.clone();
             let built = || -> Result<_> {
@@ -743,14 +744,13 @@ impl<N: KernelLanes> Registry<N> {
                     }
                 })
             };
-            let (file, code, secs) = built().with_context(|| format!("building shape {si} ({name}, region {region:?})"))?;
+            let (file, code, secs) = built().with_context(|| format!("building shape {si} ({name}, region {:?})", r.node.1))?;
             recipe.compiled.built(&code);
             let stored = store.zip(file).map(|(store, file)| store.recipe(&recipe, file)).transpose()?;
             let loaded = Loaded::of(&code, &name, SYM)?;
             Ok(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded, room)?, stored, emit_s, secs))
         })?;
         let mut kernels = HashMap::new();
-        let mut first: HashMap<(u64, Option<Region>), usize> = HashMap::new();
         let mut entry: Vec<super::cache::Stored> = Vec::new();
         // The workers' seconds emitting IR, in `llc`, in `as` and `ld`; the
         // kernels compiled; the slowest `llc` (its seconds and kernel).
@@ -766,16 +766,7 @@ impl<N: KernelLanes> Registry<N> {
                 }
             }
             entry.extend(stored);
-            if kernels.insert((shape, key), kernel).is_some() {
-                let slots = |i: usize| refs[i].1.frame.iface.slots.iter().map(crate::trace::iface::show).filter(|p| p.starts_with("__")).collect::<Vec<_>>();
-                anyhow::bail!(
-                    "two start-room frames hash to {shape:#x} with key {key:?} (frames {} and {si}: underscore slots {:?} / {:?})",
-                    first[&(shape, key)],
-                    slots(first[&(shape, key)]),
-                    slots(si)
-                );
-            }
-            first.insert((shape, key), si);
+            anyhow::ensure!(kernels.insert((shape, key), kernel).is_none(), "two start-room frames of shape {shape:#x}, region {key:?}");
         }
         unify(&mut kernels, threads)?;
         let cached = match (store, &key) {
@@ -788,7 +779,7 @@ impl<N: KernelLanes> Registry<N> {
         let assemble_s = t_asm.elapsed().as_secs_f64();
         let slowest = match compiled {
             0 => String::new(),
-            _ => format!(" (slowest llc {:.2}s, shape {} of {} fused nodes)", slowest.0, slowest.1, refs[slowest.1].1.lowered.fused.len()),
+            _ => format!(" (slowest llc {:.2}s, shape {} of {} fused nodes)", slowest.0, slowest.1, refs[slowest.1].fused.len()),
         };
         eprintln!(
             "[asm build] {} kernels: trace {trace_s:.2}s, assemble {assemble_s:.2}s ({n_workers} workers' seconds: IR {emit_s:.1}, llc {:.1}, as and ld {:.1}), {compiled} compiled{slowest}, the others' code cached; {cached}; kernel text {:016x}",
@@ -834,6 +825,12 @@ fn over_budget_advice(e: anyhow::Error, grid: Option<crate::trace::walk::RegionG
     }
 }
 
+/// `run`'s start-room set traced and lowered, whatever is cached.
+pub(crate) fn lowered<N: KernelLanes>(run: &crate::settings::Run) -> Result<Vec<crate::trace::lower::LoweredFrame<N>>> {
+    let threads = run.settings.threads();
+    N::lower(N::walk(&N::start(run)?, threads).context("tracing the start room")?, threads)
+}
+
 /// One kernel of a start room's set and what building it costs (`bench`).
 pub struct KernelCost {
     pub sym: String,
@@ -862,14 +859,14 @@ pub struct KernelCost {
 /// `build`, built ONE AT A TIME (`llc`'s wall time its own), in the set's
 /// order; `each` sees every kernel.
 pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::path::Path>, build: bool, mut each: impl FnMut(&KernelCost) -> Result<()>) -> Result<()> {
-    let refs = N::frames(&N::start(run)?, run.settings.threads()).context("retracing the start room for ASM kernels")?;
+    let refs = lowered::<N>(run)?;
     if let Some(dir) = ir {
         std::fs::create_dir_all(dir)?;
     }
-    for (si, (region, r)) in refs.iter().enumerate() {
-        let (fused, bodies) = (&r.lowered.fused, &r.lowered.bodies);
+    for (si, r) in refs.iter().enumerate() {
+        let ((shape, region), fused, bodies) = (r.node, &r.fused, &r.bodies);
         let (flat_roots, _) = root_slots(bodies);
-        let sym = kernel_name(r.frame.in_rt2.shape_hash(), si);
+        let sym = kernel_name(shape, si);
         let whole = || crate::transpile::asm::compile_cut(fused, &flat_roots, SYM, crate::transpile::asm::PartSize::WHOLE).map(|(_, ll)| ll);
         // As built; a kernel over the budget whole (it is refused).
         let (ll, refused) = match crate::transpile::asm::compile(fused, &flat_roots, SYM) {
@@ -888,7 +885,7 @@ pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::
         }
         let llc = (build && refused.is_none()).then(|| crate::transpile::asm::build(&ll, &sym).map(|(_, secs)| secs.llc).with_context(|| format!("building shape {si}"))).transpose()?;
         let live_nodes = fused.reachable(&flat_roots).iter().filter(|x| **x).count();
-        each(&KernelCost { sym, region: *region, fused_nodes: fused.len(), live_nodes, bodies: bodies.len(), roots: flat_roots.len(), ir_bytes: ll.len(), parts, refused, llc })?;
+        each(&KernelCost { sym, region, fused_nodes: fused.len(), live_nodes, bodies: bodies.len(), roots: flat_roots.len(), ir_bytes: ll.len(), parts, refused, llc })?;
     }
     Ok(())
 }
@@ -899,12 +896,11 @@ pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::
 /// IR's digest in key order.
 pub(crate) fn ir_digest<N: KernelLanes>(run: &crate::settings::Run) -> Result<(usize, u64)> {
     use crate::storage::bench::bytes_hash;
-    let mut refs = N::frames(&N::start(run)?, run.settings.threads()).context("retracing the start room for ASM kernels")?;
+    let mut refs = lowered::<N>(run)?;
     let pool = crate::par::Pool::new(run.settings.threads()).stack(128 * 1024 * 1024);
-    let mut irs = pool.map_mut(&mut refs, |(_, r)| r.lowered.fused.len() as u64, |si, (region, r)| {
-        let shape = r.frame.in_rt2.shape_hash();
-        let (_, ll) = crate::transpile::asm::compile(&r.lowered.fused, &root_slots(&r.lowered.bodies).0, &kernel_name(shape, si))?;
-        Ok(((shape, *region), bytes_hash(ll.len() as u64, ll.as_bytes())))
+    let mut irs = pool.map_mut(&mut refs, |r| r.fused.len() as u64, |si, r| {
+        let (_, ll) = crate::transpile::asm::compile(&r.fused, &root_slots(&r.bodies).0, &kernel_name(r.node.0, si))?;
+        Ok((r.node, bytes_hash(ll.len() as u64, ll.as_bytes())))
     })?;
     irs.sort_unstable();
     Ok((irs.len(), irs.iter().fold(0, |h, (_, ir)| bytes_hash(h, &ir.to_le_bytes()))))

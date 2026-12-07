@@ -1,5 +1,5 @@
 //! The constant-lattice WALK over a room's (shape, region) nodes: every frame
-//! a kernel is built from (`lower::lattice_kernel_refs` binds and lowers them),
+//! a kernel is built from (`lower` binds and lowers them),
 //! with the no-player phase's ranges and the region key.
 
 use anyhow::Result;
@@ -459,7 +459,7 @@ mod tests {
     /// or not) at most doubles a frame's outcomes: at most 144, twice the
     /// buffer-less bound (measured 48 and 80; 32 and 48 without the buffer).
     #[test]
-    #[ignore = "slow, ./check.sh t2 runs it: room (6,1)'s lattice walk, ~15 s"]
+    #[ignore = "slow, ./check.sh t2 runs it: room (6,1)'s lattice walk"]
     fn near_floors_side_by_side_split_only_what_collisions_read() {
         let s = crate::settings::Settings { room: (6, 1), ..Default::default() };
         let opts = crate::abstraction::Level { floors_near: true, ..crate::abstraction::Level::EXACT };
@@ -482,7 +482,7 @@ mod tests {
     /// reloads the room and updates every object once: the spawn at y 124 in
     /// that shape. Every no-player node's bound on a spawn's `y` covers 124.
     #[test]
-    #[ignore = "slow, ./check.sh t2 runs it: room (0,3)'s lattice walk, ~40 CPU-s"]
+    #[ignore = "slow, ./check.sh t2 runs it: room (0,3)'s lattice walk"]
     fn a_respawn_after_the_loading_jank_is_inside_its_shapes_bounds() {
         use super::super::{iface, shapes, widen};
         let s = crate::settings::Settings { room: (0, 3), category: crate::settings::Category::Gemskip100, loading_jank: Some(1), ..Default::default() };
@@ -536,21 +536,13 @@ pub fn room_constant_lattice<A: GraphArith>(walk: &Walk<A>) -> Result<LatticeWal
         // Per job a FRESH arena from its worker's copy, so a graph depends
         // on the job, not on the scheduling.
         let traced: Vec<WalkTraced<A>> = pool.map_on(&mut tracers, jobs.len(), |tr, i| walk_trace(&mut tr.clone(), &w.reps, &jobs[i], opts, w.grid, walk.only, w.room0))?;
-        let (mut next, respawned) = w.apply(&mut it, &chunks, &jobs, traced)?;
+        let respawned = w.apply(&mut it, &chunks, &jobs, traced)?;
         if respawned {
             w.respawned()?;
         }
-        // THE DEFERRED RE-TRACE: once no new region appears, re-trace each
-        // narrowed shape in every region it reached. Sound: pins only drop,
-        // and the re-trace repeats until nothing changes.
-        if next.is_empty() {
-            for k in std::mem::take(&mut w.dirty) {
-                next.extend(w.regions.get(&k).into_iter().flatten().map(|r| (k, *r)));
-            }
-        }
-        frontier = next.into_iter().collect();
+        frontier = w.frontier();
     }
-    w.finish(Tracer { it, chunks }, format!("{traces} traces in {round} rounds, {:.1} s ({n_workers} workers)", t_walk.elapsed().as_secs_f64()))
+    w.finish(format!("{traces} traces in {round} rounds, {:.1} s ({n_workers} workers)", t_walk.elapsed().as_secs_f64()))
 }
 
 /// THE WALK between its rounds (`room_constant_lattice`).
@@ -576,9 +568,16 @@ struct WalkState<A: GraphArith> {
     illegal: std::collections::BTreeMap<String, usize>,
     /// The nodes whose `Frame::raise` did not fold to false.
     raising: std::collections::BTreeSet<WalkNode>,
+    /// Per shape, input slots a reachable frame wrote an `rnd`-derived interval
+    /// to, typed as interval inputs.
     ival_extra: std::collections::BTreeMap<ShapeKey, std::collections::BTreeSet<super::iface::Path>>,
-    /// Shapes waiting for the deferred re-trace.
-    dirty: std::collections::BTreeSet<ShapeKey>,
+    /// The nodes to trace: reached and never traced; traced under what no
+    /// longer holds (a constant dropped, a bound grown). The walk ends when
+    /// there are none.
+    fresh: std::collections::BTreeSet<WalkNode>,
+    stale: std::collections::BTreeSet<WalkNode>,
+    /// Where a constant last dropped (`frontier` traces it there first).
+    probes: std::collections::BTreeSet<WalkNode>,
 }
 
 impl<A: GraphArith> WalkState<A> {
@@ -651,7 +650,9 @@ impl<A: GraphArith> WalkState<A> {
             illegal: Default::default(),
             raising: Default::default(),
             ival_extra,
-            dirty: Default::default(),
+            fresh: Default::default(),
+            stale: Default::default(),
+            probes: Default::default(),
         };
         Ok((w, start_regions.into_iter().map(|r| (sk, r)).collect()))
     }
@@ -684,16 +685,15 @@ impl<A: GraphArith> WalkState<A> {
 
     /// The round's results, in node order: each node's frame, and each
     /// outcome into its shape's lattice, interval inputs and regions (a
-    /// respawn explored into the no-player hulls). Returns the regions new
-    /// this round, and whether a respawn was explored.
+    /// respawn explored into the no-player hulls). Returns whether a respawn
+    /// was explored.
     fn apply(
         &mut self,
         it: &mut super::interp::Interp<super::domain::Symbolic<A>>,
         chunks: &super::cart::Chunks<A>,
         jobs: &[WalkJob<A>],
         traced: Vec<WalkTraced<A>>,
-    ) -> Result<(std::collections::BTreeSet<WalkNode>, bool)> {
-        let mut next: std::collections::BTreeSet<WalkNode> = Default::default();
+    ) -> Result<bool> {
         let mut respawned = false;
         for (job, t) in jobs.iter().zip(traced) {
             let (k, region) = job.node;
@@ -717,7 +717,7 @@ impl<A: GraphArith> WalkState<A> {
                     }
                     self.refused.remove(&job.node);
                     for o in outs {
-                        respawned |= self.outcome(it, chunks, (k, region), o, &mut next)?;
+                        respawned |= self.outcome(it, chunks, (k, region), o)?;
                     }
                     // The frame binds the block its representative is.
                     anyhow::ensure!(frame.in_rt2.shape_hash() == k, "shape {k:#x} region {region:?}: the traced frame's input block has shape {:#x}", frame.in_rt2.shape_hash());
@@ -725,18 +725,18 @@ impl<A: GraphArith> WalkState<A> {
                 }
             }
         }
-        Ok((next, respawned))
+        Ok(respawned)
     }
 
-    /// One live outcome of node `from` (`apply`): new regions into `next`,
-    /// a narrowed shape `dirty`. True if it was a respawn entry, explored.
+    /// One live outcome of node `from` (`apply`): its new regions `fresh`,
+    /// the nodes of a shape it narrows `stale`. True if it was a respawn
+    /// entry, explored.
     fn outcome(
         &mut self,
         it: &mut super::interp::Interp<super::domain::Symbolic<A>>,
         chunks: &super::cart::Chunks<A>,
         (k, region): WalkNode,
         o: WalkOutcome<A>,
-        next: &mut std::collections::BTreeSet<WalkNode>,
     ) -> Result<bool> {
         let tk = o.key;
         let mut respawned = false;
@@ -775,21 +775,41 @@ impl<A: GraphArith> WalkState<A> {
                 m.len() != before
             }
         };
-        // New regions trace next round; narrowed shapes later (`dirty`).
         let reached = self.regions.entry(tk).or_default();
         if changed || new_ival {
-            self.dirty.insert(tk);
-        }
-        for r in o.regions {
-            if reached.insert(r) {
-                next.insert((tk, r));
+            self.stale.extend(reached.iter().map(|r| (tk, *r)).filter(|n| !self.fresh.contains(n)));
+            match tk == k {
+                true => self.probes.extend([(k, region)]),
+                false => self.probes.extend(o.regions.iter().map(|r| (tk, *r))),
             }
         }
+        self.fresh.extend(o.regions.into_iter().filter(|r| reached.insert(*r)).map(|r| (tk, r)));
         Ok(respawned)
     }
 
+    /// The next round's nodes. The order changes what the walk costs, not
+    /// where it ends (everything it accumulates only ever narrows, or only
+    /// grows): a trace under a constant that drops later is made again, so a
+    /// drop is followed up at once, where it costs a trace or two - in the
+    /// node it came from, and in the shapes without a player, one node each
+    /// (a death, the respawn) - then new nodes are traced, the stale rest last.
+    /// (Every room: 3.0 traces a node before this order, 1.1 to 2.7 with it.)
+    fn frontier(&mut self) -> Vec<WalkNode> {
+        let mut now: std::collections::BTreeSet<WalkNode> = self.stale.iter().filter(|n| n.1.is_none() || self.probes.contains(n)).copied().collect();
+        self.probes.clear();
+        match (now.is_empty(), self.fresh.is_empty()) {
+            // (With new nodes for the workers such a round leaves idle.)
+            (false, _) => now.extend(self.fresh.iter().copied().take(16usize.saturating_sub(now.len()))),
+            (true, false) => now = self.fresh.clone(),
+            (true, true) => now = self.stale.clone(),
+        }
+        self.fresh.retain(|n| !now.contains(n));
+        self.stale.retain(|n| !now.contains(n));
+        now.into_iter().collect()
+    }
+
     /// A respawn grew the no-player hulls: a no-player node traced under
-    /// bounds that since changed is re-traced (`dirty`).
+    /// bounds that since changed is stale.
     fn respawned(&mut self) -> Result<()> {
         use super::shapes;
         for ((k, region), wf) in &self.frames {
@@ -797,7 +817,7 @@ impl<A: GraphArith> WalkState<A> {
                 let roots = shapes::state_paths(&self.states[k])?;
                 let now: InputRanges<A> = self.no_player.bounds(*k, &self.states[k])?.into_iter().filter(|(p, _)| roots.iter().any(|q| q == p)).collect();
                 if now != wf.bounds {
-                    self.dirty.insert(*k);
+                    self.stale.insert((*k, None));
                 }
             }
         }
@@ -806,7 +826,7 @@ impl<A: GraphArith> WalkState<A> {
 
     /// The fixpoint reached (`rounds`: what it took, for the log): every
     /// reachable node has its frame, or the walk fails.
-    fn finish(self, tracer: Tracer<A>, rounds: String) -> Result<LatticeWalk<A>> {
+    fn finish(self, rounds: String) -> Result<LatticeWalk<A>> {
         // Every reachable node needs a frame, or the gap shows only at runtime.
         let nodes: Vec<WalkNode> = self.regions.iter().flat_map(|(k, rs)| rs.iter().map(move |r| (*k, *r))).collect();
         let missing: Vec<String> = nodes
@@ -840,7 +860,7 @@ impl<A: GraphArith> WalkState<A> {
                 nodes.len()
             );
         }
-        Ok(LatticeWalk { lattice: self.lattice, reps: self.states, frames: self.frames, room: self.reps.room, tracer, start_key: self.start_key, ival_extra: self.ival_extra, start_ivals: self.start_ivals })
+        Ok(LatticeWalk { reps: self.states, frames: self.frames, room: self.room0, start_key: self.start_key, start_ivals: self.start_ivals })
     }
 }
 
@@ -961,7 +981,7 @@ fn walk_trace<A: GraphArith>(
     Ok(WalkTraced::Traced { frame: f, bound, outs, illegal, can_raise })
 }
 
-/// The tracer a walk ran in, kept to re-trace a shape in the same arena.
+/// A walk's tracer: each of its jobs traces in a copy.
 #[derive(Clone)]
 pub struct Tracer<A: GraphArith> {
     pub it: super::interp::Interp<super::domain::Symbolic<A>>,
@@ -977,18 +997,13 @@ pub struct Walk<'a, A: GraphArith> {
 }
 
 pub struct LatticeWalk<A: GraphArith> {
-    pub tracer: Tracer<A>,
     pub start_key: ShapeKey,
-    pub lattice: std::collections::BTreeMap<ShapeKey, std::collections::BTreeMap<super::iface::Path, super::iface::Conc<A>>>,
-    /// Each shape's representative, a state in `tracer`'s arena.
+    /// Each shape's representative.
     pub reps: std::collections::BTreeMap<ShapeKey, super::state::State<super::domain::Symbolic<A>>>,
     /// Per (shape, region), its converged frame, bounds and binding.
     pub frames: std::collections::BTreeMap<WalkNode, WalkFrame<A>>,
-    /// The start room's tiles.
-    pub room: &'static celeste_core::room::Room,
-    /// Per shape, input slots a reachable frame wrote an `rnd`-derived interval
-    /// to, typed as interval inputs.
-    pub ival_extra: std::collections::BTreeMap<ShapeKey, std::collections::BTreeSet<super::iface::Path>>,
+    /// The start room.
+    pub room: (i16, i16),
     /// The start state's own intervals by path, the literal or `None` (the
     /// representative holds a blanked point there; level -1 seeds from this). A
     /// path absent here holds its start value in the representative.

@@ -84,7 +84,7 @@ fn words(code: &str) -> impl Iterator<Item = &str> {
 /// `CALLED_BY_THEIR_TRAIT`.
 #[test]
 fn every_function_is_called() {
-    const CALLED_BY_THEIR_TRAIT: &[&str] = &["main", "fmt", "drop", "hash", "deref", "add_assign"];
+    const CALLED_BY_THEIR_TRAIT: &[&str] = &["main", "fmt", "drop", "hash", "deref", "add_assign", "from_iter"];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     sources(&root.join("src"), &mut files);

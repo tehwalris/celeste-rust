@@ -124,7 +124,11 @@ reference for semantics only.
      the room, the level, the region grid). The walk takes a `Start` and no
      settings, so the compiler holds that no other setting can change a
      kernel: any% and 100% share a set, and so do two loading frames that
-     leave the room alike.
+     leave the room alike;
+   - the exact level's WALK (`trace::lower::Walked`, plain data: its frames,
+     bound) by its set's key: level -1 reads that walk, so of a room's `r0sx`
+     kernels and its level -1 tables (one a category) the first traces it and
+     the others load it.
 
    An edit to `src/` loads the set again; one to the tracer traces it and
    compiles the kernels whose IR changed (the `[asm build]` line says HIT or
@@ -205,7 +209,9 @@ round's lattice snapshot. A shape is its block's shape hash, the kernels'
 key; its representative is a one-lane block (its own scalars blanked, every
 other one a constant), and a trace starts from its `from_block`: the heap
 the reference engine reads. A frame's outcomes hold integer keys as a
-block does (`block::dense_ints`). A region (`--region px,S`, default 16 px, S <= 7
+block does (`block::dense_ints`). A trace under a constant that drops later is
+made again, so the ORDER of the rounds is most of the walk's cost, and none of
+its result (`WalkState::frontier`). A region (`--region px,S`, default 16 px, S <= 7
 because `move`'s loop is unrolled for `|amount| <= 8`) bounds the player's
 whole-pixel x/y, remainder and speed, all checked per lane. A row outside
 every region has no kernel and stops the run.

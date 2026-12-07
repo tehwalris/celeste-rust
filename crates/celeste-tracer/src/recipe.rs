@@ -12,27 +12,30 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use celeste_core::arith::{Arithmetic, Fixed, Float};
 use celeste_core::room::Room;
-use celeste_engine::runtime2::{Col, ColRepr, Template, AV};
+use celeste_engine::runtime2::{Col, ColRepr, Rt2, Template, AV};
 
 use crate::settings::Run;
-use crate::trace::lower::LoweredFrame;
+use crate::trace::lower::{LoweredFrame, Walked};
 use crate::trace::start::Start;
 use crate::trace::walk::Region;
 use crate::transpile::asm::{Compiled, SYM};
 use crate::transpile::garith::GraphArith;
 use crate::transpile::graph::Ty;
+use crate::transpile::kernel::OutField;
 
 /// An arithmetic whose kernels this crate builds: the generic build
 /// compiled here, once for each (a storage edit does not compile it again).
 pub trait Traced: GraphArith {
     /// `run`'s start (`trace::start`): all that its kernels are a function of.
     fn start(run: &Run) -> Result<Start<Self>>;
-    /// The frames from `start`, traced, bound and lowered
-    /// (`trace::lower::lattice_kernel_refs`) on `threads` workers.
-    fn frames(start: &Start<Self>, threads: usize) -> Result<Vec<(Option<Region>, LoweredFrame<Self>)>>;
-    /// The set's `si`-th frame as kernel `key`: its recipe, its code's fields
+    /// The walk from `start`, every frame traced and bound (`trace::walk`),
+    /// on `threads` workers.
+    fn walk(start: &Start<Self>, threads: usize) -> Result<Walked<Self>>;
+    /// A walk's frames lowered (`trace::lower`).
+    fn lower(walked: Walked<Self>, threads: usize) -> Result<Vec<LoweredFrame<Self>>>;
+    /// The set's `si`-th frame as a kernel: its recipe, its code's fields
     /// still to come (`Compiled::built`), and its IR (`emit_one_shape`).
-    fn emit(r: &LoweredFrame<Self>, key: (u64, Option<Region>), si: usize) -> Result<(Recipe<Self>, String)>;
+    fn emit(r: &LoweredFrame<Self>, si: usize) -> Result<(Recipe<Self>, String)>;
 }
 
 macro_rules! traced {
@@ -41,11 +44,14 @@ macro_rules! traced {
             fn start(run: &Run) -> Result<Start<Self>> {
                 Start::of(run)
             }
-            fn frames(start: &Start<Self>, threads: usize) -> Result<Vec<(Option<Region>, LoweredFrame<Self>)>> {
-                crate::trace::lower::lattice_kernel_refs(start, threads)
+            fn walk(start: &Start<Self>, threads: usize) -> Result<Walked<Self>> {
+                Walked::of(crate::trace::walk::room_constant_lattice(&crate::trace::walk::Walk { start, threads, only: None })?)
             }
-            fn emit(r: &LoweredFrame<Self>, key: (u64, Option<Region>), si: usize) -> Result<(Recipe<Self>, String)> {
-                emit_one_shape(r, key, si)
+            fn lower(walked: Walked<Self>, threads: usize) -> Result<Vec<LoweredFrame<Self>>> {
+                crate::trace::lower::lower(walked, threads)
+            }
+            fn emit(r: &LoweredFrame<Self>, si: usize) -> Result<(Recipe<Self>, String)> {
+                emit_one_shape(r, si)
             }
         }
     )*};
@@ -108,22 +114,27 @@ pub struct Outcome<N: Arithmetic> {
 }
 
 impl<N: Arithmetic> Outcome<N> {
-    /// Outcome `oi` of a lowered frame's.
-    fn of<A: GraphArith>(r: &LoweredFrame<A>, oi: usize) -> Outcome<A> {
-        // Canonical: `block::skeleton` ends in `Rt2::canonicalize_ids`. A
-        // pointer is the shape's, every other value the fields'.
-        let out = &r.frame.outs[oi].rt2;
-        let mut cols: Vec<ColRepr<A>> = out.cols.iter().map(|c| ColRepr::Uniform(if let Col::U(AV::Ptr(t)) = c { AV::Ptr(*t) } else { AV::Nil })).collect();
-        for f in &r.bound.outcomes[oi].fields {
-            cols[f.cell as usize] = match f.uniform {
+    /// A traced outcome's, but for its fields. (Canonical: `block::skeleton`
+    /// ends in `Rt2::canonicalize_ids`. A pointer is the shape's, every other
+    /// value the fields'.)
+    pub fn of(out: &Rt2<N>) -> Outcome<N> {
+        let cols = out.cols.iter().map(|c| ColRepr::Uniform(if let Col::U(AV::Ptr(t)) = c { AV::Ptr(*t) } else { AV::Nil })).collect();
+        Outcome { cells: out.cells().to_vec(), globals: out.shape.globals().to_vec(), cols }
+    }
+
+    /// With the outcome's `fields`, and the cells it leaves an unknown boolean in.
+    pub fn with(&self, fields: &[OutField<N>], unknown: &[u32]) -> Outcome<N> where N: GraphArith {
+        let mut o = self.clone();
+        for f in fields {
+            o.cols[f.cell as usize] = match f.uniform {
                 Some(av) => ColRepr::Uniform(av),
                 None => typed(f.ty),
             };
         }
-        for &cell in &r.frame.outs[oi].ubool_cells {
-            cols[cell as usize] = ColRepr::Uniform(AV::UBool);
+        for &cell in unknown {
+            o.cols[cell as usize] = ColRepr::Uniform(AV::UBool);
         }
-        Outcome { cells: out.cells().to_vec(), globals: out.shape.globals().to_vec(), cols }
+        o
     }
 
     /// The template, in `room`.
@@ -154,18 +165,13 @@ pub fn kernel_name(shape: u64, si: usize) -> String {
     format!("kernel_k{shape:016x}_{si}")
 }
 
-/// ONE lowered frame (the set's `si`-th) as kernel `key`'s recipe and IR.
-fn emit_one_shape<N: GraphArith>(
-    r: &LoweredFrame<N>,
-    key: (u64, Option<Region>),
-    si: usize,
-) -> Result<(Recipe<N>, String)> {
+/// ONE lowered frame (the set's `si`-th) as its kernel's recipe and IR.
+fn emit_one_shape<N: GraphArith>(r: &LoweredFrame<N>, si: usize) -> Result<(Recipe<N>, String)> {
     use crate::transpile::graph::NodeId;
-    let shape = key.0;
-    let (fused, bodies) = (&r.lowered.fused, &r.lowered.bodies);
+    let ((shape, region), fused, bodies) = (r.node, &r.fused, &r.bodies);
     let (flat_roots, slot_of) = root_slots(bodies);
     let slot = |n: NodeId| slot_of[&n];
-    let (mut compiled, ll) = crate::transpile::asm::compile(fused, &flat_roots, SYM).with_context(|| format!("assembling shape {si} (hash {shape:#x}, region {:?}: {} fused nodes, {} bodies)", key.1, fused.len(), bodies.len()))?;
+    let (mut compiled, ll) = crate::transpile::asm::compile(fused, &flat_roots, SYM).with_context(|| format!("assembling shape {si} (hash {shape:#x}, region {region:?}: {} fused nodes, {} bodies)", fused.len(), bodies.len()))?;
     compiled.name = kernel_name(shape, si);
     // Which fused nodes read the canonical output unknown (`may_unknown`).
     let reads_unknown_output: Vec<bool> = {
@@ -178,20 +184,14 @@ fn emit_one_shape<N: GraphArith>(
     };
     let mut slots = Vec::with_capacity(bodies.len());
     for b in bodies {
-        let outcome = &r.bound.outcomes[b.outcome];
-        anyhow::ensure!(
-            outcome.fields.len() == b.roots.fields.len(),
-            "shape {si} outcome {}: {} outputs vs {} field roots",
-            b.outcome,
-            outcome.fields.len(),
-            b.roots.fields.len()
-        );
+        let cells = &r.outcomes[b.outcome].0;
+        anyhow::ensure!(cells.len() == b.roots.fields.len(), "shape {si} outcome {}: {} outputs vs {} field roots", b.outcome, cells.len(), b.roots.fields.len());
         // Every body computes its transfer (the rotation graph needs it).
         let a = b.roots.arc.ok_or_else(|| anyhow::anyhow!("shape {si} outcome {}: no transfer roots", b.outcome))?;
         slots.push(BodySlots {
             outcome: b.outcome,
             splits: b.splits.clone(),
-            fields: outcome.fields.iter().zip(&b.roots.fields).map(|(f, &n)| (f.cell, slot(n))).collect(),
+            fields: cells.iter().zip(&b.roots.fields).map(|(&cell, &n)| (cell, slot(n))).collect(),
             error: slot(b.roots.error),
             live: slot(b.roots.live),
             arc: (a.nodes().map(slot), a.fin),
@@ -199,13 +199,13 @@ fn emit_one_shape<N: GraphArith>(
     }
     let recipe = Recipe {
         shape,
-        region: key.1,
+        region,
         compiled,
-        forks: r.bound.forks,
+        forks: r.forks,
         fused_nodes: fused.len(),
         may_unknown: flat_roots.iter().map(|n| reads_unknown_output[*n as usize]).collect(),
         bodies: slots,
-        outcomes: (0..r.bound.outcomes.len()).map(|oi| Outcome::<N>::of(r, oi)).collect(),
+        outcomes: r.outcomes.iter().map(|o| o.1.clone()).collect(),
     };
     Ok((recipe, ll))
 }

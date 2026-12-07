@@ -7,7 +7,7 @@ use anyhow::Result;
 use super::domain::{Domain, Symbolic};
 use super::frame::FrameOut;
 use crate::transpile::garith::GraphArith;
-use crate::transpile::graph::NodeId;
+use crate::transpile::graph::{Args, NodeId};
 
 /// An outcome's row as `Waiting` indexes it: its shape class and its fields.
 type RowKey = (usize, Vec<NodeId>);
@@ -34,14 +34,8 @@ struct Lite {
 }
 
 impl Lite {
-    fn row(&self) -> Vec<NodeId> {
-        self.fields.clone()
-    }
-
     fn every(&self) -> Vec<NodeId> {
-        let mut r = self.row();
-        r.extend([self.error, self.guard]);
-        r
+        [&self.fields[..], &[self.error, self.guard]].concat()
     }
 
     /// Absorb another with the same row: live where either is; error
@@ -103,12 +97,7 @@ fn settle_error<A: GraphArith>(d: &mut Symbolic<A>, mut o: Lite) -> Lite {
 /// Where a split of condition `c` cuts: the lowest comparison (or unknown
 /// atom) under it a lane can hold both ways; `c` itself if none.
 fn split_atom<A: GraphArith>(d: &Symbolic<A>, c: NodeId) -> NodeId {
-    use crate::transpile::graph::Op;
-    d.graph
-        .cone(&[c])
-        .into_iter()
-        .find(|n| matches!(d.graph.get(*n).op, Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::UnknownBool(_)) && d.lane_undecidable(*n))
-        .unwrap_or(c)
+    d.first_undecided(c)[1].unwrap_or(c)
 }
 
 /// `MayErr::may`'s bound on the cases it opens under one error.
@@ -134,7 +123,6 @@ impl MayErr {
             let node = d.graph.get(n);
             (node.op.clone(), node.args.clone())
         };
-        let reads_undecided = |d: &mut Symbolic<A>, n: NodeId| d.graph.cone(&[n]).into_iter().find(|m| d.graph.get(*m).op == Op::Sel && d.lane_undecidable(d.graph.get(*m).args[0]));
         let out = match op {
             Op::Or | Op::And => {
                 let parts: Vec<(NodeId, NodeId)> = args.iter().map(|a| self.may(d, *a)).collect();
@@ -149,7 +137,7 @@ impl MayErr {
                 let (t, f) = self.may(d, args[0]);
                 (f, t)
             }
-            _ => match reads_undecided(d, n) {
+            _ => match d.first_undecided(n)[0] {
                 None => {
                     let nn = d.graph.fold(Op::Not, vec![n]);
                     (n, nn)
@@ -158,11 +146,10 @@ impl MayErr {
                     self.cases += 1;
                     let atom = split_atom(d, d.graph.get(sel).args[0]);
                     let (may_true, may_false) = d.may_answers(atom);
-                    let reach = d.graph.cone(&[n]);
                     let (mut t, mut f) = (d.graph.leaf(Op::ConstBool(false)), d.graph.leaf(Op::ConstBool(false)));
                     for answer in [true, false] {
                         let to = d.graph.leaf(Op::ConstBool(answer));
-                        let map = rebuild_all(d, &reach, &rustc_hash::FxHashMap::from_iter([(atom, to)]));
+                        let map = rebuild_all(d, &[n], &[(atom, to)]);
                         let m = map.get(&n).copied().unwrap_or(n);
                         let (ct, cf) = self.may(d, m);
                         let g = if answer { may_true } else { may_false };
@@ -196,7 +183,7 @@ pub(super) fn three_valued_evaluated<A: GraphArith>(d: &mut Symbolic<A>, outs: &
             if !done.insert(n) {
                 continue;
             }
-            if let Some(at) = d.frame.evaluated.get(&n).copied() {
+            if let Some(at) = d.frame.evaluated.get(n) {
                 let at2 = three_valued(d, at);
                 if at2 != at {
                     d.frame.evaluated.insert(n, at2);
@@ -232,20 +219,14 @@ pub(super) fn split_undecided_selects<A: GraphArith>(d: &mut Symbolic<A>, outs: 
             fields: o.fields.iter().map(|f| f.1).chain(o.arc.iter().flat_map(|a| a.nodes())).collect(),
             rests: Vec::new(),
         };
-        let size = d.graph.cone(&lite.row()).len();
+        let size = d.graph.cone(&lite.fields).len();
         work.push(d, &class, lite, size);
     }
     let mut done: Vec<Lite> = Vec::new();
     while let Some(o) = work.pop(&class) {
         anyhow::ensure!(work.len() + done.len() < MAX_OUTCOMES, "more than {MAX_OUTCOMES} outcomes splitting undecided selects");
-        // The outcome's own cone, in node order (the arena's is quadratic).
-        let reach = d.graph.cone(&o.row());
-        let first: Option<NodeId> = reach
-            .iter()
-            .filter(|n| d.graph.get(**n).op == Op::Sel)
-            .map(|n| d.graph.get(*n).args[0])
-            .find(|c| d.lane_undecidable(*c));
-        let Some(c) = first else {
+        let first: Option<NodeId> = o.fields.iter().filter_map(|n| d.first_undecided(*n)[0]).min();
+        let Some(c) = first.map(|sel| d.graph.get(sel).args[0]) else {
             // The row is resolved; the error is settled, not split.
             let o = settle_error(d, o);
             let same = |p: &Lite| class[p.t] == class[o.t] && p.fields == o.fields;
@@ -286,15 +267,12 @@ pub(super) fn split_undecided_selects<A: GraphArith>(d: &mut Symbolic<A>, outs: 
             }
             out
         };
-        let reach = d.graph.cone(&o.every());
         let mut made: Vec<(Lite, Vec<NodeId>)> = Vec::new();
         for answer in [true, false] {
             let to = d.graph.leaf(Op::ConstBool(answer));
-            let mut subst = rustc_hash::FxHashMap::from_iter([(atom, to)]);
-            if let (true, Some((x, k))) = (answer, narrowed) {
-                subst.insert(x, k);
-            }
-            let map = rebuild_all(d, &reach, &subst);
+            let mut subst = vec![(atom, to)];
+            subst.extend(narrowed.filter(|_| answer));
+            let map = rebuild_all(d, &o.every(), &subst);
             let m = |n: NodeId| map.get(&n).copied().unwrap_or(n);
             let may = if answer { may_true } else { may_false };
             let guard = d.and(&m(o.guard), &may);
@@ -330,12 +308,12 @@ pub(super) fn split_undecided_selects<A: GraphArith>(d: &mut Symbolic<A>, outs: 
             match absorbed(d, &class, &side, &fresh, made_elsewhere) {
                 Some(halves) => {
                     for h in halves {
-                        let size = d.graph.cone(&h.row()).len();
+                        let size = d.graph.cone(&h.fields).len();
                         work.push(d, &class, h, size);
                     }
                 }
                 None => {
-                    let size = d.graph.cone(&side.row()).len();
+                    let size = d.graph.cone(&side.fields).len();
                     work.push(d, &class, side, size);
                 }
             }
@@ -401,6 +379,9 @@ fn reassemble<A: GraphArith>(d: &mut Symbolic<A>, outs: &[FrameOut<A>], done: Ve
 /// operands only are pushed into the arms, up to `ARMS` combinations.
 fn three_valued<A: GraphArith>(d: &mut Symbolic<A>, root: NodeId) -> NodeId {
     use crate::transpile::graph::Op;
+    if d.first_undecided(root)[0].is_none() {
+        return root;
+    }
     let nodes = d.graph.cone(&[root]);
     // Already-wrapped selects stay (they keep the registration bounding their
     // error): idempotent.
@@ -434,7 +415,7 @@ fn three_valued<A: GraphArith>(d: &mut Symbolic<A>, root: NodeId) -> NodeId {
             map.insert(n, n);
             continue;
         }
-        let a: Vec<NodeId> = args.iter().map(|x| *map.get(x).unwrap_or(x)).collect();
+        let a: Args = args.iter().map(|x| *map.get(x).unwrap_or(x)).collect();
         let sel_undecided = op == Op::Sel && (d.lane_undecidable(args[0]) || d.lane_undecidable(a[0]));
         // Undecided as REWRITTEN: a condition made undecidable here turns a
         // decided select into an undecided one.
@@ -584,7 +565,7 @@ fn arms<A: GraphArith>(
         }
     } else {
         let mut combos: Option<Vec<(NodeId, Vec<NodeId>)>> = Some(vec![(yes, Vec::new())]);
-        for x in &args {
+        for x in args.iter() {
             let alts = if numeric(d, affected, *x) { arms(d, *x, map, affected, memo) } else { Some(vec![(yes, *map.get(x).unwrap_or(x))]) };
             combos = arm_product(d, combos, alts);
         }
@@ -618,14 +599,14 @@ fn absorbed<A: GraphArith>(
         if d.lane_undecidable(cv) || d.decide(&cv).is_some() {
             continue;
         }
-        let reach = reach.get_or_insert_with(|| d.graph.cone(&o.row()));
+        let reach = reach.get_or_insert_with(|| d.graph.cone(&o.fields));
         if reach.binary_search(&cv).is_err() {
             continue;
         }
         let mut halves = Vec::new();
         for half in [true, false] {
             let to = d.graph.leaf(Op::ConstBool(half));
-            let map = rebuild_all(d, reach, &rustc_hash::FxHashMap::from_iter([(cv, to)]));
+            let map = rebuild_all(d, &o.fields, &[(cv, to)]);
             let m = |n: NodeId| map.get(&n).copied().unwrap_or(n);
             let at = if half { cv } else { d.not(&cv) };
             let guard = d.and(&o.guard, &at);
@@ -647,37 +628,30 @@ fn absorbed<A: GraphArith>(
     None
 }
 
-/// Every node of `cone` rebuilt with `subst` applied, in node order
+/// Every node `roots` read rebuilt with `subst` applied, in node order
 /// (comparisons refolded against the static ranges); only changed nodes are
 /// mapped. Where a node was EVALUATED moves with it, else the rebuild's own
 /// error would hold on every lane.
-fn rebuild_all<A: GraphArith>(d: &mut Symbolic<A>, cone: &[NodeId], subst: &rustc_hash::FxHashMap<NodeId, NodeId>) -> rustc_hash::FxHashMap<NodeId, NodeId> {
+fn rebuild_all<A: GraphArith>(d: &mut Symbolic<A>, roots: &[NodeId], subst: &[(NodeId, NodeId)]) -> rustc_hash::FxHashMap<NodeId, NodeId> {
     use super::domain::{Cmp, Domain};
     use crate::transpile::graph::Op;
-    let mut all: Vec<NodeId> = cone.to_vec();
-    loop {
-        let have: rustc_hash::FxHashSet<NodeId> = all.iter().copied().collect();
-        let more: Vec<NodeId> = all.iter().filter_map(|n| d.frame.evaluated.get(n).copied()).filter(|a| !have.contains(a)).collect();
-        if more.is_empty() {
-            break;
-        }
-        all.extend(more);
-        all = d.graph.cone(&all);
-    }
-    let cone = &all[..];
-    let mut map: rustc_hash::FxHashMap<NodeId, NodeId> = subst.clone();
-    for &i in cone {
-        if subst.contains_key(&i) {
+    // With the conditions its nodes were evaluated under.
+    let cone = d.graph.cone_with(roots, |n| d.frame.evaluated.get(n));
+    let mut map: rustc_hash::FxHashMap<NodeId, NodeId> = subst.iter().copied().collect();
+    // The nodes `map` holds, a bit each.
+    let mut changed = vec![0u64; d.graph.len().div_ceil(64)];
+    let is = |changed: &[u64], n: NodeId| changed[n as usize / 64] >> (n % 64) & 1 == 1;
+    subst.iter().for_each(|(n, _)| changed[*n as usize / 64] |= 1 << (n % 64));
+    for &i in &cone {
+        let args = &d.graph.get(i).args;
+        if is(&changed, i) || !args.iter().any(|a| is(&changed, *a)) {
             continue;
         }
-        let (op, args) = {
-            let node = d.graph.get(i);
-            (node.op.clone(), node.args.clone())
-        };
-        let mapped: Vec<NodeId> = args.iter().map(|a| *map.get(a).unwrap_or(a)).collect();
-        if mapped == args {
+        let mapped: Args = args.iter().map(|a| *map.get(a).unwrap_or(a)).collect();
+        if mapped == *args {
             continue;
         }
+        let op = d.graph.get(i).op.clone();
         // The orderings (`compare` folds an equality by its literals only).
         let cmp = Cmp::of(&op).filter(|c| *c != Cmp::Eq);
         let by_range = cmp.and_then(|k| d.compare(k, &mapped[0], &mapped[1]).ok()).filter(|r| matches!(d.graph.get(*r).op, Op::ConstBool(_)));
@@ -686,8 +660,9 @@ fn rebuild_all<A: GraphArith>(d: &mut Symbolic<A>, cone: &[NodeId], subst: &rust
             None => d.graph.fold(op, mapped),
         };
         map.insert(i, n);
+        changed[i as usize / 64] |= 1 << (i % 64);
     }
-    let moved: Vec<(NodeId, NodeId)> = cone.iter().filter_map(|i| Some((*map.get(i)?, *d.frame.evaluated.get(i)?))).collect();
+    let moved: Vec<(NodeId, NodeId)> = cone.iter().filter(|i| is(&changed, **i)).filter_map(|i| Some((map[i], d.frame.evaluated.get(*i)?))).collect();
     for (n, at) in moved {
         let at = *map.get(&at).unwrap_or(&at);
         d.evaluated_at(&n, &at);

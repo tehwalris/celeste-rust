@@ -331,7 +331,7 @@ fn finish_outcome<A: GraphArith>(
         fields.iter().map(|(p, _, _)| p.clone()).chain(ubool.iter().cloned()).collect();
     let (rt2, all) = super::block::skeleton_bound(&s, room, &paths)?;
     let (cells, ubool_cells) = all.split_at(fields.len());
-    let (guard, shape) = (s.guard.clone(), s.shape()?);
+    let (guard, shape) = (s.guard.clone(), s.shape());
     Ok(FrameOut {
         guard,
         error,
@@ -420,15 +420,16 @@ mod tests {
             }
         }
         let roots: Vec<NodeId> = f.outs.iter().flat_map(|o| o.fields.iter().map(|x| x.1).chain([o.guard, o.error])).collect();
-        let need = g.reachable(&roots);
-        let mut forked = g.like();
-        let map = g.specialize_subset_into(&cfg, Some(&need), &mut forked);
-        let mut out = forked.like();
-        let unbuffered = forked.rebuild_into(None, &mut out, |_, node, _, out| {
+        let mut forked = crate::transpile::graph::Specialized::new(g);
+        let cone = forked.cone(&roots);
+        forked.under(&cfg, &cone);
+        let mut out = forked.out.like();
+        let unbuffered = forked.out.rebuild_into(None, &mut out, |_, node, _, out| {
             use crate::transpile::graph::Op;
             (node.op == Op::UnknownNum { countdown: true }).then(|| out.leaf(Op::Const(A::lit(A::from_i16(0)), A::lit(A::from_i16(0)))))
         });
-        Ok((out, map.iter().map(|&n| if n == crate::transpile::graph::UNBUILT { n } else { unbuffered[n as usize] }).collect()))
+        let need = g.reachable(&roots);
+        Ok((out, (0..g.len() as NodeId).map(|n| if need[n as usize] { unbuffered[forked.image(n) as usize] } else { crate::transpile::graph::UNBUILT }).collect()))
     }
 
     /// A body compiled for one pm1 key must REFUSE a state in another: a
