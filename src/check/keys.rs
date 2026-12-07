@@ -32,8 +32,8 @@ pub(crate) struct KeyCheck {
 
 impl<N: Rem> RowCheck<N> for KeyCheck {
     fn emitted(&self, rows: &RowBuf<N>, keys: &KeySpace<N>, prov: &Provisional<N>, skeletons: &Skeletons<N>) -> Result<()> {
-        let block = rows.to_rt2();
-        emitted_keys(&block, self.level, keys, prov);
+        let block = &rows.block;
+        emitted_keys(block, self.level, keys, prov);
         // A packed row's key and cell decode to it.
         let keep: Vec<u32> = (0..block.width as u32).filter(|&r| !is_provisional(block.row_keys[r as usize])).collect();
         if !keep.is_empty() {
@@ -56,7 +56,7 @@ impl<N: Rem> RowCheck<N> for KeyCheck {
     }
 }
 
-/// An EMITTED block (`RowBuf::to_rt2`): the boundary over a copy changes
+/// An EMITTED block (a `RowBuf`'s): the boundary over a copy changes
 /// nothing (structure, shape hash), and every row's key is what the key
 /// space makes of the boundary's row (packed, or provisional of equal
 /// content). Panics with the rows and cells that differ.

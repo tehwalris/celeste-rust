@@ -423,112 +423,61 @@ impl<N: KernelLanes> Scratch<N> {
     }
 }
 
-/// A body's roots by kind with their union columns, plus its uniform cells.
-struct BodyCols<N: Arithmetic> {
-    num: Vec<(usize, usize)>,
-    ival: Vec<(usize, usize)>,
-    /// A NUMBER root into a union `Ival` column, stored `[v, v]`.
-    num_as_ival: Vec<(usize, usize)>,
-    /// `(column, root, may the root be unknown)` (`AsmField::may_unknown`).
-    bool_: Vec<(usize, usize, bool)>,
-    uniform_num: Vec<(usize, N::Raw)>,
-    uniform_ival: Vec<(usize, (N::Raw, N::Raw))>,
-    uniform_bool: Vec<(usize, u8)>,
+/// Where a body's rows get a varying cell of their outcome's union: a root
+/// at an output offset (a boolean's with `AsmField::may_unknown`), or the
+/// value the outcome holds in every row.
+enum BodyCol<N: Arithmetic> {
+    Num(usize),
+    Ival(usize),
+    Bool(usize, bool),
+    Uniform(AV<N>),
 }
 
+/// A body's rows: per varying cell of the union (`unit::varying`).
+struct BodyCols<N: Arithmetic>(Vec<BodyCol<N>>);
+
 impl<N: KernelLanes> BodyCols<N> {
-    /// Body `body`'s columns in its outcome's union rows `proto` (`col_of`:
-    /// each cell's column there), its outcome's own template `own`.
-    fn of(body: &AsmBody, proto: &crate::storage::unit::RowBuf<N>, col_of: &[Option<usize>], own: &Template<N>) -> Result<Self> {
-        use crate::storage::unit::TCol;
-        let (mut num, mut ival, mut num_as_ival, mut bool_) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut written = vec![false; proto.cols.len()];
+    /// Body `body`'s in its outcome's union `union` (varying at `varying`;
+    /// the outcome's own template `own`).
+    fn of(body: &AsmBody, union: &Template<N>, varying: &[usize], own: &Template<N>) -> Result<Self> {
+        let mut roots: Vec<Option<&AsmField>> = vec![None; union.cols.len()];
         for f in &body.fields {
-            // A field the union holds uniform (e.g. `rem`) is not stored.
-            let Some(ci) = col_of.get(f.cell).copied().flatten() else {
-                continue;
-            };
-            written[ci] = true;
-            match (f.kind, &proto.cols[ci].1) {
-                (Ty::Num, TCol::Num(_)) => num.push((ci, f.off)),
-                (Ty::Ival, TCol::Ival(_)) => ival.push((ci, f.off)),
-                (Ty::Num, TCol::Ival(_)) => num_as_ival.push((ci, f.off)),
-                (Ty::Bool, TCol::Bool(_)) => bool_.push((ci, f.off, f.may_unknown)),
-                (k, _) => anyhow::bail!("body field cell {} kind {:?} disagrees with the shape's column", f.cell, k),
-            }
+            roots[f.cell] = Some(f);
         }
-        let (mut uniform_num, mut uniform_ival, mut uniform_bool) = (Vec::new(), Vec::new(), Vec::new());
-        for (ci, (cell, col)) in proto.cols.iter().enumerate() {
-            if written[ci] {
-                continue;
-            }
-            let ColRepr::Uniform(av) = &own.cols[*cell] else {
-                anyhow::bail!("union column at cell {cell} is neither a body root nor uniform in its outcome");
-            };
-            match (col, av) {
-                (TCol::Num(_), AV::Num(n)) => uniform_num.push((ci, n.raw())),
-                (TCol::Ival(_), AV::Ival(a, b)) => uniform_ival.push((ci, (a.raw(), b.raw()))),
-                (TCol::Ival(_), AV::Num(n)) => uniform_ival.push((ci, (n.raw(), n.raw()))),
-                (TCol::Bool(_), AV::Bool(x)) => uniform_bool.push((ci, *x as u8)),
-                // An output widening's canonical unknown (`TCol::Bool`'s 2).
-                (TCol::Bool(_), AV::UBool) => uniform_bool.push((ci, 2)),
-                (_, v) => anyhow::bail!("union column at cell {cell}: the outcome's uniform {v:?} does not fit its kind"),
-            }
-        }
-        Ok(BodyCols { num, ival, num_as_ival, bool_, uniform_num, uniform_ival, uniform_bool })
+        let col = |&cell: &usize| {
+            Ok(match (roots[cell], &own.cols[cell]) {
+                (Some(f), _) => match (f.kind, &union.cols[cell]) {
+                    (Ty::Num, ColRepr::Num | ColRepr::Ival) => BodyCol::Num(f.off),
+                    (Ty::Ival, ColRepr::Ival) => BodyCol::Ival(f.off),
+                    (Ty::Bool, ColRepr::Bool) => BodyCol::Bool(f.off, f.may_unknown),
+                    (k, _) => anyhow::bail!("body field cell {cell} kind {k:?} disagrees with the shape's column"),
+                },
+                (None, ColRepr::Uniform(v)) => BodyCol::Uniform(*v),
+                (None, _) => anyhow::bail!("union column at cell {cell} is neither a body root nor uniform in its outcome"),
+            })
+        };
+        Ok(BodyCols(varying.iter().map(col).collect::<Result<_>>()?))
     }
 
-    /// Append lane `i` of the output buffer (halves `half` apart) to `slot`
-    /// as one row.
-    #[inline]
-    fn push_row(&self, slot: &mut crate::storage::unit::RowBuf<N>, buf: &[u8], half: usize, i: usize, key: (u64, u64), cell: u32) {
-        use crate::storage::unit::TCol;
-        let word = |base: usize| N::lane(buf, half, base, i);
-        for &(ci, root) in &self.num {
-            if let TCol::Num(v) = &mut slot.cols[ci].1 {
-                v.push(word(root));
-            }
-        }
-        for &(ci, root) in &self.ival {
-            if let TCol::Ival(v) = &mut slot.cols[ci].1 {
-                v.push((word(root), word(root + 64)));
-            }
-        }
-        for &(ci, root) in &self.num_as_ival {
-            if let TCol::Ival(v) = &mut slot.cols[ci].1 {
-                let n = word(root);
-                v.push((n, n));
-            }
-        }
-        for &(ci, root, may_unknown) in &self.bool_ {
-            if let TCol::Bool(v) = &mut slot.cols[ci].1 {
-                let (val, known) = N::masks(buf, half, root);
+    /// Append lane `i` of the output buffer (halves `half` apart) to `rows`.
+    fn push_row(&self, rows: &mut crate::storage::unit::RowBuf<N>, buf: &[u8], half: usize, i: usize, key: (u64, u64), cell: u32) {
+        let num = |off: usize| N::from_raw(N::lane(buf, half, off, i)).expect("a root is a number");
+        let value = |c: &BodyCol<N>| match *c {
+            BodyCol::Num(off) => AV::Num(num(off)),
+            BodyCol::Ival(off) => AV::Ival(num(off), num(off + 64)),
+            BodyCol::Bool(off, may_unknown) => {
+                let (val, known) = N::masks(buf, half, off);
                 if known >> i & 1 == 0 {
                     // FATAL unless an output widening wrote it (`may_unknown`).
-                    assert!(may_unknown, "emitted row holds an undecided boolean (column {ci}, cell {}, root {root}): no premise declined it", slot.cols[ci].0);
-                    v.push(2);
+                    assert!(may_unknown, "emitted row holds an undecided boolean (root {off}): no premise declined it");
+                    AV::UBool
                 } else {
-                    v.push((val >> i & 1) as u8);
+                    AV::Bool(val >> i & 1 == 1)
                 }
             }
-        }
-        for &(ci, n) in &self.uniform_num {
-            if let TCol::Num(v) = &mut slot.cols[ci].1 {
-                v.push(n);
-            }
-        }
-        for &(ci, ab) in &self.uniform_ival {
-            if let TCol::Ival(v) = &mut slot.cols[ci].1 {
-                v.push(ab);
-            }
-        }
-        for &(ci, b) in &self.uniform_bool {
-            if let TCol::Bool(v) = &mut slot.cols[ci].1 {
-                v.push(b);
-            }
-        }
-        slot.keys.push(key);
-        slot.cells.push(cell);
+            BodyCol::Uniform(v) => v,
+        };
+        rows.push(self.0.iter().map(value), key, cell);
     }
 }
 
@@ -979,21 +928,12 @@ fn apply_union<N: KernelLanes>(kernel: &mut AsmKernel<N>, unions: &HashMap<u64, 
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("no union template for output shape {:#x}", t.shape_hash))?;
     }
-    // Per outcome with a body: its union's row buffer and each cell's column there.
-    let mut protos: Vec<Option<(crate::storage::unit::RowBuf<N>, Vec<Option<usize>>)>> = (0..kernel.acc_templates.len()).map(|_| None).collect();
-    let mut body_cols = Vec::with_capacity(kernel.bodies.len());
-    for b in &kernel.bodies {
+    let varying: Vec<Vec<usize>> = kernel.acc_templates.iter().map(|t| crate::storage::unit::varying(&t.union)).collect();
+    let cols = |b: &AsmBody| {
         let t = &kernel.acc_templates[b.outcome];
-        let (proto, col_of) = protos[b.outcome].get_or_insert_with(|| {
-            let proto = crate::storage::unit::RowBuf::new(&t.union);
-            let mut col_of = vec![None; t.union.cols.len()];
-            for (ci, (cell, _)) in proto.cols.iter().enumerate() {
-                col_of[*cell] = Some(ci);
-            }
-            (proto, col_of)
-        });
-        body_cols.push(BodyCols::of(b, proto, col_of, &t.own)?);
-    }
+        BodyCols::of(b, &t.union, &varying[b.outcome], &t.own)
+    };
+    let body_cols = kernel.bodies.iter().map(cols).collect::<Result<_>>()?;
     kernel.body_cols = body_cols;
     Ok(kernel.acc_templates.iter().map(|t| t.union.cols.iter().zip(t.own.cols.iter()).filter(|(u, o)| !matches!(u, ColRepr::Uniform(_)) && matches!(o, ColRepr::Uniform(_))).count()).sum())
 }

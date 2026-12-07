@@ -16,106 +16,66 @@ use crate::prune::Prunes;
 use crate::search::rem::{Pair, Rem};
 use celeste_engine::exact::{is_provisional, KeySpace, MissKey, Provisional, RowKey};
 
-/// A typed varying column of buffered rows: raw words, (low, high) pairs,
-/// or a byte per bool (0 false, 1 true, 2 unknown).
-pub(crate) enum TCol<N: Arithmetic> {
-    Num(Vec<N::Raw>),
-    Ival(Vec<(N::Raw, N::Raw)>),
-    Bool(Vec<u8>),
+/// Rows of one shape over its template, buffered only to be looked at: the
+/// coarser level's verdicts, the key check, the decode guard.
+pub(crate) struct RowBuf<N: Arithmetic> {
+    /// The rows, with their keys.
+    pub(crate) block: Rt2<N>,
+    pub(crate) cells: Vec<u32>,
+    /// The template's cells that vary (`varying`).
+    varying: Vec<usize>,
 }
 
-/// Rows of one shape, columnar over its template, buffered only to be
-/// looked at: the coarser level's verdicts, the key check, the decode guard.
-pub(crate) struct RowBuf<N: Arithmetic> {
-    pub(crate) shape: u64,
-    template: Template<N>,
-    /// `(cell, column)` per varying cell, in the kernel's order.
-    pub(crate) cols: Vec<(usize, TCol<N>)>,
-    pub(crate) keys: Vec<Key>,
-    pub(crate) cells: Vec<u32>,
+/// The cells `template`'s rows need not hold alike, in order.
+pub(crate) fn varying<N: Arithmetic>(template: &Template<N>) -> Vec<usize> {
+    (0..template.cols.len()).filter(|&c| !matches!(template.cols[c], ColRepr::Uniform(_))).collect()
 }
 
 impl<N: Arithmetic> RowBuf<N> {
-    /// A buffer of `template`'s rows (a kernel outcome's, or a reference
-    /// row's: a number, an interval or a boolean per row, else uniform).
     pub(crate) fn new(template: &Template<N>) -> Self {
-        let cols = template
-            .cols
-            .iter()
-            .enumerate()
-            .filter_map(|(cell, c)| match c {
-                ColRepr::Num => Some((cell, TCol::Num(Vec::new()))),
-                ColRepr::Ival => Some((cell, TCol::Ival(Vec::new()))),
-                ColRepr::Bool => Some((cell, TCol::Bool(Vec::new()))),
-                ColRepr::Uniform(_) => None,
-                ColRepr::Other => panic!("a row buffer of shape {:016x}: cell {cell} holds any value, no buffer's kind", template.shape_hash()),
-            })
-            .collect::<Vec<_>>();
-        RowBuf { shape: template.shape_hash(), template: template.clone(), cols, keys: Vec::new(), cells: Vec::new() }
+        RowBuf { block: template.empty(), cells: Vec::new(), varying: varying(template) }
     }
 
     pub(crate) fn rows(&self) -> usize {
-        self.keys.len()
+        self.block.width
     }
 
-    /// Drop the rows, keeping the skeleton and the columns' capacity.
-    pub(crate) fn clear(&mut self) {
-        for (_, c) in &mut self.cols {
-            match c {
-                TCol::Num(v) => v.clear(),
-                TCol::Ival(v) => v.clear(),
-                TCol::Bool(v) => v.clear(),
+    /// Drop the rows, keeping the columns' capacity.
+    fn clear(&mut self) {
+        for &c in &self.varying {
+            match &mut self.block.cols[c] {
+                Col::N(v) => v.clear(),
+                Col::I(v) => v.clear(),
+                Col::V(v) => v.clear(),
+                Col::U(_) => unreachable!("a varying column"),
             }
         }
-        self.keys.clear();
+        self.block.row_keys.clear();
+        self.block.width = 0;
         self.cells.clear();
     }
 
-    pub(crate) fn to_rt2(&self) -> Rt2<N> {
-        let mut b = self.template.empty();
-        for (cell, col) in &self.cols {
-            b.cols[*cell] = match col {
-                TCol::Num(v) => Col::N(v.iter().map(|&x| num::<N>(x)).collect()),
-                TCol::Ival(v) => Col::I(v.iter().map(|&(a, c)| (num::<N>(a), num::<N>(c))).collect()),
-                TCol::Bool(v) => Col::V(
-                    v.iter()
-                        .map(|&x| match x {
-                            0 => AV::Bool(false),
-                            1 => AV::Bool(true),
-                            _ => AV::UBool,
-                        })
-                        .collect(),
-                ),
-            };
-        }
-        b.row_keys = self.keys.clone();
-        b.width = self.rows();
-        b
-    }
-
-    /// Push one materialized row (the reference engine's path).
-    pub(crate) fn push_row(&mut self, row: &Rt2<N>, key: Key, cell: u32) {
-        debug_assert_eq!(row.width, 1);
-        for (c, col) in self.cols.iter_mut() {
-            let v = row.cols[*c].at(0);
-            match (col, v) {
-                (TCol::Num(d), AV::Num(n)) => d.push(n.raw()),
-                (TCol::Ival(d), AV::Ival(a, b)) => d.push((a.raw(), b.raw())),
-                (TCol::Ival(d), AV::Num(n)) => d.push((n.raw(), n.raw())),
-                (TCol::Bool(d), AV::Bool(x)) => d.push(x as u8),
-                (TCol::Bool(d), AV::UBool) => d.push(2),
-                (_, v) => panic!("emitted row's cell {c} holds {v:?}, not its column's kind"),
+    /// One more row: its `varying` cells' values, its key, its cell.
+    pub(crate) fn push(&mut self, values: impl Iterator<Item = AV<N>>, key: Key, cell: u32) {
+        for (&c, v) in self.varying.iter().zip(values) {
+            match (&mut self.block.cols[c], v) {
+                (Col::N(d), AV::Num(n)) => d.push(n),
+                (Col::I(d), AV::Ival(a, b)) => d.push((a, b)),
+                (Col::I(d), AV::Num(n)) => d.push((n, n)),
+                (Col::V(d), v) => d.push(v),
+                (_, v) => panic!("an emitted row's cell {c} holds {v:?}, not its column's kind"),
             }
         }
-        self.keys.push(key);
+        self.block.row_keys.push(key);
+        self.block.width += 1;
         self.cells.push(cell);
     }
-}
 
-/// The number of a buffered raw word (a buffer's own: always one).
-#[inline]
-fn num<N: Arithmetic>(r: N::Raw) -> N {
-    N::from_raw(r).expect("a buffered word is a number")
+    /// `push` of the one-lane block `row` (the reference engine's).
+    pub(crate) fn push_row(&mut self, row: &Rt2<N>, key: Key, cell: u32) {
+        let values: Vec<AV<N>> = self.varying.iter().map(|&c| row.cols[c].at(0)).collect();
+        self.push(values.into_iter(), key, cell);
+    }
 }
 
 /// A target's verdict under the coarser level's filter (`UnitSink::decide`).
@@ -370,7 +330,7 @@ impl<N: Rem> Verdicts<'_, N> {
             if buf.rows() == 0 {
                 continue;
             }
-            for (&at, ok) in ats.iter().zip(f.allowed(&buf.to_rt2(), frame)?) {
+            for (&at, ok) in ats.iter().zip(f.allowed(&buf.block, frame)?) {
                 self.of.insert(at, if ok { VERDICT_YES } else { VERDICT_NO });
                 self.disallowed |= !ok;
             }
@@ -688,7 +648,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
     /// The buffer of `shape` in `bufs` (made over `template`).
     #[inline]
     fn buf_of(bufs: &mut Vec<RowBuf<N>>, shape: u64, template: &Template<N>) -> usize {
-        match bufs.iter().position(|b| b.shape == shape) {
+        match bufs.iter().position(|b| b.block.shape_hash() == shape) {
             Some(i) => i,
             None => {
                 bufs.push(RowBuf::new(template));
@@ -733,7 +693,7 @@ impl<'a, N: Rem> UnitSink<'a, N> {
             if let Some(i) = lanes_of(take).find(|&i| !is_provisional(key(i))) {
                 let mut b = RowBuf::new(template);
                 push(&mut b, i);
-                super::decode::check_decodes(self.keys, &*self.skeletons.get(shape)?, &b.to_rt2(), &[t.cells[i]])?;
+                super::decode::check_decodes(self.keys, &*self.skeletons.get(shape)?, &b.block, &b.cells)?;
                 g.guarded.insert(shape);
                 g.last_shape = shape;
             }
