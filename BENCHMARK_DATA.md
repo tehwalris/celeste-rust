@@ -103,6 +103,52 @@ both ways, all kernels' 78.8 -> 79.2 G (sampled by DSO), the frames'
 fingerprints identical. Its kernel set's build at 16 workers: `llc` 5.02
 -> 3.98 T instructions, assemble 68 -> 40 s.
 
+## The trace (2026-12-07, branch `trace-speed` against develop `f73af42a`)
+
+Every room's START-UP as the truth's searches ran it (level -1's table and
+every level's kernels: `forward --steps 1` a level), release, 16 workers,
+under the heavy lock, the kernel and table caches empty at the start and
+shared across the sweep, as a night's are (100% first). Seconds, over 77 sets
+(58 traced) and 45 tables:
+
+| | before | now |
+|---|---|---|
+| tracing | 411.8 | 43.3 |
+| level -1's tables | 202.2 | 36.0 |
+| assembly | 201.5 | 213.1 |
+| sets loaded | 4.5 | 4.4 |
+| all | 820.1 | 296.7 |
+
+| room, its searches' levels | before: level -1, tracing, assembly | now |
+|---|---|---|
+| (3,0) 100% `r0sxfn,r0sxn,r0sx` | 30.4, 179.3, 62.7 = 272.3 | 5.5, 15.7, 70.2 = 91.5 |
+| (3,0) any%, after it | 30.7, then loads = 33.4 | 0.8, then loads = 3.5 |
+| (6,1) 100% `r0sxn,r0sxo`, split | 9.6, 20.0, 12.1 = 41.7 | 3.7, 4.7, 12.0 = 20.4 |
+| (6,0) any% `r0sxf`, split | -, 11.8, 2.7 = 14.5 | -, 2.2, 2.7 = 4.9 |
+| (5,3) 100% `r0sxn,r0sx` | 5.3, 13.7, 10.4 = 29.5 | 1.3, 1.0, 10.4 = 12.7 |
+| (2,0) 100% `r0sx` | 2.1, 2.4, 1.7 = 6.2 | 0.7, 0.1, 2.0 = 2.7 |
+
+By phase (the walk; the rest of the trace is the lowering, and `Walked`):
+
+| set | the walk: traces, s | trace, s |
+|---|---|---|
+| (3,0) `r0sxfn`, 979 nodes | 2,939, 55.9 -> 1,035, 7.2 | 80.5 -> 8.7 |
+| (3,0) `r0sxn`, 978 | 2,933, 47.7 -> 1,021, 5.6 | 69.1 -> 6.7 |
+| (3,0) `r0sx`, 978 (level -1's too) | 2,933, 24.7 -> 2,090, 4.3 | 29.7 -> 0.3 (the walk loaded) |
+| (6,0) `r0sxf`, 918 | 2,763, 10.9 -> 1,146, 1.9 | 11.8 -> 2.2 |
+| (5,3) `r0sxn`, 407 | 1,130, 4.9 -> 535, 0.7 | 7.1 -> 0.9 |
+| (2,0) `r0sx`, 205 (level -1's too) | 614, 1.8 -> 385, 0.5 | 2.4 -> 0.05 (the walk loaded) |
+
+Where (3,0) `r0sxfn`'s 1,500 CPU-s of trace went, before: 44% the interpreter
+(the heap copied at every fork, the two sides' whole shapes at every merge),
+15% the split pass, 32% the lowering; now ~60 CPU-s: a quarter the split pass,
+a fifth the interpreter, an eighth the lowering. A walk at 16 workers is bound
+by its rounds' slowest traces ((3,0): up to 1 s, of 600,000 nodes the split
+pass makes). The assembly is now two thirds of a start-up, `llc` nearly all of it.
+
+The concrete search steps the same interpreter: 6.15 -> 5.31 M instructions a
+step (`estimate probe`, 100% (4,3)). `./check.sh kernels`: ~16 min -> 109 s.
+
 ## Kernels built once (2026-12-07, branch `kernel-cas` against develop `135c9fad`)
 
 Release, 16 workers, an empty kernel cache (bound over
