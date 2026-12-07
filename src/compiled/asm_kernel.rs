@@ -236,9 +236,11 @@ impl<N: KernelLanes> AsmKernel<N> {
         dups.next(self.dups.slots.len());
         takes.clear();
         for (bi, body) in self.bodies.iter().enumerate() {
-            // Tri-state masks, each read where it MAY hold.
-            let error = read_zb_may::<N>(outbuf, ohalf, body.error_off);
-            let live = read_zb_may::<N>(outbuf, ohalf, body.live_off);
+            // Tri-state masks, each read where it MAY hold. An unknown `live`
+            // is live: emitting over-approximates (sound, the concrete search
+            // refutes) where dropping loses successors. An unknown `error` is
+            // a decline: strict.
+            let (error, live) = (N::may(outbuf, ohalf, body.error_off), N::may(outbuf, ohalf, body.live_off));
             // Only expanded lanes reach a slice: an unexpanded row's (an
             // exit, a lost berry) error would be no decline.
             if live & error & valid != 0 {
@@ -334,13 +336,16 @@ pub(super) fn pack_input<N: KernelLanes>(inputs: &[Input<N>], lanes: &[usize], b
                 put(off + 64, idx.map(|i| ival_raw(col.at(i)).1));
             }
             (Ty::Bool | Ty::UBool, col) => {
-                let (val, known) = idx.iter().enumerate().fold((0u16, 0u16), |(val, known), (l, &i)| match col.at(i) {
-                    AV::Bool(b) => (val | (b as u16) << l, known | 1 << l),
-                    AV::UBool if ty == Ty::UBool => (val, known),
+                let (must, may) = idx.iter().enumerate().fold((0u16, 0u16), |(must, may), (l, &i)| match col.at(i) {
+                    AV::Bool(b) => (must | (b as u16) << l, may | (b as u16) << l),
+                    AV::UBool if ty == Ty::UBool => (must, may | 1 << l),
                     // Never an unknown packed as false: it drops the true arm.
                     other => panic!("ASM bool input lane holds {other:?}: a kernel reads a boolean the block does not decide"),
                 });
-                N::put_masks(buf, half, off, val, (ty == Ty::UBool).then_some(known));
+                N::put_plane(buf, half, off, must);
+                if ty == Ty::UBool {
+                    N::put_plane(buf, half, off + 2, may);
+                }
             }
         }
     }
@@ -462,15 +467,6 @@ fn ival_raw<N: Arithmetic>(av: AV<N>) -> (N::Raw, N::Raw) {
         AV::Num(p) => (p.raw(), p.raw()),
         other => panic!("ASM ival input got {other:?}"),
     }
-}
-
-/// A tri-state mask read where it MAY hold (`val | !known`; `val` at +0,
-/// `known` at +2). An unknown `live` reads live: emitting over-approximates
-/// (sound, the concrete search refutes) where dropping loses successors. An
-/// unknown `error` is a decline: strict.
-fn read_zb_may<N: KernelLanes>(buf: &[u8], half: usize, off: usize) -> u16 {
-    let (val, known) = N::masks(buf, half, off);
-    val | !known
 }
 
 /// The start room's assembled kernels for one level.
@@ -714,7 +710,7 @@ pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::
             }
         }
         let llc = (build && refused.is_none()).then(|| crate::transpile::asm::build(&ll, &sym).map(|(_, secs)| secs.llc).with_context(|| format!("building shape {si}"))).transpose()?;
-        let live_nodes = fused.reachable(&flat_roots).iter().filter(|x| **x).count();
+        let live_nodes = fused.reachable(&flat_roots.iter().map(|r| r.node).collect::<Vec<_>>()).iter().filter(|x| **x).count();
         each(&KernelCost { sym, region, fused_nodes: fused.len(), live_nodes, bodies: bodies.len(), roots: flat_roots.len(), ir_bytes: ll.len(), parts, refused, llc })?;
     }
     Ok(())

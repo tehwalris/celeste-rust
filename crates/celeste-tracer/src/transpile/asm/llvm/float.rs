@@ -38,7 +38,7 @@ impl Emit<'_, Float> {
         Num::Reg(ins!(self, "call <8 x double> @llvm.floor.v8f64(<8 x double> {})", n(a)))
     }
 
-    /// An ordered compare.
+    /// A compare.
     fn fcmp(&mut self, pred: &str, a: Num, b: Num) -> Mask {
         Mask::Reg(ins!(self, "fcmp {pred} <8 x double> {}, {}", n(a), n(b)))
     }
@@ -236,27 +236,23 @@ impl Emit<'_, Float> {
         })
     }
 
-    /// A compare of two numbers, or tri-state over intervals.
+    /// A compare of two numbers, or tri-state over intervals (undecided on a
+    /// NaN, whose lane is in error: its `may` unordered).
     fn compare(&mut self, op: &Op<Float>, a: [NodeId; 2]) -> Result<Value> {
+        let pred = match op {
+            Op::Lt => "lt",
+            Op::Le => "le",
+            Op::Gt => "gt",
+            _ => "ge",
+        };
         if self.wide(a[0]) || self.wide(a[1]) {
             let (x, y) = (self.as_ival(a[0])?, self.as_ival(a[1])?);
-            let (t, f) = match op {
-                Op::Lt => (self.fcmp("olt", x[1], y[0]), self.fcmp("oge", x[0], y[1])),
-                Op::Le => (self.fcmp("ole", x[1], y[0]), self.fcmp("ogt", x[0], y[1])),
-                Op::Gt => (self.fcmp("ogt", x[0], y[1]), self.fcmp("ole", x[1], y[0])),
-                _ => (self.fcmp("oge", x[0], y[1]), self.fcmp("olt", x[1], y[0])),
-            };
-            let known = self.m_or(t, f);
-            return Ok(Value::Bool([t, known]));
+            let [must, may] = ival_ends(op, x, y);
+            let holds = self.fcmp(&format!("o{pred}"), must.0, must.1);
+            return Ok(Value::Bool([holds, self.fcmp(&format!("u{pred}"), may.0, may.1)]));
         }
-        let pred = match op {
-            Op::Lt => "olt",
-            Op::Le => "ole",
-            Op::Gt => "ogt",
-            _ => "oge",
-        };
         let (x, y) = (self.as_num(a[0])?, self.as_num(a[1])?);
-        Ok(Value::Bool([self.fcmp(pred, x, y), Mask::Const(true)]))
+        Ok(exact(self.fcmp(&format!("o{pred}"), x, y)))
     }
 
     pub(super) fn lower_node_f64(&mut self, id: NodeId) -> Result<()> {
@@ -358,13 +354,15 @@ impl Emit<'_, Float> {
                     let (xp, yp) = (self.same_bits(x[0], x[1]), self.same_bits(y[0], y[1]));
                     let both = self.m_and(xp, yp);
                     let lo_eq = self.fcmp("oeq", x[0], y[0]);
-                    let val = self.m_and(both, lo_eq);
+                    let must = self.m_and(both, lo_eq);
                     let (d1, d2) = (self.fcmp("ogt", x[0], y[1]), self.fcmp("ogt", y[0], x[1]));
                     let apart = self.m_or(d1, d2);
-                    Value::Bool([val, self.m_or(both, apart)])
+                    let known = self.m_or(both, apart);
+                    let unknown = self.m_not(known);
+                    Value::Bool([must, self.m_or(must, unknown)])
                 } else {
                     let (x, y) = (self.as_num(a[0])?, self.as_num(a[1])?);
-                    Value::Bool([self.fcmp("oeq", x, y), Mask::Const(true)])
+                    exact(self.fcmp("oeq", x, y))
                 }
             }
             Op::Same => {
@@ -372,7 +370,7 @@ impl Emit<'_, Float> {
                     bail!("node {}: `Same` of an interval (a pin checks each end)", id);
                 }
                 let (x, y) = (self.as_num(a[0])?, self.as_num(a[1])?);
-                Value::Bool([self.same_bits(x, y), Mask::Const(true)])
+                exact(self.same_bits(x, y))
             }
             Op::Known => {
                 let inner = a[0];
@@ -381,7 +379,7 @@ impl Emit<'_, Float> {
                     if self.wide(src) {
                         let x = self.as_ival(src)?;
                         let (fl, fh) = (self.floor(x[0]), self.floor(x[1]));
-                        self.vals[id as usize] = Some(Value::Bool([self.fcmp("oeq", fl, fh), Mask::Const(true)]));
+                        self.vals[id as usize] = Some(exact(self.fcmp("oeq", fl, fh)));
                         return Ok(());
                     }
                 }
@@ -389,9 +387,9 @@ impl Emit<'_, Float> {
                     Ty::Bool | Ty::UBool => unreachable!("a boolean's `Known` is `lower_common`'s"),
                     Ty::Ival => {
                         let x = self.as_ival(inner)?;
-                        Value::Bool([self.same_bits(x[0], x[1]), Mask::Const(true)])
+                        exact(self.same_bits(x[0], x[1]))
                     }
-                    Ty::Num => Value::Bool([Mask::Const(true), Mask::Const(true)]),
+                    Ty::Num => exact(Mask::Const(true)),
                 }
             }
             Op::Frag(cut, c) | Op::FragOk(cut, c) => {
@@ -404,7 +402,7 @@ impl Emit<'_, Float> {
                     _ => self.floor_fragment(x, *c),
                 };
                 match node.op {
-                    Op::FragOk(..) => Value::Bool([valid, Mask::Const(true)]),
+                    Op::FragOk(..) => exact(valid),
                     Op::Frag(Cut::Ints, _) => Value::Num(lo),
                     _ => Value::Ival([lo, hi]),
                 }
@@ -412,7 +410,7 @@ impl Emit<'_, Float> {
             Op::ForkOk(Cut::Floors, ways) => {
                 let x = self.as_ival(a[0])?;
                 let cells = self.floor_cells(x);
-                Value::Bool([self.fcmp("ole", cells, k(*ways as f64 - 1.0)), Mask::Const(true)])
+                exact(self.fcmp("ole", cells, k(*ways as f64 - 1.0)))
             }
             Op::ForkOk(Cut::Rounds, ways) => {
                 let x = self.as_ival(a[0])?;
@@ -423,7 +421,7 @@ impl Emit<'_, Float> {
                     let (_, _, settled) = self.round_fragment(x, c);
                     ok = self.m_and(ok, settled);
                 }
-                Value::Bool([ok, Mask::Const(true)])
+                exact(ok)
             }
             // The result is finite; a quotient's divisor excludes zero.
             Op::NoWrap => {
@@ -444,7 +442,7 @@ impl Emit<'_, Float> {
                     }
                     _ => Mask::Const(true),
                 };
-                Value::Bool([ok, Mask::Const(true)])
+                exact(ok)
             }
             other => bail!("node {}: op {:?} is not supported by the doubles' LLVM kernels", id, other),
         };

@@ -13,8 +13,8 @@
 //! The body is read back from the emitter's own text (`Line::parse`, every
 //! form it writes; anything else is an error), so what crosses a cut is
 //! exactly what the instructions reference. Lines no store or call-out
-//! reaches are dropped first (the emitter writes both planes of every
-//! boolean; a cut kernel would otherwise pass dead planes between parts).
+//! reaches are dropped first, from a whole kernel too (the emitter writes
+//! both planes of every boolean, and a `live` is read by one).
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -150,6 +150,12 @@ fn crossing(ty: &str) -> Result<(u32, Option<&'static str>)> {
     }
 }
 
+/// A kernel body, its dead lines dropped: whole, or in parts.
+pub(super) enum Body {
+    Whole(String),
+    Parts(Parts),
+}
+
 /// A kernel body in parts: the parts' function definitions (text), the
 /// kernel's own body calling them, and the output buffer's size with the
 /// crossing values.
@@ -175,11 +181,11 @@ impl PartSize {
 }
 
 /// `body` (the emitted lines, the roots' stores among them) cut into parts
-/// when it is large (`size`; `None`: emit it whole), each a function
+/// when it is large (`size`), each a function
 /// `{sym}.p{i}(inp, outp, ctx)`, its crossing values from `out_bytes` (the
 /// roots' end, 64-aligned) on. `num` is the arithmetic's number type, for
 /// the call-out buffers. Refused past `BUDGET`.
-pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, num: &str, size: PartSize) -> Result<Option<Parts>> {
+pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, num: &str, size: PartSize) -> Result<Body> {
     let lines: Vec<Line> = body.lines().map(Line::parse).collect::<Result<_>>()?;
     // Live: what a store or a call-out reaches.
     let mut need: std::collections::HashSet<&str> = Default::default();
@@ -190,15 +196,19 @@ pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, num: &str, size: PartSi
             need.extend(l.uses.iter().copied());
         }
     }
-    let n_live = live.iter().filter(|x| **x).count();
-    if n_live <= size.above {
-        return Ok(None);
+    let live: Vec<&Line> = lines.iter().zip(&live).filter(|(_, l)| **l).map(|(x, _)| x).collect();
+    if live.len() <= size.above {
+        let mut whole = String::with_capacity(body.len());
+        for l in live {
+            whole.push_str(l.text);
+            whole.push('\n');
+        }
+        return Ok(Body::Whole(whole));
     }
-    if n_live > BUDGET {
-        return Err(OverBudget { live: n_live }.into());
+    if live.len() > BUDGET {
+        return Err(OverBudget { live: live.len() }.into());
     }
     // The parts: a cut after PART live lines, where allowed.
-    let live: Vec<&Line> = lines.iter().zip(&live).filter(|(_, l)| **l).map(|(x, _)| x).collect();
     let mut part = vec![0usize; live.len()];
     let (mut p, mut n) = (0usize, 0usize);
     for i in 0..live.len() {
@@ -305,7 +315,7 @@ pub(super) fn cut(sym: &str, body: &str, out_bytes: u32, num: &str, size: PartSi
         parts.push_str("  ret void\n}\n\n");
     }
     let calls = (0..n_parts).map(|p| format!("  call void @{sym}.p{p}(ptr %inp, ptr %outp, ptr %ctx)\n")).collect();
-    Ok(Some(Parts { parts, calls, out_bytes: off.div_ceil(64) * 64 }))
+    Ok(Body::Parts(Parts { parts, calls, out_bytes: off.div_ceil(64) * 64 }))
 }
 
 #[cfg(test)]
@@ -327,7 +337,7 @@ mod tests {
     fn a_body_past_the_budget_is_refused() {
         let e = cut("k", &chain(BUDGET + 1), 64, "<16 x i32>", PartSize::KERNELS).err().expect("refused");
         assert!(e.to_string().contains("past the kernels' budget"), "{e}");
-        assert!(cut("k", &chain(BUDGET - 1), 64, "<16 x i32>", PartSize::KERNELS).expect("cut").is_some());
+        assert!(matches!(cut("k", &chain(BUDGET - 1), 64, "<16 x i32>", PartSize::KERNELS), Ok(Body::Parts(_))));
     }
 
     /// Below `CUT_ABOVE` a body is emitted whole; past it, in parts of about
@@ -336,9 +346,10 @@ mod tests {
     #[test]
     fn a_large_body_is_cut_into_parts() {
         // `chain(n)` is n + 1 live lines.
-        assert!(cut("k", &chain(CUT_ABOVE - 1), 64, "<16 x i32>", PartSize::KERNELS).expect("whole").is_none());
-        let body = chain(CUT_ABOVE) + "  %dead = add <16 x i32> %v0, %v0\n";
-        let p = cut("k", &body, 64, "<16 x i32>", PartSize::KERNELS).expect("cut").expect("in parts");
+        let dead = "  %dead = add <16 x i32> %v0, %v0\n";
+        let Ok(Body::Whole(w)) = cut("k", &(chain(CUT_ABOVE - 1) + dead), 64, "<16 x i32>", PartSize::KERNELS) else { panic!("whole") };
+        assert_eq!(w, chain(CUT_ABOVE - 1), "whole, but for its dead line");
+        let Ok(Body::Parts(p)) = cut("k", &(chain(CUT_ABOVE) + dead), 64, "<16 x i32>", PartSize::KERNELS) else { panic!("in parts") };
         assert_eq!(p.calls.lines().count(), (CUT_ABOVE + 1).div_ceil(PART), "parts");
         assert!(!p.parts.contains("%dead"), "a dead line is dropped");
         // A chain crosses each cut with its last value (and %v0, read by all).

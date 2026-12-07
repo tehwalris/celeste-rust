@@ -11,7 +11,7 @@ mod llvm;
 pub use callout::{AsmCtx, CallLanes, CollisionEnv};
 pub use jit::{build, check_mxcsr, toolchain, BuildSecs, Code, KernelFn, Loaded};
 pub use llvm::{compile_fixed, compile_float};
-pub use llvm::{compile, compile_cut, Compiled, OverBudget, PartSize};
+pub use llvm::{compile, compile_cut, Compiled, OverBudget, PartSize, Root};
 
 use anyhow::Result;
 
@@ -25,7 +25,7 @@ pub const SYM: &str = "kernel";
 /// `llc`'s text and the stack frame; the loaded function.
 pub fn compile_and_load<A: crate::transpile::garith::GraphArith>(
     g: &crate::transpile::graph::Graph<A>,
-    roots: &[crate::transpile::graph::NodeId],
+    roots: &[Root],
     sym: &str,
 ) -> Result<(Compiled, Loaded)> {
     let (compiled, ll) = compile(g, roots, sym)?;

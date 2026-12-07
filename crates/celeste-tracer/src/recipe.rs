@@ -18,9 +18,9 @@ use crate::settings::Run;
 use crate::trace::lower::{LoweredFrame, Walked};
 use crate::trace::start::Start;
 use crate::trace::walk::Region;
-use crate::transpile::asm::{Compiled, SYM};
+use crate::transpile::asm::{Compiled, Root, SYM};
 use crate::transpile::garith::GraphArith;
-use crate::transpile::graph::Ty;
+use crate::transpile::graph::{NodeId, Ty};
 use crate::transpile::kernel::OutField;
 
 /// An arithmetic whose kernels this crate builds: the generic build
@@ -146,13 +146,15 @@ impl<N: Arithmetic> Outcome<N> {
 
 /// A lowered frame's OUTPUT SLOTS: one per DISTINCT root node of its
 /// bodies, numbered by first appearance in their roots in the kernel's
-/// order (`Roots::flat`); and each root's slot.
-pub fn root_slots(bodies: &[crate::transpile::kernel::Body]) -> (Vec<crate::transpile::graph::NodeId>, HashMap<crate::transpile::graph::NodeId, u32>) {
+/// order (`Roots::flat`); and each root's slot. A node no row holds (a
+/// `live` or `error` alone) is read where it MAY hold (`asm_kernel`).
+pub fn root_slots(bodies: &[crate::transpile::kernel::Body]) -> (Vec<Root>, HashMap<NodeId, u32>) {
+    let in_rows: std::collections::HashSet<NodeId> = bodies.iter().flat_map(|b| b.roots.row()).collect();
     let mut flat_roots = Vec::new();
     let mut slot_of = HashMap::new();
     for n in bodies.iter().flat_map(|b| b.roots.flat()) {
         slot_of.entry(n).or_insert_with(|| {
-            flat_roots.push(n);
+            flat_roots.push(Root { node: n, may: !in_rows.contains(&n) });
             flat_roots.len() as u32 - 1
         });
     }
@@ -167,7 +169,6 @@ pub fn kernel_name(shape: u64, si: usize) -> String {
 
 /// ONE lowered frame (the set's `si`-th) as its kernel's recipe and IR.
 fn emit_one_shape<N: GraphArith>(r: &LoweredFrame<N>, si: usize) -> Result<(Recipe<N>, String)> {
-    use crate::transpile::graph::NodeId;
     let ((shape, region), fused, bodies) = (r.node, &r.fused, &r.bodies);
     let (flat_roots, slot_of) = root_slots(bodies);
     let slot = |n: NodeId| slot_of[&n];
@@ -203,7 +204,7 @@ fn emit_one_shape<N: GraphArith>(r: &LoweredFrame<N>, si: usize) -> Result<(Reci
         compiled,
         forks: r.forks,
         fused_nodes: fused.len(),
-        may_unknown: flat_roots.iter().map(|n| reads_unknown_output[*n as usize]).collect(),
+        may_unknown: flat_roots.iter().map(|r| reads_unknown_output[r.node as usize]).collect(),
         bodies: slots,
         outcomes: r.outcomes.iter().map(|o| o.1.clone()).collect(),
     };

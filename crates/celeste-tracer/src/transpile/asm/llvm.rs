@@ -5,8 +5,10 @@
 //! The IR is the graph's ops in vector types: 16.16 as `<16 x i32>`, the
 //! doubles (`float`) as `<8 x double>`, the body running twice per 16-lane
 //! call (a loop over the halves); a tri-state boolean is two `<N x i1>`
-//! planes `[val, known]` (k-registers), an interval two number planes `[lo,
-//! hi]`. Value numbering, dead code, scheduling, register allocation and
+//! planes `[must, may]` (k-registers), where it holds and where it is not
+//! known false, so Kleene's `and` and `or` are one operation a plane and a
+//! DECIDED boolean is one plane twice; an interval two number planes `[lo,
+//! hi]`. Value numbering, scheduling, register allocation and
 //! the peephole are `llc`'s (`jit::LLC_FLAGS`); the emitter folds only
 //! constant planes (`Mask::Const`, `Num`'s literals), so a literal stays one
 //! where the lowering requires one (`tile_flag_at`'s box). The call-outs
@@ -64,7 +66,7 @@ pub struct Compiled {
     pub input_types: Vec<Ty>,
     pub input_bytes: u32,
     pub n_roots: usize,
-    /// Root byte offsets: bools first (4 B: `val` u16, `known` at +2), then
+    /// Root byte offsets: bools first (4 B: `must` u16, `may` at +2), then
     /// numbers (64 B) and intervals (128 B: `lo`, `hi` at +64), 64-aligned.
     pub root_offsets: Vec<u32>,
     /// The output buffer's bytes: the roots', and a kernel cut into parts
@@ -91,9 +93,9 @@ impl Compiled {
 }
 
 /// The bytes an input cell of type `ty` takes (its layout, by type):
-/// `Num` 16 x i32 (64 B; the doubles' 8 x f64 a half); `Bool` a u16 `val`
-/// mask (the doubles' u8 a half) at +0 of 64 B (known); `UBool` `val` at
-/// +0, `known` at +2 of 64 B; `Ival` `lo` at +0, `hi` at +64.
+/// `Num` 16 x i32 (64 B; the doubles' 8 x f64 a half); `Bool` a u16 mask
+/// (the doubles' u8 a half) at +0 of 64 B (decided); `UBool` `must` at
+/// +0, `may` at +2 of 64 B; `Ival` `lo` at +0, `hi` at +64.
 fn input_bytes(ty: Ty) -> u32 {
     match ty {
         Ty::Num | Ty::Bool | Ty::UBool => 64,
@@ -172,33 +174,21 @@ fn schedule<A: GraphArith>(g: &Graph<A>, live: &[bool], roots: &[NodeId], batch:
         }
     }
     let batch = batch.max(1);
-    let mut scheduled = vec![false; g.len()];
+    let mut seen = vec![false; g.len()];
     let mut order: Vec<NodeId> = Vec::new();
     let mut stack: Vec<NodeId> = Vec::new();
     for chunk in roots.chunks(batch) {
         let mut mine: Vec<NodeId> = Vec::new();
         stack.extend_from_slice(chunk);
-        let mut seen_local = vec![false; g.len()];
         while let Some(n) = stack.pop() {
-            if seen_local[n as usize] {
-                continue;
-            }
-            seen_local[n as usize] = true;
-            if scheduled[n as usize] {
-                continue; // already placed by an earlier batch (shared)
-            }
-            if live[n as usize] {
+            // (One seen is placed, by this batch or an earlier.)
+            if !std::mem::replace(&mut seen[n as usize], true) {
                 mine.push(n);
-            }
-            stack.extend(g.get(n).args.iter().copied());
-        }
-        mine.sort_by_key(|id| (depth[*id as usize], *id));
-        for id in mine {
-            if !scheduled[id as usize] {
-                scheduled[id as usize] = true;
-                order.push(id);
+                stack.extend(g.get(n).args.iter().copied());
             }
         }
+        mine.sort_unstable_by_key(|id| (depth[*id as usize], *id));
+        order.extend(mine);
     }
     order
 }
@@ -222,10 +212,30 @@ enum Mask {
 #[derive(Clone, Copy)]
 enum Value {
     Num(Num),
-    /// `[val, known]`.
+    /// `[must, may]`: the lanes it holds on, those it is not known false on
+    /// (`must` within `may`; decided, one plane twice: `exact`).
     Bool([Mask; 2]),
     /// `[lo, hi]`.
     Ival([Num; 2]),
+}
+
+/// A DECIDED boolean.
+fn exact(m: Mask) -> Value {
+    Value::Bool([m, m])
+}
+
+/// A root a kernel stores. `may`: a boolean read only where it MAY hold (a
+/// body's `live` and `error`): its `may` plane alone is stored.
+#[derive(Clone, Copy)]
+pub struct Root {
+    pub node: NodeId,
+    pub may: bool,
+}
+
+impl From<NodeId> for Root {
+    fn from(node: NodeId) -> Root {
+        Root { node, may: false }
+    }
 }
 
 /// A number plane as an operand.
@@ -419,6 +429,13 @@ impl<A: LlArith> Emit<'_, A> {
         }
     }
 
+    /// A boolean plane by plane, a decided one (`decided`: every operand is)
+    /// once.
+    fn planes(&mut self, decided: bool, mut f: impl FnMut(&mut Self, usize) -> Mask) -> Value {
+        let must = f(self, 0);
+        Value::Bool([must, if decided { must } else { f(self, 1) }])
+    }
+
     /// `c ? t : f`, one boolean plane.
     fn m_sel(&mut self, c: Mask, t: Mask, f: Mask) -> Mask {
         match (c, t, f) {
@@ -436,6 +453,15 @@ impl<A: LlArith> Emit<'_, A> {
             (c, t, Mask::Const(false)) => self.m_and(c, t),
             (Mask::Reg(c), Mask::Reg(t), Mask::Reg(f)) => Mask::Reg(ins!(self, "select {} %v{c}, {} %v{t}, {} %v{f}", A::MASK, A::MASK, A::MASK)),
         }
+    }
+
+    /// The lanes `[must, may]` is decided on.
+    fn known(&mut self, [must, may]: [Mask; 2]) -> Mask {
+        if must == may {
+            return Mask::Const(true);
+        }
+        let never = self.m_not(may);
+        self.m_or(must, never)
     }
 
     /// `c ? t : f` on a number plane.
@@ -481,7 +507,7 @@ impl<A: LlArith> Emit<'_, A> {
         match call {
             Call::TileFlag(..) | Call::TileFlagLanes(_) => {
                 let bits = ins!(self, "load {}, ptr %res, align 64", A::MASK_INT);
-                Value::Bool([Mask::Reg(ins!(self, "bitcast {} %v{bits} to {}", A::MASK_INT, A::MASK)), Mask::Const(true)])
+                exact(Mask::Reg(ins!(self, "bitcast {} %v{bits} to {}", A::MASK_INT, A::MASK)))
             }
             _ => Value::Num(Num::Reg(ins!(self, "load {}, ptr %res, align 64", A::NUM))),
         }
@@ -500,10 +526,10 @@ impl<A: LlArith> Emit<'_, A> {
                 let off = *self.cell_off.get(c).expect("input cell offset assigned before lowering");
                 match self.g.cell_kind(*c) {
                     Ty::Num => Value::Num(self.load(off)),
-                    Ty::Bool => Value::Bool([self.load_mask(off), Mask::Const(true)]),
+                    Ty::Bool => exact(self.load_mask(off)),
                     Ty::UBool => {
-                        let val = self.load_mask(off);
-                        Value::Bool([val, self.load_mask(off + 2)])
+                        let must = self.load_mask(off);
+                        Value::Bool([must, self.load_mask(off + 2)])
                     }
                     Ty::Ival => {
                         let lo = self.load(off);
@@ -514,13 +540,22 @@ impl<A: LlArith> Emit<'_, A> {
             Op::Eq if self.g.ty(a[0]).is_bool() => {
                 let (p, q) = (self.as_bool(a[0])?, self.as_bool(a[1])?);
                 let x = self.m_xor(p[0], q[0]);
-                let val = self.m_not(x);
-                let known = self.m_and(p[1], q[1]);
-                Value::Bool([val, known])
+                let same = self.m_not(x);
+                if p[0] == p[1] && q[0] == q[1] {
+                    return Ok(Some(exact(same)));
+                }
+                let (kp, kq) = (self.known(p), self.known(q));
+                let known = self.m_and(kp, kq);
+                let must = self.m_and(same, known);
+                let unknown = self.m_not(known);
+                Value::Bool([must, self.m_or(same, unknown)])
             }
-            Op::Known if self.g.ty(a[0]).is_bool() => Value::Bool([self.as_bool(a[0])?[1], Mask::Const(true)]),
-            Op::ConstBool(b) => Value::Bool([Mask::Const(*b), Mask::Const(true)]),
-            Op::UnknownBool(_) => Value::Bool([Mask::Const(false), Mask::Const(false)]),
+            Op::Known if self.g.ty(a[0]).is_bool() => {
+                let b = self.as_bool(a[0])?;
+                exact(self.known(b))
+            }
+            Op::ConstBool(b) => exact(Mask::Const(*b)),
+            Op::UnknownBool(_) => Value::Bool([Mask::Const(false), Mask::Const(true)]),
             Op::Mget => {
                 let (x, y) = (self.as_num(a[0])?, self.as_num(a[1])?);
                 self.call(Call::Mget, &[x, y])
@@ -539,27 +574,12 @@ impl<A: LlArith> Emit<'_, A> {
             Op::UnknownNum { .. } => bail!("node {}: an unknown number reached the kernel", id),
             Op::Not => {
                 let b = self.as_bool(a[0])?;
-                let nv = self.m_not(b[0]);
-                Value::Bool([nv, b[1]])
+                self.planes(b[0] == b[1], |e, k| e.m_not(b[1 - k]))
             }
             op @ (Op::And | Op::Or) => {
-                let ([pv, pk], [qv, qk]) = (self.as_bool(a[0])?, self.as_bool(a[1])?);
-                let kk = self.m_and(pk, qk);
-                if matches!(op, Op::And) {
-                    // known = (pk & qk) | (~pv & pk) | (~qv & qk)
-                    let val = self.m_and(pv, qv);
-                    let kfa = self.m_andn(pv, pk);
-                    let kfb = self.m_andn(qv, qk);
-                    let kf = self.m_or(kfa, kfb);
-                    Value::Bool([val, self.m_or(kk, kf)])
-                } else {
-                    // known = (pk & qk) | (pv & pk) | (qv & qk)
-                    let val = self.m_or(pv, qv);
-                    let kta = self.m_and(pv, pk);
-                    let ktb = self.m_and(qv, qk);
-                    let kt = self.m_or(kta, ktb);
-                    Value::Bool([val, self.m_or(kk, kt)])
-                }
+                let (p, q) = (self.as_bool(a[0])?, self.as_bool(a[1])?);
+                let and = matches!(op, Op::And);
+                self.planes(p[0] == p[1] && q[0] == q[1], |e, k| if and { e.m_and(p[k], q[k]) } else { e.m_or(p[k], q[k]) })
             }
             Op::Lo | Op::Hi => {
                 if self.wide(a[0]) {
@@ -570,12 +590,13 @@ impl<A: LlArith> Emit<'_, A> {
                 }
             }
             Op::Sel => {
+                // A lane that holds its condition undecided is in error
+                // (`trace::error`): either plane.
                 let cv = self.as_bool(a[0])?[0];
                 match self.g.ty(id) {
                     Ty::Bool | Ty::UBool => {
                         let (t, f) = (self.as_bool(a[1])?, self.as_bool(a[2])?);
-                        let val = self.m_sel(cv, t[0], f[0]);
-                        Value::Bool([val, self.m_sel(cv, t[1], f[1])])
+                        self.planes(t[0] == t[1] && f[0] == f[1], |e, k| e.m_sel(cv, t[k], f[k]))
                     }
                     Ty::Ival => {
                         let (t, f) = (self.as_ival(a[1])?, self.as_ival(a[2])?);
@@ -606,6 +627,13 @@ fn literal_i16<A: GraphArith>(id: NodeId, v: Num, what: &str) -> Result<i32> {
         Num::Reg(_) => bail!("node {id}: tile_flag's {what} must be an exact constant"),
     };
     w.map(i32::from).ok_or_else(|| anyhow::anyhow!("node {id}: tile_flag's {what} {v:?} is not a whole number"))
+}
+
+/// What an interval compare compares: the ends farthest from holding where
+/// it MUST hold, the nearest where it MAY.
+fn ival_ends<A: GraphArith>(op: &Op<A>, a: [Num; 2], b: [Num; 2]) -> [(Num, Num); 2] {
+    let (must, may) = ((a[1], b[0]), (a[0], b[1]));
+    if matches!(op, Op::Lt | Op::Le) { [must, may] } else { [may, must] }
 }
 
 const STEP: i32 = 1 << 16;
@@ -735,15 +763,10 @@ impl Emit<'_, Fixed> {
         }
     }
 
-    /// `zi_cmp`: tri-state; `pred` the point compare.
-    fn ival_cmp(&mut self, op: &Op<Fixed>, a: [Num; 2], b: [Num; 2]) -> [Mask; 2] {
-        let (t, f) = match op {
-            Op::Lt => (self.cmp("slt", a[1], b[0]), self.cmp("sge", a[0], b[1])),
-            Op::Le => (self.cmp("sle", a[1], b[0]), self.cmp("sgt", a[0], b[1])),
-            Op::Gt => (self.cmp("sgt", a[0], b[1]), self.cmp("sle", a[1], b[0])),
-            _ => (self.cmp("sge", a[0], b[1]), self.cmp("slt", a[1], b[0])),
-        };
-        [t, self.m_or(t, f)]
+    /// `zi_cmp`: the compare `pred` of two intervals.
+    fn ival_cmp(&mut self, op: &Op<Fixed>, pred: &str, a: [Num; 2], b: [Num; 2]) -> [Mask; 2] {
+        let [must, may] = ival_ends(op, a, b);
+        [self.cmp(pred, must.0, must.1), self.cmp(pred, may.0, may.1)]
     }
 
     fn lower_node(&mut self, id: NodeId) -> Result<()> {
@@ -829,36 +852,36 @@ impl Emit<'_, Fixed> {
                 Value::Num(self.flr(iv[0]))
             }
             op @ (Op::Lt | Op::Le | Op::Gt | Op::Ge) => {
+                let pred = match op {
+                    Op::Lt => "slt",
+                    Op::Le => "sle",
+                    Op::Gt => "sgt",
+                    _ => "sge",
+                };
                 if self.wide(a[0]) || self.wide(a[1]) {
                     let (x, y) = (self.as_ival(a[0])?, self.as_ival(a[1])?);
-                    Value::Bool(self.ival_cmp(op, x, y))
+                    Value::Bool(self.ival_cmp(op, pred, x, y))
                 } else {
-                    let pred = match op {
-                        Op::Lt => "slt",
-                        Op::Le => "sle",
-                        Op::Gt => "sgt",
-                        _ => "sge",
-                    };
                     let (x, y) = (self.as_num(a[0])?, self.as_num(a[1])?);
-                    Value::Bool([self.cmp(pred, x, y), Mask::Const(true)])
+                    exact(self.cmp(pred, x, y))
                 }
             }
             Op::Eq => {
                 if self.wide(a[0]) || self.wide(a[1]) {
-                    // As `Graph::compare`: decided if disjoint or both points.
+                    // As `Graph::compare`: it holds on two points alike, and
+                    // may unless they are disjoint.
                     let (x, y) = (self.as_ival(a[0])?, self.as_ival(a[1])?);
                     let xs = self.cmp("eq", x[0], x[1]);
                     let ys = self.cmp("eq", y[0], y[1]);
                     let both = self.m_and(xs, ys);
                     let lo_eq = self.cmp("eq", x[0], y[0]);
-                    let val = self.m_and(both, lo_eq);
-                    let d1 = self.cmp("sgt", x[0], y[1]);
-                    let d2 = self.cmp("sgt", y[0], x[1]);
-                    let disjoint = self.m_or(d1, d2);
-                    Value::Bool([val, self.m_or(both, disjoint)])
+                    let must = self.m_and(both, lo_eq);
+                    let d1 = self.cmp("sle", x[0], y[1]);
+                    let d2 = self.cmp("sle", y[0], x[1]);
+                    Value::Bool([must, self.m_and(d1, d2)])
                 } else {
                     let (x, y) = (self.as_num(a[0])?, self.as_num(a[1])?);
-                    Value::Bool([self.cmp("eq", x, y), Mask::Const(true)])
+                    exact(self.cmp("eq", x, y))
                 }
             }
             Op::Known => {
@@ -868,7 +891,7 @@ impl Emit<'_, Fixed> {
                     if self.wide(src) {
                         let iv = self.as_ival(src)?;
                         let (fl, fh) = (self.flr(iv[0]), self.flr(iv[1]));
-                        self.vals[id as usize] = Some(Value::Bool([self.cmp("eq", fl, fh), Mask::Const(true)]));
+                        self.vals[id as usize] = Some(exact(self.cmp("eq", fl, fh)));
                         return Ok(());
                     }
                 }
@@ -876,16 +899,16 @@ impl Emit<'_, Fixed> {
                     Ty::Bool | Ty::UBool => unreachable!("a boolean's `Known` is `lower_common`'s"),
                     Ty::Ival => {
                         let iv = self.as_ival(inner)?;
-                        Value::Bool([self.cmp("eq", iv[0], iv[1]), Mask::Const(true)])
+                        exact(self.cmp("eq", iv[0], iv[1]))
                     }
-                    Ty::Num => Value::Bool([Mask::Const(true), Mask::Const(true)]),
+                    Ty::Num => exact(Mask::Const(true)),
                 }
             }
             Op::Frag(Cut::Floors | Cut::Ints, c) | Op::FragOk(Cut::Floors, c) => {
                 let iv = self.as_ival(a[0])?;
                 let (frag, ok) = self.fork_flr(iv, *c);
                 match node.op {
-                    Op::FragOk(..) => Value::Bool([ok, Mask::Const(true)]),
+                    Op::FragOk(..) => exact(ok),
                     Op::Frag(Cut::Ints, _) => Value::Num(frag[0]),
                     _ => Value::Ival(frag),
                 }
@@ -894,7 +917,7 @@ impl Emit<'_, Fixed> {
                 let iv = self.as_ival(a[0])?;
                 let (fl, fh) = (self.flr(iv[0]), self.flr(iv[1]));
                 let top = self.ibin("add", fl, Num::I32(STEP.wrapping_mul(*ways as i32 - 1)));
-                Value::Bool([self.cmp("sle", fh, top), Mask::Const(true)])
+                exact(self.cmp("sle", fh, top))
             }
             Op::NoWrap => {
                 let x = a[0];
@@ -918,7 +941,7 @@ impl Emit<'_, Fixed> {
                         crate::transpile::why::Explain::of(self.g).tree(x, 2)
                     ),
                 };
-                Value::Bool([ok, Mask::Const(true)])
+                exact(ok)
             }
             Op::Div if self.pow2_divisor(a[1]).is_some() => {
                 let sh = self.pow2_divisor(a[1]).expect("guarded");
@@ -946,55 +969,56 @@ impl Emit<'_, Fixed> {
 }
 
 /// 16.16's kernel: its layouts and its IR (`GraphArith::compile_kernel`).
-pub fn compile_fixed(g: &Graph<Fixed>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
+pub fn compile_fixed(g: &Graph<Fixed>, roots: &[Root], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
     compile_with(g, roots, sym, false, cut, |e, id| e.lower_node(id))
 }
 
 /// The doubles' kernel, its body over two halves of eight lanes.
-pub fn compile_float(g: &Graph<Float>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
+pub fn compile_float(g: &Graph<Float>, roots: &[Root], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
     compile_with(g, roots, sym, true, cut, |e, id| e.lower_node_f64(id))
 }
 
 /// The kernel computing `roots` of `g` as the function `sym`, its layouts
 /// and its IR (the text digest and frame are `jit::build`'s, unset here).
-pub fn compile<A: GraphArith>(g: &Graph<A>, roots: &[NodeId], sym: &str) -> Result<(Compiled, String)> {
+pub fn compile<A: GraphArith>(g: &Graph<A>, roots: &[Root], sym: &str) -> Result<(Compiled, String)> {
     A::compile_kernel(g, roots, sym, PartSize::KERNELS)
 }
 
 /// `compile`, the body cut into parts by `cut` (`PartSize::KERNELS`: the
 /// kernels'; `WHOLE`: never, `bench kernels`' comparison; the tests cut
 /// every kernel into parts of one instruction).
-pub fn compile_cut<A: GraphArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
+pub fn compile_cut<A: GraphArith>(g: &Graph<A>, roots: &[Root], sym: &str, cut: PartSize) -> Result<(Compiled, String)> {
     A::compile_kernel(g, roots, sym, cut)
 }
 
 /// `compile` with the arithmetic's lowering (`lower`, one node), lane
 /// layout (`halves`) and cut into parts (`cut`).
-fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, halves: bool, cut: PartSize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<()>) -> Result<(Compiled, String)> {
-    let live = g.reachable(roots);
+fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: bool, cut: PartSize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<()>) -> Result<(Compiled, String)> {
+    let nodes: Vec<NodeId> = roots.iter().map(|r| r.node).collect();
+    let live = g.reachable(&nodes);
     let (cells, input_types, input_offsets, input_bytes) = input_layout(g, &live);
     let cell_off: HashMap<u32, u32> = cells.iter().zip(&input_offsets).map(|(c, o)| (*c, *o)).collect();
     let mut e = Emit { g, vals: vec![None; g.len()], body: String::new(), next: 0, cell_off, has_calls: false };
     // Each root's store goes right after its node (spliced in below, once the
     // roots' types give the output layout), in the batched order.
     let mut root_at: HashMap<NodeId, Vec<usize>> = HashMap::new();
-    for (ri, r) in roots.iter().enumerate() {
-        root_at.entry(*r).or_default().push(ri);
+    for (ri, n) in nodes.iter().enumerate() {
+        root_at.entry(*n).or_default().push(ri);
     }
     let mut marks: Vec<(usize, usize)> = Vec::with_capacity(roots.len());
-    for id in schedule(g, &live, roots, 4) {
+    for id in schedule(g, &live, &nodes, 4) {
         lower(&mut e, id)?;
         for &ri in root_at.get(&id).map(Vec::as_slice).unwrap_or(&[]) {
             marks.push((e.body.len(), ri));
         }
     }
-    let root_kinds: Vec<Ty> = roots
+    let root_kinds: Vec<Ty> = nodes
         .iter()
-        .map(|r| match e.vals[*r as usize] {
+        .map(|n| match e.vals[*n as usize] {
             Some(Value::Num(_)) => Ok(Ty::Num),
             Some(Value::Ival(_)) => Ok(Ty::Ival),
             Some(Value::Bool(_)) => Ok(Ty::Bool),
-            None => bail!("root {} was never lowered", r),
+            None => bail!("root {n} was never lowered"),
         })
         .collect::<Result<_>>()?;
     let (root_offsets, out_bytes) = output_layout(&root_kinds);
@@ -1004,12 +1028,13 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, halves: b
         body.push_str(&e.body[from..pos]);
         from = pos;
         let off = root_offsets[ri];
-        let planes: Vec<(String, String, u32)> = match e.vals[roots[ri] as usize].expect("every root lowered") {
+        let planes: Vec<(String, String, u32)> = match e.vals[nodes[ri] as usize].expect("every root lowered") {
             Value::Num(v) => vec![(A::NUM.to_string(), n(v), off)],
             Value::Ival([lo, hi]) => vec![(A::NUM.to_string(), n(lo), off), (A::NUM.to_string(), n(hi), off + 64)],
             Value::Bool(planes) => planes
                 .iter()
                 .enumerate()
+                .filter(|(k, _)| *k == 1 || !roots[ri].may)
                 .map(|(k, p)| {
                     let bits = match p {
                         Mask::Const(b) => format!("{}", -(*b as i32)),
@@ -1031,8 +1056,8 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, halves: b
     body.push_str(&e.body[from..]);
     // A large body in parts (`parts`), its crossing values past the roots.
     let (ll, out_bytes) = match parts::cut(sym, &body, out_bytes, A::NUM, cut)? {
-        None => (module(sym, &body, e.has_calls, A::NUM, halves.then_some((input_bytes, out_bytes)), ""), out_bytes),
-        Some(c) => (module(sym, &c.calls, false, A::NUM, halves.then_some((input_bytes, c.out_bytes)), &c.parts), c.out_bytes),
+        parts::Body::Whole(body) => (module(sym, &body, e.has_calls, A::NUM, halves.then_some((input_bytes, out_bytes)), ""), out_bytes),
+        parts::Body::Parts(c) => (module(sym, &c.calls, false, A::NUM, halves.then_some((input_bytes, c.out_bytes)), &c.parts), c.out_bytes),
     };
     let compiled = Compiled {
         text_digest: 0,
