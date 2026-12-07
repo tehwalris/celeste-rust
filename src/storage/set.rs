@@ -77,7 +77,8 @@ pub(crate) trait Table: Clone + Default {
 }
 
 /// A packed BLOCK: key range and counts (what a lookup searches), raw, zstd;
-/// and not packed, its entries with FULL states (bare cells), by key.
+/// and not packed, its entries of FULL states (bare cells: half of them or
+/// more), by key less the block's first.
 #[derive(Clone)]
 pub(crate) struct Block {
     first: u128,
@@ -87,7 +88,7 @@ pub(crate) struct Block {
     infos: u32,
     raw: u32,
     bytes: Box<[u8]>,
-    full: Box<[(Key, u64)]>,
+    full: Box<[(u64, u64)]>,
 }
 
 impl Block {
@@ -170,9 +171,12 @@ impl<N: Rem> Rows<N> {
         Ok(Block { first: self.keys[a], last: self.keys[b - 1], entries: (b - a) as u32, states, infos: (ib - ia) as u32, raw: raw.len() as u32, bytes: zstd_pack(raw)?, full: self.full(a, b) })
     }
 
-    /// Entries `a..b` with full states (`Block::full`).
-    fn full(&self, a: usize, b: usize) -> Box<[(Key, u64)]> {
-        self.keys[a..b].iter().zip(&self.bare[a..b]).filter(|x| *x.1 != 0).map(|(&k, &bare)| (narrow(k), bare)).collect()
+    /// Entries `a..b`, a block's, of full states (`Block::full`): what a
+    /// re-push passes over, so an entry with few, or far past the first, may
+    /// be left out.
+    fn full(&self, a: usize, b: usize) -> Box<[(u64, u64)]> {
+        let of = |i: usize| Some((u64::try_from(self.keys[i] - self.keys[a]).ok()?, self.bare[i]));
+        (a..b).filter(|&i| self.bare[i] != 0 && 2 * self.bare[i].count_ones() >= self.masks[i].count_ones()).filter_map(of).collect()
     }
 
     fn decode(&mut self, block: &Block, raw: &mut Vec<u8>) -> Result<()> {
@@ -325,14 +329,16 @@ pub(crate) struct FullCursor<'a> {
 }
 
 impl FullCursor<'_> {
-    /// Key `k`'s full cells (keys asked in ascending order).
+    /// Key `k`'s full cells, where they are listed (keys asked in ascending
+    /// order).
     #[inline]
     pub(crate) fn seek(&mut self, k: Key) -> u64 {
         let w = wide(k);
         while self.blocks.first().is_some_and(|b| b.last < w) {
             (self.blocks, self.i) = (&self.blocks[1..], 0);
         }
-        let Some(b) = self.blocks.first() else { return 0 };
+        let Some(b) = self.blocks.first().filter(|b| b.first <= w) else { return 0 };
+        let Ok(k) = u64::try_from(w - b.first) else { return 0 };
         self.i += super::wave::ahead(&b.full[self.i..], |x| x.0 < k);
         b.full.get(self.i).filter(|x| x.0 == k).map_or(0, |x| x.1)
     }
@@ -968,13 +974,23 @@ mod tests {
             for k in (0..300_000u128).step_by(997) {
                 assert_eq!(cur.seek(narrow(k)).unwrap().map(|e| e.mask), by_key.get(&k).map(|c| c.iter().fold(0, |m, x| m | 1u64 << x.0)));
             }
-            // Its full states: every key's, a few keys', absent ones'.
+            // Its full states, where half of an entry's are: every key's, a
+            // few keys', absent ones' (but a block's past 64 bits from its
+            // first: one a high word of the keys').
+            let full_of = |k: u128| by_key.get(&k).map_or(0, |c| c.iter().filter(|x| x.1.is_none()).fold(0, |m, x| m | 1u64 << x.0));
+            let want = |k: u128| Some(full_of(k)).filter(|f| by_key.get(&k).is_some_and(|c| 2 * f.count_ones() as usize >= c.len())).unwrap_or(0);
             for step in [1, 7, 1013] {
-                let mut f = t.full();
-                for (k, cells) in by_key.iter().step_by(step) {
-                    assert_eq!(f.seek(narrow(*k)), cells.iter().filter(|x| x.1.is_none()).fold(0, |m, x| m | 1u64 << x.0));
-                    assert_eq!(f.seek(narrow(*k + 1)) != 0, by_key.get(&(*k + 1)).is_some_and(|c| c.iter().any(|x| x.1.is_none())));
+                let (mut f, mut found, mut left) = (t.full(), 0, 0);
+                for &k in by_key.keys().step_by(step).flat_map(|k| [*k, *k + 1]).collect::<std::collections::BTreeSet<_>>().iter() {
+                    match f.seek(narrow(k)) {
+                        0 => left += (want(k) != 0) as usize,
+                        got => {
+                            assert_eq!(got, want(k), "{k:x}");
+                            found += 1;
+                        }
+                    }
                 }
+                assert!(found > 0 && left <= 3 * PACK_ENTRIES && (step > 1 || left < found), "{found} found, {left} left out");
             }
             let (&(k, c), &i) = model.iter().nth(model.len() / 2).unwrap();
             assert_eq!(t.lookup_info::<P8>(narrow(k), c as u32).map(|x| x.1), Some(i));

@@ -544,7 +544,7 @@ struct Piped<N: Rem> {
 /// What the workers freed back to the OS (`par::collect_freed`), where the
 /// peak matters: it costs a small frame a fifth of its wall.
 fn collect() {
-    if crate::metrics::current_rss_gb() > 4.0 {
+    if crate::metrics::current_rss_gb() > 2.0 {
         crate::par::collect_freed();
     }
 }
