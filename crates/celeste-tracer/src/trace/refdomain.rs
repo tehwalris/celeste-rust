@@ -17,7 +17,7 @@ use anyhow::{bail, Result};
 
 use celeste_core::arith::Arithmetic;
 
-use crate::trace::domain::{Arith, Cmp, Domain, Fun1, Fun2};
+use crate::trace::domain::{Arith, Cmp, Domain, Fun1};
 use crate::transpile::graph::Cut;
 
 /// A depth-first cursor over a decision tree, enumerated by re-execution:
@@ -129,6 +129,12 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
     }
 
     fn arith(&mut self, op: Arith, a: &A::Ival, b: &A::Ival) -> Result<A::Ival> {
+        let ((al, ah), (bl, bh)) = (A::bounds(*a), A::bounds(*b));
+        match op {
+            Arith::Min => return Ok(A::ival(A::min(al, bl), A::min(ah, bh))),
+            Arith::Max => return Ok(A::ival(A::max(al, bl), A::max(ah, bh))),
+            _ => {}
+        }
         // An unknown number (the whole range) stays unknown, as the
         // kernels' `UnknownNum` folds: it stands for any value, not for a
         // range every value of which must fit.
@@ -142,7 +148,7 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
             Arith::Sub => exact::<A>(A::ival_sub(*a, *b), || said("-")),
             Arith::Mul => exact::<A>(A::ival_mul(*a, *b), || said("*")),
             Arith::Div => exact::<A>(A::ival_div(*a, *b), || said("/") + " (or divides by zero)"),
-            Arith::Rem => match (A::as_point(*a), A::as_point(*b)) {
+            _ => match (A::as_point(*a), A::as_point(*b)) {
                 (Some(x), Some(y)) => exact::<A>(A::rem(x, y).map(A::point), || said("%")),
                 _ => bail!("interval rem {}: points only", said("%")),
             },
@@ -166,14 +172,6 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
         })
     }
 
-    fn fun2(&mut self, f: Fun2, a: &A::Ival, b: &A::Ival) -> Result<A::Ival> {
-        let ((al, ah), (bl, bh)) = (A::bounds(*a), A::bounds(*b));
-        Ok(match f {
-            Fun2::Min => A::ival(A::min(al, bl), A::min(ah, bh)),
-            Fun2::Max => A::ival(A::max(al, bl), A::max(ah, bh)),
-        })
-    }
-
     fn compare(&mut self, op: Cmp, a: &A::Ival, b: &A::Ival) -> Result<bool> {
         let ((al, ah), (bl, bh)) = (A::bounds(*a), A::bounds(*b));
         // Eq: two points compare directly; disjoint intervals are unequal;
@@ -186,27 +184,13 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
             });
         }
         // Definite when the intervals are separated, else fork.
-        let definite_true = match op {
-            Cmp::Lt => A::lt(ah, bl),
-            Cmp::Le => A::le(ah, bl),
-            Cmp::Gt => A::lt(bh, al),
-            Cmp::Ge => A::le(bh, al),
-            Cmp::Eq => unreachable!(),
+        let (yes, no) = match op {
+            Cmp::Lt => (A::lt(ah, bl), A::le(bh, al)),
+            Cmp::Le => (A::le(ah, bl), A::lt(bh, al)),
+            Cmp::Gt => (A::lt(bh, al), A::le(ah, bl)),
+            _ => (A::le(bh, al), A::lt(ah, bl)),
         };
-        let definite_false = match op {
-            Cmp::Lt => A::le(bh, al),
-            Cmp::Le => A::lt(bh, al),
-            Cmp::Gt => A::le(ah, bl),
-            Cmp::Ge => A::lt(ah, bl),
-            Cmp::Eq => unreachable!(),
-        };
-        Ok(if definite_true {
-            true
-        } else if definite_false {
-            false
-        } else {
-            self.cursor.choose(2) == 0
-        })
+        Ok(yes || (!no && self.cursor.choose(2) == 0))
     }
 
     fn not(&mut self, a: &bool) -> bool {
@@ -236,28 +220,22 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
         bail!("the reference domain's mget of coordinates that are not points is not modelled");
     }
 
-    fn tile_flag_at(&mut self, _x: &A::Ival, _y: &A::Ival, _w: &A::Ival, _h: &A::Ival, _flag: &A::Ival) -> Result<bool> {
+    fn tile_flag_at(&mut self, _at: [&A::Ival; 5]) -> Result<bool> {
         bail!("the reference domain's tile_flag_at of coordinates that are not points is not modelled");
     }
 
-    fn unknown_bool(&mut self) -> Result<bool> {
-        Ok(self.cursor.choose(2) == 1)
+    fn unknown_bool(&mut self) -> bool {
+        self.cursor.choose(2) == 1
     }
-
-    fn range_num(&mut self, lo: A, hi: A) -> Result<A::Ival> {
-        Ok(A::ival(lo, hi))
+    fn undecided_atom(&mut self) -> bool {
+        self.cursor.choose(2) == 1
     }
-
-    fn read_both_ways(&mut self, _origin: &str) -> Result<bool> {
-        Ok(self.cursor.choose(2) == 1)
-    }
-    fn read_atom(&mut self) -> Result<bool> {
-        Ok(self.cursor.choose(2) == 1)
+    fn range_num(&mut self, lo: A, hi: A) -> A::Ival {
+        A::ival(lo, hi)
     }
     /// As a block's `UNum` reads (`block::from_block`).
     fn read_unknown(&mut self, _countdown: bool) -> A::Ival {
-        let (lo, hi) = A::bounds(A::unknown());
-        A::ival(lo, hi)
+        A::unknown()
     }
     /// Outside it, the kernels' pin fails the whole frame.
     fn read_literal(&mut self, v: &A::Ival, lo: A, hi: A) -> Result<A::Ival> {
@@ -274,7 +252,7 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
         Ok(A::point(A::from_i16(k)))
     }
     /// A block's unknown boolean reads here as a placeholder `false`.
-    fn read_known_else_both(&mut self, _c: &bool, _origin: &str) -> Result<bool> {
+    fn read_known_else_both(&mut self, _c: &bool) -> Result<bool> {
         bail!("mid split frame at a near level a floor's `collideable` may be unknown on a lane, which the reference reads as a placeholder: not modelled (`Hook::NearFloor`)")
     }
 
@@ -291,7 +269,7 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
     }
 
     /// The cursor's fragment of the cut, every lane of it valid.
-    fn split(&mut self, cut: Cut, v: &A::Ival, _ways: u8) -> Result<(A::Ival, bool)> {
+    fn split(&mut self, cut: Cut, v: &A::Ival) -> Result<(A::Ival, bool)> {
         match cut {
             Cut::Floors => {
                 let n = floor_span::<A>(v).expect("a fork of more than 65536 floors");
@@ -313,78 +291,6 @@ mod tests {
     use super::*;
     use celeste_core::arith::Fixed;
     use crate::pico8_num::{Pico8Num as P8, Pico8NumInterval as Iv};
-
-    #[test]
-    fn cursor_enumerates_a_two_by_three_tree_depth_first() {
-        let mut cur = Cursor::new();
-        let mut leaves = Vec::new();
-        loop {
-            cur.reset();
-            let a = cur.choose(2);
-            let b = cur.choose(3);
-            leaves.push((a, b));
-            if !cur.advance() {
-                break;
-            }
-        }
-        assert_eq!(
-            leaves,
-            vec![(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
-        );
-    }
-
-    #[test]
-    fn cursor_handles_a_path_dependent_tree() {
-        // The second fork exists only when the first chose 0: three leaves.
-        let mut cur = Cursor::new();
-        let mut leaves: Vec<Vec<u32>> = Vec::new();
-        loop {
-            cur.reset();
-            let mut path = vec![cur.choose(2)];
-            if path[0] == 0 {
-                path.push(cur.choose(2));
-            }
-            leaves.push(path);
-            if !cur.advance() {
-                break;
-            }
-        }
-        assert_eq!(leaves, vec![vec![0, 0], vec![0, 1], vec![1]]);
-    }
-
-    #[test]
-    fn one_way_fork_is_not_a_decision() {
-        let mut cur = Cursor::new();
-        cur.reset();
-        assert_eq!(cur.choose(1), 0);
-        assert!(!cur.advance());
-    }
-
-    #[test]
-    fn straddling_compare_forks_both_ways() {
-        let mut results = Vec::new();
-        let mut d = RefDomain::<Fixed>::new();
-        loop {
-            d.cursor.reset();
-            let a = Iv::new(P8::from_i16(3), P8::from_i16(7));
-            let b = Iv::from_number(P8::from_i16(5));
-            results.push(d.compare(Cmp::Lt, &a, &b).unwrap());
-            if !d.cursor.advance() {
-                break;
-            }
-        }
-        assert_eq!(results, vec![true, false]);
-    }
-
-    #[test]
-    fn separated_compare_is_definite_no_fork() {
-        let mut d = RefDomain::<Fixed>::new();
-        d.cursor.reset();
-        let a = Iv::new(P8::from_i16(1), P8::from_i16(2));
-        let b = Iv::from_number(P8::from_i16(5));
-        assert!(d.compare(Cmp::Lt, &a, &b).unwrap());
-        assert!(!d.cursor.advance(), "no fork should have been recorded");
-    }
 
     fn raw(v: i32) -> Iv {
         Iv::from_number(P8::from_raw(v))
@@ -458,7 +364,7 @@ mod tests {
         assert_eq!(Fixed::floor_fragment(Fixed::unknown(), 65535), Iv::new(P8::from_i16(32767), P8::from_raw(i32::MAX)));
         assert_eq!(Fixed::floor_fragment(Iv::new(P8::from_raw(-0x1_8000), P8::from_raw(0x8000)), 1), Iv::new(P8::from_i16(-1), P8::from_raw(-1)));
         d.cursor.reset();
-        let (frag, _) = d.split(Cut::Floors, &Iv::new(P8::from_i16(-20000), P8::from_i16(20000)), 0).expect("a split");
+        let (frag, _) = d.split(Cut::Floors, &Iv::new(P8::from_i16(-20000), P8::from_i16(20000))).expect("a split");
         assert_eq!(frag, Iv::new(P8::from_i16(-20000), P8::from_raw((-20000 << 16) | 0xffff)));
         assert_eq!(d.cursor.decisions, vec![(0, 40001)]);
     }

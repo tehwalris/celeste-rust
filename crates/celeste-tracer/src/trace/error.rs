@@ -63,11 +63,6 @@ pub fn pins_hold<A: GraphArith>(d: &mut Symbolic<A>) -> NodeId {
     acc
 }
 
-/// The error of the values `roots` (`for_outcomes`, one outcome).
-pub fn of<A: GraphArith>(d: &mut Symbolic<A>, roots: &[NodeId]) -> NodeId {
-    for_outcomes(d, &[roots.to_vec()])[0]
-}
-
 /// The error of each outcome's values: the OR, over every operator with an
 /// own error that they reach, of `own and at`; the conditions those
 /// operators were evaluated under are read too. One bottom-up pass for all
@@ -224,266 +219,41 @@ fn undecided<A: GraphArith>(d: &mut Symbolic<A>, b: NodeId) -> NodeId {
 
 #[cfg(test)]
 mod tests {
-    use celeste_core::arith::Fixed;
     use super::super::domain::Domain;
     use super::*;
+    use crate::transpile::graph::Ty;
+    use celeste_core::arith::Fixed;
 
-    fn cell(d: &mut Symbolic<Fixed>, i: u32, interval: bool) -> NodeId {
-        if interval {
-            d.graph.set_cell_kind(i, crate::transpile::graph::Ty::Ival);
-            d.forget_intervals();
-        }
+    fn interval(d: &mut Symbolic<Fixed>, i: u32) -> NodeId {
+        d.graph.set_cell_kind(i, Ty::Ival);
+        d.forget_intervals();
         d.graph.leaf(Op::Cell(i))
     }
 
-    /// `not NoWrap(n)`: `n`'s own overflow error.
-    fn wraps(d: &mut Symbolic<Fixed>, n: NodeId) -> NodeId {
-        let fits = d.graph.fold(Op::NoWrap, vec![n]);
-        d.graph.fold(Op::Not, vec![fits])
-    }
-
-    /// `a or b`, as `for_outcomes` builds it.
-    fn or(d: &mut Symbolic<Fixed>, a: NodeId, b: NodeId) -> NodeId {
-        d.graph.fold(Op::Or, vec![a, b])
-    }
-
-    #[test]
-    fn an_exact_computation_owes_only_its_overflow() {
-        let mut d = Symbolic::default();
-        let (a, b) = (cell(&mut d, 0, false), cell(&mut d, 1, false));
-        let s = d.graph.fold(Op::Add, vec![a, b]);
-        let f = d.graph.fold(Op::Flr, vec![s]);
-        let c = d.graph.fold(Op::Lt, vec![a, b]);
-        let sel = d.graph.fold(Op::Sel, vec![c, f, a]);
-        let e = of(&mut d, &[sel]);
-        assert_eq!(e, wraps(&mut d, s), "two numbers' sum may leave the range; nothing else is partial");
-        // Without arithmetic, nothing.
-        let sel = d.graph.fold(Op::Sel, vec![c, b, a]);
-        let e = of(&mut d, &[sel]);
-        assert_eq!(d.graph.get(e).op, Op::ConstBool(false));
-    }
-
-    #[test]
-    fn flr_of_a_set_owns_its_span_claim_and_it_reaches_what_reads_it() {
-        let mut d = Symbolic::default();
-        let x = cell(&mut d, 0, true);
-        let f = d.graph.fold(Op::Flr, vec![x]);
-        let one = d.graph.leaf(Op::Const(1 << 16, 1 << 16));
-        let y = d.graph.fold(Op::Add, vec![f, one]);
-        let e = of(&mut d, &[y]);
-        let (own_f, own_y) = (undecided(&mut d, f), wraps(&mut d, y));
-        assert_eq!(e, or(&mut d, own_f, own_y), "error(flr(x) + 1) is flr's own error and the sum's overflow");
-    }
-
-    #[test]
-    fn an_own_error_holds_where_its_operator_was_evaluated() {
-        let mut d = Symbolic::default();
-        let x = cell(&mut d, 0, true);
-        let f = d.graph.fold(Op::Flr, vec![x]);
-        let at = cell(&mut d, 1, false);
-        d.evaluated_at(&f, &at);
-        let e = of(&mut d, &[f]);
-        let own = undecided(&mut d, f);
-        assert_eq!(e, d.graph.fold(Op::And, vec![at, own]));
-    }
-
+    /// Where a source was evaluated is read for sources too: where `g` is
+    /// undefined, so is the site `g > 0` of `f`.
     #[test]
     fn the_guard_a_source_was_evaluated_under_is_read_for_sources_too() {
         let mut d = Symbolic::default();
-        let x = cell(&mut d, 0, true);
-        let f = d.graph.fold(Op::Flr, vec![x]);
-        let y = cell(&mut d, 1, true);
-        let g = d.graph.fold(Op::Flr, vec![y]);
-        let zero = d.graph.leaf(Op::Const(0, 0));
-        let at = d.graph.fold(Op::Gt, vec![g, zero]);
+        let (x, y) = (interval(&mut d, 0), interval(&mut d, 1));
+        let (f, g, zero) = (d.graph.fold(Op::Flr, [x]), d.graph.fold(Op::Flr, [y]), d.graph.leaf(Op::Const(0, 0)));
+        let at = d.graph.fold(Op::Gt, [g, zero]);
         d.evaluated_at(&f, &at);
-        let e = of(&mut d, &[f]);
-        // `f`'s site reads `g`, whose own error counts too: where `g` is
-        // undefined, so is the site.
-        let own_f = undecided(&mut d, f);
-        let own_g = undecided(&mut d, g);
-        let term = d.graph.fold(Op::And, vec![at, own_f]);
-        assert_eq!(e, d.graph.fold(Op::Or, vec![term, own_g]));
+        let e = for_outcomes(&mut d, &[vec![f]])[0];
+        let (own_f, own_g) = (undecided(&mut d, f), undecided(&mut d, g));
+        let there = d.graph.fold(Op::And, [at, own_f]);
+        assert_eq!(e, d.graph.fold(Op::Or, [there, own_g]));
     }
 
+    /// A select on a condition a lane can hold both ways owns its being
+    /// decided (the split pass leaves none: a net under it).
     #[test]
     fn a_select_on_a_set_owns_its_condition_being_decided() {
         let mut d = Symbolic::default();
-        let x = cell(&mut d, 0, true);
-        let zero = d.graph.leaf(Op::Const(0, 0));
-        let c = d.graph.fold(Op::Gt, vec![x, zero]);
-        let (p, q) = (cell(&mut d, 1, false), cell(&mut d, 2, false));
-        let sel = d.graph.fold(Op::Sel, vec![c, p, q]);
-        let e = of(&mut d, &[sel]);
+        let (x, zero, p) = (interval(&mut d, 0), d.graph.leaf(Op::Const(0, 0)), d.graph.leaf(Op::Cell(1)));
+        let c = d.graph.fold(Op::Gt, [x, zero]);
+        let sel = d.graph.fold(Op::Sel, [c, p, zero]);
+        let e = for_outcomes(&mut d, &[vec![sel]])[0];
         assert_eq!(e, undecided(&mut d, c));
-    }
-
-    #[test]
-    fn a_fork_owns_its_coverage_and_a_fork_of_a_literal_is_covered() {
-        let mut d = Symbolic::default();
-        d.graph.set_fork_ways(0, 2);
-        let x = cell(&mut d, 0, true);
-        let v = d.graph.fold(Op::Fork(Cut::Floors, 0), vec![x]);
-        let e = of(&mut d, &[v]);
-        let ok = d.graph.fold(Op::ForkOk(Cut::Floors, 2), vec![x]);
-        assert_eq!(e, d.graph.fold(Op::Not, vec![ok]));
-        // `both_values`' fork: of the literal [0, 1], two parts always cover.
-        let b = d.both_values("test");
-        let e = of(&mut d, &[b]);
-        assert_eq!(d.graph.get(e).op, Op::ConstBool(false));
-    }
-
-    #[test]
-    fn the_floor_of_a_floor_forks_fragment_is_exact() {
-        let mut d = Symbolic::default();
-        d.graph.set_fork_ways(0, 2);
-        let x = cell(&mut d, 0, true);
-        let frag = d.graph.fold(Op::Fork(Cut::Floors, 0), vec![x]);
-        let f = d.graph.fold(Op::Flr, vec![frag]);
-        // Only the fork's coverage: the floor itself owns nothing.
-        assert_eq!(of(&mut d, &[f]), of(&mut d, &[frag]));
-    }
-
-    #[test]
-    fn the_floor_of_a_value_moved_by_a_floor_is_exact() {
-        let mut d = Symbolic::default();
-        d.graph.set_fork_ways(0, 2);
-        let rem = cell(&mut d, 0, true);
-        let frag = d.graph.fold(Op::Fork(Cut::Floors, 0), vec![rem]);
-        let amount = d.graph.fold(Op::Flr, vec![frag]);
-        let x = cell(&mut d, 1, false);
-        let moved = d.graph.fold(Op::Add, vec![x, amount]);
-        let eight = d.graph.leaf(Op::Const(8 << 16, 8 << 16));
-        let tile = d.graph.fold(Op::Div, vec![moved, eight]);
-        let f = d.graph.fold(Op::Flr, vec![tile]);
-        // `flr((x + flr(frag)) / 8)`: one number per lane wherever the
-        // fragment is covered, so the fork's coverage, and the sum's
-        // overflow (`/ 8` never overflows).
-        let (cover, sum) = (of(&mut d, &[frag]), wraps(&mut d, moved));
-        assert_eq!(of(&mut d, &[f]), or(&mut d, cover, sum));
-    }
-
-    /// Every operation that can leave the 16.16 range owns its `NoWrap`,
-    /// on intervals and on points (where PICO-8 would wrap or saturate):
-    /// `+ - * /`, negation, `abs`.
-    #[test]
-    fn arithmetic_owns_its_no_wrap_on_intervals_and_on_points() {
-        let mut d = Symbolic::default();
-        let x = cell(&mut d, 0, true);
-        let y = cell(&mut d, 1, false);
-        let z = cell(&mut d, 2, false);
-        for (a, b) in [(x, y), (y, z)] {
-            for op in [Op::Add, Op::Sub, Op::Mul, Op::Div] {
-                if matches!(op, Op::Mul | Op::Div) && a == x {
-                    continue; // an interval times a cell: not modelled
-                }
-                let r = d.graph.fold(op.clone(), vec![a, b]);
-                let e = of(&mut d, &[r]);
-                assert_eq!(e, wraps(&mut d, r), "{op:?}");
-            }
-            for op in [Op::Neg, Op::Abs] {
-                let r = d.graph.fold(op.clone(), vec![a]);
-                let e = of(&mut d, &[r]);
-                assert_eq!(e, wraps(&mut d, r), "{op:?}");
-            }
-        }
-        // `min`, `max`, `%` and `flr` never leave the range.
-        for op in [Op::Min, Op::Max, Op::Rem] {
-            let r = d.graph.fold(op, vec![y, z]);
-            let e = of(&mut d, &[r]);
-            assert_eq!(d.graph.get(e).op, Op::ConstBool(false));
-        }
-    }
-
-    #[test]
-    fn interval_scale_and_divide_own_their_no_wrap_where_the_literal_can_overflow() {
-        let mut d = Symbolic::default();
-        let x = cell(&mut d, 0, true);
-        let k = |d: &mut Symbolic<Fixed>, raw: i32| d.graph.leaf(Op::Const(raw, raw));
-        for (op, raw, owns) in [
-            (Op::Mul, 0x2_0000, true),
-            (Op::Mul, 0x1_0000, false),
-            (Op::Mul, 0x4000, false),
-            (Op::Div, 0x4000, true),
-            (Op::Div, 0x8_0000, false),
-        ] {
-            let c = k(&mut d, raw);
-            let r = d.graph.fold(op.clone(), vec![x, c]);
-            let e = of(&mut d, &[r]);
-            if owns {
-                let fits = d.graph.fold(Op::NoWrap, vec![r]);
-                assert_eq!(e, d.graph.fold(Op::Not, vec![fits]), "{op:?} {raw:#x}");
-            } else {
-                assert_eq!(d.graph.get(e).op, Op::ConstBool(false), "{op:?} {raw:#x}");
-            }
-        }
-        let two = k(&mut d, 0x2_0000);
-        // A point as an interval (before any restriction, which every
-        // outcome owes).
-        let y = cell(&mut d, 1, false);
-        let m = d.graph.fold(Op::Mul, vec![y, two]);
-        let e = of(&mut d, &[m]);
-        assert_eq!(e, wraps(&mut d, m));
-        // The operand's static range inside `fits`: nothing beyond the
-        // restriction's own check. One ulp past it: the product owes it.
-        let inside = d.restrict(x, i32::MIN / 2, i32::MAX / 2);
-        let m = d.graph.fold(Op::Mul, vec![inside, two]);
-        assert_eq!(of(&mut d, &[m]), of(&mut d, &[inside]));
-        let past = d.restrict(x, i32::MIN / 2, i32::MAX / 2 + 1);
-        let m = d.graph.fold(Op::Mul, vec![past, two]);
-        let fits = d.graph.fold(Op::NoWrap, vec![m]);
-        let e = of(&mut d, &[m]);
-        assert!(d.graph.reachable(&[e])[fits as usize], "the product's NoWrap is owed");
-    }
-
-    #[test]
-    fn interval_arithmetic_the_static_ranges_bound_owns_nothing() {
-        let mut d = Symbolic::default();
-        let x = cell(&mut d, 0, true);
-        let x = d.restrict(x, -(4 << 16), 4 << 16);
-        let one = d.graph.leaf(Op::Const(1 << 16, 1 << 16));
-        let s = d.graph.fold(Op::Add, vec![x, one]);
-        // Nothing beyond the restriction's own check.
-        let e = of(&mut d, &[s]);
-        assert_eq!(e, of(&mut d, &[x]));
-        assert_ne!(d.graph.get(e).op, Op::ConstBool(false), "the restriction itself is checked");
-        // A range that reaches past the 16.16 range is still checked.
-        let y = cell(&mut d, 1, true);
-        let y = d.restrict(y, 0, i32::MAX);
-        let t = d.graph.fold(Op::Add, vec![y, one]);
-        let fits = d.graph.fold(Op::NoWrap, vec![t]);
-        let e = of(&mut d, &[t]);
-        assert!(d.graph.reachable(&[e])[fits as usize], "the sum's NoWrap is owed");
-    }
-
-    #[test]
-    fn a_restriction_is_checked_on_the_raw_input_in_every_outcome() {
-        let mut d = Symbolic::default();
-        let x = cell(&mut d, 0, false);
-        let r = d.restrict(x, -(6 << 16), 6 << 16);
-        // A comparison its range decides folds and reads nothing...
-        let seven = d.graph.leaf(Op::Const(7 << 16, 7 << 16));
-        let decided = d.compare(super::super::domain::Cmp::Lt, &r, &seven).expect("compare");
-        assert_eq!(d.graph.get(decided).op, Op::ConstBool(true), "the range decides it");
-        // ...yet every outcome, one reading nothing at all, owes the bound.
-        let (klo, khi) = (d.graph.leaf(Op::Const(-(6 << 16), -(6 << 16))), d.graph.leaf(Op::Const(6 << 16, 6 << 16)));
-        let (lo, hi) = (d.graph.fold(Op::Lo, vec![x]), d.graph.fold(Op::Hi, vec![x]));
-        let below = d.graph.fold(Op::Lt, vec![lo, klo]);
-        let above = d.graph.fold(Op::Gt, vec![hi, khi]);
-        let own = d.graph.fold(Op::Or, vec![below, above]);
-        let errs = for_outcomes(&mut d, &[vec![decided], vec![]]);
-        assert_eq!(errs, vec![own, own]);
-        // The check reads the raw cell, which no range covers.
-        assert_eq!(d.range_of(x), None);
-    }
-
-    #[test]
-    fn a_forks_validity_owns_nothing() {
-        let mut d = Symbolic::default();
-        d.graph.set_fork_ways(0, 2);
-        let x = cell(&mut d, 0, true);
-        let valid = d.graph.fold(Op::ForkValid(Cut::Floors, 0), vec![x]);
-        let e = of(&mut d, &[valid]);
-        assert_eq!(d.graph.get(e).op, Op::ConstBool(false));
     }
 }

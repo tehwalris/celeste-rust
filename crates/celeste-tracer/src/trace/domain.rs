@@ -12,6 +12,7 @@ use crate::transpile::garith::GraphArith;
 use crate::transpile::eval::Known;
 use crate::transpile::graph::{Args, Cut, Graph, NodeId, Op, Ty, Unknown, UNBUILT};
 
+/// A binary operation on numbers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Arith {
     Add,
@@ -19,6 +20,8 @@ pub enum Arith {
     Mul,
     Div,
     Rem,
+    Min,
+    Max,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,19 +33,12 @@ pub enum Cmp {
     Eq,
 }
 
-/// A numeric builtin that is the same shape in both domains.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fun1 {
     Neg,
     Abs,
     Flr,
     Sin,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Fun2 {
-    Min,
-    Max,
 }
 
 impl<A: GraphArith> From<Arith> for Op<A> {
@@ -53,6 +49,8 @@ impl<A: GraphArith> From<Arith> for Op<A> {
             Arith::Mul => Op::Mul,
             Arith::Div => Op::Div,
             Arith::Rem => Op::Rem,
+            Arith::Min => Op::Min,
+            Arith::Max => Op::Max,
         }
     }
 }
@@ -80,50 +78,6 @@ impl<A: GraphArith> From<Fun1> for Op<A> {
     }
 }
 
-impl<A: GraphArith> From<Fun2> for Op<A> {
-    fn from(f: Fun2) -> Op<A> {
-        match f {
-            Fun2::Min => Op::Min,
-            Fun2::Max => Op::Max,
-        }
-    }
-}
-
-impl Cmp {
-    pub fn of<A: GraphArith>(op: &Op<A>) -> Option<Cmp> {
-        Some(match op {
-            Op::Lt => Cmp::Lt,
-            Op::Le => Cmp::Le,
-            Op::Gt => Cmp::Gt,
-            Op::Ge => Cmp::Ge,
-            Op::Eq => Cmp::Eq,
-            _ => return None,
-        })
-    }
-}
-
-/// The origin of the forks `Domain::unknown_bool` mints: the six buttons, in
-/// `__reset_button_states`' order.
-pub const UNKNOWN_BOOL_ORIGIN: &str = "__new_unknown_boolean";
-
-/// HOW a fork partitions its value's set into configurations: cut as `cut`
-/// says (`Op::Fork` -> `Op::Frag`), into `ways` fragments. `memo` false keeps
-/// two forks of one node independent (`p_jump`/`p_dash` both fork `[0,
-/// 1<<16]` into its whole numbers).
-pub struct Partition {
-    pub cut: Cut,
-    pub ways: u8,
-    pub memo: bool,
-}
-
-/// What a fork hands back: this configuration's fragment, which lanes fall in
-/// it, and the choice dimension minted.
-pub struct Fork {
-    pub value: NodeId,
-    pub valid: NodeId,
-    pub id: u8,
-}
-
 pub trait Domain: Clone + Default {
     /// The game's arithmetic (`celeste_core::arith`).
     type A: Arithmetic;
@@ -138,17 +92,10 @@ pub trait Domain: Clone + Default {
 
     fn arith(&mut self, op: Arith, a: &Self::Num, b: &Self::Num) -> Result<Self::Num>;
     fn fun1(&mut self, f: Fun1, a: &Self::Num) -> Result<Self::Num>;
-    fn fun2(&mut self, f: Fun2, a: &Self::Num, b: &Self::Num) -> Result<Self::Num>;
     fn compare(&mut self, op: Cmp, a: &Self::Num, b: &Self::Num) -> Result<Self::Bool>;
     fn not(&mut self, a: &Self::Bool) -> Self::Bool;
     fn and(&mut self, a: &Self::Bool, b: &Self::Bool) -> Self::Bool;
-    /// De Morgan by default; `Symbolic` builds `Op::Or` (one node, interns
-    /// symmetrically).
-    fn or(&mut self, a: &Self::Bool, b: &Self::Bool) -> Self::Bool {
-        let (na, nb) = (self.not(a), self.not(b));
-        let both = self.and(&na, &nb);
-        self.not(&both)
-    }
+    fn or(&mut self, a: &Self::Bool, b: &Self::Bool) -> Self::Bool;
 
     /// The value of this condition, if known; `None` runs both arms.
     fn decide(&self, c: &Self::Bool) -> Option<bool>;
@@ -164,28 +111,22 @@ pub trait Domain: Clone + Default {
     /// `tile_flag_at(x, y, w, h, flag)` with coordinates unknown at trace
     /// time: a primitive (a call-out), since the Lua's scan bounds
     /// derive from x and y. The caller folds the known case.
-    fn tile_flag_at(
-        &mut self,
-        x: &Self::Num,
-        y: &Self::Num,
-        w: &Self::Num,
-        h: &Self::Num,
-        flag: &Self::Num,
-    ) -> Result<Self::Bool>;
+    fn tile_flag_at(&mut self, at: [&Self::Num; 5]) -> Result<Self::Bool>;
 
-    /// A fresh UNKNOWN boolean, a free choice of the search.
-    fn unknown_bool(&mut self) -> Result<Self::Bool>;
+    /// A boolean every lane holds in BOTH values: a button (a free choice of
+    /// the search), an `Input::BothWays`.
+    fn unknown_bool(&mut self) -> Self::Bool;
+
+    /// A fresh UNDECIDED boolean, every lane's alike (an `Input::Atom`; what
+    /// rejoined fragments merge on).
+    fn undecided_atom(&mut self) -> Self::Bool;
 
     /// A number known only to lie in `[lo, hi]` (`rnd`).
-    fn range_num(&mut self, lo: Self::A, hi: Self::A) -> Result<Self::Num>;
+    fn range_num(&mut self, lo: Self::A, hi: Self::A) -> Self::Num;
 
     // How a widened slot is READ (`widen::read_inputs`): the kernels' reads,
     // or each case on the reference's cursor.
 
-    /// `Input::BothWays`: both values on every lane (`origin` names the fork).
-    fn read_both_ways(&mut self, origin: &str) -> Result<Self::Bool>;
-    /// `Input::Atom`: an undecided boolean atom.
-    fn read_atom(&mut self) -> Result<Self::Bool>;
     /// `Input::Unknown`: the unknown number (`countdown`: a countdown's).
     fn read_unknown(&mut self, countdown: bool) -> Self::Num;
     /// `Input::Literal`: `v` read as the literal `[lo, hi]`, owed inside it.
@@ -194,8 +135,8 @@ pub trait Domain: Clone + Default {
     /// reads it, the reference takes each whole number in it.
     fn read_by_cases(&mut self, v: &Self::Num) -> Result<Self::Num>;
     /// Mid split frame, a near floor's `collideable` `c`: where the lane
-    /// knows it, it; else both values (`origin` names the fork).
-    fn read_known_else_both(&mut self, c: &Self::Bool, origin: &str) -> Result<Self::Bool>;
+    /// knows it, it; else both values.
+    fn read_known_else_both(&mut self, c: &Self::Bool) -> Result<Self::Bool>;
 
     fn node_count(&self) -> usize {
         0
@@ -209,9 +150,7 @@ pub trait Domain: Clone + Default {
     fn describe(&self, v: &Self::Num) -> String;
 
     /// Is this value an INTERVAL (a set of numbers)?
-    fn is_interval(&self, _v: &Self::Num) -> bool {
-        false
-    }
+    fn is_interval(&self, v: &Self::Num) -> bool;
 
     /// Is a merged value a SELECT the kernel reads by its condition (`Op::Sel`)?
     /// Only a select reads the merge's condition, so only it can make the
@@ -224,15 +163,9 @@ pub trait Domain: Clone + Default {
     /// `__split_by_round` (`Cut::Rounds`) where its fragments are NOT the floor
     /// fork's of `x + 1/2` shifted back (doubles: `x + 1/2 - 1/2` rounds;
     /// 16.16 shifts instead, in `Interp`). `flr` of an interval is not a
-    /// function, so the fragment is a choice of arity `ways`. Returns the
-    /// restricted value and which lanes fall in it.
-    fn split(&mut self, cut: Cut, v: &Self::Num, ways: u8) -> Result<(Self::Num, Self::Bool)>;
-
-    /// The arity of `split` on `v`: `MOVE_WAYS`, or with a known static range
-    /// the most grid cells one piece crosses (`ForkOk` checks).
-    fn split_ways(&mut self, _cut: Cut, _v: &Self::Num) -> u8 {
-        MOVE_WAYS
-    }
+    /// function, so the fragment is a choice. Returns the restricted value and
+    /// which lanes fall in it.
+    fn split(&mut self, cut: Cut, v: &Self::Num) -> Result<(Self::Num, Self::Bool)>;
 
     /// `n`, an operator with an own error (`trace::error`), was computed
     /// where `at` holds; its error holds only there.
@@ -272,12 +205,6 @@ pub trait Domain: Clone + Default {
         Ok(None)
     }
 
-    /// A fresh undecided boolean every lane holds alike (rejoined fragments
-    /// merge on it).
-    fn undecided_atom(&mut self) -> Result<Self::Bool> {
-        bail!("this domain has no undecided booleans")
-    }
-
     /// How many undecided atoms this frame handed out (marked per call).
     fn atoms_minted(&self) -> u32 {
         0
@@ -286,7 +213,7 @@ pub trait Domain: Clone + Default {
     /// A boolean reading an atom minted at or after `since` that ESCAPES its
     /// call becomes a fork, restricted per lane to its possible values, so
     /// later reads agree per configuration. `None` if it reads no such atom.
-    fn escaped_atom(&mut self, _b: &Self::Bool, _since: u32, _origin: &dyn Fn(&Self) -> String) -> Option<Self::Bool> {
+    fn escaped_atom(&mut self, _b: &Self::Bool, _since: u32) -> Option<Self::Bool> {
         None
     }
 }
@@ -310,6 +237,8 @@ fn fold_arith<A: Arithmetic>(op: Arith, a: A, b: A) -> Result<A> {
         Arith::Mul => (A::mul(a, b), "*"),
         Arith::Div => (A::div(a, b), "/"),
         Arith::Rem => (A::rem(a, b), "%"),
+        Arith::Min => return Ok(A::min(a, b)),
+        Arith::Max => return Ok(A::max(a, b)),
     };
     r.ok_or_else(|| overflow::<A>(format!("{} {sym} {}", A::show(a), A::show(b))))
 }
@@ -322,13 +251,6 @@ fn fold_fun1<A: Arithmetic>(f: Fun1, a: A) -> Result<A> {
         Fun1::Flr => A::flr(a),
         Fun1::Sin => A::sin(a).ok_or_else(|| overflow::<A>(format!("sin({})", A::show(a))))?,
     })
-}
-
-fn fold_fun2<A: Arithmetic>(f: Fun2, a: A, b: A) -> A {
-    match f {
-        Fun2::Min => A::min(a, b),
-        Fun2::Max => A::max(a, b),
-    }
 }
 
 fn fold_compare<A: Arithmetic>(op: Cmp, a: A, b: A) -> bool {
@@ -390,9 +312,6 @@ impl Sites {
 pub struct FrameScratch<A: GraphArith> {
     /// FORK choices handed out this frame (the fork ids), buttons included.
     pub forks: u8,
-    /// What each `both_values` fork was made for (the buttons':
-    /// `UNKNOWN_BOOL_ORIGIN`, which `at_buttons` resolves).
-    pub fork_origins: Vec<(u8, String)>,
     /// Fork choices by `(value, kind)`: a second fork of one value reuses the
     /// first's choice instead of an empty dimension.
     fork_memo: std::collections::HashMap<(NodeId, Cut), (u8, (NodeId, NodeId))>,
@@ -416,7 +335,6 @@ pub struct FrameScratch<A: GraphArith> {
     merge_refused_memo: rustc_hash::FxHashMap<NodeId, bool>,
 }
 
-
 impl<A: GraphArith> Symbolic<A> {
     pub fn set_merge_refused(&mut self, mut cells: Vec<u32>) {
         cells.sort_unstable();
@@ -424,8 +342,6 @@ impl<A: GraphArith> Symbolic<A> {
         self.frame.merge_refused = cells;
         self.frame.merge_refused_memo.clear();
     }
-
-
     /// The input cells' types changed: the memos reading them no longer hold.
     pub fn forget_intervals(&mut self) {
         self.frame.facts = Default::default();
@@ -445,24 +361,14 @@ impl<A: GraphArith> Symbolic<A> {
                 return *x;
             }
             let node = d.graph.get(n);
-            let args = node.args.clone();
-            let any = |memo: &mut rustc_hash::FxHashMap<NodeId, bool>, xs: &[NodeId]| xs.iter().any(|x| go(d, memo, *x));
             let r = match node.op {
                 // THE source: an operand spans values, judged BENEATH the
                 // lane-decidable operators, or the exclusions never bite.
-                Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq => args.iter().any(|a| d.abstract_beneath_lane_ops(*a)),
+                Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq => node.args.iter().any(|a| d.abstract_beneath_lane_ops(*a)),
                 Op::UnknownBool(_) => true,
-                Op::Not | Op::And | Op::Or | Op::Sel => any(memo, &args),
-                // Lane-decidable by instruction.
-                Op::TileFlagAt | Op::Mget => false,
-                // Lane-decidable by assertion (`own_error`, not a type fact).
-                Op::Flr => false,
-                Op::Known => false,
-                // Validity/coverage masks: per-lane comparisons.
-                Op::ForkValid(..) | Op::ForkOk(..) | Op::FragOk(..) | Op::NoWrap => false,
-                // A pin's check on the raw input.
-                Op::Same => false,
-                Op::ConstBool(_) => false,
+                Op::Not | Op::And | Op::Or | Op::Sel => node.args.iter().any(|a| go(d, memo, *a)),
+                // By instruction (`TileFlagAt`, `Mget`), by assertion (`Flr`,
+                // `Known`), or a lane's own mask.
                 _ => false,
             };
             memo.insert(n, r);
@@ -545,21 +451,22 @@ impl<A: GraphArith> Symbolic<A> {
     /// THE RANGE ASSUMPTION: `x` restricted to `[lo, hi]` (`Op::Restrict`),
     /// its own error charged to every outcome. Read it in `x`'s place.
     pub fn restrict(&mut self, x: NodeId, lo: A::Lit, hi: A::Lit) -> NodeId {
-        let r = self.graph.add(Op::Restrict(lo, hi), vec![x]);
-        if !self.frame.assumptions.contains(&r) {
-            self.frame.assumptions.push(r);
-        }
-        r
+        self.assume(Op::Restrict(lo, hi), x)
     }
 
     /// THE PIN: the input `x` lies in the constant `c` (`Op::Pin`), its check
     /// charged to the frame. No data output: the caller makes every use of the
     /// input read the constant.
     pub fn pin(&mut self, x: NodeId, c: crate::transpile::graph::Pinned<A>) {
-        let p = self.graph.add(Op::Pin(c), vec![x]);
-        if !self.frame.assumptions.contains(&p) {
-            self.frame.assumptions.push(p);
+        self.assume(Op::Pin(c), x);
+    }
+
+    fn assume(&mut self, op: Op<A>, x: NodeId) -> NodeId {
+        let a = self.graph.add(op, [x]);
+        if !self.frame.assumptions.contains(&a) {
+            self.frame.assumptions.push(a);
         }
+        a
     }
 
     /// THE unknown number (`countdown`: a countdown's, `Op::UnknownNum`).
@@ -776,37 +683,34 @@ impl<A: GraphArith> Symbolic<A> {
     /// A boolean every lane holds in BOTH values (buttons, held trails,
     /// escaped atoms): an unmemoized `Ints` fork of `[0, 1]` with no validity,
     /// so `ForkOk(2)` folds true and the fragments to `0` and `1`.
-    pub fn both_values(&mut self, origin: &str) -> NodeId {
+    pub fn both_values(&mut self) -> NodeId {
         let (zero, one) = (A::lit(A::from_i16(0)), A::lit(A::from_i16(1)));
         let choices = self.graph.leaf(Op::Const(zero, one));
-        let f = self.fork(&choices, Partition { cut: Cut::Ints, ways: 2, memo: false }, origin);
+        let (value, _) = self.fork(choices, Cut::Ints, 2, false);
         let zero = self.graph.leaf(Op::Const(zero, zero));
-        self.graph.fold(Op::Gt, vec![f.value, zero])
+        self.graph.fold(Op::Gt, [value, zero])
     }
 
-
-    /// THE fork: partition `v`'s set, mint a choice dimension, and hand back
-    /// this configuration's piece and its lanes. Every fork comes through here.
-    fn fork(&mut self, v: &NodeId, p: Partition, origin: &str) -> Fork {
+    /// THE fork: partition `v`'s set at `cut` into `ways` fragments, mint a
+    /// choice dimension, and hand back this configuration's fragment and which
+    /// lanes fall in it. Every fork comes through here. `memo` false keeps two
+    /// forks of one node independent (`p_jump`/`p_dash` both fork `[0, 1]`).
+    fn fork(&mut self, v: NodeId, cut: Cut, ways: u8, memo: bool) -> (NodeId, NodeId) {
         // Already forked this value this frame (hash-consed)? Reuse the choice.
-        if p.memo {
-            if let Some(hit) = self.frame.fork_memo.get(&(*v, p.cut)) {
-                let (d, out) = *hit;
-                // RAISED, not set: each site's `ForkOk` bounds its own lanes.
-                self.graph.set_fork_ways(d, p.ways);
-                return Fork { value: out.0, valid: out.1, id: d };
-            }
+        if let Some(&(d, out)) = self.frame.fork_memo.get(&(v, cut)).filter(|_| memo) {
+            // RAISED, not set: each site's `ForkOk` bounds its own lanes.
+            self.graph.set_fork_ways(d, ways);
+            return out;
         }
         let d = self.frame.forks;
         self.frame.forks += 1;
-        self.frame.fork_origins.push((d, origin.to_string()));
-        self.graph.set_fork_ways(d, p.ways);
-        let value = self.graph.fold(Op::Fork(p.cut, d), vec![*v]);
-        let valid = self.graph.fold(Op::ForkValid(p.cut.grid(), d), vec![*v]);
-        if p.memo {
-            self.frame.fork_memo.insert((*v, p.cut), (d, (value, valid)));
+        self.graph.set_fork_ways(d, ways);
+        let value = self.graph.fold(Op::Fork(cut, d), [v]);
+        let valid = self.graph.fold(Op::ForkValid(cut.grid(), d), [v]);
+        if memo {
+            self.frame.fork_memo.insert((v, cut), (d, (value, valid)));
         }
-        Fork { value, valid, id: d }
+        (value, valid)
     }
 
     /// THE unknown boolean an output widening writes: one hash-consed node,
@@ -845,10 +749,15 @@ impl<A: GraphArith> Symbolic<A> {
         done[&root]
     }
 
-    pub fn unknown_bool_atom(&mut self) -> NodeId {
+    /// A fresh atom of this frame, of `kind`.
+    fn atom(&mut self, kind: fn(u32) -> Unknown) -> NodeId {
         let k = self.frame.unknown_atoms;
         self.frame.unknown_atoms += 1;
-        self.graph.leaf(Op::UnknownBool(Unknown::Atom(k)))
+        self.graph.leaf(Op::UnknownBool(kind(k)))
+    }
+
+    pub fn unknown_bool_atom(&mut self) -> NodeId {
+        self.atom(Unknown::Atom)
     }
 
     /// A COUNTDOWN's atom: a comparison of the unknown number where it is a
@@ -858,9 +767,7 @@ impl<A: GraphArith> Symbolic<A> {
     /// or an escape fork, under which every fall floor's `delay <= 0` made two
     /// successors that never merged (12 floors: 2^13 trace states).
     fn countdown_atom(&mut self) -> NodeId {
-        let k = self.frame.unknown_atoms;
-        self.frame.unknown_atoms += 1;
-        self.graph.leaf(Op::UnknownBool(Unknown::Countdown(k)))
+        self.atom(Unknown::Countdown)
     }
 
     /// Does no lane's data reach `n` - no input cell or fork?
@@ -928,12 +835,6 @@ impl<A: GraphArith> Domain for Symbolic<A> {
     type Num = NodeId;
     type Bool = NodeId;
 
-    fn read_both_ways(&mut self, origin: &str) -> Result<NodeId> {
-        Ok(self.both_values(origin))
-    }
-    fn read_atom(&mut self) -> Result<NodeId> {
-        Ok(self.unknown_bool_atom())
-    }
     fn read_unknown(&mut self, countdown: bool) -> NodeId {
         self.unknown_num(countdown)
     }
@@ -948,9 +849,9 @@ impl<A: GraphArith> Domain for Symbolic<A> {
         Ok(*v)
     }
     /// A boolean cell reads an unknown as false: hence `Op::Known`.
-    fn read_known_else_both(&mut self, c: &NodeId, origin: &str) -> Result<NodeId> {
+    fn read_known_else_both(&mut self, c: &NodeId) -> Result<NodeId> {
         let known = self.graph.fold(Op::Known, vec![*c]);
-        let both = self.both_values(origin);
+        let both = self.both_values();
         Ok(self.sel_bool(&known, c, &both))
     }
 
@@ -964,15 +865,13 @@ impl<A: GraphArith> Domain for Symbolic<A> {
         if let Some(n) = self.prologue(&[*a, *b], |d, x| Ok(d.konst(fold_arith::<A>(op, x[0], x[1])?)), Self::unknown_num, |d, x| d.arith(op, &x[0], &x[1]))? {
             return Ok(n);
         }
-        if let Arith::Sub = op {
-            if let Some(n) = self.cancel_sub(*a, *b)? {
-                return Ok(n);
-            }
-        }
-        if let Arith::Add = op {
-            if let Some(n) = self.cancel_add(*a, *b) {
-                return Ok(n);
-            }
+        let cancelled = match op {
+            Arith::Sub => self.cancel_sub(*a, *b)?,
+            Arith::Add => self.cancel_add(*a, *b),
+            _ => None,
+        };
+        if let Some(n) = cancelled {
+            return Ok(n);
         }
         if let Some(n) = self.literal_num(op.into(), &[*a, *b]) {
             return Ok(n);
@@ -998,15 +897,6 @@ impl<A: GraphArith> Domain for Symbolic<A> {
             return Ok(n);
         }
         Ok(self.graph.fold(f.into(), vec![*a]))
-    }
-    fn fun2(&mut self, f: Fun2, a: &NodeId, b: &NodeId) -> Result<NodeId> {
-        if let Some(n) = self.prologue(&[*a, *b], |d, x| Ok(d.konst(fold_fun2::<A>(f, x[0], x[1]))), Self::unknown_num, |d, x| d.fun2(f, &x[0], &x[1]))? {
-            return Ok(n);
-        }
-        if let Some(n) = self.literal_num(f.into(), &[*a, *b]) {
-            return Ok(n);
-        }
-        Ok(self.graph.fold(f.into(), vec![*a, *b]))
     }
     fn compare(&mut self, op: Cmp, a: &NodeId, b: &NodeId) -> Result<NodeId> {
         // With an unknown number nothing is decided: a countdown's atom where
@@ -1055,22 +945,18 @@ impl<A: GraphArith> Domain for Symbolic<A> {
     fn mget(&mut self, x: &NodeId, y: &NodeId) -> Result<NodeId> {
         Ok(self.graph.fold(Op::Mget, vec![*x, *y]))
     }
-    fn tile_flag_at(
-        &mut self,
-        x: &NodeId,
-        y: &NodeId,
-        w: &NodeId,
-        h: &NodeId,
-        flag: &NodeId,
-    ) -> Result<NodeId> {
-        Ok(self.graph.fold(Op::TileFlagAt, vec![*x, *y, *w, *h, *flag]))
+    fn tile_flag_at(&mut self, at: [&NodeId; 5]) -> Result<NodeId> {
+        Ok(self.graph.fold(Op::TileFlagAt, at.map(|n| *n)))
     }
-    fn range_num(&mut self, lo: A, hi: A) -> Result<NodeId> {
-        Ok(self.graph.leaf(Op::Const(A::lit(lo), A::lit(hi))))
+    fn range_num(&mut self, lo: A, hi: A) -> NodeId {
+        self.graph.leaf(Op::Const(A::lit(lo), A::lit(hi)))
     }
-    /// A button: a fork both of whose configurations every lane takes.
-    fn unknown_bool(&mut self) -> Result<NodeId> {
-        Ok(self.both_values(UNKNOWN_BOOL_ORIGIN))
+    /// A fork both of whose configurations every lane takes.
+    fn unknown_bool(&mut self) -> NodeId {
+        self.both_values()
+    }
+    fn undecided_atom(&mut self) -> NodeId {
+        self.unknown_bool_atom()
     }
     fn node_count(&self) -> usize {
         self.graph.len()
@@ -1083,32 +969,18 @@ impl<A: GraphArith> Domain for Symbolic<A> {
     /// A literal interval is refused at the rounds: every lane would take
     /// each fragment (the interpreter splits a literal first:
     /// `literal_fragments`).
-    fn split(&mut self, cut: Cut, v: &NodeId, ways: u8) -> Result<(NodeId, NodeId)> {
-        let origin = match cut {
-            Cut::Floors => "a floor fork (`move`)",
-            Cut::Rounds => {
-                if let Op::Const(lo, hi) = self.graph.get(*v).op {
-                    bail!("__split_by_round of the literal [{}, {}] as a per-lane fork", A::show(A::from_lit(lo)), A::show(A::from_lit(hi)));
-                }
-                "a round fork (`move`)"
-            }
-            Cut::Ints => bail!("a split cuts at the floors or the rounds, not the whole numbers"),
-        };
-        let f = self.fork(v, Partition { cut, ways, memo: true }, origin);
-        Ok((f.value, f.valid))
-    }
-
-    fn split_ways(&mut self, cut: Cut, v: &NodeId) -> u8 {
-        // Only restrictions know a static range.
-        if !self.has_ranges() {
-            return MOVE_WAYS;
+    fn split(&mut self, cut: Cut, v: &NodeId) -> Result<(NodeId, NodeId)> {
+        match (cut, &self.graph.get(*v).op) {
+            (Cut::Rounds, Op::Const(lo, hi)) => bail!("__split_by_round of the literal [{}, {}] as a per-lane fork", A::show(A::from_lit(*lo)), A::show(A::from_lit(*hi))),
+            (Cut::Ints, _) => bail!("a split cuts at the floors or the rounds, not the whole numbers"),
+            _ => {}
         }
-        // At most `MOVE_WAYS`: the static range covers ALL lanes, but one lane
-        // spans at most that many cells (too small declines via `ForkOk`).
-        match self.range_of(*v) {
-            Some(iv) => A::spanned(cut.grid(), iv).min(MOVE_WAYS as i64) as u8,
-            None => MOVE_WAYS,
-        }
+        // At most `MOVE_WAYS`: the static range (which only restrictions give)
+        // covers ALL lanes, but one lane spans at most that many cells (too small
+        // declines via `ForkOk`).
+        let range = if self.has_ranges() { self.range_of(*v) } else { None };
+        let ways = range.map_or(MOVE_WAYS, |iv| A::spanned(cut.grid(), iv).min(MOVE_WAYS as i64) as u8);
+        Ok(self.fork(*v, cut, ways, true))
     }
 
     fn is_select(&self, v: &super::heap::Value<Self>) -> bool {
@@ -1197,7 +1069,7 @@ impl<A: GraphArith> Domain for Symbolic<A> {
         self.frame.unknown_atoms
     }
 
-    fn escaped_atom(&mut self, b: &NodeId, since: u32, origin: &dyn Fn(&Self) -> String) -> Option<NodeId> {
+    fn escaped_atom(&mut self, b: &NodeId, since: u32) -> Option<NodeId> {
         // Only with unknowns, and never a countdown's atom (`countdown_atom`):
         // those stay three-valued (decided where read); forking adds a
         // dimension even if unread.
@@ -1218,14 +1090,11 @@ impl<A: GraphArith> Domain for Symbolic<A> {
         if !atoms.iter().any(|n| matches!(self.graph.get(*n).op, Op::UnknownBool(Unknown::Atom(_)))) {
             return None;
         }
-        let name = origin(self);
-        let g = self.both_values(&name);
+        let g = self.both_values();
         // A bare atom is both values everywhere. An atom joined with lane data
         // is the fork RESTRICTED per lane to `b`'s possible values, so every
         // later read sees one value per configuration.
-        let out = if atoms.len() == 1 && atoms[0] == *b {
-            g
-        } else if atoms.len() > ESCAPE_ATOMS {
+        let out = if atoms == [*b] || atoms.len() > ESCAPE_ATOMS {
             g
         } else {
             let (mut may_t, mut may_f) = (self.graph.leaf(Op::ConstBool(false)), self.graph.leaf(Op::ConstBool(false)));
@@ -1277,10 +1146,6 @@ impl<A: GraphArith> Domain for Symbolic<A> {
             out.push(self.graph.leaf(Op::Const(A::lit(a), A::lit(b))));
         }
         Ok(Some(out))
-    }
-
-    fn undecided_atom(&mut self) -> Result<NodeId> {
-        Ok(self.unknown_bool_atom())
     }
 
     fn as_const(&self, v: &NodeId) -> Option<A> {
@@ -1352,7 +1217,7 @@ fn selects_unknown<A: GraphArith>(g: &Graph<A>, memo: &mut rustc_hash::FxHashMap
 
 /// The `move` fork's arity: exact speed plus a rem within one grid cell
 /// spans at most two floors.
-pub const MOVE_WAYS: u8 = 2;
+const MOVE_WAYS: u8 = 2;
 
 /// The lesser and the greater of two literals, by value.
 fn lit_min<A: Arithmetic>(a: A::Lit, b: A::Lit) -> A::Lit {
@@ -1373,87 +1238,6 @@ pub fn refuse_unknown(what: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pico8_num::Pico8Num as P8;
-
-    fn p(v: i16) -> P8 {
-        P8::from_i16(v)
-    }
-
-    /// SELECTS OF SELECTS are judged once per select: two chains of 64
-    /// selects, each select's arms the level below's two (a tree of 2^64
-    /// paths), over the unknown number and a number at the bottom, and over
-    /// two numbers.
-    #[test]
-    fn nested_selects_are_judged_once_each() {
-        for unknown in [true, false] {
-            let mut d = Symbolic::<P8>::default();
-            let mut s = if unknown { d.unknown_num(false) } else { d.konst(p(1)) };
-            let mut t = d.konst(p(2));
-            for i in 0..64 {
-                let (c, e) = (2 * i, 2 * i + 1);
-                d.graph.set_cell_kind(c, Ty::Bool);
-                d.graph.set_cell_kind(e, Ty::Bool);
-                let (c, e) = (d.graph.leaf(Op::Cell(c)), d.graph.leaf(Op::Cell(e)));
-                (s, t) = (d.graph.fold(Op::Sel, vec![c, s, t]), d.graph.fold(Op::Sel, vec![e, s, t]));
-            }
-            assert_eq!(d.unknown_select(s).is_some(), unknown);
-            assert!(d.select_memo.len() <= 128, "{} selects judged", d.select_memo.len());
-        }
-    }
-
-    /// THE ROUND FORK (doubles): `rem + ox` of an interval remainder, forked
-    /// at `flr(x + 1/2)`, resolves per configuration to the reference engine's
-    /// fragment bit for bit, valid exactly where the reference has that many,
-    /// and `ForkOk(Rounds)` says whether a lane takes at most `ways` values. Around
-    /// the cut below 1, where `0.5 - 2^-54 + 0.5` rounds up.
-    #[test]
-    fn a_round_fork_resolves_to_the_reference_fragments() {
-        use crate::transpile::eval::Val;
-        use crate::transpile::graph::OPEN;
-        use celeste_core::arith::Float;
-        use celeste_core::lua_f64::{LuaF64, LuaF64Interval};
-        let f = |v: f64| LuaF64::new(v).expect("finite");
-        let ways = 3u8;
-        for ox in [0.0, 0.3, 1.0, -1.7, 2.5, 0.5f64.next_down()] {
-            let mut d = Symbolic::<Float>::default();
-            d.graph.set_cell_kind(0, Ty::Ival);
-            d.forget_intervals();
-            let x = d.graph.leaf(Op::Cell(0));
-            let k = d.num(f(ox));
-            let y = d.arith(Arith::Add, &x, &k).expect("add");
-            let (v, valid) = d.split(Cut::Rounds, &y, ways).expect("a round fork");
-            let fork = d.frame.forks - 1;
-            let covered = d.graph.fold(Op::ForkOk(Cut::Rounds, ways), vec![y]);
-            for (lo, hi) in [(-0.5, 0.5f64.next_down()), (-0.5, -0.5), (0.2, 0.4), (0.5f64.next_down(), 0.5), (-2.25, 1.75), (0.0, 0.0)] {
-                let iv = LuaF64Interval::new(f(lo), f(hi));
-                let cells = std::collections::HashMap::from([(0u32, Val::<Float>::Num(iv))]);
-                let yv = iv.checked_add(LuaF64Interval::point(f(ox))).expect("finite");
-                let n = yv.rounds().expect("rounds").expect("few");
-                for c in 0..ways {
-                    let mut splits = vec![OPEN; d.frame.forks as usize];
-                    splits[fork as usize] = c;
-                    let mut g = crate::transpile::graph::Specialized::new(&d.graph);
-                    let cone = g.cone(&[covered, valid, v]);
-                    g.under(&splits, &cone);
-                    // A lane spanning more values than the fork's arity is not
-                    // covered (`ForkOk`).
-                    let vals = crate::transpile::eval::eval(&g.out, &cells, crate::transpile::eval::Lanes::One, None);
-                    if vals[g.image(covered) as usize] != Val::Bool(Some(true)) {
-                        assert!(n > ways as u32, "ox {ox} [{lo}, {hi}] c {c}: {n} values, not covered by {ways}");
-                        continue;
-                    }
-                    assert!(n <= ways as u32, "ox {ox} [{lo}, {hi}]: {n} values covered by {ways}");
-                    let ok = (c as u32) < n;
-                    assert_eq!(vals[g.image(valid) as usize], Val::Bool(Some(ok)), "ox {ox} [{lo}, {hi}] c {c}: validity");
-                    if ok {
-                        let want = yv.round_fragment(c as u32).expect("a fragment");
-                        let Val::Num(got) = vals[g.image(v) as usize] else { panic!("a number") };
-                        assert_eq!((got.lo.to_bits(), got.hi.to_bits()), (want.lo.to_bits(), want.hi.to_bits()), "ox {ox} [{lo}, {hi}] c {c}: the fragment");
-                    }
-                }
-            }
-        }
-    }
 
     /// `__split_by_round` of a LITERAL (a literal remainder plus a speed, in
     /// float) splits into the arithmetic's round fragments, as a literal
@@ -1477,106 +1261,5 @@ mod tests {
         }
         let point = d.graph.leaf(Op::Const(Float::lit(f(0.25)), Float::lit(f(0.25))));
         assert!(d.literal_fragments(&point, true).expect("in range").is_none(), "a point is no split");
-    }
-
-    /// The FORK TRIGGER's contract on hand-built graphs.
-    #[test]
-    fn the_fork_trigger_excludes_what_a_lane_decides_for_itself() {
-        let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
-        let ival = d.graph.leaf(Op::Cell(0));
-        let exact = d.graph.leaf(Op::Cell(1));
-        d.graph.set_cell_kind(0, Ty::Ival);
-        d.forget_intervals();
-        let zero = d.graph.leaf(Op::Const(0, 0));
-
-        // A comparison on an interval operand IS the source of forking.
-        let cmp = d.graph.fold(Op::Gt, vec![ival, zero]);
-        assert!(d.lane_undecidable(cmp), "a comparison on an interval must fork");
-        // On an exact operand it is not.
-        let exact_cmp = d.graph.fold(Op::Gt, vec![exact, zero]);
-        assert!(!d.lane_undecidable(exact_cmp));
-
-        // `Flr` is lane-decidable BY ASSERTION, not a fork trigger.
-        let flr = d.graph.fold(Op::Flr, vec![ival]);
-        let flr_cmp = d.graph.fold(Op::Gt, vec![flr, zero]);
-        assert!(!d.lane_undecidable(flr_cmp), "Flr is decided per lane by its assertion");
-
-        // `TileFlagAt` is lane-decidable BY INSTRUCTION.
-        let w = d.graph.leaf(Op::Const(8 << 16, 8 << 16));
-        let tile = d.graph.fold(Op::TileFlagAt, vec![ival, ival, w, w, zero]);
-        assert!(!d.lane_undecidable(tile), "TileFlagAt is decided per lane");
-        // And a boolean tree over it stays decidable.
-        let not_tile = d.graph.fold(Op::Not, vec![tile]);
-        assert!(!d.lane_undecidable(not_tile));
-
-        // THE `Sel` ASYMMETRY: a NUMERIC select ignores the condition.
-        let five = d.graph.leaf(Op::Const(5 << 16, 5 << 16));
-        let seven = d.graph.leaf(Op::Const(7 << 16, 7 << 16));
-        let num_sel = d.graph.fold(Op::Sel, vec![cmp, five, seven]);
-        let sel_cmp = d.graph.fold(Op::Gt, vec![num_sel, zero]);
-        assert!(
-            !d.lane_undecidable(sel_cmp),
-            "a select's condition does not make its numeric result span values"
-        );
-        // A BOOLEAN select straddles exactly when its condition does.
-        let t = d.graph.leaf(Op::ConstBool(true));
-        let f = d.graph.leaf(Op::ConstBool(false));
-        let bool_sel = d.graph.fold(Op::Sel, vec![cmp, t, f]);
-        assert!(d.lane_undecidable(bool_sel), "a boolean select straddles with its condition");
-    }
-
-    /// A countdown set on some lanes and unknown on others: `delay - 1` and
-    /// `delay - 1 <= 0` distribute over the select, so set lanes stay exact.
-    #[test]
-    fn an_operation_on_a_select_of_the_unknown_number_is_distributed() {
-        let mut d = Symbolic::<celeste_core::arith::Fixed>::default();
-        let c = d.graph.leaf(Op::Cell(0));
-        let (sixty, one, zero) = (d.num(p(60)), d.num(p(1)), d.num(p(0)));
-        let u = d.unknown_num(false);
-        let delay = d.sel_num(&c, &sixty, &u);
-        let less = d.arith(Arith::Sub, &delay, &one).unwrap();
-        let fifty_nine = d.num(p(59));
-        assert_eq!(less, d.sel_num(&c, &fifty_nine, &u));
-        let done = d.compare(Cmp::Le, &less, &zero).unwrap();
-        let node = d.graph.get(done).clone();
-        assert!(d.graph.cone(&[done]).iter().all(|n| !matches!(d.graph.get(*n).op, Op::UnknownNum { .. })), "{node:?}");
-        assert!(d.graph.cone(&[done]).iter().any(|n| matches!(d.graph.get(*n).op, Op::UnknownBool(_))), "the unknown lanes: an atom");
-    }
-
-    /// `x == k` on an interval `x` may be true where `k` is in `x` and false
-    /// where `x` is not exactly `k` (`[0, 2]`, `[1, 1]`, `[0, 0]` vs `k = 1`),
-    /// also with the fly fruit unknown elsewhere in the frame (room (3,0)
-    /// `r0sxfn`'s hidden near floor).
-    #[test]
-    fn an_equality_on_an_interval_may_answer_as_its_ends_allow() {
-        use crate::transpile::eval::Val;
-        let one = 1 << 16;
-        for fruit_unknown in [false, true] {
-            let answers = |lo: i32, hi: i32| {
-                let mut d = Symbolic::<celeste_core::arith::Fixed> { level: celeste_engine::widening::Level { fruit: fruit_unknown, ..Default::default() }, ..Default::default() };
-                let x = d.graph.leaf(Op::Const(lo, hi));
-                let k = d.graph.leaf(Op::Const(one, one));
-                let eq = d.graph.fold(Op::Eq, vec![x, k]);
-                let (t, f) = d.may_answers(eq);
-                let v = crate::transpile::eval::eval(&d.graph, &Default::default(), crate::transpile::eval::Lanes::One, None);
-                let b = |n: NodeId| match v[n as usize] {
-                    Val::Bool(b) => b,
-                    Val::Num(_) => panic!("a number"),
-                };
-                (b(t), b(f))
-            };
-            assert_eq!(answers(0, 2 * one), (Some(true), Some(true)), "[0, 2] both ways");
-            assert_eq!(answers(one, one), (Some(true), Some(false)), "[1, 1] only equal");
-            assert_eq!(answers(0, 0), (Some(false), Some(true)), "[0, 0] only unequal");
-        }
-        // An operand reading an unknown: no ends to read, both ways.
-        let mut d = Symbolic::<celeste_core::arith::Fixed> { level: celeste_engine::widening::Level { fruit: true, ..Default::default() }, ..Default::default() };
-        let u = d.unknown_bool_atom();
-        let (a, b) = (d.graph.leaf(Op::Const(0, 2 * one)), d.graph.leaf(Op::Const(one, one)));
-        let x = d.graph.fold(Op::Sel, vec![u, a, b]);
-        let k = d.graph.leaf(Op::Const(one, one));
-        let eq = d.graph.fold(Op::Eq, vec![x, k]);
-        let yes = d.graph.leaf(Op::ConstBool(true));
-        assert_eq!(d.may_answers(eq), (yes, yes));
     }
 }

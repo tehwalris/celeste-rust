@@ -405,11 +405,11 @@ impl<N: Arithmetic, D: Domain<A = N>> FromBlock<'_, N, D> {
     fn value(&mut self, v: AV<N>) -> Result<Value<D>> {
         Ok(match v {
             AV::Num(n) => Value::Num(self.d.num(n)),
-            AV::Ival(lo, hi) => Value::Num(self.d.range_num(lo, hi)?),
+            AV::Ival(lo, hi) => Value::Num(self.d.range_num(lo, hi)),
             // The whole range; a straddling comparison forks.
             AV::UNum => {
                 let (lo, hi) = N::bounds(N::unknown());
-                Value::Num(self.d.range_num(lo, hi)?)
+                Value::Num(self.d.range_num(lo, hi))
             }
             AV::Bool(b) => Value::Bool(self.d.boolean(b)),
             AV::UBool => Value::Bool(self.d.boolean(false)),
