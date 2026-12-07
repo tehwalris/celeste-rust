@@ -1,49 +1,56 @@
-//! THE KERNEL CACHE: a start room's kernel set kept as its recipes
-//! (`asm_kernel::Recipe`) and built code, so a process that needs a set
-//! another process already built loads it instead of tracing, lowering and
-//! building it again (most of a check tier's time is kernel builds).
+//! THE KERNEL CACHE: what a kernel build made, kept, so that nothing is
+//! traced or compiled twice. Three kinds of file, each named by a 128-bit hash
+//! of all it is a function of:
 //!
-//! An entry is keyed on everything the set is a function of, so a hit is
-//! the set this binary would build:
-//! - the sources a kernel is a function of, and the profile (`build.rs`: the
-//!   tracer's crate and those below it, lua/, cart/, the manifests; every
-//!   source file under the feature `full-kernel-key`);
-//! - the traced program's text (`trace::cart::sources`);
-//! - the run's settings (all of them but the thread count, the
-//!   diagnostics and level -1's horizon, which change no kernel) and the
-//!   level;
-//! - the toolchain: `llc`'s version and flags, `as`'s and `ld`'s versions
-//!   (`transpile::asm::toolchain`), and the C library's version.
+//! - A kernel's CODE (`.code`), by its CONTENT: the kernel's IR and the
+//!   toolchain (`transpile::asm::toolchain`: `llc`'s version and flags, `as`'s
+//!   and `ld`'s versions, how they are run). Whatever traced it - another
+//!   category, level or room, an edited tracer - the same IR is compiled
+//!   once.
+//! - A kernel's RECIPE (`.recipe`), by its own bytes.
+//! - A SET (`.set`), by everything its trace is a function of: its kernels'
+//!   recipes and code, by name, so a start room traced before is loaded
+//!   instead of walked. That is (`key`)
+//!   - the sources a kernel is a function of, and the profile (`build.rs`: the
+//!     tracer's crate and those below it, lua/, cart/, the manifests; every
+//!     source file under the feature `full-kernel-key`);
+//!   - the walk's START (`trace::start`): the traced program's code, the
+//!     start state, the room, the level and the region grid. The walk takes
+//!     it and no settings, so no other setting is in the key: 100% loads what
+//!     any% built;
+//!   - the arithmetic, the toolchain (a recipe records what its code's text
+//!     was) and the C library's version (the tracer folds its `sin`).
 //!
-//! An edit outside those sources hits; one inside misses (a search's levels and
-//! restarts and a check run's steps share the entries either way). An entry is
-//! `ROOT/k<FORMAT>/<key>/`: the key's text, the recipes, one shared object
-//! per kernel and a manifest of every file's hash, checked on load (a
-//! mismatch is a loud miss and a rebuild, never a use). Written to a
-//! process's own directory and renamed into place: of two processes storing
-//! one key, whichever rename wins is the entry. Past `CAP_BYTES` the least
-//! recently used entries go.
+//! An edit outside those sources hits; one inside misses the set, traces it,
+//! and compiles the kernels whose IR it changed. A file ends in the hash of
+//! its bytes, checked whenever it is read: a mismatch is a loud miss and a
+//! rebuild, never a use. It is written under a process's own name and renamed
+//! into place: of two processes storing one name, either's is the file. Past
+//! `CAP_BYTES` the least recently used go; a set one of whose files went is a
+//! miss.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{Context, Result};
 
-use celeste_tracer::recipe::Recipe;
 use super::KernelLanes;
+use celeste_tracer::recipe::Recipe;
+use celeste_tracer::trace::start::Start;
+use celeste_tracer::transpile::asm::{self, BuildSecs, Code};
 
-/// The entries' format: a change of `Recipe` or of this layout bumps it.
-pub(crate) const KERNEL_CACHE_FORMAT: u32 = 6;
+/// The files' format: a change of `Recipe` or of a file's layout bumps it.
+pub(crate) const KERNEL_CACHE_FORMAT: u32 = 7;
 
-/// The entries' total size past which the least recently used go: room
-/// for many big sets (an object room's is 1.3 GB; at 4 GB, processes evicted
-/// each other into 3-minute rebuilds).
+/// The files' total size past which the least recently used go: room for
+/// many big sets (an object room's is 1.3 GB; at 4 GB, processes evicted each
+/// other into 3-minute rebuilds).
 const CAP_BYTES: u64 = 64 << 30;
 
 /// The sources' and the profile's fingerprint (`build.rs`).
 pub(crate) const SOURCES: &str = env!("KERNEL_SOURCES");
 
-/// Where the entries live.
+/// Where the files live.
 pub(crate) struct Store {
     dir: PathBuf,
 }
@@ -54,56 +61,53 @@ impl Default for Store {
     }
 }
 
-/// An entry's key: its name (a hash) and what it hashes, as text.
+/// A set's key: its name and what it hashes, as text.
 pub(crate) struct Key {
     pub(crate) name: String,
     text: String,
 }
 
-/// A kernel set as an entry holds it: per kernel its recipe and code.
-pub(crate) type Entry<N> = Vec<(Recipe<N>, Vec<u8>)>;
+/// A kernel of a set: its recipe's and its code's names, and the recipe's
+/// bytes (the work of loading it).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Stored {
+    recipe: String,
+    code: String,
+    pub(crate) bytes: u64,
+}
 
-/// The 64-bit hash of `x` (the std's SipHash: the fingerprints of one build
-/// only need agree with themselves).
+/// The 64-bit hash of `x` (the std's SipHash: a std that hashed otherwise
+/// would only miss).
 fn hash64(x: impl Hash) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     x.hash(&mut h);
     h.finish()
 }
 
-/// The kernels' toolchain and the C library's version, read once.
-fn toolchain() -> &'static str {
-    static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        // SAFETY: glibc returns a static NUL-terminated string.
-        let glibc = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }.to_string_lossy().into_owned();
-        format!("{}, glibc {glibc}", crate::transpile::asm::toolchain())
-    })
+/// The name of what `x` determines: 128 bits of its hash.
+fn name_of(x: impl Hash) -> String {
+    format!("{:016x}{:016x}", hash64((1u8, &x)), hash64((2u8, &x)))
 }
 
-/// `run`'s kernel set, in `N`'s arithmetic: its key.
-pub(crate) fn key<N: KernelLanes>(run: &crate::settings::Run) -> Result<Key> {
-    let (level, s) = (run.level, &*run.settings);
-    // The settings but those that change no kernel: the threads, the
-    // diagnostics and level -1 (a filter on the forward's rows: a search
-    // with it loads the set one without it stored).
-    let settings = crate::settings::Settings { threads: None, phases: false, level_minus_one: None, ..s.clone() };
-    let program = crate::trace::cart::program(s)?;
-    let program = program.code + &program.start;
+/// The C library's version.
+fn glibc() -> String {
+    // SAFETY: glibc returns a static NUL-terminated string.
+    unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }.to_string_lossy().into_owned()
+}
+
+/// The key of the set traced from `start`, in `N`'s arithmetic.
+pub(crate) fn key<N: KernelLanes>(start: &Start<N>) -> Result<Key> {
+    let content = bincode::serialize(&start.content())?;
     let text = format!(
-        "kernel cache format {KERNEL_CACHE_FORMAT}\nsources {SOURCES}, debug assertions {}\n{}\narithmetic {}, level {level}\nsettings {settings:?}\nprogram {:016x} ({} bytes)\n",
+        "kernel cache format {KERNEL_CACHE_FORMAT}\nsources {SOURCES}, debug assertions {}\n{}, glibc {}\narithmetic {}\n{start}, {:016x} ({} bytes)\n",
         cfg!(debug_assertions),
-        toolchain(),
+        asm::toolchain(),
+        glibc(),
         N::NAME,
-        hash64(&program),
-        program.len()
+        hash64(&content),
+        content.len()
     );
-    Ok(Key { name: format!("{:016x}{:016x}", hash64((1u8, &text, &program)), hash64((2u8, &text, &program))), text })
-}
-
-/// A file's manifest line: its name, size and hash.
-fn manifest_line(name: &str, bytes: &[u8]) -> String {
-    format!("{name} {} {:016x}\n", bytes.len(), hash64(bytes))
+    Ok(Key { name: name_of((&text, &content)), text })
 }
 
 impl Store {
@@ -111,217 +115,286 @@ impl Store {
         Store { dir: root.join(format!("k{KERNEL_CACHE_FORMAT}")) }
     }
 
-    /// The kernel set of `key`, if one is stored and whole (`get`, on
-    /// `threads` workers).
-    pub(crate) fn load<N: KernelLanes>(&self, key: &Key, threads: usize) -> Result<Option<Entry<N>>> {
-        let Some(mut files) = self.get(&key.name, key, threads)? else { return Ok(None) };
-        let parsed = (|| -> Result<Entry<N>> {
-            let recipes: Vec<Recipe<N>> = bincode::deserialize(&files.remove("recipes.bin").context("no recipes.bin")?).context("the recipes")?;
-            let entry = recipes.into_iter().enumerate().map(|(i, r)| Ok((r, files.remove(&format!("k{i}.so")).with_context(|| format!("no k{i}.so"))?))).collect::<Result<Entry<N>>>()?;
-            ensure!(files.is_empty(), "files past the kernels: {:?}", files.keys().collect::<Vec<_>>());
-            Ok(entry)
-        })();
-        match parsed {
-            Ok(entry) => Ok(Some(entry)),
-            Err(e) => {
-                self.damaged(&key.name, &e);
-                Ok(None)
-            }
+    /// The CODE of the IR `ll`, and its name: the stored one, or built (its
+    /// scratch files named by `tag`) and stored, and then what that took.
+    pub(crate) fn code(&self, ll: &str, tag: &str) -> Result<(String, Code, Option<BuildSecs>)> {
+        let name = name_of((asm::toolchain(), ll));
+        if let Some(code) = self.stored_code(&name)? {
+            return Ok((name, code, None));
+        }
+        let (code, secs) = asm::build(ll, tag)?;
+        let Code { so, text_digest, frame_bytes } = &code;
+        self.write(&format!("{name}.code"), &[&so[..], &text_digest.to_le_bytes(), &frame_bytes.to_le_bytes()].concat())?;
+        Ok((name, code, Some(secs)))
+    }
+
+    fn stored_code(&self, name: &str) -> Result<Option<Code>> {
+        let Some(mut so) = self.read(&format!("{name}.code"))? else { return Ok(None) };
+        let frame = so.split_off(so.len() - 4);
+        let digest = so.split_off(so.len() - 8);
+        Ok(Some(Code { so, text_digest: u64::from_le_bytes(digest.try_into().expect("8 bytes")), frame_bytes: u32::from_le_bytes(frame.try_into().expect("4 bytes")) }))
+    }
+
+    /// Store `recipe`, its code the stored `code`: the set's record of them.
+    pub(crate) fn recipe<N: KernelLanes>(&self, recipe: &Recipe<N>, code: String) -> Result<Stored> {
+        let bytes = bincode::serialize(recipe)?;
+        let name = name_of(&bytes);
+        let file = format!("{name}.recipe");
+        if !self.used(&file) {
+            self.write(&file, &bytes)?;
+        }
+        Ok(Stored { recipe: name, code, bytes: bytes.len() as u64 })
+    }
+
+    /// Store `key`'s set, its kernels stored before it; then evict past the cap.
+    pub(crate) fn store(&self, key: &Key, kernels: &[Stored]) -> Result<()> {
+        self.write(&format!("{}.set", key.name), &bincode::serialize(&(&key.text, kernels))?)?;
+        self.evict(CAP_BYTES)
+    }
+
+    /// `key`'s set, if one is stored.
+    pub(crate) fn load(&self, key: &Key) -> Result<Option<Vec<Stored>>> {
+        let file = format!("{}.set", key.name);
+        let Some(bytes) = self.read(&file)? else { return Ok(None) };
+        match bincode::deserialize::<(String, Vec<Stored>)>(&bytes) {
+            Ok((text, kernels)) if text == key.text => Ok(Some(kernels)),
+            _ => Ok(self.damaged(&file)),
         }
     }
 
-    /// Store `entry` as `key`'s (`put`).
-    pub(crate) fn store<N: KernelLanes>(&self, key: &Key, entry: &[(&Recipe<N>, &[u8])]) -> Result<()> {
-        let recipes: Vec<&Recipe<N>> = entry.iter().map(|(r, _)| *r).collect();
-        let mut files = vec![("recipes.bin".to_string(), bincode::serialize(&recipes)?)];
-        files.extend(entry.iter().enumerate().map(|(i, (_, so))| (format!("k{i}.so"), so.to_vec())));
-        self.put(&key.name, key, &files)
-    }
-
-    /// The files of the entry named `name`, stored under `key`, by name:
-    /// `None` unless it is stored and whole. A damaged entry (a file missing or not its
-    /// manifest's, another key) is said, removed, and a miss.
-    fn get(&self, name: &str, key: &Key, threads: usize) -> Result<Option<std::collections::BTreeMap<String, Vec<u8>>>> {
-        let dir = self.dir.join(name);
-        if !dir.exists() {
-            return Ok(None);
-        }
-        match read_entry(&dir, key, threads) {
-            Ok(files) => {
-                // Recently used (the eviction's order).
-                let _ = std::fs::File::options().write(true).open(dir.join("used")).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-                Ok(Some(files))
-            }
-            Err(e) => {
-                self.damaged(name, &e);
-                Ok(None)
-            }
+    /// A kernel of a stored set (`None`: a file of it is gone).
+    pub(crate) fn kernel<N: KernelLanes>(&self, k: &Stored) -> Result<Option<(Recipe<N>, Code)>> {
+        let file = format!("{}.recipe", k.recipe);
+        let (Some(recipe), Some(code)) = (self.read(&file)?, self.stored_code(&k.code)?) else { return Ok(None) };
+        match bincode::deserialize::<Recipe<N>>(&recipe) {
+            Ok(recipe) if recipe.compiled.text_digest == code.text_digest => Ok(Some((recipe, code))),
+            _ => Ok(self.damaged(&file)),
         }
     }
 
-    /// Store `files` as the entry `name` under `key` (unless another
-    /// process just did), then evict past the cap.
-    fn put(&self, name: &str, key: &Key, files: &[(String, Vec<u8>)]) -> Result<()> {
+    /// The bytes stored as `file`, used now; `None` where none are, or
+    /// damaged ones (said and removed).
+    fn read(&self, file: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.dir.join(file);
+        let mut bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| path.display().to_string()),
+        };
+        let hash = bytes.split_off(bytes.len().saturating_sub(8));
+        if hash != hash64(&bytes).to_le_bytes() {
+            return Ok(self.damaged(file));
+        }
+        self.used(file);
+        Ok(Some(bytes))
+    }
+
+    /// `file` marked used now (the eviction's order): is there one?
+    fn used(&self, file: &str) -> bool {
+        std::fs::File::options().write(true).open(self.dir.join(file)).and_then(|f| f.set_modified(std::time::SystemTime::now())).is_ok()
+    }
+
+    /// Store `bytes` as `file`.
+    fn write(&self, file: &str, bytes: &[u8]) -> Result<()> {
+        use std::io::Write;
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::fs::create_dir_all(&self.dir).with_context(|| format!("creating {}", self.dir.display()))?;
-        let tmp = self.dir.join(format!(".{name}.{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir(&tmp)?;
-        let mut manifest = String::new();
-        for (f, bytes) in std::iter::once(("key.txt", key.text.as_bytes())).chain(files.iter().map(|(f, b)| (f.as_str(), b.as_slice()))) {
-            ensure!(!["manifest.txt", "used"].contains(&f), "a cache entry's file named {f}");
-            std::fs::write(tmp.join(f), bytes)?;
-            manifest.push_str(&manifest_line(f, bytes));
-        }
-        std::fs::write(tmp.join("manifest.txt"), manifest)?;
-        std::fs::write(tmp.join("used"), b"")?;
-        // Whichever process's rename wins is the entry.
-        if std::fs::rename(&tmp, self.dir.join(name)).is_err() {
-            std::fs::remove_dir_all(&tmp)?;
-        }
-        self.evict(name)
+        let tmp = self.dir.join(format!(".{file}.{}.{n}", std::process::id()));
+        let mut f = std::fs::File::create(&tmp).with_context(|| tmp.display().to_string())?;
+        f.write_all(bytes)?;
+        f.write_all(&hash64(bytes).to_le_bytes())?;
+        Ok(std::fs::rename(&tmp, self.dir.join(file))?)
     }
 
-    /// A damaged entry, said and removed.
-    fn damaged(&self, name: &str, e: &anyhow::Error) {
-        let dir = self.dir.join(name);
-        eprintln!("[asm build] kernel cache entry {} is DAMAGED, rebuilt: {e:#}", dir.display());
-        let _ = std::fs::remove_dir_all(&dir);
+    /// A damaged file, said and removed: none is stored.
+    fn damaged<T>(&self, file: &str) -> Option<T> {
+        let path = self.dir.join(file);
+        eprintln!("[asm build] the kernel cache's {} is DAMAGED: removed, rebuilt", path.display());
+        let _ = std::fs::remove_file(&path);
+        None
     }
 
-    /// The least recently used entries removed until the rest fit the cap
-    /// (never `keep`).
-    fn evict(&self, keep: &str) -> Result<()> {
-        let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    /// The least recently used files removed until the rest fit `cap` bytes.
+    fn evict(&self, cap: u64) -> Result<()> {
+        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
         for e in std::fs::read_dir(&self.dir)?.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || name == keep || !p.is_dir() {
-                continue;
-            }
-            let used = std::fs::metadata(p.join("used")).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-            let size = std::fs::read_dir(&p)?.flatten().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum();
-            entries.push((used, size, p));
+            // (Another process may remove it meanwhile.)
+            let Ok(m) = e.metadata() else { continue };
+            files.push((m.modified()?, m.len(), e.path()));
         }
-        let kept = std::fs::read_dir(self.dir.join(keep)).map(|d| d.flatten().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
-        let mut total: u64 = kept + entries.iter().map(|e| e.1).sum::<u64>();
-        entries.sort();
-        for (_, size, p) in entries {
-            if total <= CAP_BYTES {
+        files.sort();
+        let mut total: u64 = files.iter().map(|f| f.1).sum();
+        for (_, size, path) in files {
+            if total <= cap {
                 break;
             }
-            let _ = std::fs::remove_dir_all(&p);
+            let _ = std::fs::remove_file(&path);
             total -= size;
         }
         Ok(())
     }
 }
 
-/// An entry's files but its key, by name: every file its manifest lists,
-/// each checked against its line, the key against `key`'s. The files read
-/// and hashed on `threads` workers (a big set's entry holds ~1000 kernels,
-/// 1.3 GB).
-fn read_entry(dir: &Path, key: &Key, threads: usize) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
-    let manifest = std::fs::read_to_string(dir.join("manifest.txt")).context("the manifest")?;
-    let lines: Vec<&str> = manifest.lines().collect();
-    let read = crate::par::Pool::new(threads).map(lines.len(), |k| {
-        let l = lines[k];
-        let name = l.split(' ').next().unwrap_or_default();
-        let bytes = std::fs::read(dir.join(name)).with_context(|| name.to_string())?;
-        ensure!(manifest_line(name, &bytes) == format!("{l}\n"), "{name} is not the manifest's ({l})");
-        Ok((name.to_string(), bytes))
-    })?;
-    let mut files = std::collections::BTreeMap::new();
-    for (name, bytes) in read {
-        ensure!(!files.contains_key(&name), "the manifest lists {name} twice");
-        files.insert(name, bytes);
-    }
-    ensure!(files.remove("key.txt").ok_or_else(|| anyhow!("no key.txt"))? == key.text.as_bytes(), "the stored key is not this one");
-    Ok(files)
-}
-
 #[cfg(test)]
 mod tests {
     use celeste_core::lua_f64::LuaF64;
     use celeste_core::pico8_num::Pico8Num;
+    use celeste_tracer::trace::start::Start;
 
+    use super::{KernelLanes, Store};
     use crate::abstraction::Level;
     use crate::settings::{Category, Run, Settings};
 
-    /// A MISS FOR EVERY INPUT CHANGED: the key moves with each setting that
-    /// shapes a kernel set (and with the arithmetic and the level), not
-    /// with the thread count, a diagnostic or level -1; it names the sources'
-    /// fingerprint and the toolchain.
-    #[test]
-    fn a_kernel_cache_key_moves_with_every_input() {
-        let level = Level::parse("r0sx").expect("level");
-        let base = Settings::default();
-        let k = |s: &Settings, l: Level| super::key::<Pico8Num>(&Run::new(s, l)).expect("key").name;
-        let at = k(&base, level);
-        assert_eq!(at, k(&Settings { threads: Some(3), ..base.clone() }, level), "the threads change no kernel");
-        assert_eq!(at, k(&Settings { phases: true, ..base.clone() }, level), "--phases changes no kernel");
-        assert_eq!(at, k(&Settings { level_minus_one: Some(94), ..base.clone() }, level), "level -1 changes no kernel");
-        let changed: Vec<(&str, Settings)> = vec![
-            ("room", Settings { room: (4, 2), ..base.clone() }),
-            ("region", Settings { region: Some((8, 6)), ..base.clone() }),
-            ("split frame", Settings { split_frame: true, ..base.clone() }),
-            ("category", Settings { category: Category::Hundred, ..base.clone() }),
-            ("loading jank", Settings { loading_jank: Some(1), ..base.clone() }),
-            ("balloon seeds", Settings { balloon_seeds: Some("0".to_string()), ..base.clone() }),
-            ("win", Settings { win_at: Some((9, 9, 101, 101)), ..base.clone() }),
-        ];
-        for (what, s) in &changed {
-            assert_ne!(at, k(s, level), "{what}: the key did not move");
+    /// A store of a test's own, removed when dropped.
+    struct Scratch {
+        store: Store,
+        _dir: crate::storage::bench::Scratch,
+    }
+
+    impl Scratch {
+        fn new(what: &str) -> Scratch {
+            let dir = crate::storage::bench::Scratch::new(&format!("kernels-{what}")).expect("a scratch dir");
+            Scratch { store: Store::at(dir.path()), _dir: dir }
         }
-        assert_ne!(at, k(&base, Level::parse("r0sxn").expect("level")), "the level");
-        assert_ne!(at, super::key::<LuaF64>(&Run::new(&base, level)).expect("key").name, "the arithmetic");
-        let text = super::key::<Pico8Num>(&Run::new(&base, level)).expect("key").text;
+
+        /// Its files' names and bytes, in order.
+        fn files(&self) -> Vec<(String, Vec<u8>)> {
+            let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(&self.store.dir).expect("the store").flatten().map(|f| (f.file_name().to_string_lossy().into_owned(), std::fs::read(f.path()).expect("read"))).collect();
+            files.sort();
+            files
+        }
+
+        /// One byte of `file` flipped.
+        fn damage(&self, file: &str) {
+            let path = self.store.dir.join(file);
+            let mut bytes = std::fs::read(&path).expect("read");
+            bytes[100] ^= 1;
+            std::fs::write(&path, bytes).expect("write");
+        }
+    }
+
+    fn key<N: KernelLanes>(s: &Settings, level: &str) -> super::Key {
+        super::key::<N>(&Start::of(&Run::new(s, Level::parse(level).expect("level"))).expect("the start")).expect("key")
+    }
+
+    /// A SET'S KEY MOVES WITH WHAT ITS TRACE READS, and with no other setting:
+    /// room (3,0) as any% searches it, against every setting changed. (That
+    /// the trace reads nothing else, the compiler checks: it takes a `Start`.)
+    #[test]
+    fn a_sets_key_moves_with_what_its_trace_reads() {
+        let base = Settings { room: (3, 0), loading_jank: Some(4), ..Default::default() };
+        let at = key::<Pico8Num>(&base, "r0sx");
+        let same: Vec<(&str, Settings)> = vec![
+            ("the threads", Settings { threads: Some(3), ..base.clone() }),
+            ("a diagnostic", Settings { phases: true, ..base.clone() }),
+            ("level -1", Settings { level_minus_one: Some(94), ..base.clone() }),
+            ("the concrete seeds", Settings { concrete_balloon_seeds: Some("0".to_string()), ..base.clone() }),
+            ("what wins the room", Settings { category: Category::Hundred, ..base.clone() }),
+            ("a synthetic win", Settings { win_at: Some((9, 9, 101, 101)), ..base.clone() }),
+            ("100%'s loading frame, which updates a fall floor more", Settings { category: Category::Hundred, loading_jank: Some(3), ..base.clone() }),
+        ];
+        for (what, s) in &same {
+            assert_eq!(at.name, key::<Pico8Num>(s, "r0sx").name, "{what} changes no kernel");
+        }
+        let moved: Vec<(&str, Settings)> = vec![
+            ("the room", Settings { room: (4, 2), ..base.clone() }),
+            ("the region grid", Settings { region: Some((8, 6)), ..base.clone() }),
+            ("the split frame", Settings { split_frame: true, ..base.clone() }),
+            ("no diagonal dashes", Settings { category: Category::Nodiag, ..base.clone() }),
+            ("a loading frame that updates the spawn", Settings { loading_jank: Some(1), ..base.clone() }),
+            ("the balloons' seeds", Settings { balloon_seeds: Some("0".to_string()), ..base.clone() }),
+        ];
+        for (what, s) in &moved {
+            assert_ne!(at.name, key::<Pico8Num>(s, "r0sx").name, "{what}: the key did not move");
+        }
+        assert_ne!(at.name, key::<Pico8Num>(&base, "r0sxn").name, "the level");
+        assert_ne!(at.name, key::<LuaF64>(&base, "r0sx").name, "the arithmetic");
+        let text = at.text;
         assert!(text.contains(super::SOURCES) && text.contains("LLVM version") && text.contains("-mattr=") && text.contains("glibc "), "{text}");
     }
 
-    /// CACHED = FRESH: per case, two fresh builds store the same entry
-    /// (recipes and code, byte for byte) and a third build loads it: the
-    /// same kernel text and the same KEY LAYOUTS. Room (1,0) r0sx, and room
-    /// (6,0) r0sxf split, whose ten platforms are one joint field
-    /// (`shape::JOINT`). A damaged entry is a miss, rebuilt.
+    /// ONE IR IS COMPILED ONCE, whoever asks; another IR is other code. A
+    /// damaged file is not used: it is compiled again.
     #[test]
-    #[ignore = "slow, ./check.sh t2 runs it: three builds each of room (1,0)'s and room (6,0)'s kernels, ~60 s"]
+    fn one_ir_is_compiled_once() {
+        let scratch = Scratch::new("code");
+        let store = &scratch.store;
+        let ir = |ret: &str| format!("source_filename = \"kernel\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\ndefine i32 @kernel() {{\n  ret i32 {ret}\n}}\n");
+        let (name, code, secs) = store.code(&ir("1"), "a").expect("built");
+        assert!(secs.is_some() && code.so.starts_with(b"\x7fELF"));
+        let (again, cached, secs) = store.code(&ir("1"), "b").expect("cached");
+        assert!(secs.is_none(), "the same IR was compiled twice");
+        assert!((&again, &cached.so, cached.text_digest, cached.frame_bytes) == (&name, &code.so, code.text_digest, code.frame_bytes));
+        let (other, _, secs) = store.code(&ir("2"), "a").expect("built");
+        assert!(secs.is_some() && other != name, "another IR");
+        scratch.damage(&format!("{name}.code"));
+        let (_, rebuilt, secs) = store.code(&ir("1"), "a").expect("rebuilt");
+        assert!(secs.is_some() && rebuilt.so == code.so, "a damaged file was used");
+        assert!(store.code(&ir("1"), "a").expect("cached").2.is_none());
+    }
+
+    /// PAST THE CAP THE LEAST RECENTLY USED FILES GO, whatever they are.
+    #[test]
+    fn past_the_cap_the_least_recently_used_files_go() {
+        let scratch = Scratch::new("evict");
+        let store = &scratch.store;
+        let names = || scratch.files().into_iter().map(|f| f.0).collect::<Vec<_>>();
+        for f in ["a.set", "b.code", "c.recipe", ".d.code.1.0"] {
+            store.write(f, &[0; 92]).expect("write");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        store.evict(400).expect("evict");
+        assert_eq!(names().len(), 4, "they fit");
+        assert!(store.read("a.set").expect("read").is_some_and(|b| b == [0; 92]));
+        store.evict(399).expect("evict");
+        assert_eq!(names(), [".d.code.1.0", "a.set", "c.recipe"], "the least recently used one went");
+        store.evict(100).expect("evict");
+        assert_eq!(names(), ["a.set"], "the last one used stays");
+    }
+
+    /// CACHED = FRESH: per case, two fresh builds store the same files
+    /// (recipes and code, byte for byte); a build after them loads the set; one
+    /// whose set is gone traces it again and compiles nothing; one that finds
+    /// a kernel's code damaged compiles that kernel. Each has the same kernel
+    /// text and the same KEY LAYOUTS. Room (1,0) r0sx, and room (6,0) r0sxf
+    /// split, whose ten platforms are one joint field (`shape::JOINT`).
+    #[test]
+    #[ignore = "slow, ./check.sh t2 runs it: room (1,0)'s kernels traced four times, room (6,0)'s three times, ~60 s"]
     fn a_cached_kernel_set_is_the_fresh_one() {
         use super::super::asm_kernel::Registry;
         let cases = [("r0sx", Settings::default()), ("r0sxf", Settings { room: (6, 0), split_frame: true, ..Settings::default() })];
         for (case, (level, s)) in cases.iter().enumerate() {
             let run = Run::new(s, Level::parse(level).expect("level"));
-            let roots: Vec<std::path::PathBuf> = (0..2).map(|i| std::env::temp_dir().join(format!("celeste-kernel-cache-{}-{case}-{i}", std::process::id()))).collect();
-            for r in &roots {
-                let _ = std::fs::remove_dir_all(r);
-            }
-            let stores: Vec<super::Store> = roots.iter().map(|r| super::Store::at(r)).collect();
-            let key = super::key::<Pico8Num>(&run).expect("key");
-            let entry = |i: usize| -> Vec<(String, Vec<u8>)> {
-                let dir = stores[i].dir.join(&key.name);
-                let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir).expect("the entry").flatten().map(|f| (f.file_name().to_string_lossy().into_owned(), std::fs::read(f.path()).expect("read"))).collect();
-                files.sort();
-                files
+            let set = format!("{}.set", key::<Pico8Num>(s, level).name);
+            let stores = [0, 1].map(|i| Scratch::new(&format!("set-{case}-{i}")));
+            let build = |i: usize| Registry::<Pico8Num>::build_with(&run, Some(&stores[i].store)).expect("a build");
+            let fresh = [0, 1].map(build);
+            let files = stores[0].files();
+            assert!(files == stores[1].files(), "room {:?}: two fresh builds store the same files", s.room);
+            let n = fresh[0].len() as u64;
+            assert!(files.iter().any(|f| f.0 == set) && fresh[0].set().compiled > 0 && !fresh[0].set().hit, "a fresh build traces and compiles its set");
+            let is_the_fresh_one = |what: &str, r: &Registry<Pico8Num>| {
+                assert_eq!(r.text_digest(), fresh[0].text_digest(), "room {:?}, {what}: the kernels are the fresh ones", s.room);
+                assert!(r.key_layouts() == fresh[0].key_layouts(), "room {:?}, {what}: the key layouts are the fresh ones'", s.room);
+                assert!(stores[0].files() == files, "room {:?}, {what}: the store is the fresh build's", s.room);
             };
-            let fresh: Vec<Registry<Pico8Num>> = stores.iter().map(|st| Registry::build_with(&run, Some(st)).expect("a fresh build")).collect();
-            assert_eq!(entry(0), entry(1), "room {:?}: two fresh builds store the same entry", s.room);
-            assert!(entry(0).iter().filter(|(n, _)| n.ends_with(".so")).count() == fresh[0].len(), "an entry holds every kernel's code");
-            let cached = Registry::<Pico8Num>::build_with(&run, Some(&stores[0])).expect("a cached build");
-            assert_eq!(cached.text_digest(), fresh[0].text_digest(), "room {:?}: the cached kernels are the fresh ones", s.room);
+            let cached = build(0);
+            assert!(cached.set().hit && cached.set().kernels == n);
+            is_the_fresh_one("cached", &cached);
             let layouts = cached.key_layouts();
-            assert!(layouts == fresh[0].key_layouts(), "room {:?}: the cached kernels' key layouts are the fresh ones'", s.room);
             let joint = layouts.iter().filter(|l| l.1.iter().any(|(r, _)| !r.joint.is_empty())).count();
             assert_eq!(joint > 0, s.room == (6, 0), "room {:?}: {joint} of {} kernels key a joint field", s.room, layouts.len());
+            std::fs::remove_file(stores[0].store.dir.join(&set)).expect("the set");
+            let traced = build(0);
+            assert!(!traced.set().hit && traced.set().compiled == 0, "the code of every kernel is cached by its IR");
+            is_the_fresh_one("traced again", &traced);
             if case == 0 {
-                // A damaged entry is a miss: rebuilt and stored again.
-                let so = stores[0].dir.join(&key.name).join("k0.so");
-                let mut bytes = std::fs::read(&so).expect("k0.so");
-                bytes[100] ^= 1;
-                std::fs::write(&so, bytes).expect("write");
-                assert!(stores[0].load::<Pico8Num>(&key, 4).expect("load").is_none(), "a damaged entry is not used");
-                assert!(!stores[0].dir.join(&key.name).exists(), "a damaged entry is removed");
-            }
-            for r in &roots {
-                let _ = std::fs::remove_dir_all(r);
+                let code = &files.iter().find(|f| f.0.ends_with(".code")).expect("a kernel's code").0;
+                stores[0].damage(code);
+                let rebuilt = build(0);
+                assert!(!rebuilt.set().hit && rebuilt.set().compiled == 1, "a damaged file is compiled again");
+                is_the_fresh_one("rebuilt", &rebuilt);
             }
         }
     }

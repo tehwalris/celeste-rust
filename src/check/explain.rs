@@ -58,8 +58,8 @@ fn rebuilt_explains<N: KernelLanes>(run: &Run, row: &Rt2<N>, key: (u64, Option<c
     let r = &refs[si].1;
     let (fused, bodies) = (&r.lowered.fused, &r.lowered.bodies);
     let (flat_roots, _) = celeste_tracer::recipe::root_slots(bodies);
-    let sym = celeste_tracer::recipe::kernel_sym(key.0, si);
-    let (compiled, _, _) = crate::transpile::asm::compile_and_load(fused, &flat_roots, &sym)?;
+    let sym = celeste_tracer::recipe::kernel_name(key.0, si);
+    let (compiled, _) = crate::transpile::asm::compile_and_load(fused, &flat_roots, crate::transpile::asm::SYM)?;
     anyhow::ensure!(compiled.text_digest == digest, "{sym}: the rebuilt kernel's text ({:016x}) is not the running one's ({digest:016x})", compiled.text_digest);
     let mut cells: HashMap<u32, Val<N>> = HashMap::new();
     for &c in &compiled.input_cells {

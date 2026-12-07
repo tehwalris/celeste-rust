@@ -128,8 +128,7 @@ Against the forks' table it replaced (`git show 12d621bc` has the study):
 - the build, 16 workers: the walk 2-11 s, the ranges 0.07-1.0 s, the
   reach 0.03-0.13 s - (2,0) 2.5 s, 100% (4,1) 5.6 s, 100% (5,3) 7.1 s,
   (6,1) split 13.7 s, against the forks' table's 11, 120, 120 and 28 s;
-  read from its cache (keyed as the kernels are: a kernel set's hit is the
-  table's) 0.1 s;
+  read from its cache 0.1 s;
 - the searches its fixtures come from, the forks' table against this one:
   100% (6,2) h94 (arc bounds 89, 93; first wins 89, 93; optimum 93), any%
   (4,2) h71 (bound 71, first win 70, optimum 71) and its float twin

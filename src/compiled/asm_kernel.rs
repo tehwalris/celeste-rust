@@ -13,10 +13,10 @@ use celeste_core::arith::Arithmetic;
 use celeste_engine::exact::Code;
 use celeste_engine::shape::{KeyRole, Layout};
 use celeste_engine::runtime2::{Col, ColRepr, Rt2, Template, AV};
-use celeste_tracer::recipe::{kernel_sym, root_slots, Recipe};
+use celeste_tracer::recipe::{kernel_name, root_slots, Recipe};
 
 use crate::storage::stats::S;
-use crate::transpile::asm::{AsmCtx, CollisionEnv, Compiled, Loaded};
+use crate::transpile::asm::{AsmCtx, CollisionEnv, Compiled, Loaded, SYM};
 use celeste_core::room::Room;
 use crate::transpile::graph::Ty;
 
@@ -222,7 +222,7 @@ impl<N: KernelLanes> AsmKernel<N> {
         assert!(
             frame + KERNEL_STACK_MARGIN <= stack,
             "kernel {}: its {:.1} MB stack frame does not fit this thread's {:.1} MB stack (a kernel thread needs `set_thread_stack` and a larger `stack_size`)",
-            self.compiled.sym,
+            self.compiled.name,
             frame as f64 / 1048576.0,
             stack as f64 / 1048576.0
         );
@@ -604,7 +604,7 @@ fn read_zb_may<N: KernelLanes>(buf: &[u8], half: usize, off: usize) -> u16 {
 /// The start room's assembled kernels for one level.
 pub struct Registry<N: KernelLanes> {
     /// One kernel per reached (shape, region); a missing key is a coverage gap.
-    kernels: HashMap<(u64, Option<Region>), AsmKernel<N>>,
+    kernels: Set<N>,
     /// The region grid the set was built on.
     grid: Option<crate::trace::walk::RegionGrid>,
     /// Its start-up's walls: a build's, or a cache hit's load.
@@ -695,66 +695,75 @@ impl<N: KernelLanes> Registry<N> {
     /// through the kernel cache `store` (none: build).
     pub(crate) fn build_with(run: &crate::settings::Run, store: Option<&super::cache::Store>) -> Result<Registry<N>> {
         let t0 = std::time::Instant::now();
-        let key = store.map(|_| super::cache::key::<N>(run)).transpose()?;
-        let room = run.room();
+        let (room, threads) = (run.room(), run.settings.threads());
+        let start = N::start(run).context("the start of the ASM kernels' walk")?;
+        let key = store.map(|_| super::cache::key(&start)).transpose()?;
+        let registry = |kernels: Set<N>, set: KernelSet| {
+            let set = KernelSet { kernels: kernels.len() as u64, ..set };
+            crate::search::events::record(crate::search::events::Event::Kernels(set.clone()));
+            Registry { kernels, grid: run.settings.region_grid(), set }
+        };
         if let (Some(store), Some(key)) = (store, &key) {
-            let t_key = t0.elapsed().as_secs_f64();
-            if let Some(entry) = store.load::<N>(key, run.settings.threads())? {
-                let t_read = t0.elapsed().as_secs_f64();
-                // Each kernel's code loaded and its kernel made on the run's
-                // workers, as a build makes them, the largest first; then put
-                // together in order. (3,0)'s 979: 79 s one after another, 6.9 s
-                // so, 0.8 s since `dup_refs` checks candidates only.
-                let mut items: Vec<Option<(Recipe<N>, Vec<u8>)>> = entry.into_iter().map(Some).collect();
-                let made = crate::par::Pool::new(run.settings.threads()).map_mut(&mut items, |x| x.as_ref().map_or(0, |e| e.1.len() as u64), |i, item| {
-                    let (recipe, so) = item.take().ok_or_else(|| anyhow::anyhow!("cached kernel {i} taken twice"))?;
-                    let loaded = Loaded::from_bytes(&so, &format!("cached_{i}"), &recipe.compiled.sym)?;
-                    let k = (recipe.shape, recipe.region);
-                    Ok((k, AsmKernel::of(recipe, loaded, room)?))
-                })?;
-                let mut kernels = HashMap::new();
-                for (k, kernel) in made {
-                    anyhow::ensure!(kernels.insert(k, kernel).is_none(), "the kernel cache's entry {} holds kernel {k:?} twice", key.name);
-                }
+            if let Some(mut kernels) = loaded_set::<N>(store, key, room, threads)? {
                 let t_made = t0.elapsed().as_secs_f64();
-                unify(&mut kernels, run.settings.threads())?;
+                unify(&mut kernels, threads)?;
+                let load_s = t0.elapsed().as_secs_f64();
                 eprintln!(
-                    "[asm build] {} kernels: kernel cache HIT {}, {:.2}s (read and checked {:.2} s, loaded {:.2} s, unified {:.2} s); kernel text {:016x}",
+                    "[asm build] {} kernels: kernel cache HIT {}, {load_s:.2}s (loaded {t_made:.2} s, unified {:.2} s); kernel text {:016x}",
                     kernels.len(),
                     key.name,
-                    t0.elapsed().as_secs_f64(),
-                    t_read - t_key,
-                    t_made - t_read,
-                    t0.elapsed().as_secs_f64() - t_made,
+                    load_s - t_made,
                     text_digest(&kernels)
                 );
-                let set = KernelSet { hit: true, load_s: t0.elapsed().as_secs_f64(), kernels: kernels.len() as u64, ..Default::default() };
-                crate::search::events::record(crate::search::events::Event::Kernels(set.clone()));
-                return Ok(Registry { kernels, grid: run.settings.region_grid(), set });
+                return Ok(registry(kernels, KernelSet { hit: true, load_s, ..Default::default() }));
             }
         }
-        let mut refs = N::frames(&N::start(run)?, run.settings.threads())
-            .context("retracing the start room for ASM kernels")?;
+        let mut refs = N::frames(&start, threads).context("retracing the start room for ASM kernels")?;
         let trace_s = t0.elapsed().as_secs_f64();
         let t_asm = std::time::Instant::now();
         // The shapes in parallel on the run's `--threads` workers, the
         // largest first (the set's critical path); a shape's build recurses
         // deeply.
-        let pool = crate::par::Pool::new(run.settings.threads()).stack(128 * 1024 * 1024);
+        let pool = crate::par::Pool::new(threads).stack(128 * 1024 * 1024);
         let n_workers = pool.workers(refs.len());
         let built = pool.map_mut(&mut refs, |(_, r)| r.lowered.fused.len() as u64, |si, (region, r)| {
-            let (recipe, loaded, llc) = N::build(r, (r.frame.in_rt2.shape_hash(), *region), si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
-            let stored = store.is_some().then(|| Ok::<_, anyhow::Error>((recipe.clone(), loaded.bytes()?))).transpose()?;
-            Ok(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded, room)?, stored, llc))
+            let t = std::time::Instant::now();
+            let (mut recipe, ll) = N::emit(r, (r.frame.in_rt2.shape_hash(), *region), si).map_err(|e| over_budget_advice(e, run.settings.region_grid()))?;
+            let emit_s = t.elapsed().as_secs_f64();
+            let name = recipe.compiled.name.clone();
+            let built = || -> Result<_> {
+                Ok(match store {
+                    Some(store) => {
+                        let (file, code, secs) = store.code(&ll, &name)?;
+                        (Some(file), code, secs)
+                    }
+                    None => {
+                        let (code, secs) = crate::transpile::asm::build(&ll, &name)?;
+                        (None, code, Some(secs))
+                    }
+                })
+            };
+            let (file, code, secs) = built().with_context(|| format!("building shape {si} ({name}, region {region:?})"))?;
+            recipe.compiled.built(&code);
+            let stored = store.zip(file).map(|(store, file)| store.recipe(&recipe, file)).transpose()?;
+            let loaded = Loaded::of(&code, &name, SYM)?;
+            Ok(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded, room)?, stored, emit_s, secs))
         })?;
         let mut kernels = HashMap::new();
         let mut first: HashMap<(u64, Option<Region>), usize> = HashMap::new();
-        let mut entry: Vec<(Recipe<N>, Vec<u8>)> = Vec::new();
-        // The slowest `llc` (its seconds and kernel).
-        let mut slowest = (0f64, 0usize);
-        for (si, ((shape, key), kernel, stored, llc)) in built.into_iter().enumerate() {
-            if llc > slowest.0 {
-                slowest = (llc, si);
+        let mut entry: Vec<super::cache::Stored> = Vec::new();
+        // The workers' seconds emitting IR, in `llc`, in `as` and `ld`; the
+        // kernels compiled; the slowest `llc` (its seconds and kernel).
+        let (mut emit_s, mut spent, mut compiled, mut slowest) = (0f64, crate::transpile::asm::BuildSecs::default(), 0u64, (0f64, 0usize));
+        for (si, ((shape, key), kernel, stored, emit, secs)) in built.into_iter().enumerate() {
+            emit_s += emit;
+            if let Some(s) = secs {
+                compiled += 1;
+                spent.llc += s.llc;
+                spent.link += s.link;
+                if s.llc > slowest.0 {
+                    slowest = (s.llc, si);
+                }
             }
             entry.extend(stored);
             if kernels.insert((shape, key), kernel).is_some() {
@@ -768,29 +777,47 @@ impl<N: KernelLanes> Registry<N> {
             }
             first.insert((shape, key), si);
         }
-        unify(&mut kernels, run.settings.threads())?;
+        unify(&mut kernels, threads)?;
         let cached = match (store, &key) {
             (Some(store), Some(key)) => {
-                store.store::<N>(key, &entry.iter().map(|(r, so)| (r, so.as_slice())).collect::<Vec<_>>())?;
+                store.store(key, &entry)?;
                 format!("kernel cache MISS {}, stored", key.name)
             }
             _ => "kernel cache off".to_string(),
         };
+        let assemble_s = t_asm.elapsed().as_secs_f64();
+        let slowest = match compiled {
+            0 => String::new(),
+            _ => format!(" (slowest llc {:.2}s, shape {} of {} fused nodes)", slowest.0, slowest.1, refs[slowest.1].1.lowered.fused.len()),
+        };
         eprintln!(
-            "[asm build] {} kernels: trace {:.2}s, assemble {:.2}s ({} workers; slowest llc {:.2}s, shape {} of {} fused nodes); {cached}; kernel text {:016x}",
+            "[asm build] {} kernels: trace {trace_s:.2}s, assemble {assemble_s:.2}s ({n_workers} workers' seconds: IR {emit_s:.1}, llc {:.1}, as and ld {:.1}), {compiled} compiled{slowest}, the others' code cached; {cached}; kernel text {:016x}",
             kernels.len(),
-            trace_s,
-            t_asm.elapsed().as_secs_f64(),
-            n_workers,
-            slowest.0,
-            slowest.1,
-            refs.get(slowest.1).map_or(0, |(_, r)| r.lowered.fused.len()),
+            spent.llc,
+            spent.link,
             text_digest(&kernels),
         );
-        let set = KernelSet { trace_s, assemble_s: t_asm.elapsed().as_secs_f64(), kernels: kernels.len() as u64, ..Default::default() };
-        crate::search::events::record(crate::search::events::Event::Kernels(set.clone()));
-        Ok(Registry { kernels, grid: run.settings.region_grid(), set })
+        Ok(registry(kernels, KernelSet { trace_s, assemble_s, compiled, ..Default::default() }))
     }
+}
+
+/// A start room's kernels, by shape and region.
+type Set<N> = HashMap<(u64, Option<Region>), AsmKernel<N>>;
+
+/// `key`'s set as `store` holds it, if it holds all of it: each kernel's files
+/// read, its code loaded and its kernel made on `threads` workers, as a build
+/// makes them, the largest first.
+fn loaded_set<N: KernelLanes>(store: &super::cache::Store, key: &super::cache::Key, room: &'static Room, threads: usize) -> Result<Option<Set<N>>> {
+    let Some(mut set) = store.load(key)? else { return Ok(None) };
+    let made = crate::par::Pool::new(threads).map_mut(&mut set, |k| k.bytes, |_, k| {
+        let Some((recipe, code)) = store.kernel::<N>(k)? else { return Ok(None) };
+        let loaded = Loaded::of(&code, &recipe.compiled.name, SYM)?;
+        Ok(Some(((recipe.shape, recipe.region), AsmKernel::of(recipe, loaded, room)?)))
+    })?;
+    let n = made.len();
+    let Some(kernels) = made.into_iter().collect::<Option<Set<N>>>() else { return Ok(None) };
+    anyhow::ensure!(kernels.len() == n, "the kernel cache's set {} holds a kernel twice", key.name);
+    Ok(Some(kernels))
 }
 
 /// A kernel refused for its size (`transpile::asm::OverBudget`), told how a
@@ -829,7 +856,7 @@ pub struct KernelCost {
 
 /// THE KERNEL BUILD, measured (`rewrite bench kernels`): `run`'s start-room
 /// set traced and lowered as `Registry::build_with` does (no cache), each
-/// kernel's IR emitted as `build_one_shape` emits it, written to `ir`
+/// kernel's IR emitted as it emits it, written to `ir`
 /// (`<sym>.ll`; a kernel cut into parts also whole, `<sym>.whole.ll`, the
 /// cut's comparison; one over the budget only whole, unbuilt) and, with
 /// `build`, built ONE AT A TIME (`llc`'s wall time its own), in the set's
@@ -842,24 +869,24 @@ pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::
     for (si, (region, r)) in refs.iter().enumerate() {
         let (fused, bodies) = (&r.lowered.fused, &r.lowered.bodies);
         let (flat_roots, _) = root_slots(bodies);
-        let sym = kernel_sym(r.frame.in_rt2.shape_hash(), si);
-        let whole = || crate::transpile::asm::compile_cut(fused, &flat_roots, &sym, crate::transpile::asm::PartSize::WHOLE).map(|(_, ll)| ll);
+        let sym = kernel_name(r.frame.in_rt2.shape_hash(), si);
+        let whole = || crate::transpile::asm::compile_cut(fused, &flat_roots, SYM, crate::transpile::asm::PartSize::WHOLE).map(|(_, ll)| ll);
         // As built; a kernel over the budget whole (it is refused).
-        let (ll, refused) = match crate::transpile::asm::compile(fused, &flat_roots, &sym) {
+        let (ll, refused) = match crate::transpile::asm::compile(fused, &flat_roots, SYM) {
             Ok((_, ll)) => (ll, None),
             Err(e) => match e.downcast_ref::<crate::transpile::asm::OverBudget>() {
                 Some(o) => (whole()?, Some(o.live)),
                 None => return Err(e.context(format!("emitting shape {si} (region {region:?})"))),
             },
         };
-        let parts = ll.matches(&format!("define internal void @{sym}.p")).count();
+        let parts = ll.matches(&format!("define internal void @{SYM}.p")).count();
         if let Some(dir) = ir {
             std::fs::write(dir.join(format!("{sym}{}.ll", if refused.is_some() { ".whole" } else { "" })), &ll)?;
             if parts > 0 {
                 std::fs::write(dir.join(format!("{sym}.whole.ll")), whole()?)?;
             }
         }
-        let llc = (build && refused.is_none()).then(|| crate::transpile::asm::llc_secs(&ll, &sym).with_context(|| format!("building shape {si}"))).transpose()?;
+        let llc = (build && refused.is_none()).then(|| crate::transpile::asm::build(&ll, &sym).map(|(_, secs)| secs.llc).with_context(|| format!("building shape {si}"))).transpose()?;
         let live_nodes = fused.reachable(&flat_roots).iter().filter(|x| **x).count();
         each(&KernelCost { sym, region: *region, fused_nodes: fused.len(), live_nodes, bodies: bodies.len(), roots: flat_roots.len(), ir_bytes: ll.len(), parts, refused, llc })?;
     }
@@ -867,15 +894,16 @@ pub fn bench_build<N: KernelLanes>(run: &crate::settings::Run, ir: Option<&std::
 }
 
 /// THE KERNELS' CODE, fingerprinted (`rewrite estimate kernels`): `run`'s
-/// start-room set traced, lowered and emitted as a build does, not built (so
-/// no toolchain in it): its kernels, and their IR's digest in key order.
+/// start-room set traced, lowered and emitted as a build does (but each under
+/// its own name), not built (so no toolchain in it): its kernels, and their
+/// IR's digest in key order.
 pub(crate) fn ir_digest<N: KernelLanes>(run: &crate::settings::Run) -> Result<(usize, u64)> {
     use crate::storage::bench::bytes_hash;
     let mut refs = N::frames(&N::start(run)?, run.settings.threads()).context("retracing the start room for ASM kernels")?;
     let pool = crate::par::Pool::new(run.settings.threads()).stack(128 * 1024 * 1024);
     let mut irs = pool.map_mut(&mut refs, |(_, r)| r.lowered.fused.len() as u64, |si, (region, r)| {
         let shape = r.frame.in_rt2.shape_hash();
-        let (_, ll) = crate::transpile::asm::compile(&r.lowered.fused, &root_slots(&r.lowered.bodies).0, &kernel_sym(shape, si))?;
+        let (_, ll) = crate::transpile::asm::compile(&r.lowered.fused, &root_slots(&r.lowered.bodies).0, &kernel_name(shape, si))?;
         Ok(((shape, *region), bytes_hash(ll.len() as u64, ll.as_bytes())))
     })?;
     irs.sort_unstable();
@@ -888,7 +916,7 @@ pub(crate) type KeyLayout<N> = ((u64, Option<Region>), Vec<(celeste_engine::exac
 
 /// A kernel set's text, fingerprinted: each kernel's (shape, region) and
 /// text digest (`Compiled::text_digest`), in key order.
-fn text_digest<N: KernelLanes>(kernels: &HashMap<(u64, Option<Region>), AsmKernel<N>>) -> u64 {
+fn text_digest<N: KernelLanes>(kernels: &Set<N>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut all: Vec<((u64, Option<Region>), u64)> = kernels.iter().map(|(k, v)| (*k, v.compiled.text_digest)).collect();
     all.sort_unstable();
@@ -900,7 +928,7 @@ fn text_digest<N: KernelLanes>(kernels: &HashMap<(u64, Option<Region>), AsmKerne
 /// Give every outcome template of a SHAPE the union template (a cell is
 /// typed if any outcome varies it or two disagree: `ColRepr::join`) and
 /// map every body onto its columns (`BodyCols`).
-fn unify<N: KernelLanes>(by_shape: &mut HashMap<(u64, Option<Region>), AsmKernel<N>>, threads: usize) -> Result<()> {
+fn unify<N: KernelLanes>(by_shape: &mut Set<N>, threads: usize) -> Result<()> {
     let mut unions: HashMap<u64, Template<N>> = HashMap::new();
     for kernel in by_shape.values() {
         for t in &kernel.acc_templates {
@@ -931,7 +959,7 @@ fn unify<N: KernelLanes>(by_shape: &mut HashMap<(u64, Option<Region>), AsmKernel
             let first = k.bodies.first().map(|b| b.splits.clone()).unwrap_or_default();
             let enumerated = (0..k.forks as usize).filter(|&d| k.bodies.iter().any(|b| b.splits.get(d) != first.get(d))).count();
             let region = key.map_or("-".to_string(), |r| format!("({},{})", r.ix, r.iy));
-            (k.bodies.len(), k.forks, enumerated, k.fused_nodes, format!("{:.1} MB", k.compiled.frame_bytes as f64 / 1048576.0), region, k.compiled.sym.clone())
+            (k.bodies.len(), k.forks, enumerated, k.fused_nodes, format!("{:.1} MB", k.compiled.frame_bytes as f64 / 1048576.0), region, k.compiled.name.clone())
         })
         .collect();
     per_shape.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.5.cmp(&b.5)));
@@ -1255,7 +1283,8 @@ impl Drop for BuildPurgeDelay {
 /// A KERNEL SET'S START-UP (the `[asm build]` lines'): a cache hit's load,
 /// or a build's tracing (the lattice walk, tracing and lowering every
 /// start-room shape) and assembly (each kernel's LLVM IR through `llc`, `as`
-/// and `ld`, then `unify` and the cache's store); its kernels.
+/// and `ld`, then `unify` and the cache's store); its kernels, and those of
+/// them a build compiled (the others' code was cached).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KernelSet {
     pub hit: bool,
@@ -1263,6 +1292,8 @@ pub struct KernelSet {
     pub trace_s: f64,
     pub assemble_s: f64,
     pub kernels: u64,
+    #[serde(default)]
+    pub compiled: u64,
 }
 
 /// `run`'s kernel set BUILT COLD, as a search that misses the kernel cache

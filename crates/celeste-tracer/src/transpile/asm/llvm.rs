@@ -53,8 +53,8 @@ const _: () = {
 /// identity.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Compiled {
-    /// The digest of `llc`'s text (`jit::build`): what the `[asm build]`
-    /// line fingerprints a kernel set by, and a rebuilding tool checks.
+    /// The digest of `llc`'s text (`built`): what the `[asm build]` line
+    /// fingerprints a kernel set by, and a rebuilding tool checks.
     pub text_digest: u64,
     /// Input cells, in ascending order (layout: by type, `input_bytes`).
     pub input_cells: Vec<u32>,
@@ -72,13 +72,22 @@ pub struct Compiled {
     pub out_bytes: u32,
     /// Each root's type (never `UBool`: a boolean root is two planes).
     pub root_kinds: Vec<Ty>,
-    pub sym: String,
-    /// The stack frame in bytes, for the caller's stack check.
+    /// Its name, for reports.
+    pub name: String,
+    /// The stack frame in bytes (`built`), for the caller's stack check.
     pub frame_bytes: u32,
     /// The doubles' kernels: the body computes 8 lanes and runs TWICE per call,
     /// lanes 8..16 reading and writing past lanes 0..8 (the buffers are twice
     /// `input_bytes`/`out_bytes`). A boolean is an 8-bit mask per half.
     pub halves: bool,
+}
+
+impl Compiled {
+    /// Its code is `code`.
+    pub fn built(&mut self, code: &super::Code) {
+        self.text_digest = code.text_digest;
+        self.frame_bytes = code.frame_bytes;
+    }
 }
 
 /// The bytes an input cell of type `ty` takes (its layout, by type):
@@ -1035,7 +1044,7 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[NodeId], sym: &str, halves: b
         root_offsets,
         out_bytes,
         root_kinds,
-        sym: sym.to_string(),
+        name: sym.to_string(),
         frame_bytes: 0,
         halves,
     };
