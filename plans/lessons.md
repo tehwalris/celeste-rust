@@ -165,7 +165,21 @@ sounds like one of these. The full write-ups are in git history.
   faster zstd (room (6,0): absorbing -19 to -45% of its instructions, at most
   -8% of its wall: memory-bound) or
   with their infos in a dictionary (-6%, 20% bigger); smaller slices in small
-  frames (0).
+  frames (0); the kernels' pushes into full states skipped as the re-push's
+  are (2.5% fewer instructions, no less wall: a lookup a target).
+- **The visited set folded every few frames** (2026-12-07): a region's changes
+  kept beside it and merged in once that pays. The same states; room (6,0)
+  1-3% slower, (2,1) 3%, (3,0) 0.6%. A frame's changes are a tenth of the set
+  but a quarter of the regions it rewrites: waiting saves a fifth of the
+  packing at best, less than the second table costs.
+- **A decoded copy of the edges a frame re-pushes** (2026-12-07, not built):
+  2.8 GB on room (3,0) at f68, 16.2 GB at f88.
+- **Coarser hulls** (2026-12-07: arcs rounded out to 2^10 .. 2^2 sectors, and
+  none), to grow and re-push less: in five rooms the states multiply faster
+  than the re-pushes fall, at every size (room (3,0) f0-f69: 19.1 s as they
+  are; 19.4, 19.9, 20.9, 27.0 s at 2^10, 2^6, 2^4, 2^2; 48.5 s without).
+  Tighter is bounded too: 5% of room (3,0)'s states at f50, 11% of (1,0)'s at
+  f56 are ones no exact remainder reaches.
 - **Unified per-region state sets** (storage-unify study, 2026-10-10):
   region-scoped blocks 4-9% bigger than per-unit ones (wider transfer
   ranks), no record saved by persistence, 37% of persistent translations

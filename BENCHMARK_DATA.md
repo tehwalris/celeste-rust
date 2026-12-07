@@ -103,6 +103,29 @@ both ways, all kernels' 78.8 -> 79.2 G (sampled by DSO), the frames'
 fingerprints identical. Its kernel set's build at 16 workers: `llc` 5.02
 -> 3.98 T instructions, assemble 68 -> 40 s.
 
+## The forward's re-push (2026-12-07, branch `fwd-overhead`, `6ff47438` -> `33592dea`)
+
+Measured as the sections below (a quiet machine); every frame's bytes the
+same. The re-push finds its sources by a merge (`38c64dee`) and pushes into no
+full state (`33592dea`).
+
+| frame | outside the kernels, instructions an emission | re-push, the same | frame ms (min) |
+|---|---|---|---|
+| (3,0) any% f68 | 616 -> 551 | 177 -> 114 | 2759 -> 2385 |
+| (3,0) any% f88, its last | 647 -> 552 | 270 -> 177 | 7407 -> 5703 |
+| r62h57 f56 | 1476 -> 1334 | 460 -> 326 | 196 -> 172 |
+| r42n f60 | 1944 -> 1906 | 591 -> 558 | 23 -> 22 |
+| (2,1) any% f60 | 375 -> 370 | 16 -> 12 | 2848 -> 2724 |
+| (6,0) any% s114 | 2144 -> 2163 | 196 -> 214 | 1657 -> 1629 |
+
+(3,0) any% f0 -> f89, whole: 140.3 -> 119.3 s. What a frame of it re-pushes
+[f68 / f88]: 682 M / 3.97 G records read, 351 M / 1.20 G of grown sources; 318
+M / 707 M edges out of grown states, 81% / 85% of them into full ones (79% on
+(2,1), 72% on r62h57, 50% on r42n, 6% on (6,0)).
+
+`rewrite estimate run` (its truth the searches of the night of 2026-12-06;
+load 24): the forward 1750.9 -> 1124.0 s, the total 3285.7 -> 2658.8 s.
+
 ## The forward outside the kernels, again (2026-12-07, branch `fwd-overhead`, `17cbbdcb` -> `0c9b953a`)
 
 Measured as the section below; each frame's f/h/e lines identical, its b
