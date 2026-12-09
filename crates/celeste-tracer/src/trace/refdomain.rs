@@ -45,7 +45,7 @@ impl Cursor {
         }
         let c = if self.pos < self.decisions.len() {
             let (c, cnt) = self.decisions[self.pos];
-            debug_assert_eq!(cnt, n, "fork count changed across reruns (nondeterminism)");
+            assert_eq!(cnt, n, "fork count changed across reruns (nondeterminism): leaves would be skipped");
             c
         } else {
             self.decisions.push((0, n));

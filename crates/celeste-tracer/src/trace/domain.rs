@@ -630,7 +630,8 @@ impl<A: GraphArith> Symbolic<A> {
             return out;
         }
         let d = self.frame.forks;
-        self.frame.forks += 1;
+        // A wrapped id would be two forks' (and lose successors).
+        self.frame.forks = d.checked_add(1).expect("a frame with more forks than their ids");
         let value = self.graph.fold(Op::Fork(cut, d), [v]);
         let valid = self.graph.fold(Op::ForkValid(cut.grid(), d), [v]);
         if memo {

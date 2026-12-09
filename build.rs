@@ -49,6 +49,17 @@ fn main() {
         std::env::var(var).unwrap_or_default().hash(&mut h);
     }
     println!("cargo:rustc-env=KERNEL_SOURCES={:016x} ({} files)", h.finish(), all.len());
+    // EVERY SOURCE FILE: the key of what `src/` computes (the level -1 table,
+    // whose builder calls the frame, the replay and the concrete search).
+    let mut src = Vec::new();
+    files(Path::new("src"), &mut src);
+    src.sort();
+    println!("cargo:rerun-if-changed=src");
+    for p in &src {
+        p.hash(&mut h);
+        std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).hash(&mut h);
+    }
+    println!("cargo:rustc-env=ALL_SOURCES={:016x}", h.finish());
     println!("cargo:rustc-env=KERNEL_TREES={}", TREES.join(" "));
     // The profile's NAME (`quick`, `release`; cargo gives an inherited
     // profile's base as PROFILE): the directory under the target dir.

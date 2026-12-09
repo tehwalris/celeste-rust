@@ -141,14 +141,15 @@ fn cached(s: &Settings) -> Result<CostToGo> {
 const CACHE_FORMAT: u32 = 3;
 
 /// The cached table of `s` (of one horizon, its step `bound`: a room with
-/// moving platforms), named by all it is a function of: the kernels' sources
-/// (the walk's) and THE BUILDER's, which is none of them; the program
+/// moving platforms), named by all it is a function of: every source file
+/// (`ALL_SOURCES`: the builder calls the frame's win, the replay and the
+/// concrete search, which the kernels' sources leave out), the program
 /// under the settings, and the settings themselves but the threads, the
 /// filter's horizon and the diagnostics (`Settings::cart_key`).
 fn cache_file(s: &Settings, bound: Option<u32>) -> Result<PathBuf> {
-    use crate::compiled::cache::{name_of, SOURCES};
+    use crate::compiled::cache::name_of;
     let program = crate::trace::cart::program(s)?;
-    let name = name_of((CACHE_FORMAT, (SOURCES, include_str!("level_minus_one/build.rs"), cfg!(debug_assertions)), program.code, program.start, s.cart_key(), s.room, bound));
+    let name = name_of((CACHE_FORMAT, (env!("ALL_SOURCES"), cfg!(debug_assertions)), program.code, program.start, s.cart_key(), s.room, bound));
     let step = bound.map_or(String::new(), |b| format!("s{b}_"));
     Ok(PathBuf::from(format!("/var/tmp/celeste-l1-cache/room{}_{}_{step}{name}.bin", s.room.0, s.room.1)))
 }
