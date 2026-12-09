@@ -37,7 +37,8 @@
 //! 5. an improvement gets a web UI run (`rewrite export-ui`, `runs.json`);
 //! 6. every job gets the new site's data (`rewrite site`), in the private
 //!    `SITE`: its run replayed and, over the tree at its optimum, what the
-//!    search tried.
+//!    search tried; but `no_site` (a run that only checks, as the nightly's:
+//!    the sampled runs can take longer than the search).
 //!
 //! The results: one JSON line per job in OUTDIR/results.jsonl, its keys in
 //! the order the job set them.
@@ -61,7 +62,7 @@ const UI: &str = "/var/tmp/celeste-ui/data";
 const SITE: &str = "/var/tmp/celeste-ui/staging/data";
 
 /// A job's keys: what a jobs file gives, and what `expand` adds.
-const JOB_KEYS: &[&str] = &["cat", "room", "name", "offset", "levels", "mem", "flags", "tag", "timeout", "reuse", "to", "keep_tree", "witness", "jank"];
+const JOB_KEYS: &[&str] = &["cat", "room", "name", "offset", "levels", "mem", "flags", "tag", "timeout", "reuse", "to", "keep_tree", "witness", "jank", "no_site"];
 
 /// A JSON object in the order its keys were first set (a results.jsonl
 /// line reads in the order the job set them).
@@ -496,7 +497,7 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
     }
     // 6. the site's data: the replay, then what the search tried, its trees
     // read at the optimum (a later horizon's marks are not the record's).
-    if let Some(tas) = &file_of_ours {
+    if let Some(tas) = file_of_ours.as_ref().filter(|_| !job.truthy("no_site")) {
         let data = || -> Result<()> {
             rewrite(cx, [OsStr::new("site"), "replay".as_ref(), "--out".as_ref(), SITE.as_ref(), tas.as_ref()])?;
             if job.truthy("witness") {
