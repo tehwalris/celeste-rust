@@ -17,40 +17,47 @@ const css = (c: Rgb) => `rgb(${c.map(Math.round).join(" ")})`;
  *  its second, white. */
 export const AIR: Rgb = rgb("26262a");
 const DIM: [Rgb, Rgb] = [rgb("313136"), rgb("4e4e55")];
+const FAR: [Rgb, Rgb] = [rgb("2a2a2f"), rgb("36363b")];
 const PLAYER: [Rgb, Rgb] = [rgb("3c3c42"), rgb("66666e")];
 const OUTLINE = "#d8d8dd";
 
 /** The layers' colours, from one a pixel to the most. */
 const RAMPS: Rgb[][] = [["73dbfa", "218cf5", "4033bf", "c72e9e", "ff6b59", "ffd459"], ["ffcc33", "ff610d"], ["ff3347", "ffb3a6"], ["17a56f", "8affcf"]].map((r) => r.map(rgb));
-/** What is ruled out only by the remainder, what only by the last level. */
-export const RULED = [mix(AIR, RAMPS[1][0], 0.5), mix(AIR, rgb("b06bff"), 0.55)].map(css);
-/** How much of a layer's colour is left on the frames around its own. */
-const FAINT = [0, 0.15, 0.3, 0.3];
 
 /** How far up its colours a count is, 0 to 1. */
 const up = (count: number, most: number) => (most > 1 ? Math.log(count) / Math.log(most) : 1);
 
-function colour(layer: number, k: number): Rgb {
-  const r = RAMPS[layer];
-  const i = Math.min(r.length - 2, Math.floor(k * (r.length - 1)));
-  return mix(r[i], r[i + 1], k * (r.length - 1) - i);
-}
+/** 256 colours from the first of `stops` to the last, `k` of each over air. */
+const shades = (stops: Rgb[], k = 1) =>
+  Array.from({ length: 256 }, (_, i): Rgb => {
+    const at = (i / 255) * (stops.length - 1);
+    const j = Math.min(stops.length - 2, Math.floor(at));
+    return mix(AIR, mix(stops[j], stops[j + 1], at - j), k);
+  });
+const INKS = RAMPS.map((r) => shades(r));
+/** What is not exact but abstract; what is but at the first level. */
+const ALMOST = shades(RAMPS[1], 0.5);
+const FIRST = mix(AIR, rgb("b06bff"), 0.55);
+/** The frames around the one that is shown. */
+const FAINT = [0, 0.15, 0.3, 0.3].map((k, i) => shades(RAMPS[i], k)[0]);
+/** What is ruled out only by the remainder, what only by the last level. */
+export const RULED = [css(ALMOST[0]), css(FIRST)];
 
 /** A layer's colours from left to right. */
 export const ramp = (layer: number) => `linear-gradient(90deg in srgb, ${RAMPS[layer].map(css).join(",")})`;
 
-/** 1,000 as "1k": the round counts up to `most`, and how far up each is. */
+/** 1,000 as "1K": the round counts up to `most`, and how far up each is. */
 export function ticks(most: number): { at: number; name: string }[] {
   const all = Array.from({ length: Math.floor(Math.log10(most)) + 1 }, (_, i) => 10 ** i);
-  return all.filter((_, i) => all.length < 6 || i % 2 === 0).map((v) => ({ at: up(v, most), name: v >= 1e6 ? `${v / 1e6}M` : v >= 1e3 ? `${v / 1e3}k` : String(v) }));
+  return all.filter((_, i) => all.length < 6 || i % 2 === 0).map((v) => ({ at: up(v, most), name: v >= 1e6 ? `${v / 1e6}M` : v >= 1e3 ? `${v / 1e3}K` : String(v) }));
 }
 
-/** `over`, opaque where it is drawn, onto `px` in grays between two. */
-function gray(px: Uint8ClampedArray, over: Uint8Array, [low, high]: [Rgb, Rgb], alpha = 1) {
+/** `over`, where it is drawn, onto `px`, in grays between two. */
+function gray(px: Uint8ClampedArray, over: Uint8Array, [low, high]: [Rgb, Rgb]) {
   for (let i = 0; i < px.length; i += 4) {
     if (!over[i + 3]) continue;
-    const c = mix(low, high, (0.3 * over[i] + 0.59 * over[i + 1] + 0.11 * over[i + 2]) / 255);
-    for (let j = 0; j < 3; j++) px[i + j] += (c[j] - px[i + j]) * alpha;
+    const k = (0.3 * over[i] + 0.59 * over[i + 1] + 0.11 * over[i + 2]) / 255;
+    for (let j = 0; j < 3; j++) px[i + j] = low[j] + (high[j] - low[j]) * k;
   }
 }
 
@@ -103,7 +110,7 @@ export class Plan {
     const room = new ImageData(SIDE, SIDE);
     for (let i = 0; i < room.data.length; i++) room.data[i] = i % 4 < 3 ? AIR[i % 4] : 255;
     const { objects, player } = picture.at(f, false);
-    gray(room.data, picture.far, DIM, 0.4);
+    gray(room.data, picture.far, FAR);
     gray(room.data, picture.ground, DIM);
     gray(room.data, objects, DIM);
     gray(room.data, player, PLAYER);
@@ -143,13 +150,9 @@ export class Plan {
   private ink(px: Uint8ClampedArray, layer: number, f: number, field: Field) {
     const { counts, most, ever } = field.layers[layer];
     const [here, rough] = [layer === 0 && this.only ? field.fresh : counts, field.layers[1]];
-    // Where it is on another frame; where it all but is on this.
-    const faint = mix(AIR, RAMPS[layer][0], FAINT[layer]);
-    const almost = (n: number, first: number) => (first ? mix(AIR, rgb("b06bff"), 0.55) : mix(AIR, colour(1, up(n, rough.most)), 0.5));
-    for (let p = 0; p < CELLS; p++) {
-      const at = p * field.frames + f;
+    for (let p = 0, at = f; p < CELLS; p++, at += field.frames) {
       const [n, m] = [here[at], layer === 2 ? rough.counts[at] : 0];
-      const c = n ? colour(layer, up(n, most)) : m ? almost(m, field.first?.[at] ?? 0) : layer && !this.only && ever[p] ? faint : null;
+      const c = n ? INKS[layer][Math.round(255 * up(n, most))] : m ? (field.first?.[at] ? FIRST : ALMOST[Math.round(255 * up(m, rough.most))]) : layer && !this.only && ever[p] ? FAINT[layer] : null;
       if (c) for (let j = 0; j < 3; j++) px[4 * p + j] = c[j];
     }
   }

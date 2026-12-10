@@ -52,14 +52,15 @@ async function counts(file: string, frames: number): Promise<Counts[]> {
 /** Per frame all that was so far. */
 function soFar(fresh: Counts, frames: number): Counts {
   const out = fresh.slice();
-  for (let at = 0; at < out.length; at++) if (at % frames) out[at] += out[at - 1];
+  for (let p = 0, at = 0; p < CELLS; p++) for (let f = 0, sum = 0; f < frames; f++, at++) out[at] = sum += out[at];
   return out;
 }
 
 function layer(counts: Counts, frames: number): Layer {
   const ever = new Uint32Array(CELLS);
-  counts.forEach((v, at) => v > ever[Math.floor(at / frames)] && (ever[Math.floor(at / frames)] = v));
-  return { counts, most: Math.max(1, ...ever), ever };
+  // (Millions: hence the plain loops.)
+  for (let p = 0, at = 0; p < CELLS; p++) for (let f = 0; f < frames; f++, at++) if (counts[at] > ever[p]) ever[p] = counts[at];
+  return { counts, most: ever.reduce((a, b) => Math.max(a, b), 1), ever };
 }
 
 type Path = ([number, number] | null)[];
