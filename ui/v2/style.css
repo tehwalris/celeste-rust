@@ -88,17 +88,69 @@ b { font-variant-numeric: tabular-nums; }
 .lanes input::-webkit-slider-thumb { appearance: none; width: 3px; height: 100%; background: var(--yellow); }
 .lanes input::-moz-range-thumb { width: 3px; height: 100%; background: var(--yellow); border: 0; border-radius: 0; }
 
-/* The strip that is pulled, the tissues' tabs. */
+/* The strip that is pulled. */
 .pull { position: relative; background: var(--grain), var(--card); color: var(--type); padding: 18px 56px 16px 18px; text-align: left; font: 22px/1 Cut; clip-path: polygon(0 4%, 88% 0, 100% 50%, 88.5% 100%, 1% 97%); }
-.pull.on { background: var(--grain), var(--shade); color: #fff; }
-.tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; align-items: end; }
-.tab { font: min(15px, 3.6vw)/1 Cut; padding: 12px 4px 10px; color: var(--type); background: var(--card); transition: padding 0.2s; clip-path: polygon(6% 0, 95% 3%, 100% 100%, 0 100%); }
-.t0 { background: var(--blue); color: #fff; }
-.t1 { background: var(--yellow); }
-.t2 { background: var(--red); color: #fff; }
-.tab[aria-pressed="true"] { padding: 20px 4px 14px; }
-.said { background: var(--grain), var(--card); color: var(--type); padding: 14px 16px; display: grid; gap: 10px; min-height: 9.2em; align-content: space-between; line-height: 1.35; }
+
+/* In depth: the page goes gray, and the plan has its only colour. */
+.where, .step, .head, .foot, .chart, .home.run { display: none; }
+.board { position: relative; }
+.plan { position: absolute; z-index: 2; top: 0; opacity: 0; pointer-events: none; cursor: crosshair; touch-action: pan-y; image-rendering: pixelated; }
+.deep { --layer0: #3b9bff; --layer1: #ffb520; --layer2: #ff5560; --layer3: #35d08f; --ink: #c9c9ce; --card: #232327; --type: #c9c9ce; color: var(--ink); min-height: 100dvh; }
+.deep .where { display: block; font-weight: 600; }
+.deep .home { display: none; }
+.deep .home.run { display: flex; }
+.deep .card { aspect-ratio: auto; height: var(--plan); }
+.deep .card.laid { visibility: hidden; }
+.deep .card.laid ~ .plan { opacity: 1; pointer-events: auto; transition: opacity 0.15s; }
+.deep .peak, .deep .stage::after { display: none; }
+.deep .head, .deep .foot { display: grid; gap: 8px; }
+.lines { display: grid; gap: 10px; }
+.tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.tab { display: grid; padding: 6px 8px; border-top: 4px solid var(--c); background: #232327; text-align: left; font-size: 14px; line-height: 1.3; }
+.tab b { font-weight: 600; font-size: 17px; }
+.tab[aria-pressed="true"] { background: #47474e; color: #fff; }
+.t0 { --c: var(--layer0); }
+.t1 { --c: var(--layer1); }
+.t2 { --c: var(--layer2); }
+.t3 { --c: var(--layer3); }
+.colours { align-items: flex-start; gap: 12px; margin: 0; font-size: 13px; line-height: 1.25; }
+.scale { flex: 1; min-width: 0; max-width: 300px; padding-right: 10px; }
+.ramp { position: relative; height: 10px; margin-bottom: 19px; }
+.ramp span { position: absolute; top: 12px; transform: translateX(-50%); font-variant-numeric: tabular-nums; }
+.ramp span:first-child { transform: none; }
+.almost { display: block; }
+.almost::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 6px; background: var(--c); }
+.choices { display: flex; gap: 6px; }
+.deep .tag { padding: 7px 9px 6px; font-size: 14px; border-color: #55555c; }
+.deep .tag[aria-pressed="true"] { background: #47474e; color: #fff; }
+.deep .desk { gap: 10px; }
+.reading { display: flex; flex-wrap: wrap; align-content: start; gap: 2px 18px; height: 9.3em; padding: 8px 12px; overflow: hidden; background: #232327; font-size: 15px; line-height: 1.33; font-variant-numeric: tabular-nums; }
+.reading p, .reading .t0 { flex-basis: 100%; }
+.reading div::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 6px; background: var(--c); }
+.reading span { margin-left: 6px; color: #fff; }
+.reading .state { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lines { font-size: 16px; line-height: 1.4; max-width: 62ch; }
+.keyboard { display: none; opacity: 0.7; font-size: 14px; }
+.deep .post { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; }
+.deep .meter { display: contents; }
+.deep .row { margin: 0; align-items: center; }
+.deep .clock { margin: 0 auto 0 6px; }
+.deep .clock b { font: 600 26px/1 Jost; font-variant-numeric: tabular-nums; }
+.deep .mark { width: 46px; height: 46px; border: 1.5px solid #55555c; }
+.deep .mark > svg { width: 26px; height: 26px; }
+.deep .mark .ring { display: none; }
+.deep .step { display: grid; }
+.deep .timeline { grid-column: 1 / 3; }
+.deep .chart { display: block; height: 92px; margin-bottom: 6px; }
+.deep .keys { padding-top: 98px; }
+.deep .lanes input::-webkit-slider-thumb { background: #fff; width: 2px; }
+.deep .lanes input::-moz-range-thumb { background: #fff; width: 2px; }
+.deep .pull { background: #47474e; color: #fff; }
+.deep .back { display: block; padding: 0; background: none; color: inherit; box-shadow: none; transform: none; }
+.deep .words, .deep .stamp, .deep .side .more { display: none; }
+.deep .side { display: flex; gap: 24px; }
 .small { display: flex; align-items: center; gap: 8px; padding: 10px 14px 9px; font: 17px/1 Cut; background: var(--shade); color: #fff; }
+.deep .small { font: 600 15px/1.2 Jost; }
 .small svg { width: 20px; height: 20px; }
 
 /* The card's other side. */
@@ -123,10 +175,16 @@ b { font-variant-numeric: tabular-nums; }
 .ink0 { background: var(--blue); color: #fff; padding: 0 5px; }
 .ink1 { background: var(--yellow); padding: 0 5px; }
 .ink2 { background: var(--red); color: #fff; padding: 0 5px; }
+.ink3 { background: #0f8f5f; color: #fff; padding: 0 5px; }
+.how code { font: 0.95em ui-monospace, monospace; }
 @media (min-width: 620px) { .rooms { grid-template-columns: repeat(3, 1fr); } }
 @media (min-width: 900px) {
   .rooms { grid-template-columns: repeat(6, 1fr); gap: 20px; }
   .postcard .name { font-size: 22px; }
   .room { display: grid; grid-template-columns: minmax(0, 620px) minmax(320px, 1fr); gap: 32px; align-items: start; padding: 0 var(--side); }
   .stage { width: clamp(330px, calc((100vh - 190px) / 1.06), 100%); margin: 0 auto; }
+  .deep .room { max-width: 1400px; grid-template-columns: minmax(0, 1fr) minmax(360px, 440px); }
+  .deep .stage { width: 100%; }
+  .deep .bar { max-width: 1400px; }
+  .deep .keyboard { display: block; }
 }

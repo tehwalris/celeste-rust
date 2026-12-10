@@ -23,7 +23,7 @@ fn run(tas: &str) -> Result<(Vec<String>, Vec<u8>)> {
     Ok((crate::concrete::parse_tas(tas)?.0.unwrap_or_default(), inputs(tas)?))
 }
 
-/// Why a room's replay (or its `others`: heat, routes) may not be public;
+/// Why a room's replay (or its `others`: heat, routes, states) may not be public;
 /// `None`: it may. `published`: the database's file.
 fn withheld(replay: &Value, others: &[Value], published: Option<&str>) -> Result<Option<&'static str>> {
     let of = |v: &Value| v["map"].as_str() == Some(GAME);
@@ -48,9 +48,9 @@ fn build(data: &Path, out: &Path, sprites: Vec<String>, published: impl Fn(Cat, 
     for cat in CATEGORIES {
         let dbcat: Cat = cat.parse().map_err(|e: String| anyhow::anyhow!(e))?;
         for level in 1..=LEVELS {
-            let files = ["json", "heat.json", "routes.json", "field.gz"].map(|ext| path(data, cat, level, ext));
+            let files = ["json", "heat.json", "routes.json", "states.json", "field.gz", "probe.gz"].map(|ext| path(data, cat, level, ext));
             let Some(replay) = read(&files[0])? else { continue };
-            let others: Vec<Value> = [read(&files[1])?, read(&files[2])?].into_iter().flatten().collect();
+            let others: Vec<Value> = [read(&files[1])?, read(&files[2])?, read(&files[3])?].into_iter().flatten().collect();
             if let Some(why) = withheld(&replay, &others, published(dbcat, level)?.as_deref())? {
                 println!("WITHHELD {cat} {level}: {why}");
                 continue;
@@ -121,12 +121,14 @@ mod tests {
             super::super::write(&path(&data, "100", level, "json"), &replay(tas, None)).unwrap();
             super::super::write(&path(&data, "100", level, "heat.json"), &json!({ "map": GAME, "frames": 3, "left": [1, 1, 1] })).unwrap();
             super::super::write(&path(&data, "100", level, "routes.json"), &json!({ "map": GAME, "runs": [{ "tas": tas }] })).unwrap();
+            super::super::write(&path(&data, "100", level, "states.json"), &json!({ "map": GAME, "frames": [] })).unwrap();
             super::super::save(&path(&data, "100", level, "field.gz"), &[0x0b, 0xad]).unwrap();
+            super::super::save(&path(&data, "100", level, "probe.gz"), &[0x0b, 0xad]).unwrap();
         }
         build(&data, &out, vec![], |_, _| Ok(Some(public.to_string()))).unwrap();
         let mut files: Vec<String> = std::fs::read_dir(out.join("100")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         files.sort();
-        assert_eq!(files, ["3.field.gz", "3.heat.json", "3.json", "3.routes.json"]);
+        assert_eq!(files, ["3.field.gz", "3.heat.json", "3.json", "3.probe.gz", "3.routes.json", "3.states.json"]);
         let site = read(&out.join("site.json")).unwrap().unwrap();
         assert_eq!(site["runs"]["100"].as_object().unwrap().keys().collect::<Vec<_>>(), ["3"]);
         // Nothing to compare with, nothing published.

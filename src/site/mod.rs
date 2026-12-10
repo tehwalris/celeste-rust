@@ -3,10 +3,10 @@
 //! search tried. Every frame is a game frame, counted from the room's load.
 //!
 //! `OUT/CAT/LEVEL.json` (`Replay`); where a search's tree was there to read,
-//! `LEVEL.heat.json` and `LEVEL.field.gz` (`heat`) and `LEVEL.routes.json`
-//! (`routes`); and `OUT/site.json` (`Site`), made from them. OUT holds private
-//! runs and the game's graphics: never the repository. What of it the public may
-//! see: `publish`.
+//! what it tried, `LEVEL.heat.json`, `.field.gz`, `.probe.gz` and `.states.json`
+//! (`heat`), and `LEVEL.routes.json` (`routes`); and `OUT/site.json` (`Site`),
+//! made from them. OUT holds private runs and the game's graphics: never the
+//! repository. What of it the public may see: `publish`.
 
 mod heat;
 pub(crate) mod marks;
@@ -149,10 +149,12 @@ pub fn heat(dir: &Path, out: &Path, cfg: &Settings) -> Result<()> {
     let res = SearchResult::read(dir)?;
     let tree = dir.join(&res.levels.first().context("a search without a level")?.dir);
     let cat = Cat::try_from(crate::search::tree::TreeDir::open(&tree, cfg)?.run.settings.category)?;
-    let (heat, field) = heat::heat(dir, &res, cfg.threads())?;
-    let level = tasdb::level_of(res.room);
-    save(&path(out, cat.name(), level, "field.gz"), &field)?;
-    write(&path(out, cat.name(), level, "heat.json"), &heat)?;
+    let t = heat::heat(dir, &res, cfg.threads())?;
+    let to = |ext: &str| path(out, cat.name(), tasdb::level_of(res.room), ext);
+    save(&to("field.gz"), &t.field)?;
+    save(&to("probe.gz"), &t.probe)?;
+    write(&to("states.json"), &t.states)?;
+    write(&to("heat.json"), &t.heat)?;
     index(out, draws::graphics()?)
 }
 
@@ -205,7 +207,7 @@ fn index(out: &Path, sprites: Vec<String>) -> Result<()> {
             let poster = ours["draws"].as_array().and_then(|d| d.iter().skip(start).filter_map(|d| d.as_str()).find(|d| !d.is_empty()));
             let (Some(frames), Some(poster)) = (ours["frames"].as_u64(), poster) else { anyhow::bail!("{cat} {level}: no replay") };
             let routes = read(&path(out, cat, level, "routes.json"))?.map_or(0, |r| r["runs"].as_array().map_or(0, Vec::len));
-            let tried = heat.is_some() && path(out, cat, level, "field.gz").exists();
+            let tried = heat.is_some() && ["field.gz", "probe.gz", "states.json"].iter().all(|ext| path(out, cat, level, ext).exists());
             runs.entry(*cat).or_default().insert(level, (frames, r["record"]["frames"].as_u64(), tried, routes, poster.to_string()));
         }
     }

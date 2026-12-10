@@ -4,10 +4,9 @@
 
 import { inputsOf, type Run } from "./data.ts";
 import { h, sharp } from "./dom.ts";
+import { room as text } from "./text.ts";
 
-/** The buttons, by their bit in an input byte. */
-export const BUTTONS = ["left", "right", "up", "down", "jump", "dash"];
-/** The lanes, from the top. */
+/** The lanes, from the top: a button by its bit in an input byte. */
 const ORDER = [2, 3, 0, 1, 4, 5];
 const LANE = 13;
 /** The exits' frames, under the lanes. */
@@ -17,16 +16,20 @@ export interface Timeline {
   root: HTMLElement;
   /** Frame `f` is shown. */
   at(f: number): void;
+  /** The chart has something to show. */
+  chart(): void;
 }
 
 /** Frames `first` to `end`, from the room's load, of `run` and `other`, whose
- *  clocks are 0 at `start`; `seek` a frame. */
-export function timeline(run: Run, other: Run | null, start: number, first: number, end: number, seek: (f: number) => void): Timeline {
+ *  clocks are 0 at `start`; `seek` a frame; `chart` draws what is over them in
+ *  the in-depth view, `x` where a frame is. */
+export function timeline(run: Run, other: Run | null, start: number, first: number, end: number, seek: (f: number) => void, chart?: (ctx: CanvasRenderingContext2D, w: number, h: number, x: (f: number) => number) => void): Timeline {
+  const place = (w: number) => (f: number) => ((f - first) / (end - first)) * w;
   const runs = [run, other].map((r) => (r ? { inputs: inputsOf(r.tas).slice(0, r.frames + 1), exit: start + r.frames } : null));
-  const keys = ORDER.map((b) => h("span", {}, BUTTONS[b]));
+  const keys = ORDER.map((b) => h("span", {}, text.buttons[b]));
   const canvas = h("canvas", { style: `height:${LANE * ORDER.length + AXIS}px`, "aria-hidden": true });
   sharp(canvas, (ctx, w, height) => {
-    const x = (f: number) => ((f - first) / (end - first)) * w;
+    const x = place(w);
     const ink = getComputedStyle(canvas).color;
     ctx.strokeStyle = ctx.fillStyle = ink;
     ctx.lineCap = "round";
@@ -69,12 +72,15 @@ export function timeline(run: Run, other: Run | null, start: number, first: numb
       if (!near) ctx.fillText(String(run.exit - start), Math.min(x(run.exit) + 2, w), height - 2);
     });
   });
-  const slider = h("input", { type: "range", min: first, max: end, step: 1, "aria-label": "Frame", input: () => seek(slider.valueAsNumber) });
+  const over = chart && h("canvas.chart", { "aria-hidden": true });
+  const draw = over && sharp(over, (ctx, w, tall) => chart(ctx, w, tall, place(w)));
+  const slider = h("input", { type: "range", min: first, max: end, step: 1, "aria-label": text.frame, input: () => seek(slider.valueAsNumber) });
   return {
-    root: h("div.timeline", {}, h("div.keys", { "aria-hidden": true }, ...keys), h("div.lanes", {}, canvas, slider)),
+    chart: () => draw?.(),
+    root: h("div.timeline", {}, h("div.keys", { "aria-hidden": true }, ...keys), h("div.lanes", {}, over, canvas, slider)),
     at(f) {
       slider.valueAsNumber = f;
-      slider.setAttribute("aria-valuetext", `frame ${Math.max(0, f - start)}`);
+      slider.setAttribute("aria-valuetext", text.frameIs(Math.max(0, f - start)));
       const byte = runs[0]!.inputs[f - start] ?? 0;
       keys.forEach((k, lane) => k.classList.toggle("on", !!((byte >> ORDER[lane]) & 1)));
     },

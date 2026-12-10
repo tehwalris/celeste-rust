@@ -3,6 +3,7 @@
 
 import { BufferTarget, CanvasSource, Mp4OutputFormat, Output, getFirstEncodableVideoCodec } from "mediabunny";
 import { FPS } from "./data.ts";
+import { room as words } from "./text.ts";
 
 /** 4:5, what phones share. */
 const [WIDTH, HEIGHT, GAME, MARGIN, TOP] = [1080, 1350, 1000, 40, 186];
@@ -28,7 +29,7 @@ function draw(ctx: CanvasRenderingContext2D, s: Still) {
   ctx.fillRect(0, 0, WIDTH, HEIGHT);
   ctx.drawImage(s.game, MARGIN, TOP, GAME, (GAME * s.game.height) / s.game.width);
   text(s.title, MARGIN, 124, "110px Cut");
-  text(`Celeste Classic ${s.category}`, MARGIN, 176, "600 38px Jost, sans-serif");
+  text(words.videoCategory(s.category), MARGIN, 176, "600 38px Jost, sans-serif");
   text(s.clock, WIDTH - MARGIN, 150, "140px Cut", "right");
   s.lines.forEach(([colour, line], i) => {
     const y = HEIGHT - 40 - 46 * (s.lines.length - 1 - i);
@@ -45,7 +46,7 @@ export async function makeVideo(frames: number, still: (i: number) => Still, tim
   [canvas.width, canvas.height] = [WIDTH, HEIGHT];
   // H.264 first: what a phone can share and keep with its photos.
   const codec = await getFirstEncodableVideoCodec(["avc", "vp9", "av1"], { width: WIDTH, height: HEIGHT });
-  if (!codec) throw new Error("this browser cannot encode video");
+  if (!codec) throw new Error(words.cannot);
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target: new BufferTarget() });
   const source = new CanvasSource(canvas, { codec, bitrate: 8_000_000, keyFrameInterval: 2 });
   output.addVideoTrack(source, { frameRate: FPS });

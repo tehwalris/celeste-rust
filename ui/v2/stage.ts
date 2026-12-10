@@ -1,6 +1,6 @@
 // THE CARD ON THE TABLE: it unfolds, leans towards the pointer or as the phone
-// is held, and its tissues go in and out. Flat where it cannot be 3D (or no
-// longer can), and still for whoever asked for less motion.
+// is held, and is laid flat under the in-depth view. Always flat where it cannot
+// be 3D (or no longer can), and still for whoever asked for less motion.
 
 import { Diorama, type Pose, type Sheet } from "./diorama.ts";
 import type { Papers } from "./paper.ts";
@@ -15,17 +15,16 @@ export class Stage {
   /** None: the card is flat. */
   card: Diorama | null = null;
   canvas: HTMLCanvasElement;
-  /** The tissue on top; -1: none is in; 3: all are out, every run is shown. */
-  top = -1;
-  /** The tissues' frame. */
-  frame = 0;
+  /** Whether it is laid flat, and how much of the canvas's width the room then
+   *  takes, at its top: what is over it covers it whole. */
+  laid = false;
+  wide = 1;
   private readonly tick: (dt: number) => boolean;
   private readonly sheets = new Map<string, Sheet>();
-  private readonly pose: Pose = { open: calm ? 1 : 0, ...REST, pulled: [1, 1, 1], thread: 1, many: 0, frame: 0, time: 0 };
+  private readonly pose: Pose = { open: calm ? 1 : 0, ...REST, laid: 0, wide: 1, time: 0 };
   private readonly lean = { ...REST };
   private readonly off = new AbortController();
   private readonly sizes = new ResizeObserver(() => this.fit());
-  private readonly flattened: () => void;
   /** Whether it is to be open: 1, or 0. */
   private opened = 1;
   /** Its pixels a CSS pixel; how many frames of late came late. */
@@ -34,10 +33,11 @@ export class Stage {
   private asked = 0;
   private last = 0;
 
-  /** `tick(seconds)` before each picture, true to be called again; `tap` a
-   *  pixel of the room; `flattened`: there is no 3D. */
-  constructor(canvas: HTMLCanvasElement, papers: Papers, night: number, tick: (dt: number) => boolean, tap: (x: number, y: number) => void, flattened: () => void) {
-    [this.canvas, this.tick, this.flattened] = [canvas, tick, flattened];
+  /** `tick(seconds)` before each picture, true to be called again; `laid` from
+   *  the start. */
+  constructor(canvas: HTMLCanvasElement, papers: Papers, night: number, tick: (dt: number) => boolean, laid: boolean) {
+    [this.canvas, this.tick, this.laid] = [canvas, tick, laid];
+    if (laid) Object.assign(this.pose, { laid: 1, open: 1 });
     this.sizes.observe(canvas);
     const { signal } = this.off;
     signal.addEventListener("abort", () => this.sizes.disconnect());
@@ -50,11 +50,6 @@ export class Stage {
     }
     let down: { x: number; y: number } | null = null;
     canvas.addEventListener("pointerdown", (e) => (down = { x: e.clientX, y: e.clientY }));
-    canvas.addEventListener("pointerup", (e) => {
-      const r = canvas.getBoundingClientRect();
-      const [x, y] = [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height];
-      if (down && this.card && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 10) tap(...this.card.pick(x, y));
-    });
     if (calm) return;
     const lean = (yaw: number, pitch: number) => {
       Object.assign(this.lean, { yaw, pitch });
@@ -81,8 +76,7 @@ export class Stage {
     flat.classList.add("flat");
     this.canvas.replaceWith(flat);
     this.sizes.observe(flat);
-    [this.canvas, this.card, this.top] = [flat, null, -1];
-    this.flattened();
+    [this.canvas, this.card] = [flat, null];
     this.wake();
   }
 
@@ -108,7 +102,7 @@ export class Stage {
   /** Folds the card up, and is over. */
   async stop() {
     this.opened = 0;
-    if (this.card && !calm) {
+    if (this.card && !calm && !this.laid) {
       this.wake();
       await new Promise((r) => setTimeout(r, 420));
     }
@@ -127,7 +121,7 @@ export class Stage {
       [this.sharp, this.late] = [Math.max(1, this.sharp * 0.75), 0];
       this.fit();
     }
-    const { pose, lean, top } = this;
+    const { pose, lean, laid } = this;
     let moving = pose.open < 0.6 || this.tick(dt);
     const ease = (v: number, to: number, rate: number) => {
       if (calm || Math.abs(to - v) < 0.002) return to;
@@ -136,21 +130,17 @@ export class Stage {
     };
     pose.time += calm ? 0 : dt;
     pose.open = ease(pose.open, this.opened, this.opened ? 3.2 : 8);
-    // Faced while there is a tissue to read.
-    const face = top >= 0 && top < 3 ? 0.35 : 1;
-    pose.yaw = ease(pose.yaw, lean.yaw * face, 5);
-    pose.pitch = ease(pose.pitch, lean.pitch * face, 5);
-    pose.pulled = pose.pulled.map((p, i) => ease(p, top >= 0 && i >= top ? 0 : 1, 2.8));
-    // (On the last tissue the thread would hide what is left.)
-    pose.thread = ease(pose.thread, top === 2 ? 0.15 : 1, 4);
-    pose.many = ease(pose.many, top === 3 ? 1 : 0, 4);
-    this.draw();
+    pose.laid = ease(pose.laid, laid ? 1 : 0, 9);
+    pose.yaw = ease(pose.yaw, laid ? 0 : lean.yaw, laid ? 12 : 5);
+    pose.pitch = ease(pose.pitch, laid ? 0 : lean.pitch, laid ? 12 : 5);
+    this.canvas.classList.toggle("laid", laid && pose.laid > 0.97);
+    if (!laid || pose.laid < 1) this.draw();
     if (moving) this.asked = requestAnimationFrame((t) => this.go(t));
   }
 
   /** The card as it is now. */
   draw() {
-    if (this.card) return this.card.draw({ ...this.pose, frame: this.frame });
+    if (this.card) return this.card.draw({ ...this.pose, wide: this.wide });
     const image = new ImageData(SIDE, SIDE);
     for (const name of ["far", "ground", "objects", "ghost", "player"]) this.sheets.get(name)?.forEach((v, i, px) => px[i | 3] && (image.data[i] = v));
     this.canvas.getContext("2d")!.putImageData(image, 0, 0);
