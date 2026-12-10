@@ -169,10 +169,10 @@ export const depth = {
   to: (least: string, most: string) => `${least} to ${most}`,
 
   // Runs.
-  runsOne: "Exactly one run ties the record.",
-  runsAll: (runs: string) => `Exactly ${runs} runs tie the record, told apart by the player's pixel on every frame. Each was replayed on a real PICO-8.`,
-  runsSome: (runs: string, sampled: string) => `Exactly ${runs} runs tie the record, told apart by the player's pixel on every frame. These ${sampled} were picked to cover as many places as they can, and replayed on a real PICO-8.`,
-  runsMany: (sampled: string) => `${sampled} runs that tie the record, picked to cover as many places as they can, each replayed on a real PICO-8. How many there are in all was not counted.`,
+  runsOne: (optimum: number) => `Exactly one run takes ${optimum} frames.`,
+  runsAll: (optimum: number, runs: string) => `Exactly ${runs} runs take ${optimum} frames, told apart by the player's pixel on each. All were replayed on a real PICO-8.`,
+  runsSome: (optimum: number, runs: string, sampled: string) => `Exactly ${runs} runs take ${optimum} frames, told apart by the player's pixel on each. These ${sampled} were picked to cover as many places as they can, and replayed on a real PICO-8.`,
+  runsMany: (optimum: number, sampled: string) => `${sampled} runs of ${optimum} frames, picked to cover as many places as they can, each replayed on a real PICO-8. How many there are in all was not counted.`,
   /** On how many pixels they are now, of the exact layer's. */
   runsPixels: (f: number, pixels: number, of: number) => `At frame ${f} they are on ${s(pixels, "pixel")}, of the exact layer's ${n(of)}.`,
   noRuns: "No runs are sampled for this room.",

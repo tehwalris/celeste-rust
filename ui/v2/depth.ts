@@ -227,7 +227,7 @@ export class Depth {
     const pixels = (i: number) => this.field.layers[i].ever.reduce((a, _, p) => a + Number(this.field.layers[i].counts[p * this.field.frames + at] > 0), 0);
     const i = runs.indexOf(page.run() as Route);
     return [
-      ways === null ? text.runsMany(n(runs.length)) : ways === "1" ? text.runsOne : Number(ways) <= runs.length ? text.runsAll(n(runs.length)) : text.runsSome(n(BigInt(ways)), n(runs.length)),
+      ways === null ? text.runsMany(optimum, n(runs.length)) : ways === "1" ? text.runsOne(optimum) : Number(ways) <= runs.length ? text.runsAll(optimum, n(runs.length)) : text.runsSome(optimum, n(BigInt(ways)), n(runs.length)),
       text.runsPixels(f, pixels(RUNS), pixels(EXACT)),
       ...(i < 0 ? [] : [text.playing(i + 1, runs.length)]),
     ];
