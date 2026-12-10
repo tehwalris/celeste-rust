@@ -159,7 +159,7 @@ export const depth = {
   // Exact.
   exact: (f: number, left: string, number: string) => `${left} of the ${number} left at frame ${f}.`,
   /** Where the search has several levels: how many states the later ones have. */
-  exactFiner: (left: string) => `With the objects exact: ${left}.`,
+  exactFiner: (left: string) => `With less merged: ${left}.`,
   exactLevel: (left: string, level: string) => `${left} at level ${level}`,
   /** Why the others are not. */
   exactNever: (number: string) => `From ${number} no remainder wins: a transition is taken only by the remainders in some rectangle of the pixel, and along every chain to the exit those rectangles miss each other.`,
@@ -174,7 +174,7 @@ export const depth = {
   runsSome: (optimum: number, runs: string, sampled: string) => `Exactly ${runs} runs take ${optimum} frames, told apart by the player's pixel on each. These ${sampled} were picked to cover as many places as they can, and replayed on a real PICO-8.`,
   runsMany: (optimum: number, sampled: string) => `${sampled} runs of ${optimum} frames, picked to cover as many places as they can, each replayed on a real PICO-8. How many there are in all was not counted.`,
   /** On how many pixels they are now, of the exact layer's. */
-  runsPixels: (f: number, pixels: number, of: number) => `At frame ${f} they are on ${s(pixels, "pixel")}, of the exact layer's ${n(of)}.`,
+  runsPixels: (f: number, pixels: number, of: number) => `On ${s(pixels, "pixel")} at frame ${f}, of the exact layer's ${n(of)}.`,
   noRuns: "No runs are sampled for this room.",
   roll: "Play one",
   rollHere: (runs: number) => `Play one through here (${n(runs)})`,
