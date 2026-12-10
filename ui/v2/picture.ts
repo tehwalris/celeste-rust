@@ -12,6 +12,9 @@ const held = (draws: string[]): Call[][] => {
   return draws.map((d) => (d ? (last = parse(d)) : last));
 };
 
+/** Its sprites. */
+const SMOKE = [29, 31];
+
 export interface Frame {
   objects: Sheet;
   player: Sheet;
@@ -66,11 +69,11 @@ export class Picture {
     return out;
   }
 
-  /** Frame `f`, from the room's load. */
-  at(f: number): Frame {
+  /** Frame `f`, from the room's load; `smoke`: with the game's. */
+  at(f: number, smoke = true): Frame {
     const { player: calls, rest } = this.run[Math.min(f, this.run.length - 1)];
     // The first call fills the sky; the tiles are sheets of their own.
-    const objects = this.cut(rest.slice(1).filter((c) => c[0] !== "m"));
+    const objects = this.cut(rest.slice(1).filter((c) => c[0] !== "m" && (smoke || c[0] !== "s" || c[1] < SMOKE[0] || c[1] > SMOKE[1])));
     const player = this.cut(f < this.run.length ? calls : []);
     const ghost = this.cut(this.ghost[f] ?? [], undefined, true);
     const front = this.ground.slice();

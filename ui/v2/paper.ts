@@ -36,8 +36,11 @@ export function papersOf(level: number): Papers {
 /** The colour of a level's table. */
 export const table = (level: number) => css(papersOf(level).table);
 
+/** The in-depth view's: none but its own. */
+export const GRAY: Pick<Papers, "table" | "shade"> = { table: rgb("#19191c"), shade: rgb("#3a3a40") };
+
 /** The page in the colours of `p`. */
-export function lay(p: Papers) {
+export function lay(p: Pick<Papers, "table" | "shade">) {
   // Whichever reads better: 4.5 to 1 at least.
   const ink = luminance(p.table) > 0.179 ? "#0a0212" : "#ffffff";
   for (const [name, colour] of Object.entries({ table: css(p.table), ink, shade: css(p.shade) })) document.documentElement.style.setProperty(`--${name}`, colour);

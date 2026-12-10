@@ -1,13 +1,9 @@
-// The site's data (`rewrite site`, src/site/mod.rs): its types, its fetches,
-// the rooms' names.
+// The site's data (`rewrite site`, src/site/mod.rs): its types, its fetches.
 
 import { bytes, type Art } from "./screen.ts";
+import type { categories } from "./text.ts";
 
-export type Category = "any" | "100";
-export const CATEGORIES: { id: Category; label: string; what: string }[] = [
-  { id: "any", label: "any%", what: "Reach the exit." },
-  { id: "100", label: "100%", what: "Reach the exit with the room's strawberry." },
-];
+export type Category = (typeof categories)[number]["id"];
 
 /** A TAS, its length as the community counts it, what each frame draws. */
 export interface Run {
@@ -23,13 +19,27 @@ export interface Replay {
   record: Run | null;
 }
 
-/** What the search tried: per frame the situations met so far, those that
- *  could roughly still make it, those that really can. */
+/** What the search tried (src/site/heat.rs `Heat`), per frame from the room's
+ *  load: the states first reached, the abstract ones, those of them with a
+ *  remainder that wins; per level of the search the exact ones. */
 export interface Heat {
   frames: number;
-  met: number[];
-  maybe: number[];
-  left: number[];
+  seconds: number;
+  level_minus_one: boolean;
+  edges: number;
+  reached: number[];
+  abstractly: number[];
+  some: number[];
+  levels: { spec: string; states: number; first: number | null; bound: number | null; exact: number[] }[];
+  share: ([number, number] | null)[];
+  fields: [string, number][];
+  merged: string[];
+}
+
+/** The exact states (src/site/heat.rs `States`): per frame the pixel, how many
+ *  are alike, the player's speed, dashes and timers, the share that wins. */
+export interface States {
+  frames: [number, number, [number, number, number, number, number], number][][];
 }
 
 /** A run in the index: its frames, the database's, whether what the search
@@ -73,13 +83,12 @@ export async function loadSite(): Promise<Site> {
 export const loadReplay = (c: Category, level: number) => load<Replay>(`${c}/${level}.json`);
 export const loadRoutes = (c: Category, level: number) => load<{ ways: string | null; scenes: string[]; runs: { tas: string; player: string; scenes: number[] }[] }>(`${c}/${level}.routes.json`);
 export const loadHeat = (c: Category, level: number) => load<Heat>(`${c}/${level}.heat.json`);
+export const loadStates = (c: Category, level: number) => load<States>(`${c}/${level}.states.json`);
 
 export const LEVELS = Array.from({ length: 31 }, (_, i) => i + 1);
-export const nameOf = (level: number) => (level === 31 ? "Summit" : `${level * 100} m`);
 
 /** The game runs at 30 frames a second. */
 export const FPS = 30;
-export const seconds = (frames: number) => `${(frames / FPS).toFixed(2)} s`;
 
 /** A TAS file's luck: a number for each balloon and chest of its room, in the
  *  order the game makes them (none: 0). */

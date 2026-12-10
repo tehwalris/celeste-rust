@@ -1,22 +1,23 @@
 // THE POP-UP CARD: a room as cut paper standing in layers, lit and shaded, on
 // a canvas (WebGL2). The layers are parallel planes, drawn from the back one
 // forward, each some slices of card thick; what stands before one shades it.
+// (The in-depth view lays it flat, and draws over it: plan.ts.)
 
 import type { Papers } from "./paper.ts";
+import { AIR } from "./plan.ts";
 import { SIDE } from "./screen.ts";
 
 /** A layer's picture: RGBA, premultiplied, row by row. */
 export type Sheet = Uint8Array;
 type Point = [number, number];
 
-/** How far each layer stands from the card's back, in the room's pixels. The
- *  tissues are by the figures: what is inked on them is where those can be. */
-const DEPTH = { far: 18, tissue: 39, ground: 41, figure: 42, thread: 44 };
+/** How far each layer stands from the card's back, in the room's pixels. */
+const DEPTH = { far: 18, ground: 41, figure: 42, thread: 44 };
 /** The card's back and floor around the room; what of it the canvas shows. */
 const [MARGIN, TOP, FLOOR, ACROSS] = [17, 13, 92, 152];
 
 /** What a plane is, for the shaders. */
-const enum Kind { Sky, Card, Tissue, Floor, Thread, Snow }
+const enum Kind { Sky, Card, Floor, Thread, Snow }
 
 const VERTEX = `#version 300 es
 uniform mat4 view;
@@ -24,14 +25,13 @@ uniform vec4 box;             // x0, y0, x1, y1: the room's pixels, y down
 uniform vec3 stand;           // the first slice's depth, between slices, how many
 uniform highp float open;     // the fold: 0 flat, pi/2 open
 uniform highp float time;
-uniform highp float pulled;   // a tissue: 0 in its place, 1 gone
+uniform highp float laid;     // 0 standing, 1 all in the figures' plane
 uniform highp int kind;
 in vec3 point;
 out vec2 at;
 out float along;              // a thread's length so far; a slice's place, 1 the front
 void main() {
-  int rows = kind == ${Kind.Tissue} ? 24 : 1;
-  at = kind == ${Kind.Thread} ? point.xy : mix(box.xy, box.zw, vec2(gl_VertexID & 1, float(gl_VertexID >> 1) / float(rows)));
+  at = kind == ${Kind.Thread} ? point.xy : mix(box.xy, box.zw, vec2(gl_VertexID & 1, gl_VertexID >> 1));
   along = kind == ${Kind.Thread} ? point.z : stand.z > 1. ? float(gl_InstanceID) / (stand.z - 1.) : 1.;
   float d = stand.x + stand.y * float(gl_InstanceID);
   if (kind == ${Kind.Snow}) {
@@ -42,35 +42,27 @@ void main() {
   }
   vec2 p = vec2(at.x - 64., 64. - at.y);
   if (kind == ${Kind.Floor}) { d = at.y; p.y = -64.; }
-  if (kind == ${Kind.Tissue}) {
-    p.y += pulled * 170.;
-    d += pulled * (18. * sin(at.y * .035 + time * 3.) + 30. * pulled) * smoothstep(0., 128., at.y);
-  }
+  d = mix(d, ${DEPTH.figure}., laid);
   gl_Position = view * vec4(p.x, p.y + d * cos(open), d * sin(open), 1.);
 }`;
 
 const FRAGMENT = `#version 300 es
 precision highp float;
-precision highp sampler2DArray;
 in vec2 at;
 in float along;
 uniform highp int kind;
 uniform sampler2D tex, before, front, grain;  // before, front: what stands nearest before this, and at the front
-uniform sampler2DArray ink;
 uniform vec3 high, low, snow, core;
 uniform vec3 disc;            // the sun or the moon: where, how big
 uniform vec4 tint;            // a thread's colour
-uniform float border, alpha, shaded, open, time, frame, pulled;
-uniform int tissue;
+uniform vec3 air;             // the room's gray, laid
+uniform float border, alpha, shaded;
+uniform highp float open, laid;
 out vec4 o;
 
 const vec3 WHITE = vec3(1., .985, .95);
 
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float noise(vec2 p) {
-  vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
-  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
-}
 // A picture's pixels, their edges one screen pixel soft.
 vec4 pixels(vec2 p) {
   vec2 q = floor(p + .5);
@@ -95,22 +87,6 @@ float dots(vec2 p, float inked) {
 }
 // 1 outside the print, on the card's white edge.
 float edge(vec2 p, vec2 a, vec2 b) { vec2 q = max(a - p, p - b); float w = fwidth(p.x); return smoothstep(-w, w, max(q.x, q.y)); }
-
-// The tissues' ink, its pixels blended (a cubic B-spline).
-vec3 inked(vec2 p, float f) {
-  #define T(x, y) texture(ink, vec3(vec2(x, y) / 128., f)).rgb
-  p -= .5; vec2 i = floor(p), t = p - i, u = 1. - t;
-  vec2 a = u * u * u / 6., d = t * t * t / 6., b = 2. / 3. - .5 * t * t * (2. - t), c = 1. - a - b - d;
-  vec2 l = a + b, r = c + d, x = i - .5 + b / l, y = i + 1.5 + d / r;
-  return mix(mix(T(x.x, x.y), T(y.x, x.y), r.x), mix(T(x.x, y.y), T(y.x, y.y), r.x), r.y);
-}
-vec3 marble(float x) {
-  const vec3 c[6] = vec3[6](vec3(.45, .86, .98), vec3(.13, .55, .96), vec3(.25, .2, .75), vec3(.78, .18, .62), vec3(1., .42, .35), vec3(1., .83, .35));
-  float k = clamp(x, 0., .999) * 5.; int i = int(k);
-  return mix(c[i], c[i + 1], smoothstep(.1, .9, fract(k)));
-}
-// White veins where \`x\` passes \`n\`ths.
-float vein(float x, float n) { float k = fract(x * n), w = fwidth(x * n); return smoothstep(w + .06, w * .3, min(k, 1. - k)) * smoothstep(.8, .25, w); }
 
 vec4 sky() {
   float up = 1. - at.y / 128., w = fwidth(at.x);
@@ -144,34 +120,16 @@ vec4 card() {
   if (along < .999) return vec4(core * mix(.45, .95, along), 1.) * c.a;
   return vec4(c.rgb * (1. - .5 * shaded * around(before, at - vec2(7., 9.) * sin(open), 2.6) * vec3(1., .9, .75)), c.a);
 }
-vec4 sheet() {
-  float f = floor(frame);
-  vec2 p = at + .5 * vec2(noise(at * .11 + time * .25), noise(at * .11 + 40. - time * .22)) - .25;
-  vec3 v = clamp(mix(inked(p, f), inked(p, f + 1.), frame - f), 0., 1.);
-  vec4 c;
-  if (tissue == 0) {
-    c = vec4(mix(marble(v.x), WHITE, .7 * vein(v.x, 12.)), smoothstep(0., .04, v.x));
-    // Lit, as if it were wet.
-    c.rgb *= 1. + clamp(dot(vec2(dFdx(v.x), dFdy(v.x)), vec2(-1., 1.)) / fwidth(at.x) * 2., -.2, .25);
-  } else if (tissue == 1) {
-    c = vec4(mix(mix(vec3(1., .8, .2), vec3(1., .38, .05), smoothstep(.2, 1., v.y)), WHITE, .6 * vein(v.y, 7.)), mix(smoothstep(.02, .1, v.y) * .75, 1., smoothstep(.2, .4, v.y)));
-  } else {
-    // Pale where it was only maybe; the rest a dot a pixel, old ones small.
-    c = vec4(1., .85, .4, smoothstep(.02, .14, v.y) * .5);
-    float x = texelFetch(ink, ivec3(clamp(at, 0., 127.), f), 0).b, w = fwidth(at.x);
-    c = mix(c, vec4(.93, .07, .2, 1.), step(.1, x) * smoothstep(w, -w, length(fract(at) - .5) - mix(.42, .8, step(.9, x))));
-  }
-  vec3 rgb = mix(WHITE, c.rgb, c.a) * (1. - .42 * around(front, at - vec2(3., 4.) * sin(open), 1.6));
-  return vec4(rgb, 1.) * mix(.8, .97, c.a) * (1. - edge(at, vec2(.1), vec2(127.9))) * (1. - smoothstep(.3, .8, pulled));
-}
 
 void main() {
-  if (kind == ${Kind.Snow}) { o = vec4(1., .99, .97, 1.) * .9; return; }
-  if (kind == ${Kind.Thread}) { o = vec4(tint.rgb * (border > 0. ? .72 + .28 * sin(along * 4.2) : 1.), 1.) * tint.a; return; }
-  o = kind == ${Kind.Sky} ? sky() : kind == ${Kind.Floor} ? ground() : kind == ${Kind.Card} ? card() : sheet();
+  if (kind == ${Kind.Snow}) { o = vec4(1., .99, .97, 1.) * .9 * (1. - laid); return; }
+  if (kind == ${Kind.Thread}) { o = vec4(tint.rgb * (border > 0. ? .72 + .28 * sin(along * 4.2) : 1.), 1.) * tint.a * (1. - laid); return; }
+  o = kind == ${Kind.Sky} ? sky() : kind == ${Kind.Floor} ? ground() : card();
   if (o.a < .004) discard;
   o.rgb *= 1. + .2 * (texture(grain, at / 90.).r - .5);
-  o *= alpha;
+  // Laid, it goes gray, and what is around the room goes.
+  o.rgb = mix(o.rgb, o.a * mix(air, vec3(dot(o.rgb, vec3(.3, .59, .11))), kind == ${Kind.Card} ? .3 : 0.), laid);
+  o *= alpha * (1. - laid * (kind == ${Kind.Floor} ? 1. : edge(at, vec2(0.), vec2(128.))));
 }`;
 
 type Matrix = number[];
@@ -188,13 +146,10 @@ export interface Pose {
   /** Where it is seen from, radians. */
   yaw: number;
   pitch: number;
-  /** How far each tissue is pulled out: 0 in its place, 1 gone. */
-  pulled: number[];
-  /** How much of the run's thread is seen, of the many runs' hairs: 0 to 1. */
-  thread: number;
-  many: number;
-  /** The tissues' frame. */
-  frame: number;
+  /** Laid flat and gray, to be drawn on: 0 not, 1 all of it; how much of the
+   *  canvas's width the room then takes, at its top. */
+  laid: number;
+  wide: number;
   /** Seconds. */
   time: number;
 }
@@ -227,7 +182,7 @@ export class Diorama {
   private readonly textures = new Map<string, WebGLTexture>();
   /** Per picture, the part with anything on it. */
   private readonly boxes = new Map<string, number[]>();
-  private readonly lines = { run: { buffer: null as WebGLBuffer | null, count: 0 }, all: { buffer: null as WebGLBuffer | null, count: 0 } };
+  private readonly run = { buffer: null as WebGLBuffer | null, count: 0 };
   private readonly papers: Papers;
   private readonly disc: number[];
   private view: Matrix = [];
@@ -253,9 +208,10 @@ export class Diorama {
     gl.useProgram(this.program);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    ["tex", "before", "front", "grain", "ink"].forEach((n, i) => gl.uniform1i(this.place(n), i));
+    ["tex", "before", "front", "grain"].forEach((n, i) => gl.uniform1i(this.place(n), i));
     for (const n of ["high", "low", "snow"] as const) this.set(n, ...papers[n]);
     this.set("disc", ...this.disc);
+    this.set("air", ...AIR.map((v) => v / 255));
     this.grain();
     for (const s of ["far", "ground", "objects", "player", "ghost", "front"]) this.sheet(s, new Uint8Array(4 * SIDE * SIDE));
   }
@@ -269,11 +225,11 @@ export class Diorama {
     this.gl[`uniform${v.length as 1 | 2 | 3 | 4}fv`](this.place(name), v);
   }
 
-  private bind(name: string, unit: number, target: number = this.gl.TEXTURE_2D) {
+  private bind(name: string, unit: number) {
     const gl = this.gl;
     if (!this.textures.has(name)) this.textures.set(name, gl.createTexture()!);
     gl.activeTexture(gl.TEXTURE0 + unit);
-    gl.bindTexture(target, this.textures.get(name)!);
+    gl.bindTexture(gl.TEXTURE_2D, this.textures.get(name)!);
   }
 
   /** Paper: short fibres. */
@@ -317,44 +273,14 @@ export class Diorama {
     for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
   }
 
-  /** The tissues' ink: per frame and pixel RGBA, a byte a tissue. */
-  ink(px: Uint8Array) {
-    const [gl, a] = [this.gl, this.gl.TEXTURE_2D_ARRAY];
-    this.bind("ink", 4, a);
-    gl.texImage3D(a, 0, gl.RGBA8, SIDE, SIDE, px.length / 4 / SIDE / SIDE, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
-    gl.texParameteri(a, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(a, p, gl.CLAMP_TO_EDGE);
-  }
-
-  private line(which: "run" | "all", points: Float32Array) {
-    const [gl, l] = [this.gl, this.lines[which]];
-    l.buffer ??= gl.createBuffer();
-    l.count = points.length / 3;
-    gl.bindBuffer(gl.ARRAY_BUFFER, l.buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, points, gl.DYNAMIC_DRAW);
-  }
-
   /** The run so far, as a thread. */
   thread(points: Point[]) {
-    this.line("run", band(points, 1.24));
-  }
-
-  /** Many runs, a hair each: one strip, folded flat from a run to the next. */
-  hairs(paths: Point[][]) {
-    const bands = paths.map((p) => band(p, 0.3)).filter((b) => b.length);
-    const out: number[] = [];
-    for (const b of bands) out.push(...(out.length ? out.slice(-3).concat(...b.subarray(0, 3)) : []), ...b);
-    this.line("all", new Float32Array(out));
-  }
-
-  /** The room's pixel at (x, y) of the canvas (0 to 1, y down), where the
-   *  figures stand. */
-  pick(x: number, y: number): Point {
-    const [m, d] = [this.view, DEPTH.figure];
-    const row = (i: number, n: number) => [m[i] - n * m[3], m[4 + i] - n * m[7], n * (m[11] * d + m[15]) - m[8 + i] * d - m[12 + i]];
-    const [a, b] = [row(0, 2 * x - 1), row(1, 1 - 2 * y)];
-    const det = a[0] * b[1] - a[1] * b[0];
-    return [64 + (a[2] * b[1] - a[1] * b[2]) / det, 64 - (a[0] * b[2] - a[2] * b[0]) / det];
+    const { gl, run } = this;
+    const strip = band(points, 1.24);
+    run.buffer ??= gl.createBuffer();
+    run.count = strip.length / 3;
+    gl.bindBuffer(gl.ARRAY_BUFFER, run.buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, strip, gl.DYNAMIC_DRAW);
   }
 
   /** Its canvas is no longer shown. */
@@ -368,12 +294,15 @@ export class Diorama {
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     const [fold, d] = [(pose.open * Math.PI) / 2, DEPTH.figure];
+    const mix = (a: number, b: number) => a + (b - a) * pose.laid;
+    const across = mix(ACROSS, SIDE / pose.wide);
+    const tall = (across * canvas.height) / canvas.width;
     // Turned about the figures' plane, so they stay where they are.
-    this.view = [move(0, 3, -420), turnX(pose.pitch), turnY(pose.yaw), move(0, -d * Math.cos(fold), -d * Math.sin(fold))].reduce(times, lens(420, ACROSS, (ACROSS * canvas.height) / canvas.width));
+    this.view = [move(0, mix(3, (tall - SIDE) / 2), -420), turnX(pose.pitch), turnY(pose.yaw), move(0, -d * Math.cos(fold), -d * Math.sin(fold))].reduce(times, lens(420, across, tall));
     gl.uniformMatrix4fv(this.place("view"), false, this.view);
     this.set("open", fold);
     this.set("time", pose.time);
-    this.set("frame", pose.frame);
+    this.set("laid", pose.laid);
     this.bind("front", 2);
     const put = (kind: Kind, depth: number, o: { tex?: string; before?: string; box?: number[]; slices?: number; gap?: number; core?: readonly number[]; border?: number; alpha?: number } = {}) => {
       gl.uniform1i(this.place("kind"), kind);
@@ -388,7 +317,7 @@ export class Diorama {
       this.set("core", ...(o.core ?? WHITE));
       this.set("border", o.border ?? 0);
       this.set("alpha", o.alpha ?? 1);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, kind === Kind.Tissue ? 50 : 4, n);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
     };
     const pale = (c: readonly number[], k: number) => c.map((v) => v + (1 - v) * k);
     put(Kind.Floor, 0, { box: [-MARGIN, 0, SIDE + MARGIN, FLOOR] });
@@ -402,20 +331,11 @@ export class Diorama {
       gl.drawArrays(gl.POINTS, 0, 22);
     };
     snow(22);
-    // The tissues that are being pulled, and the first that is in its place.
-    const still = pose.pulled.findIndex((p) => p < 0.01);
-    if (this.textures.has("ink"))
-      [2, 1, 0].forEach((i) => {
-        if (pose.pulled[i] > 0.99 || (still >= 0 && i > still)) return;
-        this.set("pulled", pose.pulled[i]);
-        gl.uniform1i(this.place("tissue"), i);
-        put(Kind.Tissue, DEPTH.tissue - 0.3 * i);
-      });
     put(Kind.Card, DEPTH.ground, { tex: "ground", slices: 11, core: pale(papers.ground, 0.35) });
     put(Kind.Card, DEPTH.figure, { tex: "objects", slices: 3, gap: 0.6, border: 0.7 });
     put(Kind.Card, DEPTH.figure + 0.5, { tex: "ghost", border: 0.7, alpha: 0.55 });
-    const thread = (which: "run" | "all", mode: number, depth: number, twist: number, x: number, y: number, ...tint: number[]) => {
-      const l = this.lines[which];
+    const thread = (depth: number, twist: number, x: number, y: number, ...tint: number[]) => {
+      const l = this.run;
       if (!l.count) return;
       gl.uniform1i(this.place("kind"), Kind.Thread);
       gl.uniformMatrix4fv(this.place("view"), false, times(this.view, move(x, -y, 0)));
@@ -425,17 +345,12 @@ export class Diorama {
       gl.bindBuffer(gl.ARRAY_BUFFER, l.buffer);
       gl.enableVertexAttribArray(0);
       gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-      gl.drawArrays(mode, 0, l.count);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, l.count);
       gl.disableVertexAttribArray(0);
       gl.uniformMatrix4fv(this.place("view"), false, this.view);
     };
-    const { many } = pose;
-    if (many > 0.01) {
-      thread("all", gl.TRIANGLE_STRIP, DEPTH.thread - 2, 0, 1, 1.3, 0.1, 0.03, 0.2, 0.2 * many);
-      thread("all", gl.TRIANGLE_STRIP, DEPTH.thread - 1, 0, 0, 0, 1, 0.93, 0.7, 0.8 * many);
-    }
-    thread("run", gl.TRIANGLE_STRIP, DEPTH.thread - 3, 0, 1.4, 1.8, 0.1, 0.03, 0.2, 0.3 * pose.thread);
-    thread("run", gl.TRIANGLE_STRIP, DEPTH.thread, 1, 0, 0, 1, 0.2, 0.28, pose.thread);
+    thread(DEPTH.thread - 3, 0, 1.4, 1.8, 0.1, 0.03, 0.2, 0.3);
+    thread(DEPTH.thread, 1, 0, 0, 1, 0.2, 0.28, 1);
     put(Kind.Card, DEPTH.figure + 2.5, { tex: "player", slices: 4, gap: 0.6, border: 0.85 });
     snow(52);
   }

@@ -1,13 +1,17 @@
 # The site (`ui/v2/`)
 
 The new UI, for the public later: every room of Celeste Classic as a postcard
-that pops up into a paper diorama, its fastest run replaying at once, and
-under it what the search tried and other runs as fast. It replaces the search
+that pops up into a paper diorama, its fastest run replaying at once; and in
+depth ("Show every possibility"), the room flat and gray with what its search
+tried as the only colour. It replaces the search
 UI below once the owner has seen it; until then both are served, the new one
 at <https://taxw-ux.porgy-vimba.ts.net/celeste/v2/> (tailnet only).
 
 The look is all paper: saturated stock, print dots, card cut by hand. The
 climb takes one night (`paper.ts`), dusk at 100 m, sunrise at the summit.
+
+**Every word is in `text.ts`**, the page's title and description included
+(`vite.config.ts` puts those in `index.html`).
 
 **Fonts.** The display face, `Cut`, is made for the site, letter by letter, as
 cuts in a sheet of card (`font.ts`): this repository's own, from no other font.
@@ -22,18 +26,20 @@ it beside the font, and it goes wherever the font does.
 
 | file | |
 |---|---|
-| `main.ts` | the pages' addresses: `#any`, `#100` the map, `#any/7` a room, `#how` |
+| `text.ts` | every word the site says |
+| `main.ts` | the pages' addresses: `#any`, `#100` the map, `#any/7` a room, `#any/7/depth` it in depth, `#how` and `#search` how it works |
 | `map.ts` | the map: every room's card in the game's order |
-| `room.ts` | a room: the replay, its controls, the tissues ("Show every possibility"), the other runs, the sentences, the downloads |
-| `stage.ts` | the card on the table: it unfolds, leans, is tapped; flat without WebGL2, still where less motion is asked for |
-| `diorama.ts` | the card in 3D (WebGL2): parallel layers of cut card, their shadows, the inked tissues, the threads |
+| `room.ts` | a room: the replay, its controls, the way into the in-depth view, the sentences, the downloads |
+| `depth.ts` | the in-depth view: its four layers, a pixel's numbers, the words, the chart of states per frame |
+| `plan.ts` | its picture: the room in grays, a layer's counts pixel by pixel in colour |
+| `stage.ts` | the card on the table: it unfolds, leans, is laid flat under the in-depth view; always flat without WebGL2, still where less motion is asked for |
+| `diorama.ts` | the card in 3D (WebGL2): parallel layers of cut card, their shadows, the run's thread |
 | `picture.ts` | a frame as the card's layers: the rock, the ground, the things, the player, the ghost |
-| `field.ts` | what the search tried, as the tissues' ink |
+| `field.ts` | what the search tried, as counts per pixel and frame |
 | `routes.ts` | the other runs, as the replay plays them |
 | `timeline.ts` | the one time axis: the buttons pressed per frame, under a slider |
 | `screen.ts` | a PICO-8 screen drawn from the game's own draw calls |
 | `paper.ts`, `font.ts` | the colours of each room; the display face |
-| `how.html` | "How it works": the search and its limits |
 | `video.ts` | the replay as an MP4 (loaded when asked for) |
 | `data.ts`, `dom.ts` | the data's types and fetches; element helpers |
 
@@ -53,7 +59,7 @@ runner adds every job's to it; by hand:
 # each played on a real PICO-8 (the replay above must be there). Their luck (the
 # balloons, where a chest's berry comes out) is that replay's, its file's seeds.
 ./safe-run.sh -- ./target/quick/rewrite site routes --search-dir DIR --out DATA
-cd ui && npm run check:v2 DATA     # every frame against the real PICO-8's screen
+cd ui && npm run check:v2 DATA     # every frame against the real PICO-8's screen, every run inside the search's exact layer
 npm run build:v2                   # -> v2/dist/, static; DATA goes beside it as data/
 ```
 
@@ -63,9 +69,11 @@ community database's own files as fetched that moment. Every other run is
 withheld whole (with what its search tried and the other runs as fast), nothing
 overrides it, and data of another map is refused.
 
-A room costs 13-60 kB for its replay (a fifth of that gzipped); what the search
-tried (~100-300 kB) and the other runs (~10-30 kB gzipped) are fetched when
-asked for. The page is 20 kB of script and a 27 kB font.
+A room costs 13-60 kB for its replay (a fifth of that gzipped). The in-depth view
+fetches what it shows when it is opened: the counts per pixel and frame (44 kB to
+1 MB, 330 kB the median room), the exact states and the other runs (3-40 kB each,
+gzipped); and when a pixel is picked, what the states reached there are (36-260
+kB). The page is 26 kB of script, gzipped, and a 27 kB font.
 
 # Search UI (the old one)
 

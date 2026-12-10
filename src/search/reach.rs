@@ -7,9 +7,9 @@
 use anyhow::Result;
 use rustc_hash::FxHashMap;
 
-use super::arcs::{Piece, Region, RegionRef, Seg};
+use super::arcs::{Circle, Piece, Region, RegionRef, Seg};
 use super::backward::Winning;
-use super::rem::{Point, Rem};
+use super::rem::{Pair, Point, Rem};
 use crate::storage::edges::EdgeStore;
 use crate::storage::Sk;
 
@@ -122,17 +122,21 @@ pub(crate) fn forward<F: Flow>(flow: &mut F, start: Vec<(F::Node, F::Set)>, hori
     Ok(())
 }
 
-/// A reached set past this many segments becomes its node's W (`inside_w`).
-const REACH_SEGS: usize = 32;
+/// A reached set past this many segments becomes its node's W (`inside_w`), for
+/// the next level's filter.
+pub(crate) const REACH_SEGS: usize = 32;
 
 /// `inside_w`'s flow: a node a W node, its set its own (`Some`) or its W at
 /// the frame (`None`). Its out-edges: from a non-win source to a node with
 /// a set at or past the edge's frame (the others carry nothing), 8 B each.
 struct InsideW<'a, N: Rem> {
     store: &'a EdgeStore<N>,
+    /// The transfers, by id.
+    pairs: &'a [Pair<N>],
     w: &'a Winning<N::C>,
     /// The win states, sorted: never expanded, so never left.
     wins: Vec<Sk>,
+    segs: usize,
     threads: usize,
     out: FxHashMap<u32, Box<[(u32, u32)]>>,
 }
@@ -170,7 +174,7 @@ impl<N: Rem> Flow for InsideW<'_, N> {
             Some(r) => r.as_ref(),
             None => self.w.at(t, n).expect("a node reached in W has a set"),
         };
-        let (x, y) = self.store.pairs()[x as usize];
+        let (x, y) = self.pairs[x as usize];
         r.push(x, y, out);
     }
 
@@ -181,32 +185,39 @@ impl<N: Rem> Flow for InsideW<'_, N> {
         for &(_, pc) in parts {
             wm.clip_into(pc, clipped);
         }
-        let r = Region::from_pieces(clipped, scratch);
-        Ok((!r.is_empty()).then(|| (r.n_segs() <= REACH_SEGS).then_some(r)))
+        // (Past the most a set holds, as past `segs`: W's.)
+        Ok(match Region::try_from_pieces(clipped, scratch, N::C::MAX_SEGS) {
+            Some(r) if r.is_empty() => None,
+            Some(r) if r.n_segs() <= self.segs => Some(Some(r)),
+            _ => Some(None),
+        })
     }
 }
 
 /// FORWARD inside W: `R_t(i)`, the remainders with which node `i` is reached
 /// at frame `t` from the start (at `point`) and still wins: `R_0 = {point}`,
-/// `R_{t+1}(m) = U push_e(R_t(p)) ∩ W_{t+1}(m)`. Per node the LAST frame its
-/// `R` is non-empty (`u32::MAX`: never), and the nodes and out-edges loaded.
-/// Sound as a filter where W's deadline
-/// is: a concrete winner's remainder at `t` is in `W_t` of its node and is
-/// the image of its remainder at `t - 1` along the recorded edge (the arc
-/// model `check arcs` probes), so by induction it is in `R_t`; tighter, as a
-/// node W lets win only from remainders no path brings is not marked. A set
-/// past `REACH_SEGS` segments becomes `W_t` (a superset: the filter only
-/// loosens), which bounds the memory (W's sets are shared).
-pub(crate) fn inside_w<N: Rem>(store: &EdgeStore<N>, w: &Winning<N::C>, wins: Vec<Sk>, start: Option<u32>, point: (Point<N>, Point<N>), horizon: u32, threads: usize) -> Result<(Vec<u32>, [usize; 2])> {
+/// `R_{t+1}(m) = U push_e(R_t(p)) ∩ W_{t+1}(m)`, over the edges' transfers
+/// `pairs` (as `w`'s backward); `each(t, i)` every non-empty one. Per node the
+/// LAST frame its `R` is non-empty (`u32::MAX`: never), and the nodes and
+/// out-edges loaded. Sound as a filter where W's deadline is: a concrete
+/// winner's remainder at `t` is in `W_t` of its node and is the image of its
+/// remainder at `t - 1` along the recorded edge (the arc model `check arcs`
+/// probes), so by induction it is in `R_t`; tighter, as a node W lets win only
+/// from remainders no path brings is not marked. A set past `segs` segments
+/// becomes `W_t` (a superset: the filter only loosens), which bounds the memory
+/// (W's sets are shared).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inside_w<N: Rem>(store: &EdgeStore<N>, pairs: &[Pair<N>], w: &Winning<N::C>, wins: Vec<Sk>, start: Option<u32>, point: (Point<N>, Point<N>), horizon: u32, segs: usize, threads: usize, mut each: impl FnMut(u32, u32)) -> Result<(Vec<u32>, [usize; 2])> {
     let mut last = vec![u32::MAX; w.len()];
     let mut cur: Vec<(u32, Option<Region<N::C>>)> = Vec::new();
     if let Some(s) = start.filter(|&s| w.at(0, s).is_some_and(|r| r.contains(point.0, point.1))) {
         cur.push((s, Some(Region::point(point))));
     }
-    let mut flow = InsideW { store, w, wins, threads, out: FxHashMap::default() };
+    let mut flow = InsideW { store, pairs, w, wins, segs, threads, out: FxHashMap::default() };
     forward(&mut flow, cur, horizon, threads, |t, cur| {
         for (m, _) in cur {
             last[*m as usize] = t;
+            each(t, *m);
         }
         if t < horizon && t % 16 == 0 && !cur.is_empty() {
             let own: Vec<usize> = cur.iter().filter_map(|c| c.1.as_ref()).map(|r| r.n_segs()).collect();
@@ -370,7 +381,7 @@ mod tests {
             let w = backward(&store, store.pairs(), &seeds, horizon, 2, None).expect("backward");
             let start = w.index(sid(0));
             let p0 = (r(CIRCLE), r(CIRCLE));
-            let got = super::inside_w(&store, &w, tree.win_ids(), start, p0, horizon, 2).expect("reach").0;
+            let got = super::inside_w(&store, store.pairs(), &w, tree.win_ids(), start, p0, horizon, super::REACH_SEGS, 2, |_, _| {}).expect("reach").0;
             let mut want = vec![u32::MAX; w.len()];
             let inside = |t: u32, i: u32, p: (u32, u32)| w.index(sid(i)).and_then(|k| w.at(t, k)).is_some_and(|reg| reg.contains(p.0, p.1));
             let mut cur: FxHashSet<(u32, (u32, u32))> = FxHashSet::default();
