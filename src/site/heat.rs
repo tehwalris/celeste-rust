@@ -291,11 +291,16 @@ fn winning<N: Rem>(seeds: &Seeds<N>, pairs: &[Pair<N>], steps: u32, threads: usi
     Ok(w)
 }
 
+/// A state's remainders are kept one by one (from the start's one point they
+/// are points) up to this many: at the last level, at those before it.
+const SEGS: [usize; 2] = [1 << 14, 1 << 8];
+
 /// `each(frame, node, state)` of `w` (`pairs`' winning sets) reached inside it
 /// from the start on a whole frame, the won ones left out.
-fn inside<N: Rem>(seeds: &Seeds<N>, pairs: &[Pair<N>], w: &Winning<N::C>, clock: Clock, steps: u32, threads: usize, mut each: impl FnMut(usize, u32, Sk)) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn inside<N: Rem>(seeds: &Seeds<N>, pairs: &[Pair<N>], w: &Winning<N::C>, clock: Clock, steps: u32, segs: usize, threads: usize, mut each: impl FnMut(usize, u32, Sk)) -> Result<()> {
     let (wins, ids): (_, Vec<Sk>) = (seeds.win_ids(), w.nodes_from(0, w.len()).map(|n| n.id).collect());
-    inside_w(&seeds.store, pairs, w, wins.clone(), w.index(seeds.start), start_point::<N>(), steps, threads, |t, n| {
+    inside_w(&seeds.store, pairs, w, wins.clone(), w.index(seeds.start), start_point::<N>(), steps, segs, threads, |t, n| {
         let id = ids[n as usize];
         if clock.boundary(t) && wins.binary_search(&id).is_err() {
             each(clock.frame_of(t) as usize, n, id);
@@ -376,7 +381,7 @@ fn of<N: Rem>(dir: &Path, res: &SearchResult, threads: usize) -> Result<Tried> {
             let until: Vec<Option<u32>> = rough.nodes_from(0, rough.len()).map(|n| exact.next_if(|x| x.id == n.id).map(|x| x.last())).collect();
             anyhow::ensure!(exact.next().is_none(), "a state wins with a remainder, and with none");
             let mut grid = Grid::new(frames);
-            inside(&seeds, &any, &rough, clock, steps, threads, |f, n, id| {
+            inside(&seeds, &any, &rough, clock, steps, 1, threads, |f, n, id| {
                 *grid.at(f, pixel(id.cell())) += 1;
                 heat.some[f] += u64::from(until[n as usize].is_some_and(|t| clock.steps(f as u32) <= t));
             })?;
@@ -384,7 +389,7 @@ fn of<N: Rem>(dir: &Path, res: &SearchResult, threads: usize) -> Result<Tried> {
             grids.extend([new, grid]);
         }
         let mut grid = Grid::new(frames);
-        inside(&seeds, seeds.store.pairs(), &w, clock, steps, threads, |f, n, id| {
+        inside(&seeds, seeds.store.pairs(), &w, clock, steps, SEGS[usize::from(!last)], threads, |f, n, id| {
             *grid.at(f, pixel(id.cell())) += 1;
             if last {
                 let share = w.at(clock.steps(f as u32), n).map_or(0., share);

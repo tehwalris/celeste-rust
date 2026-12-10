@@ -70,6 +70,8 @@ export class Depth {
   constructor(page: Page) {
     this.page = page;
     const { canvas } = this.plan;
+    canvas.role = "img";
+    canvas.ariaLabel = text.picture;
     this.head = h("div.head", {}, h("div.tabs", {}, ...this.tabs), this.reading);
     this.foot = h("div.foot", {}, h("div.row.colours", {}, this.scale, h("div.choices", {}, this.only, this.all)), this.words, this.actions, h("a.more", { href: "#search" }, text.more), h("p.keyboard", {}, text.keys));
     const point = (at: Point | null) => {

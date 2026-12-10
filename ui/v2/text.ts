@@ -111,6 +111,8 @@ export const merged: Record<string, string> = {
 };
 
 export const depth = {
+  /** The picture, to who cannot see it. */
+  picture: "The room, and on each of its pixels how many states the search has there",
   /** The four layers, as the tabs name them. */
   layers: ["Reached", "Abstract", "Exact", "Runs"],
   all: "All four",
