@@ -201,8 +201,8 @@ export class Depth {
       const told = heat.fields.slice(0, FIELDS).map(([name, v], i) => (i ? text.field : text.fieldFirst)(name, n(v)));
       const more = heat.fields.length - told.length;
       return [
-        before > 1 ? text.reached(f, n(total), n(fresh), (fresh / before).toFixed(2)) : text.reachedFirst(f, n(total)),
-        text.reachedAll(n(this.total.at(-1)!), first.spec, n(heat.edges), heat.seconds < 10 ? heat.seconds.toFixed(1) : heat.seconds.toFixed(0)),
+        before > 1 ? text.reached(f, text.states(total), n(fresh), (fresh / before).toFixed(2)) : text.reachedFirst(f, text.states(total)),
+        text.reachedAll(text.states(this.total.at(-1)!), first.spec, n(heat.edges), heat.seconds < 10 ? heat.seconds.toFixed(1) : heat.seconds.toFixed(0)),
         text.apart(list(more > 0 ? [...told, text.fieldsMore(more)] : told)),
         text.merged(list(Object.keys(merged).filter((m) => heat.merged.includes(m)).map((m) => merged[m]))),
         ...(heat.level_minus_one ? [text.notFollowed(optimum)] : []),
@@ -210,7 +210,7 @@ export class Depth {
     }
     if (layer === ABSTRACT) {
       const most = Math.max(...heat.abstractly);
-      return [text.abstract(f, n(here), optimum), text.abstractMost(n(most), clock(heat.abstractly.indexOf(most))), text.bounds(clock(first.first), list(heat.levels.map((l) => text.bound(clock(l.bound), l.spec, n(l.states)))), optimum)];
+      return [text.abstract(f, text.states(here), optimum), text.abstractMost(n(most), clock(heat.abstractly.indexOf(most))), text.bounds(clock(first.first), list(heat.levels.map((l) => text.bound(clock(l.bound), l.spec, text.states(l.states)))), optimum)];
     }
     if (layer === EXACT) {
       const [some, left, share] = [heat.some[at], first.exact[at], heat.share[at]?.map(percent)];

@@ -135,9 +135,11 @@ export const depth = {
   // are the run's, as its clock counts them.
 
   // Reached.
+  /** "1 state", "1,234 states": the `states` below. */
+  states: (v: number) => s(v, "state"),
   /** `fresh` of them new; `times` as many as were new on the frame before. */
-  reached: (f: number, states: string, fresh: string, times: string) => `${states} states by frame ${f}; ${fresh} new, ×${times} the frame before's.`,
-  reachedFirst: (f: number, states: string) => `${states} states by frame ${f}.`,
+  reached: (f: number, states: string, fresh: string, times: string) => `${states} by frame ${f}; ${fresh} new, ×${times} the frame before's.`,
+  reachedFirst: (f: number, states: string) => `${states} by frame ${f}.`,
   reachedAll: (states: string, level: string, transitions: string, seconds: string) => `${states} in all at level ${level}, and ${transitions} transitions. The whole search took ${seconds} s.`,
   /** The fields that tell states apart, and how many values each takes. */
   apart: (fields: string) => `Told apart by pixel, ${fields}.`,
@@ -148,20 +150,20 @@ export const depth = {
   notFollowed: (optimum: number) => `Not followed: what level −1 proves too far from the exit for frame ${optimum}.`,
 
   // Abstract.
-  abstract: (f: number, states: string, optimum: number) => `${states} states at frame ${f} on some chain of transitions from the start to the exit by frame ${optimum}, each taken with whatever remainder it needs.`,
-  abstractMost: (states: string, f: number) => `At most ${states}, at frame ${f}.`,
+  abstract: (f: number, states: string, optimum: number) => `${states} at frame ${f} on some chain of transitions from the start to the exit by frame ${optimum}, each taken with whatever remainder it needs.`,
+  abstractMost: (number: string, f: number) => `At most ${number}, at frame ${f}.`,
   /** The frame the forward first gets out on; the bounds, one after the other. */
   bounds: (first: number, bounds: string, optimum: number) => `The forward first gets out at frame ${first}. Lower bound with the remainder exact: ${bounds}. Optimum: ${optimum}.`,
-  bound: (frame: number, level: string, states: string) => `${frame} at level ${level} (${states} states)`,
+  bound: (frame: number, level: string, states: string) => `${frame} at level ${level} (${states})`,
 
   // Exact.
-  exact: (f: number, left: string, states: string) => `${left} of the ${states} left at frame ${f}.`,
+  exact: (f: number, left: string, number: string) => `${left} of the ${number} left at frame ${f}.`,
   /** Where the search has several levels: how many states the later ones have. */
   exactFiner: (left: string) => `With the objects exact: ${left}.`,
   exactLevel: (left: string, level: string) => `${left} at level ${level}`,
   /** Why the others are not. */
-  exactNever: (states: string) => `${states} win from no remainder: a transition is taken only by the remainders in some rectangle of the pixel, and along every chain to the exit those rectangles miss each other.`,
-  exactElsewhere: (states: string) => `${states} win from some remainder, but not from what the start's (0, 0) has become by then.`,
+  exactNever: (number: string) => `From ${number} no remainder wins: a transition is taken only by the remainders in some rectangle of the pixel, and along every chain to the exit those rectangles miss each other.`,
+  exactElsewhere: (number: string) => `From ${number} some remainder wins, but none that the start's (0, 0) can have become by then.`,
   /** `share`: "3.9%", or "1.2% to 40%". */
   exactShare: (share: string) => `What is left wins from ${share} of its pixel's remainders.`,
   to: (least: string, most: string) => `${least} to ${most}`,
@@ -181,7 +183,7 @@ export const depth = {
 
   // A pixel's numbers.
   /** After the run's own pixel, where no other is picked. */
-  hint: ", the run (tap a pixel for another)",
+  hint: ", the run (pick a pixel for another)",
   /** The player's x and y. */
   pixel: (x: number, y: number) => `x ${x}, y ${y}`,
   /** `speeds`: about how many they have; `dash`: how many of them have a dash
