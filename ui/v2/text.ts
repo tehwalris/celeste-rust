@@ -100,7 +100,7 @@ export const room = {
  *  order it is told. */
 export const merged: Record<string, string> = {
   "player remainder": "the sub-pixel remainder",
-  "held buttons": "the held buttons and the jump buffer",
+  "held buttons": "the buttons' memory (what was held, the jump buffer)",
   "strawberry bob": "the strawberry's bob",
   "fly fruit": "the winged strawberry's flight",
   "spring phase": "the springs' state",
