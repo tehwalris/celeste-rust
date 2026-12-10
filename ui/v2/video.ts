@@ -10,6 +10,8 @@ const [WIDTH, HEIGHT, GAME, MARGIN, TOP] = [1080, 1350, 1000, 40, 186];
 
 export interface Still {
   game: HTMLCanvasElement;
+  /** Pixel by pixel, not smoothed. */
+  crisp: boolean;
   title: string;
   category: string;
   clock: string;
@@ -27,6 +29,7 @@ function draw(ctx: CanvasRenderingContext2D, s: Still) {
   };
   ctx.fillStyle = s.colour;
   ctx.fillRect(0, 0, WIDTH, HEIGHT);
+  ctx.imageSmoothingEnabled = !s.crisp;
   ctx.drawImage(s.game, MARGIN, TOP, GAME, (GAME * s.game.height) / s.game.width);
   text(s.title, MARGIN, 124, "110px Cut");
   text(words.videoCategory(s.category), MARGIN, 176, "600 38px Jost, sans-serif");

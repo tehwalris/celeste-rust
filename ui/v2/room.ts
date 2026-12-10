@@ -195,7 +195,7 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
         at = first + i;
         show();
         stage.draw();
-        return { game: deep ? depth!.plan.canvas : stage.canvas, title: name, category: cat.label, clock: String(Math.min(run.frames, Math.max(0, first + i - start))), lines: rows, colour: css("--table"), ink: css("--ink") };
+        return { game: deep ? depth!.plan.canvas : stage.canvas, crisp: deep, title: name, category: cat.label, clock: String(Math.min(run.frames, Math.max(0, first + i - start))), lines: rows, colour: css("--table"), ink: css("--ink") };
       };
       const blob = await makeVideo(picture.end - first + 1, still, isSlow ? SLOW : 1, (p) => (label.textContent = text.making(p)));
       const file = new File([blob], `celeste-${name.replace(" ", "")}-${c}.mp4`, { type: blob.type });

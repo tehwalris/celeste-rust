@@ -69,9 +69,11 @@ community database's own files as fetched that moment. Every other run is
 withheld whole (with what its search tried and the other runs as fast), nothing
 overrides it, and data of another map is refused.
 
-A room costs 13-60 kB for its replay (a fifth of that gzipped); what the search
-tried (~100-300 kB) and the other runs (~10-30 kB gzipped) are fetched when
-asked for. The page is 20 kB of script and a 27 kB font.
+A room costs 13-60 kB for its replay (a fifth of that gzipped). The in-depth view
+fetches what it shows when it is opened: the counts per pixel and frame (44 kB to
+1 MB, 330 kB the median room), the exact states and the other runs (3-40 kB each,
+gzipped); and when a pixel is picked, what the states reached there are (36-260
+kB). The page is 26 kB of script, gzipped, and a 27 kB font.
 
 # Search UI (the old one)
 
