@@ -25,6 +25,8 @@ export const site = {
 
 export const rooms = {
   name: (level: number) => (level === 31 ? "Summit" : `${level * 100} m`),
+  /** In the in-depth view's header, with its category: "700m any%". */
+  where: (level: number, category: string) => `${level === 31 ? "Summit" : `${level * 100}m`} ${category}`,
 };
 
 export const categories = [

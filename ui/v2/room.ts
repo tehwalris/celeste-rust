@@ -39,7 +39,7 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
     const to = there.at(d < 0 ? -1 : 0);
     return to ? h("a.icon", { href: `#${c}/${to}`, "data-tried": site.runs[c]![to]!.tried, "aria-label": text.next(d > 0, rooms.name(to)) }, icon(d < 0 ? "back" : "next")) : h("span.icon");
   };
-  const header = h("header.bar", {}, h("a.home", { href: `#${c}` }, icon("back"), words.back), h("button.home.run", { click: () => turn() }, icon("back"), deepWords.back), h("span.where", { "aria-hidden": true }, `${name} ${cat.label}`), h("nav", { "aria-label": text.others }, beside(-1), beside(1)));
+  const header = h("header.bar", {}, h("a.home", { href: `#${c}` }, icon("back"), words.back), h("button.home.run", { click: () => turn() }, icon("back"), deepWords.back), h("span.where", { "aria-hidden": true }, rooms.where(level, cat.label)), h("nav", { "aria-label": text.others }, beside(-1), beside(1)));
   const title = h("h1.peak", {}, h("span", {}, name));
   if (!entry || !found) {
     root.replaceChildren(header, title, h("p.empty", {}, text.none));
