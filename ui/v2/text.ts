@@ -245,5 +245,8 @@ export const search = {
 
 <h2>The replays</h2>
 <p>Each is what a real PICO-8 drew, call by call, drawn again here. Only the clouds and the snow are the page's own, because the game scatters them at random. The gray ghost is the run in the community's database.</p>
+
+<h2>Thanks</h2>
+<p>Celeste Classic is by Maddy Thorson and Noel Berry, and PICO-8 is by Lexaloffle Games. The runs to beat are in the <a href="https://github.com/CelesteClassic/tasdatabase">Celeste Classic TAS database</a>, made by the people who have been hunting these frames for years.</p>
 `,
 };
