@@ -445,7 +445,7 @@ fn three_valued<A: GraphArith>(d: &mut Symbolic<A>, root: NodeId) -> NodeId {
                     hull_of(d, &vals)
                 }
                 None if boolean_op => {
-                    d.unknown_bool_atom()
+                    d.undecided_atom()
                 }
                 None => {
                     let all = A::unknown();

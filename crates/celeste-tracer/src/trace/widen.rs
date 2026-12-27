@@ -179,7 +179,7 @@ fn contain<A: GraphArith>(d: &mut Symbolic<A>, v: NodeId, (lo, hi): (A, A)) -> O
 
 /// THE INPUT SIDE: every entry of `level` read as its slots' `Input` says,
 /// in table order, before the frame reads anything: by the kernels, and so
-/// by the reference engine at a level (`Domain::read_unknown` ..).
+/// by the reference engine at a level (`Domain::unknown_num` ..).
 pub fn read_inputs<D: Domain>(st: &mut State<D>, slots: &Slots<D::A>, d: &mut D, level: Level) -> Result<()> {
     read_entries(st, slots, d, level, |_| true)
 }
@@ -191,7 +191,7 @@ pub fn read_entries<D: Domain>(st: &mut State<D>, slots: &Slots<D::A>, d: &mut D
     // absent field is 0 (`Stored::AbsentAsZero`), which the unknown holds.
     // Mid split frame the countdowns stay as the first step left them.
     if level.floors_near && !mid {
-        materialize_absent_fields(st, d, |d| d.read_unknown(true))?;
+        materialize_absent_fields(st, d, |d| d.unknown_num(true))?;
     }
     for e in level.entries().filter(|e| keep(e)) {
         match e.hook {
@@ -215,7 +215,7 @@ fn read_slot<D: Domain>(st: &mut State<D>, slots: &Slots<D::A>, d: &mut D, s: &S
         Input::Hook => bail!("{}: read in a hook its widening does not have", slots.name(c)),
         Input::BothWays => slots.boolean(st, c).map(|_| Value::Bool(d.unknown_bool()))?,
         Input::Atom => slots.boolean(st, c).map(|_| Value::Bool(d.undecided_atom()))?,
-        Input::Unknown => slots.num(st, c).map(|_| Value::Num(d.read_unknown(matches!(s.stored, Stored::UnknownNum { countdown: true }))))?,
+        Input::Unknown => slots.num(st, c).map(|_| Value::Num(d.unknown_num(matches!(s.stored, Stored::UnknownNum { countdown: true }))))?,
         Input::Literal => {
             let Stored::Range { lo, hi, .. } = s.stored else { bail!("{}: a literal input reads a range", slots.name(c)) };
             let (lo, hi) = range::<D::A>(lo, hi);

@@ -173,7 +173,7 @@ impl Cut {
 /// Which undecided boolean an `Op::UnknownBool` is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Unknown {
-    /// A fresh atom of this frame (`Symbolic::unknown_bool_atom`), by the
+    /// A fresh atom of this frame (`Domain::undecided_atom`), by the
     /// order minted.
     Atom(u32),
     /// A countdown's comparison (`Symbolic::countdown_atom`): three-valued,

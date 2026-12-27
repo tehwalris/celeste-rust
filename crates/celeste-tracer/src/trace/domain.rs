@@ -127,8 +127,9 @@ pub trait Domain: Clone + Default {
     // How a widened slot is READ (`widen::read_inputs`): the kernels' reads,
     // or each case on the reference's cursor.
 
-    /// `Input::Unknown`: the unknown number (`countdown`: a countdown's).
-    fn read_unknown(&mut self, countdown: bool) -> Self::Num;
+    /// THE unknown number (`countdown`: a countdown's), as `Input::Unknown`
+    /// reads a slot.
+    fn unknown_num(&mut self, countdown: bool) -> Self::Num;
     /// `Input::Literal`: `v` read as the literal `[lo, hi]`, owed inside it.
     fn read_literal(&mut self, v: &Self::Num, lo: Self::A, hi: Self::A) -> Result<Self::Num>;
     /// A near floor's `state` by cases: the tracer's split pass splits what
@@ -424,11 +425,6 @@ impl<A: GraphArith> Symbolic<A> {
         a
     }
 
-    /// THE unknown number (`countdown`: a countdown's, `Op::UnknownNum`).
-    pub fn unknown_num(&mut self, countdown: bool) -> NodeId {
-        self.graph.leaf(Op::UnknownNum { countdown })
-    }
-
     fn is_unknown_num(&self, n: NodeId) -> bool {
         matches!(self.graph.get(n).op, Op::UnknownNum { .. })
     }
@@ -513,7 +509,7 @@ impl<A: GraphArith> Symbolic<A> {
     fn cancel_sub(&mut self, a: NodeId, r: NodeId) -> Result<Option<NodeId>> {
         // `x - x` is 0 exactly in either arithmetic (a double's is `+0`).
         if a == r {
-            return Ok(Some(self.konst(A::from_i16(0))));
+            return Ok(Some(self.num(A::from_i16(0))));
         }
         let op = self.graph.get(a).op.clone();
         let args = self.graph.get(a).args.clone();
@@ -604,17 +600,6 @@ impl<A: GraphArith> Symbolic<A> {
         }
     }
 
-    /// A boolean every lane holds in BOTH values (buttons, held trails):
-    /// an unmemoized `Ints` fork of `[0, 1]` with no validity,
-    /// so its coverage folds true and its fragments to `0` and `1`.
-    pub fn both_values(&mut self) -> NodeId {
-        let (zero, one) = (A::lit(A::from_i16(0)), A::lit(A::from_i16(1)));
-        let choices = self.graph.leaf(Op::Const(zero, one));
-        let (value, _) = self.fork(choices, Cut::Ints, false);
-        let zero = self.graph.leaf(Op::Const(zero, zero));
-        self.graph.fold(Op::Gt, [value, zero])
-    }
-
     /// THE fork: partition `v`'s set at `cut` into `FORK_WAYS` fragments, mint a
     /// choice dimension, and hand back this configuration's fragment and which
     /// lanes fall in it. Every fork comes through here. `memo` false keeps two
@@ -652,10 +637,6 @@ impl<A: GraphArith> Symbolic<A> {
         let k = self.frame.unknown_atoms;
         self.frame.unknown_atoms += 1;
         self.graph.leaf(Op::UnknownBool(kind(k)))
-    }
-
-    pub fn unknown_bool_atom(&mut self) -> NodeId {
-        self.atom(Unknown::Atom)
     }
 
     /// A COUNTDOWN's atom: a comparison of the unknown number where it is a
@@ -723,11 +704,6 @@ impl<A: GraphArith> Symbolic<A> {
         }
         Ok(None)
     }
-
-    fn konst(&mut self, v: A) -> NodeId {
-        let l = A::lit(v);
-        self.graph.leaf(Op::Const(l, l))
-    }
 }
 
 impl<A: GraphArith> Domain for Symbolic<A> {
@@ -735,8 +711,8 @@ impl<A: GraphArith> Domain for Symbolic<A> {
     type Num = NodeId;
     type Bool = NodeId;
 
-    fn read_unknown(&mut self, countdown: bool) -> NodeId {
-        self.unknown_num(countdown)
+    fn unknown_num(&mut self, countdown: bool) -> NodeId {
+        self.graph.leaf(Op::UnknownNum { countdown })
     }
     /// `Op::Pin`ned to it, unless the graph proves the input inside.
     fn read_literal(&mut self, v: &NodeId, lo: A, hi: A) -> Result<NodeId> {
@@ -751,18 +727,19 @@ impl<A: GraphArith> Domain for Symbolic<A> {
     /// A boolean cell reads an unknown as false: hence `Op::Known`.
     fn read_known_else_both(&mut self, c: &NodeId) -> Result<NodeId> {
         let known = self.graph.fold(Op::Known, vec![*c]);
-        let both = self.both_values();
+        let both = self.unknown_bool();
         Ok(self.sel_bool(&known, c, &both))
     }
 
     fn num(&mut self, v: A) -> NodeId {
-        self.konst(v)
+        let l = A::lit(v);
+        self.graph.leaf(Op::Const(l, l))
     }
     fn boolean(&mut self, b: bool) -> NodeId {
         self.graph.leaf(Op::ConstBool(b))
     }
     fn arith(&mut self, op: Arith, a: &NodeId, b: &NodeId) -> Result<NodeId> {
-        if let Some(n) = self.prologue(&[*a, *b], |d, x| Ok(d.konst(fold_arith::<A>(op, x[0], x[1])?)), Self::unknown_num, |d, x| d.arith(op, &x[0], &x[1]))? {
+        if let Some(n) = self.prologue(&[*a, *b], |d, x| Ok(d.num(fold_arith::<A>(op, x[0], x[1])?)), Self::unknown_num, |d, x| d.arith(op, &x[0], &x[1]))? {
             return Ok(n);
         }
         let cancelled = match op {
@@ -784,13 +761,13 @@ impl<A: GraphArith> Domain for Symbolic<A> {
             Fun1::Sin => d.graph.leaf(Op::Const(A::lit(A::from_i16(-1)), A::lit(A::from_i16(1)))),
             _ => d.unknown_num(countdown),
         };
-        if let Some(n) = self.prologue(&[*a], |d, x| Ok(d.konst(fold_fun1::<A>(f, x[0])?)), unknown, |d, x| d.fun1(f, &x[0]))? {
+        if let Some(n) = self.prologue(&[*a], |d, x| Ok(d.num(fold_fun1::<A>(f, x[0])?)), unknown, |d, x| d.fun1(f, &x[0]))? {
             return Ok(n);
         }
         // `sin` of an interval is [-1, 1]: the emitter cannot lower `Sin` over a ZI.
         if matches!(f, Fun1::Sin) && self.is_interval(a) {
-            let lo = self.konst(A::from_i16(-1));
-            let hi = self.konst(A::from_i16(1));
+            let lo = self.num(A::from_i16(-1));
+            let hi = self.num(A::from_i16(1));
             return Ok(self.graph.fold(Op::Span, vec![lo, hi]));
         }
         if let Some(n) = self.literal_num(f.into(), &[*a]) {
@@ -801,7 +778,7 @@ impl<A: GraphArith> Domain for Symbolic<A> {
     fn compare(&mut self, op: Cmp, a: &NodeId, b: &NodeId) -> Result<NodeId> {
         // With an unknown number nothing is decided: a countdown's atom where
         // the number is a countdown's, or nothing else is unknown.
-        let unknown = |d: &mut Self, countdown: bool| if countdown || !d.level.fruit { d.countdown_atom() } else { d.unknown_bool_atom() };
+        let unknown = |d: &mut Self, countdown: bool| if countdown || !d.level.fruit { d.countdown_atom() } else { d.undecided_atom() };
         let point = |d: &mut Self, x: &[A]| Ok(d.graph.leaf(Op::ConstBool(fold_compare::<A>(op, x[0], x[1]))));
         if let Some(n) = self.prologue(&[*a, *b], point, unknown, |d, x| d.compare(op, &x[0], &x[1]))? {
             return Ok(n);
@@ -810,7 +787,7 @@ impl<A: GraphArith> Domain for Symbolic<A> {
         let g: Op<A> = op.into();
         match self.eval_literal(&g, &[*a, *b]) {
             Some(Known::Bool(Some(r))) => return Ok(self.graph.leaf(Op::ConstBool(r))),
-            Some(Known::Bool(None)) => return Ok(self.unknown_bool_atom()),
+            Some(Known::Bool(None)) => return Ok(self.undecided_atom()),
             _ => {}
         }
         // Decided by the static ranges.
@@ -851,12 +828,18 @@ impl<A: GraphArith> Domain for Symbolic<A> {
     fn range_num(&mut self, lo: A, hi: A) -> NodeId {
         self.graph.leaf(Op::Const(A::lit(lo), A::lit(hi)))
     }
-    /// A fork both of whose configurations every lane takes.
+    /// An unmemoized `Ints` fork of `[0, 1]` with no validity (both of its
+    /// configurations every lane takes), so its coverage folds true and its
+    /// fragments to `0` and `1`.
     fn unknown_bool(&mut self) -> NodeId {
-        self.both_values()
+        let (zero, one) = (A::lit(A::from_i16(0)), A::lit(A::from_i16(1)));
+        let choices = self.graph.leaf(Op::Const(zero, one));
+        let (value, _) = self.fork(choices, Cut::Ints, false);
+        let zero = self.graph.leaf(Op::Const(zero, zero));
+        self.graph.fold(Op::Gt, [value, zero])
     }
     fn undecided_atom(&mut self) -> NodeId {
-        self.unknown_bool_atom()
+        self.atom(Unknown::Atom)
     }
     fn node_count(&self) -> usize {
         self.graph.len()
