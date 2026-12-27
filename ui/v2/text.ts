@@ -73,7 +73,8 @@ export const room = {
   videoRun: (frames: number) => `This run: ${s(frames, "frame")}`,
   videoRecord: (frames: number) => `The best before: ${s(frames, "frame")}`,
 
-  // Into the in-depth view and out of it.
+  // Into the in-depth view and out of it (the strip under the run, and in
+  // depth the header's way back too).
   open: "Advanced view",
   opening: "One moment",
   again: "That did not load. Again!",
@@ -101,8 +102,6 @@ export const depth = {
   aboutAll: "The four layers side by side, at this frame.",
   noRuns: "No runs are sampled for this room.",
   all: "All four",
-  /** Out of the in-depth view. */
-  back: "The run",
   only: "This frame only",
   previous: "The frame before",
   following: "The next frame",
