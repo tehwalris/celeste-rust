@@ -414,6 +414,28 @@ sounds like one of these. The full write-ups are in git history.
   4,140, +-4 3,359; and the any% and 100% runs of a room share their first
   frames' fresh counts (38% of 100%'s lit pixels, ~1.3 MB), at the price of
   one room's view fetching the other's.
+- **The runs, coded** (`src/site/code.rs`, measured 2026-12-27 on the staging
+  data's 49 rooms, bytes of the coder's output). Our runs' draw calls: 1,020 KB
+  of text, 97 KB brotli'd, 62 KB as varint edits brotli'd; shipped 32.7 KB,
+  each frame as edits of the one before in adaptive binary contexts. The other
+  runs (9,910, 1.04M frames; 11.7 MB of JSON, 230 KB brotli'd): only 33,026
+  distinct (frame, player, scene, input) places and 49,154 ways between them;
+  shipped 90.1 KB (scenes 9.6), the runs sorted, each the one before to where
+  it parts, then by the ways earlier runs took from the two frames before and
+  the one before. Each paid (what leaving it out costs): the parting point
+  (+14%), the two-frame context (+4.6%), ranking the other places by where
+  the player would be (+3.4%), the likeliest scene (+2%); in the draws, a new
+  call's place from the player's (+3.5%). Tried and not worth their code:
+  velocity prediction of moved calls (-1% in entropy, +14% brotli'd: the moves
+  are noisy), "moved as the call before" (+0.5%), finer contexts for the
+  hair's tufts (-0.3%), the input before the move as its context (-1.1%;
+  coded first, the input of the move's own frame: +1.2%), a match model on
+  the longest common history (+3%), three and four frames of context (-1%,
+  -2.7%), two-rate probabilities (+0.5%). The coder's settling (`LIMIT`):
+  its count-based rate beats fixed shifts by 2%, 30 its best within 0.2%. All
+  rooms in one stream would save ~25% of the draws more (the probabilities
+  learned once; measured with fixed shifts), at the price of loading every
+  room's replay with the map.
 
 ## Measurements behind design rules
 

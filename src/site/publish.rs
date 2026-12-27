@@ -85,7 +85,8 @@ mod tests {
     use serde_json::json;
 
     fn replay(tas: &str, record: Option<&str>) -> Value {
-        json!({ "map": GAME, "start": 0, "screens": ["0", "0"], "ours": { "tas": tas, "frames": 2, "draws": ["r0,0,127,127,0", "m2"] }, "record": record.map(|t| json!({ "tas": t, "frames": 2, "draws": [] })) })
+        let run = |tas: &str, draws: &[&str]| super::super::Run::new(tas.to_string(), 2, &draws.iter().map(|d| d.to_string()).collect::<Vec<_>>()).unwrap();
+        json!({ "map": GAME, "start": 0, "ours": run(tas, &["r0,0,127,127,0", "m2"]), "record": record.map(|t| run(t, &[])) })
     }
 
     /// Only the database's own file is public: not another input, seed or
@@ -111,7 +112,8 @@ mod tests {
     }
 
     /// A withheld run leaves nothing in the folder: no replay, no heat, no
-    /// other run as fast, no line of the index.
+    /// other run as fast, no line of the index. Nor does the check's part of
+    /// a public one, its screens.
     #[test]
     fn a_withheld_run_leaves_no_trace() {
         let dir = crate::testutil::TestDir::new("site-publish");
@@ -119,8 +121,9 @@ mod tests {
         let (public, private) = ("[]0,16,2", "[]0,16,34");
         for (level, tas) in [(3, public), (7, private)] {
             super::super::write(&path(&data, "100", level, "json"), &replay(tas, None)).unwrap();
+            super::super::write(&path(&data, "100", level, "screens.json"), &["0", "0"]).unwrap();
             super::super::write(&path(&data, "100", level, "heat.json"), &json!({ "map": GAME, "frames": 3, "left": [1, 1, 1] })).unwrap();
-            super::super::write(&path(&data, "100", level, "routes.json"), &json!({ "map": GAME, "runs": [{ "tas": tas }] })).unwrap();
+            super::super::write(&path(&data, "100", level, "routes.json"), &json!({ "map": GAME, "runs": 1 })).unwrap();
             super::super::save(&path(&data, "100", level, "layers"), &[0x0b, 0xad]).unwrap();
         }
         build(&data, &out, vec![], |_, _| Ok(Some(public.to_string()))).unwrap();

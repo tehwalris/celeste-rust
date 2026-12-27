@@ -7,6 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::path::Path;
 
+use super::code::Route;
 use crate::search::result::SearchResult;
 use crate::search::runs::{optimal, Runs};
 use crate::settings::Settings;
@@ -20,31 +21,33 @@ const RUNS: usize = 300;
 
 /// A room's `routes.json`.
 #[derive(Serialize)]
-struct Routes {
+pub(super) struct Routes {
     /// `super::map`.
     map: String,
     /// How many ways of moving through the room are as fast, all in all,
     /// where that is known exactly.
     ways: Option<String>,
-    /// What a frame draws around the player (`look`), each once.
-    scenes: Vec<String>,
-    runs: Vec<Route>,
+    /// How many runs `code` holds.
+    runs: usize,
+    /// The `[seeds]` of every run's TAS file (`tasdb::text`), whose inputs
+    /// are in `code`.
+    seeds: Vec<String>,
+    /// What a frame draws around the player (`look`), each once, and the
+    /// runs (`Route`), as their code (`code::routes`, base64).
+    code: String,
 }
 
-#[derive(Serialize)]
-struct Route {
-    /// The TAS file, as the database takes it.
-    tas: String,
-    /// Per frame from the room's load the player (`look`).
-    player: String,
-    /// Per frame its scene, as the difference from the frame before's.
-    scenes: Vec<i32>,
+impl Routes {
+    pub(super) fn new(map: String, ways: Option<String>, seeds: Vec<String>, scenes: &[String], runs: &[Route]) -> Result<Routes> {
+        Ok(Routes { map, ways, runs: runs.len(), seeds, code: super::code::base64(&super::code::routes(scenes, runs)?) })
+    }
 }
 
-/// A frame's player, seven hex digits: where its sprite is drawn (x and y, 64
-/// more than they are), which it is, its hair's colour, 1 where it faces left;
-/// and the scene: the other calls, less the sky, the tiles and the smoke.
-fn look(calls: &str) -> (String, String) {
+/// A frame's player: where its sprite is drawn (x and y, 64 more than they
+/// are), which it is and its hair's colour (each mod 16), 1 where it faces
+/// left; none drawn: all 0. And the scene: the other calls, less the sky, the
+/// tiles and the smoke.
+fn look(calls: &str) -> ([u8; 5], String) {
     let (mut player, mut things, mut inside) = ([0i32; 5], Vec::new(), false);
     for c in calls.split(';').skip(1) {
         let nums: Vec<i32> = c[1..].split(',').filter_map(|v| v.parse().ok()).collect();
@@ -57,8 +60,8 @@ fn look(calls: &str) -> (String, String) {
             _ => things.push(c),
         }
     }
-    let [x, y, sprite, hair, flip] = player.map(|v| v.clamp(0, 255));
-    (format!("{x:02x}{y:02x}{:x}{:x}{:x}", sprite & 15, hair & 15, flip & 1), things.join(";"))
+    let [x, y, sprite, hair, flip] = player.map(|v| v.clamp(0, 255) as u8);
+    ([x, y, sprite & 15, hair & 15, flip & 1], things.join(";"))
 }
 
 /// Seeded pseudo-random numbers (splitmix64): the same runs every time.
@@ -222,9 +225,8 @@ pub(super) fn routes(dir: &Path, out: &Path, cfg: &Settings, jobs: usize) -> Res
         ensure!((p.start as usize, p.frames as usize) == (start, length), "{} frames after {}, not {length} after {start}", p.frames, p.start);
         Ok(p.screens)
     });
-    let mut data = Routes { map: super::map(), ways: ways.map(|w| w.to_string()), scenes: Vec::new(), runs: Vec::new() };
-    let mut scene_of: FxHashMap<String, i32> = FxHashMap::default();
-    let mut kept = Vec::new();
+    let (mut scenes, mut routes, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+    let mut scene_of: FxHashMap<String, u32> = FxHashMap::default();
     for (path, frames) in picked.iter().zip(played) {
         let frames = match frames {
             Ok(f) => f,
@@ -233,32 +235,28 @@ pub(super) fn routes(dir: &Path, out: &Path, cfg: &Settings, jobs: usize) -> Res
                 continue;
             }
         };
-        let (mut route, mut last, mut was) = (Route { tas: tasdb::text(&seeds, &path.1[start..]).trim().to_string(), player: String::new(), scenes: Vec::new() }, 0, String::new());
+        let (mut route, mut player, mut scene) = (Route { looks: Vec::new(), scenes: Vec::new(), inputs: path.1[start..].to_vec() }, [0; 5], 0);
         for f in &frames {
             // (A frozen frame draws nothing: the screen stays.)
-            let mut scene = last;
             if !f.calls.is_empty() {
-                let (player, things) = look(&f.calls);
-                was = player;
+                let (looks, things) = look(&f.calls);
+                player = looks;
                 scene = *scene_of.entry(things).or_insert_with_key(|t| {
-                    data.scenes.push(t.clone());
-                    data.scenes.len() as i32 - 1
+                    scenes.push(t.clone());
+                    scenes.len() as u32 - 1
                 });
             }
-            route.player += &was;
-            route.scenes.push(scene - last);
-            last = scene;
+            route.looks.push(player);
+            route.scenes.push(scene);
         }
-        data.runs.push(route);
+        routes.push(route);
         kept.push(path);
-    }
-    // (One the game does not do makes the count doubtful.)
-    if kept.len() < picked.len() {
-        data.ways = None;
     }
     ensure!(!kept.is_empty(), "none of {} runs is one on a real PICO-8", picked.len());
     eprintln!("[routes] {cat} {level}: {} runs on a real PICO-8, through {} of {all} places", kept.len(), places(&kept));
-    super::write(&super::path(out, cat.name(), level, "routes.json"), &data)
+    // (One the game does not do makes the count doubtful.)
+    let ways = ways.filter(|_| kept.len() == picked.len()).map(|w| w.to_string());
+    super::write(&super::path(out, cat.name(), level, "routes.json"), &Routes::new(super::map(), ways, seeds, &scenes, &routes)?)
 }
 
 #[cfg(test)]
@@ -268,8 +266,8 @@ mod tests {
 
     #[test]
     fn a_frame_gives_its_player_and_its_scene() {
-        assert_eq!(look("r0,0,128,128,0;m4;s11,-4,103;m2;s29,1,2;<;p8,12;c17,124,2,8;s3,16,-8,1;p8,8;>;s28,80,24;m8"), ("50383c1".to_string(), "s11,-4,103;s28,80,24".to_string()));
-        assert_eq!(look("r0,0,128,128,0;m4;m2").0, "0000000", "no player");
+        assert_eq!(look("r0,0,128,128,0;m4;s11,-4,103;m2;s29,1,2;<;p8,12;c17,124,2,8;s3,16,-8,1;p8,8;>;s28,80,24;m8"), ([0x50, 0x38, 3, 12, 1], "s11,-4,103;s28,80,24".to_string()));
+        assert_eq!(look("r0,0,128,128,0;m4;m2").0, [0; 5], "no player");
     }
 
     /// Two ways of moving out of three paths (two of them move alike): both

@@ -1,7 +1,9 @@
 //! THE SITE'S RANGE CODER (`ui/v2/coder.ts` decodes the same): LZMA's, each
 //! decision a bit coded with an adaptive probability (`Prob`), a model's code
 //! written once for both directions (`Bits`). What the search tried
-//! (`layers`) is coded with it.
+//! (`layers`) and the runs (`code`) are coded with it.
+
+use anyhow::{ensure, Result};
 
 /// An adaptive probability: of a 1, in 1/65536ths; its rate falls as it
 /// learns, to `1/(limit + 1.5)`.
@@ -98,6 +100,13 @@ impl<'a> Decoder<'a> {
             d.code = (d.code << 8) | u32::from(d.next());
         }
         d
+    }
+
+    /// Whether the code was read to its end: a model other than its encoder's
+    /// reads less of it, mostly.
+    pub(super) fn done(&self) -> Result<()> {
+        ensure!(self.pos >= self.b.len(), "{} of {} bytes read: not this model's code", self.pos, self.b.len());
+        Ok(())
     }
 
     /// Past the end: zeros, as the encoder's flush implies.

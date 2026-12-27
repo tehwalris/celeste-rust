@@ -1,11 +1,13 @@
-// The site's data: `npm run check:v2 DATA`. Every frame of every replay, drawn as
-// the page draws it, against the hash of the real PICO-8's screen; what each
+// The site's data: `npm run check:v2 DATA` (the private data: a public folder has
+// no screens). Every frame of every replay, decoded and drawn as the page draws
+// it, against the hash of the real PICO-8's screen; what each
 // search tried, read as the page reads it (layers.ts checks it reads what was
 // written); and every run, ours and the sampled ones, frame by frame inside the
 // exact layer of what the search tried.
 
 import fs from "node:fs";
 import path from "node:path";
+import { bytesOf, decodeFrames, decodeRoutes } from "./code.ts";
 import { decode } from "./layers.ts";
 import { SIDE, Screen, bytes, parse } from "./screen.ts";
 
@@ -28,9 +30,11 @@ function path_(draws) {
 
 for (const [cat, levels] of Object.entries(site.runs)) {
   for (const [level, [, , tried, routes]] of Object.entries(levels)) {
-    const { ours, screens } = read(`${cat}/${level}.json`);
+    const draws = decodeFrames(bytesOf(read(`${cat}/${level}.json`).ours.draws));
+    const screens = read(`${cat}/${level}.screens.json`);
     const screen = new Screen(art, bytes(site.rooms[Number(level) - 1]));
-    ours.draws.forEach((d, f) => {
+    if (screens.length !== draws.length) wrong(`${cat} ${level}: ${draws.length} frames, ${screens.length} screens`);
+    draws.forEach((d, f) => {
       // A frozen frame draws nothing: the screen stays.
       if (d) screen.draw(parse(d));
       frames++;
@@ -40,8 +44,9 @@ for (const [cat, levels] of Object.entries(site.runs)) {
     const { exact, ...l } = decode(fs.readFileSync(path.join(dir, `${cat}/${level}.layers`)));
     const heat = read(`${cat}/${level}.heat.json`);
     if (l.frames !== heat.frames + 1) wrong(`${cat} ${level}: ${l.frames} frames of layers, ${heat.frames + 1} of heat`);
-    const others = routes ? read(`${cat}/${level}.routes.json`).runs.map((r) => r.player.match(/.{7}/g).map((l) => (l === "0000000" ? null : [0, 2].map((i) => parseInt(l.slice(i, i + 2), 16) - 60)))) : [];
-    [path_(ours.draws), ...others].forEach((p, k) => {
+    const found = routes && read(`${cat}/${level}.routes.json`);
+    const others = found ? decodeRoutes(bytesOf(found.code), found.runs).runs.map((r) => r.map((l) => (l.x || l.y || l.sprite || l.colour || l.flip ? [l.x - 60, l.y - 60] : null))) : [];
+    [path_(draws), ...others].forEach((p, k) => {
       runs++;
       // (The search's frame 1 is the replay's first. A frozen screen shows where
       // the player was.)

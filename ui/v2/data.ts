@@ -1,5 +1,6 @@
 // The site's data (`rewrite site`, src/site/mod.rs): its types, its fetches.
 
+import { bytesOf, decodeFrames } from "./code.ts";
 import { bytes, type Art } from "./screen.ts";
 import type { categories } from "./text.ts";
 
@@ -69,8 +70,18 @@ export async function loadSite(): Promise<Site> {
   return { art: { sheet: Uint8Array.from(s.sprites.join(""), (c) => parseInt(c, 16)), flags: s.flags }, rooms: s.rooms.map(bytes), runs: Object.fromEntries(runs) };
 }
 
-export const loadReplay = (c: Category, level: number) => load<Replay>(`${c}/${level}.json`);
-export const loadRoutes = (c: Category, level: number) => load<{ scenes: string[]; runs: { tas: string; player: string; scenes: number[] }[] }>(`${c}/${level}.routes.json`);
+/** A run as its file holds it: its draws as their code (`decodeFrames`). */
+type Coded = Omit<Run, "draws"> & { draws: string };
+
+export async function loadReplay(c: Category, level: number): Promise<Replay> {
+  const r = await load<Omit<Replay, "ours" | "record"> & { ours: Coded; record: Coded | null }>(`${c}/${level}.json`);
+  const run = (x: Coded): Run => ({ ...x, draws: decodeFrames(bytesOf(x.draws)) });
+  return { ...r, ours: run(r.ours), record: r.record && run(r.record) };
+}
+
+/** A room's other runs as fast as its file holds them: their files' seeds,
+ *  how many, their scenes and themselves as their code (`decodeRoutes`). */
+export const loadRoutes = (c: Category, level: number) => load<{ seeds: string[]; runs: number; code: string }>(`${c}/${level}.routes.json`);
 export const loadHeat = (c: Category, level: number) => load<Heat>(`${c}/${level}.heat.json`);
 
 export const LEVELS = Array.from({ length: 31 }, (_, i) => i + 1);
