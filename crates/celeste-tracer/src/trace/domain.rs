@@ -475,7 +475,7 @@ impl<A: GraphArith> Symbolic<A> {
         let yes = self.graph.leaf(Op::ConstBool(true));
         let out = match op {
             Op::Lt | Op::Le | Op::Gt | Op::Ge => {
-                let ((alo, ahi), (blo, bhi)) = (self.ends(args[0]), self.ends(args[1]));
+                let ((alo, ahi), (blo, bhi)) = (self.graph.ends(args[0]), self.graph.ends(args[1]));
                 let ((t, ta, tb), (f, fa, fb)) = match op {
                     Op::Lt => ((Op::Lt, alo, bhi), (Op::Ge, ahi, blo)),
                     Op::Le => ((Op::Le, alo, bhi), (Op::Gt, ahi, blo)),
@@ -489,7 +489,7 @@ impl<A: GraphArith> Symbolic<A> {
             // interval's ends: judged per node, not per frame (else, with the fly
             // fruit unknown, an exact hidden floor's `state == 2` goes both ways).
             Op::Eq if !self.reads_unknown(&args) => {
-                let ((alo, ahi), (blo, bhi)) = (self.ends(args[0]), self.ends(args[1]));
+                let ((alo, ahi), (blo, bhi)) = (self.graph.ends(args[0]), self.graph.ends(args[1]));
                 let (meet_a, meet_b) = (self.graph.fold(Op::Le, vec![alo, bhi]), self.graph.fold(Op::Le, vec![blo, ahi]));
                 let (below, above) = (self.graph.fold(Op::Lt, vec![alo, bhi]), self.graph.fold(Op::Gt, vec![ahi, blo]));
                 (self.graph.fold(Op::And, vec![meet_a, meet_b]), self.graph.fold(Op::Or, vec![below, above]))
@@ -498,11 +498,6 @@ impl<A: GraphArith> Symbolic<A> {
         };
         self.may_memo.insert(n, out);
         out
-    }
-
-    /// An interval's ends as numbers.
-    fn ends(&mut self, n: NodeId) -> (NodeId, NodeId) {
-        (self.graph.fold(Op::Lo, [n]), self.graph.fold(Op::Hi, [n]))
     }
 
     /// Does any of `ns` read an unknown number or boolean atom?

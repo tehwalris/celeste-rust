@@ -155,7 +155,7 @@ impl<A: GraphArith> Widener for Out<'_, A> {
     fn owe_width(&mut self, _: &Entry, c: u32, period: A) -> Result<()> {
         let v = self.num(c)?;
         let g = &mut self.d.graph;
-        let (lo, hi) = (g.fold(Op::Lo, vec![v]), g.fold(Op::Hi, vec![v]));
+        let (lo, hi) = g.ends(v);
         let width = g.fold(Op::Sub, vec![hi, lo]);
         let k = A::lit(period);
         let full_period = g.leaf(Op::Const(k, k));
@@ -168,22 +168,13 @@ impl<A: GraphArith> Widener for Out<'_, A> {
     }
 }
 
-fn bounds_inside<A: GraphArith>(d: &mut Symbolic<A>, v: NodeId, lo: A, hi: A) -> NodeId {
-    let (lo, hi) = (A::lit(lo), A::lit(hi));
-    let (klo, khi) = (d.graph.leaf(Op::Const(lo, lo)), d.graph.leaf(Op::Const(hi, hi)));
-    let (vlo, vhi) = (d.graph.fold(Op::Lo, vec![v]), d.graph.fold(Op::Hi, vec![v]));
-    let above = d.graph.fold(Op::Ge, vec![vlo, klo]);
-    let below = d.graph.fold(Op::Le, vec![vhi, khi]);
-    d.graph.fold(Op::And, vec![above, below])
-}
-
 /// `v` in `[lo, hi]`: `None` if proved statically (`within`), else the
 /// per-lane condition.
 fn contain<A: GraphArith>(d: &mut Symbolic<A>, v: NodeId, (lo, hi): (A, A)) -> Option<NodeId> {
     if d.within(v, lo, hi) {
         return None;
     }
-    Some(bounds_inside(d, v, lo, hi))
+    Some(d.graph.inside(v, A::lit(lo), A::lit(hi)))
 }
 
 /// THE INPUT SIDE: every entry of `level` read as its slots' `Input` says,
@@ -313,7 +304,7 @@ impl<A: GraphArith> Out<'_, A> {
             // `lo < v < hi` for every value a lane may hold (straddling is no
             // overlap, the safe side), as `widening::player_overlaps_floor`.
             let inside = |d: &mut Symbolic<A>, v: NodeId, lo: A, hi: A| -> Result<NodeId> {
-                let (a, b) = if d.is_interval(&v) { (d.graph.fold(Op::Lo, vec![v]), d.graph.fold(Op::Hi, vec![v])) } else { (v, v) };
+                let (a, b) = if d.is_interval(&v) { d.graph.ends(v) } else { (v, v) };
                 let (klo, khi) = (d.num(lo), d.num(hi));
                 let above = d.compare(Cmp::Gt, &a, &klo)?;
                 let below = d.compare(Cmp::Lt, &b, &khi)?;

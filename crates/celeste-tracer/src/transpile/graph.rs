@@ -374,6 +374,21 @@ impl<A: GraphArith> Graph<A> {
         &self.nodes[id as usize]
     }
 
+    /// `n`'s ends as numbers (`Lo`, `Hi`).
+    pub fn ends(&mut self, n: NodeId) -> (NodeId, NodeId) {
+        (self.fold(Op::Lo, [n]), self.fold(Op::Hi, [n]))
+    }
+
+    /// Does every value of `v` lie in the literal `[lo, hi]`? Both ends, by
+    /// value (a double's `-0` lies in a range from `-1/2`).
+    pub fn inside(&mut self, v: NodeId, lo: A::Lit, hi: A::Lit) -> NodeId {
+        let (klo, khi) = (self.leaf(Op::Const(lo, lo)), self.leaf(Op::Const(hi, hi)));
+        let (vlo, vhi) = self.ends(v);
+        let above = self.fold(Op::Ge, [vlo, klo]);
+        let below = self.fold(Op::Le, [vhi, khi]);
+        self.fold(Op::And, [above, below])
+    }
+
     /// The value of node `n` if it is a literal POINT.
     pub fn point(&self, n: NodeId) -> Option<A> {
         match self.nodes[n as usize].op {
