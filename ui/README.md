@@ -76,9 +76,8 @@ overrides it, and data of another map is refused.
 A room costs 13-60 kB for its replay (a fifth of that gzipped). The in-depth view
 fetches what it shows when it is opened: the counts per pixel and frame (44 kB to
 1 MB, 330 kB the median room), the counts per frame (1-3 kB gzipped) and the
-other runs (0.4-30 kB gzipped). The page reads nothing of `.states.json` and
-`.probe.gz` any more (they were a picked pixel's numbers); `rewrite site` still
-writes them. The page is 24 kB of script, gzipped, and a 27 kB font.
+other runs (0.4-30 kB gzipped). The page is 24 kB of script, gzipped, and a
+27 kB font.
 
 # Search UI (the old one)
 
