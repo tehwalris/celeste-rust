@@ -85,7 +85,8 @@ pub enum Play {
     /// THE CHAIN: the segments in order from the first room's load,
     /// THROUGH THE REAL ROOM TRANSITIONS, each segment's inputs from the
     /// frame its player is created. A room change ends a segment (its
-    /// `exit` line); a death ends the chain.
+    /// `exit` line), and at the summit, which has no exit, its player
+    /// touching the flag; a death ends the chain.
     Chain(Vec<Segment>),
 }
 
@@ -219,6 +220,11 @@ pub fn cart(spec: &Spec) -> Result<String> {
     let dump_globals = DUMP_GLOBALS.iter().map(|g| format!("' {g} '..tostr({g})")).collect::<Vec<_>>().join("..");
     let mut driver: Vec<String> = vec![
         format!("__names = {{}} {}", TYPES.iter().map(|t| format!("if {t} then __names[{t}] = '{t}' end")).collect::<Vec<_>>().join(" ")),
+        // THE SUMMIT'S END: it has no exit; the run ends on the frame its
+        // player touches the flag, as the game itself decides it (the
+        // original cart's `flag.draw`: `show` and the score from then on).
+        // The minimal cart has no flag.
+        "function __flagged() for o in all(objects) do if flag and o.type == flag and o.show then return true end end return false end".into(),
         // The player's index and the object count as it leaves a room: the
         // transition's frame goes on updating the NEW room's objects from
         // that index (PICO-8's `all` resumes there), the loading jank.
@@ -274,10 +280,11 @@ pub fn cart(spec: &Spec) -> Result<String> {
     }
     driver.extend(["__deaths = deaths".to_string(), format!("for f = 1, {} do", spec.frames), "  __frame = f".into(), "  _update()".into(), "  _draw()".into()]);
     match &spec.play {
-        // A room change ends a segment: its exit line (the frame, its
-        // player's first frame, the count the tasdatabase gives it, the
-        // leaving player's index, the berry), then the next segment. A
-        // death ends the chain (a TAS that dies is a failure).
+        // A room change ends a segment, and at the summit the flag: its exit
+        // line (the frame, its player's first frame, the count the
+        // tasdatabase gives it, the leaving player's index, the berry,
+        // whether it is the flag), then the next segment. A death ends the
+        // chain (a TAS that dies is a failure).
         Play::Chain(_) => {
             driver.extend(lines(CHAIN_EXIT));
             driver.push(if spec.dump { format!("    if __seg == {last} then __dump('entry') end") } else { String::new() });
@@ -337,17 +344,18 @@ function init_object(t, x, y)
   return o
 end";
 
-const CHAIN_EXIT: &str = "  local lvl = room.x % 8 + room.y * 8
+const CHAIN_EXIT: &str = "  local lvl, won = room.x % 8 + room.y * 8, __flagged()
   if deaths ~= __deaths then printh('@P8@ death seg '..__seg..' f'..f) break end
-  if lvl ~= __segs[__seg].lvl then
+  if lvl ~= __segs[__seg].lvl or won then
     local l0 = __segs[__seg].lvl
-    printh('@P8@ exit seg '..__seg..' lvl '..l0..' f'..f..' start '..tostr(__seg_start)..' count '..(__seg_start and (f - __seg_start) or -1)..' player_idx '..tostr(__exit_idx)..' of '..tostr(__exit_n)..' berry '..tostr(got_fruit[1 + l0] == true)..' freeze '..freeze..' max_djump '..max_djump)
-    __seg += 1 __seg_start = nil
+    printh('@P8@ exit seg '..__seg..' lvl '..l0..' f'..f..' start '..tostr(__seg_start)..' count '..(__seg_start and (f - __seg_start) or -1)..' player_idx '..tostr(__exit_idx)..' of '..tostr(__exit_n)..' berry '..tostr(got_fruit[1 + l0] == true)..' freeze '..freeze..' max_djump '..max_djump..' flag '..tostr(won))
+    __seg += 1 __seg_start = nil __exit_idx = nil __exit_n = nil
     if __seg > #__segs then break end
     if lvl ~= __segs[__seg].lvl then printh('@P8@ unexpected room '..room.x..','..room.y) break end";
 
-/// The frame line (`Frame`): ` dash DIR` (R L U D UR UL DR DL) is the dash
-/// started this frame (with no direction held the game dashes the way it
+/// The frame line (`Frame`): ` flag` from the frame the summit's player
+/// touches the flag (`__flagged`) on; ` dash DIR` (R L U D UR UL DR DL) is the
+/// dash started this frame (with no direction held the game dashes the way it
 /// faces); then the run's end: a chain whose earlier segment never exits
 /// prints no frame line (they are the last segment's), and that is a result.
 const FRAME_LINE: &str = "  local line = 'f'..f..' room '..room.x..','..room.y..' freeze '..freeze
@@ -364,6 +372,7 @@ const FRAME_LINE: &str = "  local line = 'f'..f..' room '..room.x..','..room.y..
       line = line..' lifeup '..o.x..','..o.y
     end
   end
+  if __flagged() then line = line..' flag' end
   if __dash_start then
     local h, v, flip = __dash_start[1], __dash_start[2], __dash_start[3]
     local d = (v < 0 and 'U' or (v > 0 and 'D' or ''))..(h > 0 and 'R' or (h < 0 and 'L' or ''))
@@ -515,7 +524,7 @@ pub fn cart_lines(stdout: &str, stderr: &str, cart: &Path) -> Result<Vec<String>
 
 /// One frame line (`fF room X,Y freeze N` and, as the frame has them,
 /// ` player X,Y spd SX,SY rem RX,RY`, ` player_spawn X,Y`, ` fly_fruit X,Y`,
-/// ` fruit X,Y`, ` lifeup X,Y`, ` dash DIR`), typed.
+/// ` fruit X,Y`, ` lifeup X,Y`, ` flag`, ` dash DIR`), typed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
     pub f: u32,
@@ -526,6 +535,8 @@ pub struct Frame {
     pub dash: Option<String>,
     /// A `lifeup` (a berry taken) is in the room.
     pub lifeup: bool,
+    /// The summit's player has touched the flag (on this frame or before).
+    pub flag: bool,
 }
 
 /// The diagonal dash directions.
@@ -535,6 +546,11 @@ impl Frame {
     /// Where the player is (rising from below: its spawn).
     pub fn at(&self) -> Option<(f64, f64)> {
         self.player.or(self.spawn)
+    }
+
+    /// `room` is won by now: left, or (the summit) its flag touched.
+    pub fn won(&self, room: (i16, i16)) -> bool {
+        self.room != room || self.flag
     }
 }
 
@@ -558,12 +574,13 @@ fn frame(line: &str) -> Option<Frame> {
         Some((a.parse().ok()?, b.parse().ok()?))
     };
     let dash = w.iter().position(|t| *t == "dash").and_then(|i| w.get(i + 1)).map(|s| s.to_string());
-    Some(Frame { f, room, player: xy("player"), spawn: xy("player_spawn"), dash, lifeup: w.contains(&"lifeup") })
+    Some(Frame { f, room, player: xy("player"), spawn: xy("player_spawn"), dash, lifeup: w.contains(&"lifeup"), flag: w.contains(&"flag") })
 }
 
-/// The frame the room changes during (`None`: it never does).
+/// The frame `room` is won during: the frame it changes during, or the
+/// summit's player touches the flag (`None`: neither).
 pub fn exit_frame(fs: &[Frame], room: (i16, i16)) -> Option<u32> {
-    fs.iter().find(|fr| fr.room != room).map(|fr| fr.f)
+    fs.iter().find(|fr| fr.won(room)).map(|fr| fr.f)
 }
 
 /// THE PROBE CORPORA'S GOLDENS (`engines::probe`): each `lua/probe/NAME.lua`
@@ -608,9 +625,12 @@ mod tests {
     #[test]
     fn frame_lines_parse() {
         let fs = frames(&["f3 room 1,0 freeze 0 player 16,96 spd 0x0001.0000,0x0000.0000 rem 0x0000.0000,0x0000.0000 dash UR".to_string(), "dump entry globals".into(), "f4 room 2,0 freeze 2 player_spawn 8,128 lifeup 3,4".into()]);
-        assert_eq!(fs[0], Frame { f: 3, room: (1, 0), player: Some((16.0, 96.0)), spawn: None, dash: Some("UR".into()), lifeup: false });
+        assert_eq!(fs[0], Frame { f: 3, room: (1, 0), player: Some((16.0, 96.0)), spawn: None, dash: Some("UR".into()), lifeup: false, flag: false });
         assert_eq!((fs[1].at(), fs[1].lifeup, exit_frame(&fs, (1, 0))), (Some((8.0, 128.0)), true, Some(4)));
         assert_eq!(fs.len(), 2);
+        // The summit has no exit: it is won on the frame the flag is touched.
+        let summit = frames(&["f54 room 6,3 freeze 0 player 60,57".to_string(), "f55 room 6,3 freeze 0 player 61,52 flag".into(), "f56 room 6,3 freeze 0 player 62,50 flag".into()]);
+        assert_eq!((summit[1].flag, exit_frame(&summit, (6, 3)), exit_frame(&summit[..1], (6, 3))), (true, Some(55), None));
     }
 
     /// The driver prints `end` last: without it the run is no result.

@@ -3,8 +3,9 @@
 -- cctas:next_level, which applies Celia's LOADING JANK: the room's objects
 -- from index `prev_obj_count + offset` on get one update on the loading
 -- frame, as in a real transition), load TAS<level>.tas from the save dir
--- (Shift+W), clean-save it (U: play back to the level's end, save the
--- inputs up to there), report, quit.
+-- (Shift+W), clean-save it (U: play back to the level's end - at the
+-- summit, which has no exit, to the flag - save the inputs up to there),
+-- report, quit.
 --
 -- "[celia] FINISHED <n>f" is Celia's own count (the clean save's frames,
 -- what the tasdatabase counts: inputs - 1). A death is a failure: "[celia]
@@ -58,6 +59,17 @@ function D.tick()
     D.deaths = pico8.cart.deaths
     tas:full_rewind()
     tas:begin_cleanup_save()
+    -- The summit has no exit: its run ends on the frame its player touches
+    -- the flag (the cart's own `flag.draw` sets `show`), and so does the
+    -- clean save, step by step as at a level's end.
+    local left = tas.seek.finish_condition
+    tas.seek.finish_condition = function()
+      if left() then return true end
+      for _, o in pairs(pico8.cart.objects) do
+        if o.type == pico8.cart.flag and o.show then return true end
+      end
+      return false
+    end
     D.phase = "wait"; D.mark = D.t
   elseif D.phase == "wait" then
     local cart = pico8.cart

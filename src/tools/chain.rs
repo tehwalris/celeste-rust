@@ -23,8 +23,13 @@ use super::tasdb;
 use super::tasdb::Cat;
 
 /// An `exit` line's words as pairs (`count`, `player_idx`, `of`, `berry`,
-/// ...: `exit seg 1 lvl 2 f93 ...` read two words at a time).
+/// `flag`, ...: `exit seg 1 lvl 2 f93 ...` read two words at a time).
 pub type Exit = BTreeMap<String, String>;
+
+/// The segment ended at the summit's flag (it has no exit), not by leaving its room.
+pub fn at_flag(e: &Exit) -> bool {
+    e.get("flag").is_some_and(|f| f == "true")
+}
 
 /// A chain's output: its exits, its failures (`death`, `unexpected`), and
 /// its room-entry dump (`dump entry` lines, the prefix dropped).
@@ -116,7 +121,7 @@ pub fn summary(name: &str, lines: &[String], nsegs: usize) -> (String, Option<Ex
         s += &format!("{}{})", if early { "PREVIOUS ROOM FAILED (" } else { "FAILED (" }, bad.join("; "));
     }
     if let Some(e) = &last {
-        s += &format!("exit {}f berry {}", e.get("count").map_or("", String::as_str), e.get("berry").map_or("", String::as_str));
+        s += &format!("{} {}f berry {}", if at_flag(e) { "flag" } else { "exit" }, e.get("count").map_or("", String::as_str), e.get("berry").map_or("", String::as_str));
     } else if bad.is_empty() && exits.len() + 1 < nsegs {
         // An earlier segment's database file never exits on PICO-8 (it
         // finishes only in UCT/Celia, which compute in doubles): this room
@@ -216,5 +221,8 @@ mod tests {
         assert_eq!(summary("chain", &lines, 3).0, "chain: PREVIOUS ROOM FAILED (death seg 2 f20)");
         assert_eq!(summary("IL", &lines[..1], 1).0, "IL: exit 91f berry false");
         assert_eq!(summary("x", &[], 3).0, "x: PREVIOUS ROOM DID NOT EXIT (segment 1 of 3)");
+        let summit = ["exit seg 1 lvl 30 f55 start 24 count 31 player_idx [nil] of [nil] berry false freeze 0 max_djump 2 flag true".to_string()];
+        assert!(at_flag(&parse(&summit).0[0]) && !at_flag(&exits[0]));
+        assert_eq!(summary("IL", &summit, 1).0, "IL: flag 31f berry false");
     }
 }

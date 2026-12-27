@@ -1,6 +1,8 @@
 -- Headless driver for UniversalClassicTas: go to level `opts.level`, load
 -- TAS/TAS<level>.tas from the save dir (W), restart (D), clean-save (U),
--- wait for the playback to finish, report, quit.
+-- wait for the playback to finish, report, quit. The summit has no exit
+-- for UCT to clean-save at: its playback ends at the flag ("[driver] FLAG",
+-- saved as at a level's end).
 --
 -- A playback that DIES is a failure, reported as "[driver] DIED ..." and
 -- quit at once. UCT itself does not stop on a death: the cart restarts the
@@ -18,6 +20,15 @@ local function player()
   for _, o in pairs(pico8.cart.objects) do
     if o.type == pico8.cart.player then return o end
   end
+end
+-- The summit's player touches the flag: the test the cart's own `flag.draw`
+-- makes (`this.check(player,0,0)`, then `show`), made here after the update
+-- (LOVE draws after this tick: `show` would be an update late).
+local function flagged()
+  for _, o in pairs(pico8.cart.objects) do
+    if o.type == pico8.cart.flag and o.check(pico8.cart.player, 0, 0) then return true end
+  end
+  return false
 end
 local function trace()
   local cart = pico8.cart
@@ -57,6 +68,14 @@ function D.tick()
     if pico8.cart.deaths ~= D.deaths then
       local p = player()
       print("[driver] DIED at keypress frame " .. D.TAS.keypress_frame .. (p and (", player " .. p.x .. "," .. p.y) or "") .. "; room " .. pico8.cart.room.x .. "," .. pico8.cart.room.y)
+      love.event.quit()
+      D.phase = "done"
+    elseif D.TAS.cart_update and flagged() then
+      -- The summit has no exit: its run ends on the update its player
+      -- touches the flag. Saved as UCT saves at a level's end (the update's
+      -- keypress frame at its start, as `prev_frames + 2`).
+      D.TAS.save_file(true, D.TAS.keypress_frame - 1)
+      print("[driver] FLAG at keypress frame " .. D.TAS.keypress_frame .. ": saved as at a level's end")
       love.event.quit()
       D.phase = "done"
     elseif not D.TAS.save_reproduce and not D.TAS.reproduce then
