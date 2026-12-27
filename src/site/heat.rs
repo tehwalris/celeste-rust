@@ -19,8 +19,9 @@ use celeste_engine::widening::{Kind, Level, Target};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::Path;
+
+use super::layers::{Layers, SIDE};
 
 use crate::search::arcs::{Act, Circle, RegionRef, Seg, Transfer};
 use crate::search::backward::{backward, Seeds, Winning};
@@ -33,8 +34,7 @@ use crate::storage::cells::{cell, cell_xy, NO_CELL_SLOT, SLOTS};
 use crate::storage::layer::{bits, last_frame, RegionIndex, Tree};
 use crate::storage::Sk;
 
-/// The screen's side, pixels; a player is at its sprite's middle.
-const SIDE: usize = 128;
+/// A player is at its sprite's middle.
 const MIDDLE: i32 = 4;
 
 /// A room's `heat.json`. Frames count from the room's load, as the replay's.
@@ -82,9 +82,8 @@ struct LevelHeat {
 /// What a search tried, as its files.
 pub(super) struct Tried {
     pub(super) heat: Heat,
-    /// The counts (`Grid::packed`, gzipped): of the states reached, the abstract
-    /// ones, each level's exact ones.
-    pub(super) field: Vec<u8>,
+    /// The layers as the page draws them (`super::layers`).
+    pub(super) layers: Vec<u8>,
 }
 
 /// The pixel of a cell (`SIDE * SIDE`: off the screen).
@@ -112,21 +111,10 @@ impl Grid {
         self.0.chunks(Self::FRAME).map(|f| f.iter().map(|&n| u64::from(n)).sum()).collect()
     }
 
-    /// Pixel by pixel and frame by frame the number, seven bits a byte, the
-    /// low ones first, 128 more on all but its last.
-    fn packed(&self, out: &mut Vec<u8>) {
-        for p in 0..SIDE * SIDE {
-            for f in self.0.chunks(Self::FRAME) {
-                crate::storage::codec::put_varint(out, u64::from(f[p]));
-            }
-        }
+    /// Frame by frame the screen's pixels.
+    fn screen(&self) -> Vec<u32> {
+        self.0.chunks(Self::FRAME).flat_map(|f| &f[..SIDE * SIDE]).copied().collect()
     }
-}
-
-fn gzip(raw: &[u8]) -> Result<Vec<u8>> {
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    gz.write_all(raw)?;
-    Ok(gz.finish()?)
 }
 
 /// What a tree's keys say.
@@ -335,9 +323,11 @@ fn of<N: Rem>(dir: &Path, res: &SearchResult, in_room: bool, threads: usize) -> 
         heat.levels.push(LevelHeat { spec: level.spec.clone(), states, first: level.first_win.map(|s| clock.frame_of(s)), bound: level.arc_bound, exact: grid.totals() });
         grids.push(grid);
     }
-    let mut counts = Vec::new();
-    grids.iter().for_each(|g| g.packed(&mut counts));
-    Ok(Tried { heat, field: gzip(&counts)? })
+    let screens: Vec<Vec<u32>> = grids.iter().map(Grid::screen).collect();
+    anyhow::ensure!(screens[2].iter().zip(&screens[1]).all(|(exact, abstractly)| exact <= abstractly), "level 0 has exact states that are not abstract");
+    // (The page draws the last level's exact states only.)
+    let layers = Layers::of(frames + 1, &screens[0], &screens[1], screens.last().expect("a level"))?;
+    Ok(Tried { heat, layers: layers.file()? })
 }
 
 #[cfg(test)]
@@ -354,12 +344,9 @@ mod tests {
         let s = crate::settings::Settings { win_at: Some((9, 9, 101, 101)), ..Default::default() };
         let res = run(&SearchSpec { settings: &s, level: "r0sx", horizon: 33, ceiling: true, dir: &dir, bound_only: false, prefer: None, dual: None }).expect("the search");
         let t = heat(&dir, &res, true, 2).expect("what it tried");
-        let mut raw = Vec::new();
-        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&t.field[..]), &mut raw).expect("gzip");
-        let mut pos = 0;
-        let counts: Vec<u64> = std::iter::from_fn(|| (pos < raw.len()).then(|| crate::storage::codec::get_varint(&raw, &mut pos))).collect();
-        let at = |layer: usize, p: usize, f: usize| counts[(layer * SIDE * SIDE + p) * 34 + f];
-        assert_eq!(counts.len(), 3 * SIDE * SIDE * 34);
+        let l = Layers::decode(&t.layers).expect("the layers");
+        assert_eq!(l.frames, 34);
+        let lit = |layer: &[u16], p: usize, f: usize| layer[f * SIDE * SIDE + p] > 0;
         let (h, path) = (&t.heat, res.witness_path.expect("a witness"));
         let mut sum = 0;
         // (Through the win's frame: the win is a place in the room, as the summit's flag.)
@@ -368,8 +355,8 @@ mod tests {
             let exact = h.levels[0].exact[f];
             assert!(exact >= 1 && exact <= h.some[f] && h.some[f] <= h.abstractly[f] && h.abstractly[f] <= sum, "frame {f}");
             let p = pixel(path[f]);
-            // (It starts below the screen.)
-            assert!(p == SIDE * SIDE || (0..=f).any(|g| at(0, p, g) > 0) && at(1, p, f) >= at(2, p, f) && at(2, p, f) >= 1, "frame {f}: the run's pixel");
+            // (It starts below the screen. An exact state is abstract and reached.)
+            assert!(p == SIDE * SIDE || lit(&l.exact, p, f), "frame {f}: the run's pixel");
         }
         assert_eq!(h.reached.iter().sum::<u64>(), h.levels[0].states);
     }

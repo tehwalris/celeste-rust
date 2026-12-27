@@ -389,6 +389,32 @@ sounds like one of these. The full write-ups are in git history.
   searches scaled by a few samples replaced it (plans/devloop.md "The
   estimate").
 
+## The site
+
+- **The in-depth view's layers, coded** (`src/site/layers.rs`, measured
+  2026-12-27 on the staging data's 49 rooms, display-exact, KB of 1024; the
+  gzipped counts were 16,837 KB, a LOCO-I median + temporal predictor with
+  order-0 coding of the colour index 12,784). Shipped, 7,166 KB: the index as
+  its rank among those a count can have (predicting the index and converting:
+  F's values +2.3%), predicted by per-room least squares over 39 neighbours (a
+  fixed LOCO-I + temporal predictor: +23%; 23 neighbours: +2.2%), the error in
+  adaptive binary contexts, C from F by the interval its count is in (1,635 ->
+  209 KB). Tried and not
+  worth their code or decode time: blending four predictors by their recent
+  errors (JPEG XL's weighted predictor) -1.3% of F; logistic mixing of five
+  context models with an SSE stage -1.5%; the lit neighbours as features
+  (-0.3%, twice the weights); C's count interval as A's bound (-2% of A); a
+  "same as the frame before" flag (+1.9% on F, +0.8% on A); online NLMS
+  on top of the fit (+3% and worse with a larger step: it chases noise);
+  per-region fits (-3% of F before shipping 64 weight sets). The residual is
+  near white (autocorrelations under 0.07 but t-2 and x-4's 0.12): a lit
+  fresh pixel costs 4.0 bits of value and 0.2 of mask, close to what any model
+  of the layers alone can get. Not shipped, for the owner: a bounded colour
+  error on blue (both its layers, masks exact): +-1 6,418 -> 4,859 KB, +-2
+  4,140, +-4 3,359; and the any% and 100% runs of a room share their first
+  frames' fresh counts (38% of 100%'s lit pixels, ~1.3 MB), at the price of
+  one room's view fetching the other's.
+
 ## Measurements behind design rules
 
 - **Where a decision is made is free; what is decided is not** (2a639ea7,
