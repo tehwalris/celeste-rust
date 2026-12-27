@@ -36,9 +36,10 @@
 //!    UniversalClassicTas for information;
 //! 5. an improvement gets a web UI run (`rewrite export-ui`, `runs.json`);
 //! 6. every job gets the new site's data (`rewrite site`), in the private
-//!    `SITE`: its run replayed and, over the tree at its optimum, what the
-//!    search tried; but `no_site` (a run that only checks, as the nightly's:
-//!    the sampled runs can take longer than the search).
+//!    `SITE`: its run replayed (where it ties, the database's own file) and,
+//!    over the tree at its optimum, what the search tried; but `no_site` (a
+//!    run that only checks, as the nightly's: the sampled runs can take
+//!    longer than the search).
 //!
 //! A room "exits" where it is left; the summit, which has no exit, on the
 //! frame its player touches the flag (`pico8::exit_frame`, the chain's
@@ -409,7 +410,8 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
     // input). UniversalClassicTas has no loading frame and computes in
     // doubles: information only. When the file's seeds die, the balloons'
     // phases are nudged (still optimal: the bound holds for every seed).
-    // The run's file for the site: the upload, else the first candidate.
+    // Our run's file for the site (but where we tie: step 6): the upload, else
+    // the first candidate.
     let mut file_of_ours: Option<PathBuf> = None;
     let db = love::play(Tool::Uct, level, &dbpath, cat.gemskip(), None)?;
     res.set("uct_db", format!("{} {} inputs", if db.finished { "finished" } else { "NOT finished" }, db.count));
@@ -495,7 +497,11 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
     }
     // 6. the site's data: the replay, then what the search tried, its trees
     // read at the optimum (a later horizon's marks are not the record's).
-    if let Some(tas) = file_of_ours.as_ref().filter(|_| !job.truthy("no_site")) {
+    // Where we tie, the run is the database's own file: as fast, proven
+    // optimal, and the one the public may see (`site::publish`); but not where
+    // only UniversalClassicTas finishes it (it does not exit on a PICO-8).
+    let site_file = if status == "tie" && reference.is_some() { Some(&dbpath) } else { file_of_ours.as_ref() };
+    if let Some(tas) = site_file.filter(|_| !job.truthy("no_site")) {
         let data = || -> Result<()> {
             rewrite(cx, [OsStr::new("site"), "replay".as_ref(), "--out".as_ref(), SITE.as_ref(), tas.as_ref()])?;
             if job.truthy("witness") {

@@ -49,7 +49,8 @@ repository. All its frames are game frames from the room's load. A run ends
 where it leaves the room; the summit's, which has no exit, on the frame its
 player touches the flag (`goal`), and that is its time, the database's run
 included (the database lists none: `listed`). The category runner adds every
-job's to it; by hand:
+job's to it (where it ties the database, the run is the database's own file: as
+fast, and proven optimal); by hand:
 
 ```bash
 # Runs (CAT/TASn.tas, as the tasdatabase takes them) in real play on a real
