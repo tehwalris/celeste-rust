@@ -226,7 +226,7 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
         h("div.post", {}, playing, meter),
         depth?.foot,
         depth && every,
-        h("article.back", {}, h("div.words", {}, ...story(c, level, found, entry, c === "100" ? chestLuck(site.rooms[level - 1], ours.tas) : null).map((s) => h("p", {}, s))), h("div.side", {}, stamp, share, save, h("a.more", { href: "#how" }, text.more))),
+        h("article.back", {}, h("div.words", {}, ...story(c, level, found, entry, c === "100" ? chestLuck(site.rooms[level - 1], ours.tas) : null).map((s) => h("p", {}, s))), h("div.side", {}, stamp, share, save)),
         video,
       ),
     ),

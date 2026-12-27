@@ -38,7 +38,7 @@ export const categories = [
 
 export const map = {
   lead: "These are the fastest possible TAS runs for Celeste Classic, found by doing shortest path search over the graph of game states. ",
-  how: "More details",
+  more: "More details",
   category: "Category",
   none: "no run yet",
   time: (frames: number) => `${frames} frames`,
@@ -64,7 +64,6 @@ export const room = {
   frameIs: (f: number) => `frame ${f}`,
   buttons: ["left", "right", "up", "down", "jump", "dash"],
   save: "Download TAS",
-  more: "How it works, and what it can't show",
 
   // The card's back.
   /** How long the run is, against the database's: `gain` frames faster (null:
@@ -196,22 +195,6 @@ export const depth = {
   state: (many: number, x: number, y: number, djump: number, dashTime: number, grace: number, share: number) => `${many > 1 ? `${many} × ` : ""}spd ${Number(x.toFixed(2))}, ${Number(y.toFixed(2))}; djump ${djump}${dashTime ? `; dash_time ${dashTime}` : ""}${grace ? `; grace ${grace}` : ""}; wins from ${percent(share)}`,
   moreStates: (more: number) => `and ${n(more)} more`,
   pixelRuns: (now: number, ever: number) => `${n(now)} now, ${n(ever)} ever`,
-};
-
-// ---------------------------------------------------------------------------
-// How it works, in short (#how)
-
-export const how = {
-  title: "How it works",
-  html: `
-<p>On each frame of Celeste Classic, 30 a second, you hold some of six buttons. A run is a list of those buttons. How short can a room's list be?</p>
-<p>A program tries every combination from the room's start, frame after frame, in its own model of the game. Situations that are nearly the same are grouped, always generously: a group can do whatever any of its members can. If no group gets out by some frame, no way of playing does. What is left is played exactly, until one run gets out.</p>
-<p>Every run here was then played on a real PICO-8, and left its room on the frame the program said. That is good evidence, not a mathematical proof: the model or the program can be wrong.</p>
-<p><a href="#search">The search in detail, and its limits</a></p>
-
-<h2>Thanks</h2>
-<p>Celeste Classic is by Maddy Thorson and Noel Berry, and PICO-8 is by Lexaloffle Games. The runs to beat are in the <a href="https://github.com/CelesteClassic/tasdatabase">Celeste Classic TAS database</a>, made by the people who have been hunting these frames for years.</p>
-`,
 };
 
 // ---------------------------------------------------------------------------

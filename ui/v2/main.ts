@@ -1,5 +1,5 @@
 // The pages: `#any` and `#100` the map, `#any/7` a room, `#any/7/depth` it in
-// depth, `#how` and `#search` how it works.
+// depth, `#search` the search in detail.
 
 import { loadReplay, loadSite } from "./data.ts";
 import { h, icon } from "./dom.ts";
@@ -7,7 +7,7 @@ import { loadFont } from "./font.ts";
 import { mapPage } from "./map.ts";
 import { lay, papersOf } from "./paper.ts";
 import { roomPage, type RoomPage } from "./room.ts";
-import { categories, how, rooms, search, site as text } from "./text.ts";
+import { categories, rooms, search, site as text } from "./text.ts";
 
 const root = document.getElementById("app")!;
 const site = loadSite();
@@ -19,10 +19,10 @@ let scroll = 0;
 /** A page that loads after another was asked for is not shown. */
 let asked = 0;
 
-const TEXTS: Partial<Record<string, typeof how>> = { how, search };
+const TEXTS: Partial<Record<string, typeof search>> = { search };
 
-function textPage({ title, html }: typeof how) {
-  const page = h("main.how");
+function textPage({ title, html }: typeof search) {
+  const page = h("main.detail");
   page.innerHTML = html;
   lay(papersOf(11));
   root.replaceChildren(h("header.bar", {}, h("a.home", { href: "#any" }, icon("back"), text.back)), h("h1.peak.long", {}, title), page);

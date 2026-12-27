@@ -48,7 +48,7 @@ export function mapPage(root: HTMLElement, site: Site, c: Category) {
     h("main.map", {},
       h("header.cover", {},
         h("h1", {}, words.title),
-        h("p.lead", {}, text.lead, h("a", { href: "#how" }, text.how)),
+        h("p.lead", {}, text.lead, h("a", { href: "#search" }, text.more)),
         h("div.switch", {}, h("nav", { "aria-label": text.category }, ...tabs)),
       ),
       ...ridges,

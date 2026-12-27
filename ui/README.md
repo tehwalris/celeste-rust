@@ -27,7 +27,7 @@ it beside the font, and it goes wherever the font does.
 | file | |
 |---|---|
 | `text.ts` | every word the site says |
-| `main.ts` | the pages' addresses: `#any`, `#100` the map, `#any/7` a room, `#any/7/depth` it in depth, `#how` and `#search` how it works |
+| `main.ts` | the pages' addresses: `#any`, `#100` the map, `#any/7` a room, `#any/7/depth` it in depth, `#search` the search in detail |
 | `map.ts` | the map: every room's card in the game's order |
 | `room.ts` | a room: the replay, its controls, the way into the in-depth view, the sentences, the downloads |
 | `depth.ts` | the in-depth view: its four layers, a pixel's numbers, the words, the chart of states per frame |
