@@ -21,7 +21,7 @@ function card(site: Site, c: Category, level: number): HTMLElement {
   if (!entry) return h("li", {}, h("div.postcard.none", {}, art, name, h("span.time", {}, text.none)));
   const gain = (entry.record ?? entry.frames) - entry.frames;
   return h("li", {},
-    h("a.postcard", { href: `#${own ? c : "any"}/${level}` },
+    h(own ? "a.postcard" : "a.postcard.noberry", { href: `#${own ? c : "any"}/${level}` },
       art,
       name,
       h("span.time", {}, text.time(entry.frames)),
@@ -49,7 +49,7 @@ export function mapPage(root: HTMLElement, site: Site, c: Category) {
       h("header.cover", {},
         h("h1", {}, words.title),
         h("p.lead", {}, text.lead, h("a", { href: "#how" }, text.how)),
-        h("div.switch", {}, h("nav", { "aria-label": text.category }, ...tabs), h("p", {}, categories.find((x) => x.id === c)!.what)),
+        h("div.switch", {}, h("nav", { "aria-label": text.category }, ...tabs)),
       ),
       ...ridges,
     ),

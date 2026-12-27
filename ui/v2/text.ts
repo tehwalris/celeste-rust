@@ -14,10 +14,10 @@ export const percent = (v: number) => `${v >= 0.0995 ? Math.round(100 * v) : Num
 // Every page
 
 export const site = {
-  title: "Celeste Classic's fastest known runs",
+  title: "Optimal TASes for Celeste Classic",
   /** What a search engine shows. */
-  description: "The fastest known run of every room of Celeste Classic, checked by a program that searched every way to play it in a model of the game.",
-  /** A browser tab's, before the title: "700 m, Celeste Classic's..." */
+  description: "The fastest possible TAS runs for Celeste Classic, found by doing shortest path search over the graph of game states.",
+  /** A browser tab's, before the title: "700 m, Optimal TASes..." */
   tab: (page: string) => `${page}, `,
   back: "All rooms",
   failed: (why: string) => `This page did not load (${why}).`,
@@ -29,22 +29,22 @@ export const rooms = {
 };
 
 export const categories = [
-  { id: "any", label: "any%", what: "Reach the exit." },
-  { id: "100", label: "100%", what: "Reach the exit with the room's strawberry." },
+  { id: "any", label: "any%" },
+  { id: "100", label: "100%" },
 ] as const;
 
 // ---------------------------------------------------------------------------
 // The map
 
 export const map = {
-  lead: "A program searched every way to play each room, in a model of the game, and found nothing faster. ",
-  how: "How it works",
+  lead: "These are the fastest possible TAS runs for Celeste Classic, found by doing shortest path search over the graph of game states. ",
+  how: "More details",
   category: "Category",
   none: "no run yet",
   time: (frames: number) => `${frames} frames`,
   gain: (frames: number) => `−${frames}`,
   gainTitle: (frames: number) => `${frames} faster than the best run in the community's database`,
-  noBerry: "no strawberry here",
+  noBerry: "no berry",
 };
 
 // ---------------------------------------------------------------------------
