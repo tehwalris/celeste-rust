@@ -56,12 +56,6 @@ pub fn path(cat: &str, e: &Entry) -> Result<PathBuf> {
     Ok(root().join("classic").join(cat).join(e.file.as_deref().with_context(|| format!("the {cat} entry {} has no file", e.name))?))
 }
 
-/// `2900m` -> 29 (`None`: a name that is no level).
-pub fn level_of_name(name: &str) -> Option<i16> {
-    let n = name.strip_suffix("00m")?;
-    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
-}
-
 /// `.../TAS29.tas` -> 29 (`ours-TAS29.tas` too: the name ends so).
 pub fn level_of_file(path: &Path) -> Result<i16> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -242,7 +236,6 @@ mod tests {
     #[test]
     fn levels_and_files() {
         use super::*;
-        assert_eq!((level_of_name("2900m"), level_of_name("100m"), level_of_name("summit"), level_of_name("00m")), (Some(29), Some(1), None, None));
         assert_eq!(level_of_file(Path::new("a/TAS29.tas")).expect("a level"), 29);
         assert_eq!(level_of_file(Path::new("a/ours-TAS4.tas")).expect("a level"), 4);
         assert!(level_of_file(Path::new("a/TASx.tas")).is_err());

@@ -40,6 +40,11 @@
 //!    search tried; but `no_site` (a run that only checks, as the nightly's:
 //!    the sampled runs can take longer than the search).
 //!
+//! A room "exits" where it is left; the summit, which has no exit, on the
+//! frame its player touches the flag (`pico8::exit_frame`, the chain's
+//! `flag` exits, the tools' drivers): its reference, witness, upload and
+//! site data alike.
+//!
 //! The results: one JSON line per job in OUTDIR/results.jsonl, its keys in
 //! the order the job set them.
 
@@ -198,14 +203,14 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
     let Some(entry) = tasdb::entry(&cat.to_string(), &name)? else { return Ok(res.with("status", "no database entry")) };
     let dbpath = tasdb::path(&cat.to_string(), &entry)?;
     let (mut seeds, dbin) = tasdb::read(&dbpath)?;
-    let level = tasdb::level_of_name(&name);
+    let level = tasdb::level_of(room);
     res.set("db_file", entry.file.clone());
     res.set("db_frames", entry.frames);
     // 0. the room's start as REAL PLAY enters it (the category's boot chain
     // measures J; a job's "jank" overrides it, "none": the IL load). The
     // search, every replay and the reference start so.
     let jank: Option<usize> = match job.0.get("jank") {
-        None => chain::entry_jank(r, dbcat, tasdb::level_of(room))?,
+        None => chain::entry_jank(r, dbcat, level)?,
         Some(Value::String(s)) if s == "none" => None,
         Some(v) => Some(v.as_u64().with_context(|| format!("job {}: jank {v}", job.key()))? as usize).filter(|&j| j > 0),
     };
@@ -234,13 +239,8 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
             // The community file finishes in UniversalClassicTas but not on
             // a real PICO-8 (the tool is a reimplementation): its count is
             // the reference.
-            let (ok, n) = match level {
-                Some(l) => {
-                    let o = love::play(Tool::Uct, l, &dbpath, cat.gemskip(), None)?;
-                    (o.finished, o.count)
-                }
-                None => (false, 0),
-            };
+            let o = love::play(Tool::Uct, level, &dbpath, cat.gemskip(), None)?;
+            let (ok, n) = (o.finished, o.count);
             if !ok && to.is_none() {
                 return Ok(res.with("status", "the community TAS does not exit in the original cart nor in UniversalClassicTas"));
             }
@@ -411,72 +411,70 @@ pub fn run(job: &Job, cx: &Ctx) -> Result<Row> {
     // phases are nudged (still optimal: the bound holds for every seed).
     // The run's file for the site: the upload, else the first candidate.
     let mut file_of_ours: Option<PathBuf> = None;
-    if let Some(level) = level {
-        let db = love::play(Tool::Uct, level, &dbpath, cat.gemskip(), None)?;
-        res.set("uct_db", format!("{} {} inputs", if db.finished { "finished" } else { "NOT finished" }, db.count));
-        // The cuts (the frames dropped from the witness's start) that drop
-        // no press.
-        let cuts: Vec<usize> = [Some(prologue), ((lead as i64) < prologue).then_some(lead as i64), Some(prologue - 1)].into_iter().flatten().filter_map(|c| usize::try_from(c).ok()).filter(|&c| ours.iter().take(c).all(|&b| b == 0)).collect();
-        let tail = |cut: usize| ours.get(cut..).unwrap_or(&[]);
-        let slots: Vec<&str> = crate::trace::cart::room_objects(room).into_iter().filter(|o| o.seeded).map(|o| o.kind).collect();
-        let mut tries: Vec<(Vec<String>, usize)> = cuts.iter().map(|&c| (seeds.clone(), c)).collect();
-        for n in love::nudged_seeds(&seeds, &slots, 10)? {
-            tries.extend(cuts.iter().map(|&c| (n.clone(), c)));
+    let db = love::play(Tool::Uct, level, &dbpath, cat.gemskip(), None)?;
+    res.set("uct_db", format!("{} {} inputs", if db.finished { "finished" } else { "NOT finished" }, db.count));
+    // The cuts (the frames dropped from the witness's start) that drop
+    // no press.
+    let cuts: Vec<usize> = [Some(prologue), ((lead as i64) < prologue).then_some(lead as i64), Some(prologue - 1)].into_iter().flatten().filter_map(|c| usize::try_from(c).ok()).filter(|&c| ours.iter().take(c).all(|&b| b == 0)).collect();
+    let tail = |cut: usize| ours.get(cut..).unwrap_or(&[]);
+    let slots: Vec<&str> = crate::trace::cart::room_objects(room).into_iter().filter(|o| o.seeded).map(|o| o.kind).collect();
+    let mut tries: Vec<(Vec<String>, usize)> = cuts.iter().map(|&c| (seeds.clone(), c)).collect();
+    for n in love::nudged_seeds(&seeds, &slots, 10)? {
+        tries.extend(cuts.iter().map(|&c| (n.clone(), c)));
+    }
+    // Each candidate once: a room without balloons nudges nothing.
+    let mut seen: Vec<(Vec<String>, usize)> = Vec::new();
+    tries.retain(|t| {
+        let new = !seen.contains(t);
+        seen.push(t.clone());
+        new
+    });
+    // Every candidate's row; without a VALID one the record shows the
+    // first (the file's seeds at the reference's cut), not the last tried.
+    let mut tried: Vec<(usize, Vec<String>, String)> = Vec::new();
+    let file = entry.file.clone().context("an entry with a file")?;
+    if let Some((sd, cut)) = tries.first() {
+        let dir = jd.join(cat.to_string());
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(&file), tasdb::text(sd, tail(*cut)))?;
+        file_of_ours = Some(dir.join(&file));
+    }
+    for (sd, cut) in tries {
+        if sd != seeds && replay_exit(r, room, &ours, &sd, cat, jank)?.0 != Some(opt) {
+            continue;
         }
-        // Each candidate once: a room without balloons nudges nothing.
-        let mut seen: Vec<(Vec<String>, usize)> = Vec::new();
-        tries.retain(|t| {
-            let new = !seen.contains(t);
-            seen.push(t.clone());
-            new
-        });
-        // Every candidate's row; without a VALID one the record shows the
-        // first (the file's seeds at the reference's cut), not the last tried.
-        let mut tried: Vec<(usize, Vec<String>, String)> = Vec::new();
-        let file = entry.file.clone().context("an entry with a file")?;
-        if let Some((sd, cut)) = tries.first() {
-            let dir = jd.join(cat.to_string());
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join(&file), tasdb::text(sd, tail(*cut)))?;
-            file_of_ours = Some(dir.join(&file));
-        }
-        for (sd, cut) in tries {
-            if sd != seeds && replay_exit(r, room, &ours, &sd, cat, jank)?.0 != Some(opt) {
-                continue;
+        let mine = jd.join(format!("ours-{file}"));
+        std::fs::write(&mine, tasdb::text(&sd, tail(cut)))?;
+        // A replay or tool run that fails fails the job.
+        let row = super::uploads::check(r, &mine, false, Some(dbcat))?;
+        tried.push((cut, sd.clone(), row.clone()));
+        if row.ends_with("\tVALID") {
+            res.set("real_play", row);
+            res.set("upload_cut", cut);
+            if sd != seeds {
+                res.set("upload_seeds", sd.join(","));
             }
-            let mine = jd.join(format!("ours-{file}"));
-            std::fs::write(&mine, tasdb::text(&sd, tail(cut)))?;
-            // A replay or tool run that fails fails the job.
-            let row = super::uploads::check(r, &mine, false, Some(dbcat))?;
-            tried.push((cut, sd.clone(), row.clone()));
-            if row.ends_with("\tVALID") {
-                res.set("real_play", row);
-                res.set("upload_cut", cut);
-                if sd != seeds {
-                    res.set("upload_seeds", sd.join(","));
-                }
-                let up = cx.outdir.join("upload").join(cat.to_string());
-                std::fs::create_dir_all(&up)?;
-                std::fs::copy(&mine, up.join(&file))?;
-                res.set("upload", up.join(&file).to_string_lossy().to_string());
-                file_of_ours = Some(up.join(&file));
-                let o = love::play(Tool::Uct, level, &mine, cat.gemskip(), None)?;
-                res.set("uct_ours", format!("{} {} inputs (information only)", if o.finished { "finished" } else { o.status.as_str() }, o.count));
-                break;
-            }
+            let up = cx.outdir.join("upload").join(cat.to_string());
+            std::fs::create_dir_all(&up)?;
+            std::fs::copy(&mine, up.join(&file))?;
+            res.set("upload", up.join(&file).to_string_lossy().to_string());
+            file_of_ours = Some(up.join(&file));
+            let o = love::play(Tool::Uct, level, &mine, cat.gemskip(), None)?;
+            res.set("uct_ours", format!("{} {} inputs (information only)", if o.finished { "finished" } else { o.status.as_str() }, o.count));
+            break;
         }
-        if !tried.is_empty() && res.get("upload").is_none() {
-            res.set("real_play", tried[0].2.clone());
-            res.set("real_play_cut", tried[0].0);
-            let mut cuts: Vec<usize> = tried.iter().map(|t| t.0).collect();
-            cuts.sort();
-            cuts.dedup();
-            let mut lists: Vec<&Vec<String>> = tried.iter().map(|t| &t.1).collect();
-            lists.sort();
-            lists.dedup();
-            let cuts = format!("[{}]", cuts.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", "));
-            res.set("real_play_tried", format!("{} candidates (cuts {cuts}, {} seed lists), none VALID", tried.len(), lists.len()));
-        }
+    }
+    if !tried.is_empty() && res.get("upload").is_none() {
+        res.set("real_play", tried[0].2.clone());
+        res.set("real_play_cut", tried[0].0);
+        let mut cuts: Vec<usize> = tried.iter().map(|t| t.0).collect();
+        cuts.sort();
+        cuts.dedup();
+        let mut lists: Vec<&Vec<String>> = tried.iter().map(|t| &t.1).collect();
+        lists.sort();
+        lists.dedup();
+        let cuts = format!("[{}]", cuts.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", "));
+        res.set("real_play_tried", format!("{} candidates (cuts {cuts}, {} seed lists), none VALID", tried.len(), lists.len()));
     }
     let status = match ref_frame {
         None => "no reference",
@@ -612,7 +610,7 @@ pub fn align(r: &Runner, room: (i16, i16), cat: Category, name: &str, prologue: 
     // The replay runs one frame past the inputs (a path file holds at most
     // that many); a run that has not left by then is not a route under these seeds.
     let ex = |rr: &std::collections::BTreeMap<u32, pico8::Frame>| -> Result<u32> {
-        rr.values().filter(|fr| fr.room != room).map(|fr| fr.f).min().with_context(|| format!("does not leave room {},{} by f{} (the balloon seeds {seeds:?}?)", room.0, room.1, rr.keys().max().copied().unwrap_or(0)))
+        rr.values().find(|fr| fr.won(room)).map(|fr| fr.f).with_context(|| format!("does not leave (or at the summit reach the flag of) room {},{} by f{} (the balloon seeds {seeds:?}?)", room.0, room.1, rr.keys().max().copied().unwrap_or(0)))
     };
     let (a, b) = (run(&tas)?, run(ours)?);
     let (ea, eb) = (ex(&a)?, ex(&b)?);
