@@ -241,11 +241,6 @@ impl Loaded {
     pub fn of(code: &Code, tag: &str, sym: &str) -> Result<Loaded> {
         let path = scratch_dir().join(format!("{}.so", unique_stem(tag)));
         std::fs::write(&path, &code.so)?;
-        Loaded::open(&path, sym)
-    }
-
-    /// `dlopen` `path` and resolve `sym` to a `KernelFn`.
-    fn open(path: &Path, sym: &str) -> Result<Loaded> {
         let cpath = CString::new(path.to_str().unwrap())?;
         let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW) };
         if handle.is_null() {
@@ -258,11 +253,7 @@ impl Loaded {
             bail!("dlsym({}) not found", sym);
         }
         let func: KernelFn = unsafe { std::mem::transmute(addr) };
-        Ok(Loaded {
-            handle,
-            path: path.to_path_buf(),
-            func,
-        })
+        Ok(Loaded { handle, path, func })
     }
 }
 

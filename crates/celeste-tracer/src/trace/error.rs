@@ -30,17 +30,8 @@ use crate::transpile::garith::GraphArith;
 /// disagreeing lane is real and must decline loudly.
 pub fn pins_hold<A: GraphArith>(d: &mut Symbolic<A>) -> NodeId {
     use crate::transpile::graph::Pinned;
-    let pins: Vec<(NodeId, Pinned<A>)> = d
-        .frame
-        .assumptions
-        .iter()
-        .filter_map(|a| match d.graph.get(*a).op {
-            Op::Pin(c) => Some((d.graph.get(*a).args[0], c)),
-            _ => None,
-        })
-        .collect();
     let mut acc = d.graph.leaf(Op::ConstBool(true));
-    for (x, c) in pins {
+    for (x, c) in d.pins() {
         let t = match c {
             Pinned::Num(v, w) if v == w => {
                 let k = d.graph.leaf(Op::Const(v, v));

@@ -417,6 +417,15 @@ impl<A: GraphArith> Symbolic<A> {
         self.assume(Op::Pin(c), x);
     }
 
+    /// The frame's pins: each pinned input, and its constant.
+    pub fn pins(&self) -> Vec<(NodeId, crate::transpile::graph::Pinned<A>)> {
+        let pin = |a: &NodeId| match self.graph.get(*a).op {
+            Op::Pin(c) => Some((self.graph.get(*a).args[0], c)),
+            _ => None,
+        };
+        self.frame.assumptions.iter().filter_map(pin).collect()
+    }
+
     fn assume(&mut self, op: Op<A>, x: NodeId) -> NodeId {
         let a = self.graph.add(op, [x]);
         if !self.frame.assumptions.contains(&a) {
