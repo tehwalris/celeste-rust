@@ -105,7 +105,7 @@ export const depth = {
   /** The picture, to who cannot see it. */
   picture: "The room, and on each of its pixels how many states the search has there",
   /** The four layers, as the tabs name them. */
-  layers: ["Reached", "Abstract", "Exact", "Runs"],
+  layers: ["Reachable, no rem", "Can win, no rem", "Can win, with rem", "Fully concrete"],
   all: "All four",
   /** Out of the in-depth view. */
   back: "The run",
@@ -201,12 +201,12 @@ export const search = {
 
 <h2>The layers</h2>
 <ul>
-  <li><b class="ink0">Reached.</b> The states of the first level's forward, by the frame shown. The colour is their number at the pixel, on a log scale. A pixel is the middle of the player's sprite.</li>
-  <li><b class="ink1">Abstract.</b> The states that are, at exactly this frame, on a chain of transitions from the start to the exit by frame H, if any remainder could take any transition.</li>
-  <li><b class="ink2">Exact.</b> The same with the remainder carried through, from the start's (0, 0), at the last level. Yellow is what the remainder rules out: fast enough, if only the player stood a fraction of a pixel elsewhere. Purple is what the finer levels rule out, in rooms that have them.</li>
-  <li><b class="ink3">Runs.</b> Runs of H frames from the concrete search, each replayed on a PICO-8. Two are the same if the player is on the same pixel on every frame. Where there are too many, 300 are sampled to pass through as many places as they can.</li>
+  <li><b class="ink0">Reachable, no rem.</b> The states of the first level's forward, by the frame shown. The colour is their number at the pixel, on a log scale. A pixel is the middle of the player's sprite.</li>
+  <li><b class="ink1">Can win, no rem.</b> The states that are, at exactly this frame, on a chain of transitions from the start to the exit by frame H, if any remainder could take any transition.</li>
+  <li><b class="ink2">Can win, with rem.</b> The same with the remainder carried through, from the start's (0, 0), at the last level. Yellow is what the remainder rules out: fast enough, if only the player stood a fraction of a pixel elsewhere. Purple is what the finer levels rule out, in rooms that have them.</li>
+  <li><b class="ink3">Fully concrete.</b> Runs of H frames from the concrete search, each replayed on a PICO-8. Two are the same if the player is on the same pixel on every frame. Where there are too many, 300 are sampled to pass through as many places as they can.</li>
 </ul>
-<p>“Exact” is exact in the remainder only. The buttons' memory is still merged there, so a state in it may be one no real run visits.</p>
+<p>“Can win, with rem” is exact in the remainder only. The buttons' memory is still merged there, so a state in it may be one no real run visits.</p>
 
 <h2>What this shows, and what it doesn't</h2>
 <ul>
