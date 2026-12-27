@@ -136,24 +136,36 @@ fn split_frame(game: &str, update: &str) -> Result<String> {
 /// witness may mix branches no single seed takes); missing ones 0. No new
 /// global (the name table is frozen): each balloon's seed is inlined, chosen
 /// by its position.
-fn fix_balloon_seeds(game: &str, seeds: &str, (rx, ry): (i16, i16)) -> Result<String> {
+fn fix_balloon_seeds(game: &str, seeds: &str, room: (i16, i16)) -> Result<String> {
     const PAT: &str = "this.offset=rnd(1)";
     anyhow::ensure!(game.matches(PAT).count() == 1, "--balloon-seeds: the balloon's `{PAT}` was not found exactly once");
-    let seeds: Vec<f64> = seeds.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| s.parse::<f64>().with_context(|| format!("--balloon-seeds: {s:?}"))).collect::<Result<_>>()?;
-    // The tool's seed list runs over balloons AND chests in creation order
-    // (`RoomObject::seeded`); only the balloons' phases are fixed here (a
-    // chest's shake decides only where its berry appears).
-    let seeded: Vec<RoomObject> = room_objects((rx, ry)).into_iter().filter(|o| o.seeded).collect();
-    // More seeds than objects: the tool (UniversalClassicTas `set_seeds`)
-    // applies one per balloon/chest present and ignores the rest.
-    let mut expr = "0".to_string();
-    for (i, o) in seeded.iter().enumerate().rev() {
-        if o.tile == BALLOON {
-            let (x, y, v) = (o.tx * 8, o.ty * 8, seeds.get(i).copied().unwrap_or(0.0));
-            expr = format!("((this.x=={x} and this.y=={y}) and {v} or {expr})");
-        }
-    }
-    Ok(game.replacen(PAT, &format!("this.offset={expr}"), 1))
+    let seed = seed_list(Some(seeds))?;
+    // Only the balloons' phases are fixed here (a chest's shake decides only
+    // where its berry appears).
+    let offset = per_object(room, BALLOON, "0", |i, o| (format!("this.x=={} and this.y=={}", o.tx * 8, o.ty * 8), seed(i)));
+    Ok(game.replacen(PAT, &format!("this.offset={offset}"), 1))
+}
+
+/// `--balloon-seeds`' list as the tools read it (`tonumber`): its `i`-th
+/// seed written back exactly, 0 past it (more seeds than objects: the tool,
+/// UniversalClassicTas `set_seeds`, applies one per balloon/chest present and
+/// ignores the rest). It runs over balloons AND chests in creation order
+/// (`RoomObject::seeded`).
+fn seed_list(seeds: Option<&str>) -> Result<impl Fn(usize) -> String> {
+    let texts = seeds.unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty());
+    let list = texts.map(|s| Ok(s.parse::<f64>().with_context(|| format!("--balloon-seeds: {s:?}"))?.to_string())).collect::<Result<Vec<String>>>()?;
+    Ok(move |i: usize| list.get(i).map_or("0".to_string(), String::clone))
+}
+
+/// `otherwise`, but where one of room `room`'s seeded objects of tile `tile`
+/// is the one at hand (`arm(i, o)` of the `i`-th: its condition and value),
+/// its value: `((cond) and value or ...)`.
+fn per_object(room: (i16, i16), tile: u8, otherwise: &str, arm: impl Fn(usize, &RoomObject) -> (String, String)) -> String {
+    let seeded: Vec<RoomObject> = room_objects(room).into_iter().filter(|o| o.seeded).collect();
+    seeded.iter().enumerate().rev().filter(|(_, o)| o.tile == tile).fold(otherwise.to_string(), |rest, (i, o)| {
+        let (cond, value) = arm(i, o);
+        format!("(({cond}) and {value} or {rest})")
+    })
 }
 
 /// A float tool's seeds (`--arith float`) beyond the balloons' phases at
@@ -167,41 +179,24 @@ fn fix_balloon_seeds(game: &str, seeds: &str, (rx, ry): (i16, i16)) -> Result<St
 ///   frame's bob; only where the balloons are seeded.
 /// Chests take their seeds from `seeds` (every seed 0 without). Returns the
 /// cart, and what the start runs after the load (`Program::start`).
-fn tool_seeds(game: &str, seeds: Option<&str>, tool: crate::settings::FloatTool, (rx, ry): (i16, i16)) -> Result<(String, String)> {
+fn tool_seeds(game: &str, seeds: Option<&str>, tool: crate::settings::FloatTool, room: (i16, i16)) -> Result<(String, String)> {
     use crate::settings::FloatTool;
-    let texts: Vec<&str> = seeds.unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-    // A seed as the tool reads it (`tonumber`), written back exactly.
-    let seed = |i: usize| -> Result<String> {
-        Ok(match texts.get(i) {
-            Some(t) => format!("{}", t.parse::<f64>().with_context(|| format!("--balloon-seeds: {t:?}"))?),
-            None => "0".to_string(),
-        })
-    };
-    let seeded: Vec<RoomObject> = room_objects((rx, ry)).into_iter().filter(|o| o.seeded).collect();
+    let seed = seed_list(seeds)?;
     // The chests: by their tile position (`start` is `x - 4`).
-    let mut expr = "rnd(3)".to_string();
-    for (i, o) in seeded.iter().enumerate().rev() {
-        if o.tile == CHEST {
-            let last = match tool {
-                FloatTool::Uct => format!("({}+1)", seed(i)?),
-                // 0x0.0001 is 2^-16: 0.0000152587890625 exactly.
-                FloatTool::Celia => format!("({}+1+0.0000152587890625)", seed(i)?),
-            };
-            let (x, y) = (o.tx * 8 - 4, o.ty * 8);
-            expr = format!("((this.timer<=0 and this.start=={x} and this.y=={y}) and {last} or {expr})");
-        }
-    }
+    let shake = per_object(room, CHEST, "rnd(3)", |i, o| {
+        let last = match tool {
+            FloatTool::Uct => format!("({}+1)", seed(i)),
+            // 0x0.0001 is 2^-16: 0.0000152587890625 exactly.
+            FloatTool::Celia => format!("({}+1+0.0000152587890625)", seed(i)),
+        };
+        (format!("this.timer<=0 and this.start=={} and this.y=={}", o.tx * 8 - 4, o.ty * 8), last)
+    });
     const SHAKE: &str = "this.x=this.start-1+rnd(3)";
     anyhow::ensure!(game.matches(SHAKE).count() == 1, "the chest's `{SHAKE}` was not found exactly once");
-    let game = game.replacen(SHAKE, &format!("this.x=this.start-1+{expr}"), 1);
+    let game = game.replacen(SHAKE, &format!("this.x=this.start-1+{shake}"), 1);
     let mut reseed = String::new();
     if tool == FloatTool::Celia && seeds.is_some() {
-        let mut offset = "o.offset".to_string();
-        for (i, o) in seeded.iter().enumerate().rev() {
-            if o.tile == BALLOON {
-                offset = format!("((o.x=={} and o.start=={}) and {} or {offset})", o.tx * 8, o.ty * 8, seed(i)?);
-            }
-        }
+        let offset = per_object(room, BALLOON, "o.offset", |i, o| (format!("o.x=={} and o.start=={}", o.tx * 8, o.ty * 8), seed(i)));
         reseed = format!(" for i=1,#objects do local o=objects[i] if o.type==balloon then o.offset={offset} o.y=o.start+sin(o.offset)*2 end end");
     }
     Ok((game, reseed))
