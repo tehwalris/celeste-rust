@@ -255,15 +255,12 @@ impl Emit<'_, Float> {
         Ok(exact(self.fcmp(&format!("o{pred}"), x, y)))
     }
 
-    pub(super) fn lower_node_f64(&mut self, id: NodeId) -> Result<()> {
-        if let Some(v) = self.lower_common(id)? {
-            self.vals[id as usize] = Some(v);
-            return Ok(());
-        }
+    /// Node `id`'s value, of an op `lower_common` leaves to the arithmetic.
+    pub(super) fn lower_node(&mut self, id: NodeId) -> Result<Value> {
         let node = self.g.get(id);
         let a = node.args.clone();
         let wide = |l: &Self, i: usize| l.wide(a[i]);
-        let val = match &node.op {
+        Ok(match &node.op {
             op @ (Op::Add | Op::Sub) => {
                 let fop = if matches!(op, Op::Add) { "fadd" } else { "fsub" };
                 if wide(self, 0) || wide(self, 1) {
@@ -379,8 +376,7 @@ impl Emit<'_, Float> {
                     if self.wide(src) {
                         let x = self.as_ival(src)?;
                         let (fl, fh) = (self.floor(x[0]), self.floor(x[1]));
-                        self.vals[id as usize] = Some(exact(self.fcmp("oeq", fl, fh)));
-                        return Ok(());
+                        return Ok(exact(self.fcmp("oeq", fl, fh)));
                     }
                 }
                 match self.g.ty(inner) {
@@ -445,8 +441,6 @@ impl Emit<'_, Float> {
                 exact(ok)
             }
             other => bail!("node {}: op {:?} is not supported by the doubles' LLVM kernels", id, other),
-        };
-        self.vals[id as usize] = Some(val);
-        Ok(())
+        })
     }
 }

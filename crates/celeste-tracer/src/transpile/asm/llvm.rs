@@ -398,15 +398,18 @@ impl<A: LlArith> Emit<'_, A> {
     /// arm; where no arm is, its condition).
     fn interval_source(&self, id: NodeId) -> String {
         let why = crate::transpile::why::Explain::of(self.g);
-        let chain = why.chain(id, 64, |n| {
-            let node = self.g.get(n);
+        let mut chain = vec![id];
+        while chain.len() <= 64 {
+            let node = self.g.get(chain[chain.len() - 1]);
             let from = if node.op == Op::Sel { 1 } else { 0 };
-            node.args[from..].iter().copied().find(|&x| self.wide(x))
-        });
+            let Some(x) = node.args[from..].iter().copied().find(|&x| self.wide(x)) else { break };
+            chain.push(x);
+        }
+        let shown = chain.iter().map(|&n| why.node(n)).collect::<Vec<_>>().join(" <- ");
         let last = self.g.get(chain[chain.len() - 1]);
         match last.op {
-            Op::Sel if chain.len() <= 64 => format!("{} <- condition {}", why.show_chain(&chain), why.tree(last.args[0], 5)),
-            _ => why.show_chain(&chain),
+            Op::Sel if chain.len() <= 64 => format!("{shown} <- condition {}", why.tree(last.args[0], 5)),
+            _ => shown,
         }
     }
 
@@ -836,14 +839,11 @@ impl Emit<'_, Fixed> {
         [self.cmp(pred, must.0, must.1), self.cmp(pred, may.0, may.1)]
     }
 
-    fn lower_node(&mut self, id: NodeId) -> Result<()> {
-        if let Some(v) = self.lower_common(id)? {
-            self.vals[id as usize] = Some(v);
-            return Ok(());
-        }
+    /// Node `id`'s value, of an op `lower_common` leaves to the arithmetic.
+    fn lower_node(&mut self, id: NodeId) -> Result<Value> {
         let node = self.g.get(id);
         let a = node.args.clone();
-        let val = match &node.op {
+        Ok(match &node.op {
             op @ (Op::Add | Op::Sub | Op::Min | Op::Max) => {
                 let f = |e: &mut Self, x: Num, y: Num| match op {
                     Op::Add => e.ibin("add", x, y),
@@ -961,8 +961,7 @@ impl Emit<'_, Fixed> {
                     if self.wide(src) {
                         let iv = self.as_ival(src)?;
                         let (fl, fh) = (self.flr(iv[0]), self.flr(iv[1]));
-                        self.vals[id as usize] = Some(exact(self.cmp("eq", fl, fh)));
-                        return Ok(());
+                        return Ok(exact(self.cmp("eq", fl, fh)));
                     }
                 }
                 match self.g.ty(inner) {
@@ -1032,9 +1031,7 @@ impl Emit<'_, Fixed> {
                 self.call(Call::Arith1(CTX_SIN), &[x])
             }
             other => bail!("node {}: op {:?} is not supported by the LLVM backend", id, other),
-        };
-        self.vals[id as usize] = Some(val);
-        Ok(())
+        })
     }
 }
 
@@ -1051,12 +1048,12 @@ pub fn compile_fixed(g: &Graph<Fixed>, roots: &[Root], sym: &str, part: usize) -
 
 /// The doubles', its body over two halves of eight lanes.
 pub fn compile_float(g: &Graph<Float>, roots: &[Root], sym: &str, part: usize) -> Result<(Compiled, String)> {
-    compile_with(g, roots, sym, true, part, |e, id| e.lower_node_f64(id))
+    compile_with(g, roots, sym, true, part, |e, id| e.lower_node(id))
 }
 
-/// `compile_kernel` with the arithmetic's lowering (`lower`, one node) and
-/// lane layout (`halves`).
-fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: bool, part: usize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<()>) -> Result<(Compiled, String)> {
+/// `compile_kernel` with the arithmetic's lowering of what `lower_common`
+/// does not lower (`lower`, one node) and lane layout (`halves`).
+fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: bool, part: usize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<Value>) -> Result<(Compiled, String)> {
     let nodes: Vec<NodeId> = roots.iter().map(|r| r.node).collect();
     let live = g.reachable(&nodes);
     let (cells, input_types, input_offsets, input_bytes) = input_layout(g, &live);
@@ -1070,7 +1067,11 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: boo
         root_at.entry(*n).or_default().push(ri);
     }
     for id in schedule(g, &live, &nodes) {
-        lower(&mut e, id)?;
+        let v = match e.lower_common(id)? {
+            Some(v) => v,
+            None => lower(&mut e, id)?,
+        };
+        e.vals[id as usize] = Some(v);
         // Each root's store goes right after its node.
         for &ri in root_at.get(&id).map(Vec::as_slice).unwrap_or(&[]) {
             let off = root_offsets[ri];
