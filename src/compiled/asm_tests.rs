@@ -454,7 +454,7 @@ fn run<A: TestArith>(c: &Compiled, l: &Loaded, rows: &[Vec<AV<A>>], env: Option<
     let (out, ob) = (call(c, l, rows, env), c.out_bytes as usize);
     (0..rows.len())
         .map(|j| {
-            (0..c.n_roots)
+            (0..c.root_offsets.len())
                 .map(|r| {
                     let o = c.root_offsets[r] as usize;
                     match c.root_kinds[r] {

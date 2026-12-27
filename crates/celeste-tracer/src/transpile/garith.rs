@@ -92,13 +92,10 @@ pub trait GraphArith: Arithmetic {
 
 // 16.16.
 
-/// One fork-grid step (the integers) in raw 16.16 units.
-const GRID_STEP: i32 = 1 << 16;
-
-/// The fork grid: one step in raw 16.16 and the mask flooring to it.
-fn grid() -> (i32, i32) {
-    (GRID_STEP, !(GRID_STEP - 1))
-}
+/// One fork-grid step (the integers) in raw 16.16 units, and the mask
+/// flooring to it.
+pub(crate) const GRID_STEP: i32 = 1 << 16;
+pub(crate) const GRID_MASK: i32 = !(GRID_STEP - 1);
 
 impl GraphArith for Fixed {
     const MINMAX_COMMUTE: bool = true;
@@ -108,14 +105,13 @@ impl GraphArith for Fixed {
 
     fn lit_split_ok(lo: i32, hi: i32, n: u8) -> bool {
         // In the kernel's own i32 arithmetic, wrap included.
-        let step = GRID_STEP;
-        let (fl, fh) = (lo & !(step - 1), hi & !(step - 1));
-        let top = fl.wrapping_add(step.wrapping_mul(n as i32 - 1));
+        let (fl, fh) = (lo & GRID_MASK, hi & GRID_MASK);
+        let top = fl.wrapping_add(GRID_STEP.wrapping_mul(n as i32 - 1));
         fh <= top
     }
 
     fn int_fragment(iv: Interval<Self>, c: u8, lenient: bool) -> Interval<Self> {
-        let (step, mask) = grid();
+        let (step, mask) = (GRID_STEP, GRID_MASK);
         let gflr = |p: Pico8Num| p.as_raw_u32() as i32 as i64 & mask as i64;
         let (fl, fh) = (gflr(iv.lo), gflr(iv.hi));
         // Clamped: the full-range hull's high end plus a step would wrap.

@@ -7,6 +7,7 @@
 //! `share` says which kernels are one function, `asm` builds the result into
 //! AVX-512 kernels (LLVM IR, `llc`), and `why` explains a graph for diagnostics.
 
+pub mod asm;
 pub mod eval;
 pub mod garith;
 pub mod gates;
@@ -15,6 +16,3 @@ pub mod kernel;
 pub mod lower;
 pub mod share;
 pub mod why;
-
-/// The AVX-512 backend: graph -> LLVM IR -> llc + as + ld -> dlopen.
-pub mod asm;

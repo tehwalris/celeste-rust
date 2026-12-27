@@ -23,7 +23,7 @@ use anyhow::{bail, Result};
 
 use celeste_core::arith::{Arithmetic, Fixed, Float};
 
-use crate::transpile::garith::GraphArith;
+use crate::transpile::garith::{GraphArith, GRID_MASK, GRID_STEP};
 use crate::transpile::graph::{self, Cut, Graph, NodeId, Op, Ty};
 
 // `AsmCtx`'s offsets (callout.rs), the same in both arithmetics.
@@ -67,7 +67,6 @@ pub struct Compiled {
     /// Each input cell's type (the graph's `cell_kind`).
     pub input_types: Vec<Ty>,
     pub input_bytes: u32,
-    pub n_roots: usize,
     /// Root byte offsets: bools first (4 B: `must` u16, `may` at +2), then
     /// numbers (64 B) and intervals (128 B: `lo`, `hi` at +64), 64-aligned.
     pub root_offsets: Vec<u32>,
@@ -95,7 +94,7 @@ impl Compiled {
     /// that are one function).
     pub fn with_roots(&self, which: impl Iterator<Item = usize>) -> Compiled {
         let (root_offsets, root_kinds): (Vec<u32>, Vec<Ty>) = which.map(|r| (self.root_offsets[r], self.root_kinds[r])).unzip();
-        Compiled { n_roots: root_offsets.len(), root_offsets, root_kinds, decided: Vec::new(), ..self.clone() }
+        Compiled { root_offsets, root_kinds, decided: Vec::new(), ..self.clone() }
     }
 
     /// Its code is `code`.
@@ -720,8 +719,6 @@ fn pow2_modulus_mask(g: &Graph<Fixed>, id: NodeId) -> Option<i32> {
     g.point(id).map(Fixed::lit).filter(|&lo| lo > 0 && (lo as u32).is_power_of_two()).map(|lo| lo - 1)
 }
 
-const STEP: i32 = 1 << 16;
-const FLR_MASK: i32 = 0xffff_0000u32 as i32;
 
 impl Emit<'_, Fixed> {
     fn ibin(&mut self, op: &str, a: Num, b: Num) -> Num {
@@ -747,7 +744,7 @@ impl Emit<'_, Fixed> {
     }
 
     fn flr(&mut self, a: Num) -> Num {
-        self.ibin("and", a, Num::I32(FLR_MASK))
+        self.ibin("and", a, Num::I32(GRID_MASK))
     }
 
     /// 16.16 multiply: the 64-bit product's bits 16..48.
@@ -821,8 +818,8 @@ impl Emit<'_, Fixed> {
     /// whether the interval reaches it.
     fn fork_flr(&mut self, a: [Num; 2], c: u8) -> ([Num; 2], Mask) {
         let fl = self.flr(a[0]);
-        let base = if c == 0 { fl } else { self.ibin("add", fl, Num::I32(STEP.wrapping_mul(c as i32))) };
-        let top = self.ibin("add", base, Num::I32(STEP - 1));
+        let base = if c == 0 { fl } else { self.ibin("add", fl, Num::I32(GRID_STEP.wrapping_mul(c as i32))) };
+        let top = self.ibin("add", base, Num::I32(GRID_STEP - 1));
         let hi = self.intrinsic("smin", a[1], top);
         if c == 0 {
             ([a[0], hi], Mask::Const(true))
@@ -985,7 +982,7 @@ impl Emit<'_, Fixed> {
             Op::ForkOk(Cut::Floors, ways) => {
                 let iv = self.as_ival(a[0])?;
                 let (fl, fh) = (self.flr(iv[0]), self.flr(iv[1]));
-                let top = self.ibin("add", fl, Num::I32(STEP.wrapping_mul(*ways as i32 - 1)));
+                let top = self.ibin("add", fl, Num::I32(GRID_STEP.wrapping_mul(*ways as i32 - 1)));
                 exact(self.cmp("sle", fh, top))
             }
             Op::NoWrap => {
@@ -1105,7 +1102,6 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: boo
         input_offsets,
         input_types,
         input_bytes,
-        n_roots: roots.len(),
         root_offsets,
         out_bytes,
         root_kinds,

@@ -419,11 +419,7 @@ fn three_valued<A: GraphArith>(d: &mut Symbolic<A>, root: NodeId) -> NodeId {
                 // would make `not Known(c)` hold everywhere. The only place an
                 // undecided select survives.
                 d.frame.evaluated.insert(picked, decided);
-                let (xl, yl) = (d.graph.fold(Op::Lo, vec![x]), d.graph.fold(Op::Lo, vec![y]));
-                let (xh, yh) = (d.graph.fold(Op::Hi, vec![x]), d.graph.fold(Op::Hi, vec![y]));
-                let lo = d.graph.fold(Op::Min, vec![xl, yl]);
-                let hi = d.graph.fold(Op::Max, vec![xh, yh]);
-                let hull = d.graph.fold(Op::Span, vec![lo, hi]);
+                let hull = hull_of(d, &[x, y]);
                 d.graph.fold(Op::Sel, vec![decided, picked, hull])
             }
         } else if d.graph.exact_operands_only(&op, &args) && args.iter().any(|x| rw.numeric(d, *x)) {
