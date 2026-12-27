@@ -8,6 +8,7 @@
 //! them. OUT holds private runs and the game's graphics: never the
 //! repository. What of it the public may see: `publish`.
 
+mod coder;
 mod heat;
 mod layers;
 pub(crate) mod marks;
