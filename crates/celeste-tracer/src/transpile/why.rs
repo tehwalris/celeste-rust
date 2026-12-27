@@ -2,7 +2,7 @@
 //! (`check::explain`), the binder's and the emitter's refusals. A node is
 //! rendered with its value where one evaluation is at hand (else its type);
 //! around that, the moves they all make: the disjuncts of an `Or`-tree, a
-//! chain followed down the graph, a subtree.
+//! subtree.
 
 use std::collections::HashSet;
 
@@ -62,23 +62,5 @@ impl<'a, A: GraphArith> Explain<'a, A> {
             }
         }
         out
-    }
-
-    /// From `from`, `step` taken while it gives a node, at most `limit`
-    /// steps: every node visited, `from` first.
-    pub fn chain(&self, from: NodeId, limit: usize, mut step: impl FnMut(NodeId) -> Option<NodeId>) -> Vec<NodeId> {
-        let mut out = vec![from];
-        while out.len() <= limit {
-            match step(out[out.len() - 1]) {
-                Some(x) => out.push(x),
-                None => break,
-            }
-        }
-        out
-    }
-
-    /// The nodes of `chain` as text, `<-` between.
-    pub fn show_chain(&self, chain: &[NodeId]) -> String {
-        chain.iter().map(|&n| self.node(n)).collect::<Vec<_>>().join(" <- ")
     }
 }

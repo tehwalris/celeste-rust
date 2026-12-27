@@ -41,11 +41,7 @@ impl Lite {
     /// Absorb another with the same row: live where either is; error
     /// `(g1 and e1) or (g2 and e2)`.
     fn merge<A: GraphArith>(&mut self, d: &mut Symbolic<A>, guard: NodeId, error: NodeId, rests: &[NodeId]) {
-        for r in rests {
-            if !self.rests.contains(r) && self.rests.len() < MAX_RESTS {
-                self.rests.push(*r);
-            }
-        }
+        add_rests(&mut self.rests, rests.iter().copied());
         if self.error != error {
             let (a, b) = (d.and(&self.guard, &self.error), d.and(&guard, &error));
             self.error = d.or(&a, &b);
@@ -59,13 +55,16 @@ impl Waiting {
         (class[o.t], o.fields.clone())
     }
 
-    fn push<A: GraphArith>(&mut self, d: &mut Symbolic<A>, class: &[usize], o: Lite, size: usize) {
+    /// `o` queued by the size of its cone, or merged into the one waiting
+    /// with its row.
+    fn push<A: GraphArith>(&mut self, d: &mut Symbolic<A>, class: &[usize], o: Lite) {
         let key = Self::key(class, &o);
         if let Some(&i) = self.index.get(&key) {
             let p = self.slots[i].as_mut().expect("an indexed outcome is waiting");
             p.merge(d, o.guard, o.error, &o.rests);
             return;
         }
+        let size = d.graph.cone(&o.fields).len();
         let i = self.slots.len();
         self.slots.push(Some(o));
         self.index.insert(key, i);
@@ -219,8 +218,7 @@ pub(super) fn split_undecided_selects<A: GraphArith>(d: &mut Symbolic<A>, outs: 
             fields: o.fields.iter().copied().chain(o.arc.iter().flat_map(|a| a.nodes())).collect(),
             rests: Vec::new(),
         };
-        let size = d.graph.cone(&lite.fields).len();
-        work.push(d, &class, lite, size);
+        work.push(d, &class, lite);
     }
     let mut done: Vec<Lite> = Vec::new();
     while let Some(o) = work.pop(&class) {
@@ -293,11 +291,7 @@ pub(super) fn split_undecided_selects<A: GraphArith>(d: &mut Symbolic<A>, outs: 
                     fresh.push(r);
                 }
             }
-            for r in fresh.iter().copied().chain(o.rests.iter().map(|r| m(*r))) {
-                if !side.rests.contains(&r) && side.rests.len() < MAX_RESTS {
-                    side.rests.push(r);
-                }
-            }
+            add_rests(&mut side.rests, fresh.iter().copied().chain(o.rests.iter().map(|r| m(*r))));
             made.push((side, fresh));
         }
         // A side that is two existing outcomes under a decided case split is
@@ -306,16 +300,8 @@ pub(super) fn split_undecided_selects<A: GraphArith>(d: &mut Symbolic<A>, outs: 
         for (si, (side, fresh)) in made.into_iter().enumerate() {
             let made_elsewhere = |k: &RowKey| rows.iter().enumerate().any(|(j, r)| j != si && r == k) || work.index.contains_key(k) || done.iter().any(|p| Waiting::key(&class, p) == *k);
             match absorbed(d, &class, &side, &fresh, made_elsewhere) {
-                Some(halves) => {
-                    for h in halves {
-                        let size = d.graph.cone(&h.fields).len();
-                        work.push(d, &class, h, size);
-                    }
-                }
-                None => {
-                    let size = d.graph.cone(&side.fields).len();
-                    work.push(d, &class, side, size);
-                }
+                Some(halves) => halves.into_iter().for_each(|h| work.push(d, &class, h)),
+                None => work.push(d, &class, side),
             }
         }
     }
@@ -398,22 +384,17 @@ fn three_valued<A: GraphArith>(d: &mut Symbolic<A>, root: NodeId) -> NodeId {
     if !nodes.iter().any(|n| undecided(d, *n)) {
         return root;
     }
-    let mut map: rustc_hash::FxHashMap<NodeId, NodeId> = Default::default();
-    // What undecided selects reach transitively, and those numbers' exact
-    // per-arm values.
-    let mut affected: rustc_hash::FxHashSet<NodeId> = Default::default();
-    let mut arms_memo: rustc_hash::FxHashMap<NodeId, Option<Vec<(NodeId, NodeId)>>> = Default::default();
-    let yes = d.graph.leaf(Op::ConstBool(true));
+    let mut rw = Rewrite::default();
     for &n in &nodes {
         let (op, args) = {
             let node = d.graph.get(n);
             (node.op.clone(), node.args.clone())
         };
         if wrapped.contains(&n) {
-            map.insert(n, n);
+            rw.map.insert(n, n);
             continue;
         }
-        let a: Args = args.iter().map(|x| *map.get(x).unwrap_or(x)).collect();
+        let a: Args = args.iter().map(|x| rw.image(*x)).collect();
         let sel_undecided = op == Op::Sel && (d.lane_undecidable(args[0]) || d.lane_undecidable(a[0]));
         // Undecided as REWRITTEN: a condition made undecidable here turns a
         // decided select into an undecided one.
@@ -432,27 +413,14 @@ fn three_valued<A: GraphArith>(d: &mut Symbolic<A>, root: NodeId) -> NodeId {
                 // would make `not Known(c)` hold everywhere. The only place an
                 // undecided select survives.
                 d.frame.evaluated.insert(picked, decided);
-                let (xl, yl) = (d.graph.fold(Op::Lo, vec![x]), d.graph.fold(Op::Lo, vec![y]));
-                let (xh, yh) = (d.graph.fold(Op::Hi, vec![x]), d.graph.fold(Op::Hi, vec![y]));
-                let lo = d.graph.fold(Op::Min, vec![xl, yl]);
-                let hi = d.graph.fold(Op::Max, vec![xh, yh]);
-                let hull = d.graph.fold(Op::Span, vec![lo, hi]);
+                let hull = hull_of(d, &[x, y]);
                 d.graph.fold(Op::Sel, vec![decided, picked, hull])
             }
-        } else if d.graph.exact_operands_only(&op, &args) && args.iter().any(|x| numeric(d, &affected, *x)) {
+        } else if d.graph.exact_operands_only(&op, &args) && args.iter().any(|x| rw.numeric(d, *x)) {
             // An exact-only op reading a hull: distributed over the arm
             // combinations (Kleene join / hull); past `ARMS`, the weakest value.
-            let mut combos: Option<Vec<(NodeId, Vec<NodeId>)>> = Some(vec![(yes, Vec::new())]);
-            for (k, x) in args.iter().enumerate() {
-                let alts = if numeric(d, &affected, *x) {
-                    arms(d, *x, &map, &affected, &mut arms_memo)
-                } else {
-                    Some(vec![(yes, a[k])])
-                };
-                combos = arm_product(d, combos, alts);
-            }
             let boolean_op = d.graph.ty(n).is_bool();
-            match combos {
+            match rw.combos(d, &args) {
                 Some(cs) if boolean_op => {
                     let mut out = d.graph.leaf(Op::ConstBool(false));
                     for (c, vs) in cs {
@@ -467,7 +435,7 @@ fn three_valued<A: GraphArith>(d: &mut Symbolic<A>, root: NodeId) -> NodeId {
                     hull_of(d, &vals)
                 }
                 None if boolean_op => {
-                    d.unknown_bool_atom()
+                    d.undecided_atom()
                 }
                 None => {
                     let all = A::unknown();
@@ -479,102 +447,125 @@ fn three_valued<A: GraphArith>(d: &mut Symbolic<A>, root: NodeId) -> NodeId {
         } else {
             d.graph.fold(op.clone(), a)
         };
-        if args.iter().any(|x| affected.contains(x)) || sel_undecided {
-            affected.insert(n);
+        if args.iter().any(|x| rw.affected.contains(x)) || sel_undecided {
+            rw.affected.insert(n);
         }
-        map.insert(n, new);
+        rw.map.insert(n, new);
     }
-    map[&root]
-}
-
-/// Each of `combos` (a condition and the operands so far) with each of `alts`
-/// (where the next operand takes which value). `None` past `ARMS`.
-fn arm_product<A: GraphArith>(d: &mut Symbolic<A>, combos: Option<Vec<(NodeId, Vec<NodeId>)>>, alts: Option<Vec<(NodeId, NodeId)>>) -> Option<Vec<(NodeId, Vec<NodeId>)>> {
-    use crate::transpile::graph::Op;
-    let (cs, alts) = (combos?, alts?);
-    if cs.len() * alts.len() > ARMS {
-        return None;
-    }
-    let mut next = Vec::with_capacity(cs.len() * alts.len());
-    for (c, vs) in &cs {
-        for (ac, v) in &alts {
-            let mut vs = vs.clone();
-            vs.push(*v);
-            next.push((d.graph.fold(Op::And, vec![*c, *ac]), vs));
-        }
-    }
-    Some(next)
+    rw.map[&root]
 }
 
 const ARMS: usize = 64;
 
-/// A number an undecided select reaches (`three_valued`'s `affected`).
-fn numeric<A: GraphArith>(d: &Symbolic<A>, affected: &rustc_hash::FxHashSet<NodeId>, x: NodeId) -> bool {
-    affected.contains(&x) && !d.graph.ty(x).is_bool()
+/// A value's exact values and where: `(condition, value)` pairs (Kleene
+/// conditions), at most `ARMS`.
+type ArmList = Option<Vec<(NodeId, NodeId)>>;
+
+/// `three_valued`'s rewrite so far: each node's image, what undecided
+/// selects reach transitively, and those numbers' arms (`arms`' memo).
+#[derive(Default)]
+struct Rewrite {
+    map: rustc_hash::FxHashMap<NodeId, NodeId>,
+    affected: rustc_hash::FxHashSet<NodeId>,
+    memo: rustc_hash::FxHashMap<NodeId, ArmList>,
 }
 
+impl Rewrite {
+    fn image(&self, n: NodeId) -> NodeId {
+        *self.map.get(&n).unwrap_or(&n)
+    }
+
+    /// Is `x` a number an undecided select reaches?
+    fn numeric<A: GraphArith>(&self, d: &Symbolic<A>, x: NodeId) -> bool {
+        self.affected.contains(&x) && !d.graph.ty(x).is_bool()
+    }
+
+    /// A hulled number as its exact values over its undecided selects.
+    /// `None` past `ARMS`.
+    fn arms<A: GraphArith>(&mut self, d: &mut Symbolic<A>, n: NodeId) -> ArmList {
+        use crate::transpile::graph::Op;
+        if let Some(hit) = self.memo.get(&n) {
+            return hit.clone();
+        }
+        let yes = d.graph.leaf(Op::ConstBool(true));
+        let (op, args) = {
+            let node = d.graph.get(n);
+            (node.op.clone(), node.args.clone())
+        };
+        let out = if !self.affected.contains(&n) {
+            Some(vec![(yes, self.image(n))])
+        } else if op == Op::Sel && (d.lane_undecidable(args[0]) || d.lane_undecidable(self.image(args[0]))) {
+            // Undecided as rewritten too: an arm per answer.
+            let c = self.image(args[0]);
+            let nc = d.graph.fold(Op::Not, vec![c]);
+            match (self.arms(d, args[1]), self.arms(d, args[2])) {
+                (Some(t), Some(f)) if t.len() + f.len() <= ARMS => {
+                    let mut v = Vec::with_capacity(t.len() + f.len());
+                    for (k, x) in t {
+                        v.push((d.graph.fold(Op::And, vec![k, c]), x));
+                    }
+                    for (k, x) in f {
+                        v.push((d.graph.fold(Op::And, vec![k, nc]), x));
+                    }
+                    Some(v)
+                }
+                _ => None,
+            }
+        } else {
+            self.combos(d, &args).map(|cs| cs.into_iter().map(|(c, vs)| (c, d.graph.fold(op.clone(), vs))).collect())
+        };
+        self.memo.insert(n, out.clone());
+        out
+    }
+
+    /// Every combination of `args`' arms (one an operand no undecided select
+    /// reaches: its image): where, and the operands. `None` past `ARMS`.
+    fn combos<A: GraphArith>(&mut self, d: &mut Symbolic<A>, args: &[NodeId]) -> Option<Vec<(NodeId, Vec<NodeId>)>> {
+        use crate::transpile::graph::Op;
+        let yes = d.graph.leaf(Op::ConstBool(true));
+        let mut combos = Some(vec![(yes, Vec::new())]);
+        for &x in args {
+            let alts = if self.numeric(d, x) { self.arms(d, x) } else { Some(vec![(yes, self.image(x))]) };
+            combos = match (combos, alts) {
+                (Some(cs), Some(alts)) if cs.len() * alts.len() <= ARMS => {
+                    let mut next = Vec::with_capacity(cs.len() * alts.len());
+                    for (c, vs) in &cs {
+                        for (ac, v) in &alts {
+                            next.push((d.graph.fold(Op::And, vec![*c, *ac]), [&vs[..], &[*v]].concat()));
+                        }
+                    }
+                    Some(next)
+                }
+                _ => None,
+            };
+        }
+        combos
+    }
+}
+
+/// The hull of `vals`.
 fn hull_of<A: GraphArith>(d: &mut Symbolic<A>, vals: &[NodeId]) -> NodeId {
     use crate::transpile::graph::Op;
-    let (mut lo, mut hi) = (d.graph.fold(Op::Lo, vec![vals[0]]), d.graph.fold(Op::Hi, vec![vals[0]]));
+    let (mut lo, mut hi) = d.graph.ends(vals[0]);
     for v in &vals[1..] {
-        let (l, h) = (d.graph.fold(Op::Lo, vec![*v]), d.graph.fold(Op::Hi, vec![*v]));
+        let (l, h) = d.graph.ends(*v);
         lo = d.graph.fold(Op::Min, vec![lo, l]);
         hi = d.graph.fold(Op::Max, vec![hi, h]);
     }
     d.graph.fold(Op::Span, vec![lo, hi])
 }
 
-/// A hulled number as its exact values and where: `(condition, value)`
-/// over its undecided selects (Kleene conditions). `None` past `ARMS`.
-fn arms<A: GraphArith>(
-    d: &mut Symbolic<A>,
-    n: NodeId,
-    map: &rustc_hash::FxHashMap<NodeId, NodeId>,
-    affected: &rustc_hash::FxHashSet<NodeId>,
-    memo: &mut rustc_hash::FxHashMap<NodeId, Option<Vec<(NodeId, NodeId)>>>,
-) -> Option<Vec<(NodeId, NodeId)>> {
-    use crate::transpile::graph::Op;
-    if let Some(hit) = memo.get(&n) {
-        return hit.clone();
-    }
-    let yes = d.graph.leaf(Op::ConstBool(true));
-    let (op, args) = {
-        let node = d.graph.get(n);
-        (node.op.clone(), node.args.clone())
-    };
-    let out = if !affected.contains(&n) {
-        Some(vec![(yes, *map.get(&n).unwrap_or(&n))])
-    } else if op == Op::Sel && (d.lane_undecidable(args[0]) || d.lane_undecidable(*map.get(&args[0]).unwrap_or(&args[0]))) {
-        // Undecided as rewritten too: an arm per answer.
-        let c = *map.get(&args[0]).unwrap_or(&args[0]);
-        let nc = d.graph.fold(Op::Not, vec![c]);
-        match (arms(d, args[1], map, affected, memo), arms(d, args[2], map, affected, memo)) {
-            (Some(t), Some(f)) if t.len() + f.len() <= ARMS => {
-                let mut v = Vec::with_capacity(t.len() + f.len());
-                for (k, x) in t {
-                    v.push((d.graph.fold(Op::And, vec![k, c]), x));
-                }
-                for (k, x) in f {
-                    v.push((d.graph.fold(Op::And, vec![k, nc]), x));
-                }
-                Some(v)
-            }
-            _ => None,
-        }
-    } else {
-        let mut combos: Option<Vec<(NodeId, Vec<NodeId>)>> = Some(vec![(yes, Vec::new())]);
-        for x in args.iter() {
-            let alts = if numeric(d, affected, *x) { arms(d, *x, map, affected, memo) } else { Some(vec![(yes, *map.get(x).unwrap_or(x))]) };
-            combos = arm_product(d, combos, alts);
-        }
-        combos.map(|cs| cs.into_iter().map(|(c, vs)| (c, d.graph.fold(op.clone(), vs))).collect())
-    };
-    memo.insert(n, out.clone());
-    out
-}
-
 /// How many case-split candidates an outcome carries (`Lite::rests`).
 const MAX_RESTS: usize = 32;
+
+/// `new` into `rests`, each once, while there are fewer than `MAX_RESTS`.
+fn add_rests(rests: &mut Vec<NodeId>, new: impl IntoIterator<Item = NodeId>) {
+    for r in new {
+        if !rests.contains(&r) && rests.len() < MAX_RESTS {
+            rests.push(r);
+        }
+    }
+}
 
 /// `o` CASE-SPLIT on a lane-decided condition in `cands` whose halves are
 /// both existing outcomes: the halves to merge, or `None`. With an atom

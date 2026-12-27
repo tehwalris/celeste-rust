@@ -225,7 +225,7 @@ impl<A: Arithmetic> Domain for RefDomain<A> {
         Interval::new(lo, hi)
     }
     /// As a block's `UNum` reads (`block::Base::load`).
-    fn read_unknown(&mut self, _countdown: bool) -> Interval<A> {
+    fn unknown_num(&mut self, _countdown: bool) -> Interval<A> {
         A::unknown()
     }
     /// Outside it, the kernels' pin fails the whole frame.

@@ -155,7 +155,7 @@ impl<A: GraphArith> Widener for Out<'_, A> {
     fn owe_width(&mut self, _: &Entry, c: u32, period: A) -> Result<()> {
         let v = self.num(c)?;
         let g = &mut self.d.graph;
-        let (lo, hi) = (g.fold(Op::Lo, vec![v]), g.fold(Op::Hi, vec![v]));
+        let (lo, hi) = g.ends(v);
         let width = g.fold(Op::Sub, vec![hi, lo]);
         let k = A::lit(period);
         let full_period = g.leaf(Op::Const(k, k));
@@ -168,27 +168,18 @@ impl<A: GraphArith> Widener for Out<'_, A> {
     }
 }
 
-fn bounds_inside<A: GraphArith>(d: &mut Symbolic<A>, v: NodeId, lo: A, hi: A) -> NodeId {
-    let (lo, hi) = (A::lit(lo), A::lit(hi));
-    let (klo, khi) = (d.graph.leaf(Op::Const(lo, lo)), d.graph.leaf(Op::Const(hi, hi)));
-    let (vlo, vhi) = (d.graph.fold(Op::Lo, vec![v]), d.graph.fold(Op::Hi, vec![v]));
-    let above = d.graph.fold(Op::Ge, vec![vlo, klo]);
-    let below = d.graph.fold(Op::Le, vec![vhi, khi]);
-    d.graph.fold(Op::And, vec![above, below])
-}
-
 /// `v` in `[lo, hi]`: `None` if proved statically (`within`), else the
 /// per-lane condition.
 fn contain<A: GraphArith>(d: &mut Symbolic<A>, v: NodeId, (lo, hi): (A, A)) -> Option<NodeId> {
     if d.within(v, lo, hi) {
         return None;
     }
-    Some(bounds_inside(d, v, lo, hi))
+    Some(d.graph.inside(v, A::lit(lo), A::lit(hi)))
 }
 
 /// THE INPUT SIDE: every entry of `level` read as its slots' `Input` says,
 /// in table order, before the frame reads anything: by the kernels, and so
-/// by the reference engine at a level (`Domain::read_unknown` ..).
+/// by the reference engine at a level (`Domain::unknown_num` ..).
 pub fn read_inputs<D: Domain>(st: &mut State<D>, slots: &Slots<D::A>, d: &mut D, level: Level) -> Result<()> {
     read_entries(st, slots, d, level, |_| true)
 }
@@ -200,7 +191,7 @@ pub fn read_entries<D: Domain>(st: &mut State<D>, slots: &Slots<D::A>, d: &mut D
     // absent field is 0 (`Stored::AbsentAsZero`), which the unknown holds.
     // Mid split frame the countdowns stay as the first step left them.
     if level.floors_near && !mid {
-        materialize_absent_fields(st, d, |d| d.read_unknown(true))?;
+        materialize_absent_fields(st, d, |d| d.unknown_num(true))?;
     }
     for e in level.entries().filter(|e| keep(e)) {
         match e.hook {
@@ -224,7 +215,7 @@ fn read_slot<D: Domain>(st: &mut State<D>, slots: &Slots<D::A>, d: &mut D, s: &S
         Input::Hook => bail!("{}: read in a hook its widening does not have", slots.name(c)),
         Input::BothWays => slots.boolean(st, c).map(|_| Value::Bool(d.unknown_bool()))?,
         Input::Atom => slots.boolean(st, c).map(|_| Value::Bool(d.undecided_atom()))?,
-        Input::Unknown => slots.num(st, c).map(|_| Value::Num(d.read_unknown(matches!(s.stored, Stored::UnknownNum { countdown: true }))))?,
+        Input::Unknown => slots.num(st, c).map(|_| Value::Num(d.unknown_num(matches!(s.stored, Stored::UnknownNum { countdown: true }))))?,
         Input::Literal => {
             let Stored::Range { lo, hi, .. } = s.stored else { bail!("{}: a literal input reads a range", slots.name(c)) };
             let (lo, hi) = range::<D::A>(lo, hi);
@@ -313,7 +304,7 @@ impl<A: GraphArith> Out<'_, A> {
             // `lo < v < hi` for every value a lane may hold (straddling is no
             // overlap, the safe side), as `widening::player_overlaps_floor`.
             let inside = |d: &mut Symbolic<A>, v: NodeId, lo: A, hi: A| -> Result<NodeId> {
-                let (a, b) = if d.is_interval(&v) { (d.graph.fold(Op::Lo, vec![v]), d.graph.fold(Op::Hi, vec![v])) } else { (v, v) };
+                let (a, b) = if d.is_interval(&v) { d.graph.ends(v) } else { (v, v) };
                 let (klo, khi) = (d.num(lo), d.num(hi));
                 let above = d.compare(Cmp::Gt, &a, &klo)?;
                 let below = d.compare(Cmp::Lt, &b, &khi)?;

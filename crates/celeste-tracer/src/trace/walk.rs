@@ -301,7 +301,7 @@ impl<A: GraphArith> NoPlayer<A> {
             match constant {
                 Some(&AV::Num(r)) => {
                     let e = hull.entry(k).or_insert((r, r));
-                    *e = (if A::lt(r, e.0) { r } else { e.0 }, if A::lt(e.1, r) { r } else { e.1 });
+                    *e = (A::min(r, e.0), A::max(r, e.1));
                 }
                 _ => drop(unknown.insert(k)),
             }

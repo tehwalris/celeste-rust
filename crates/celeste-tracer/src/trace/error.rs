@@ -30,31 +30,15 @@ use crate::transpile::garith::GraphArith;
 /// disagreeing lane is real and must decline loudly.
 pub fn pins_hold<A: GraphArith>(d: &mut Symbolic<A>) -> NodeId {
     use crate::transpile::graph::Pinned;
-    let pins: Vec<(NodeId, Pinned<A>)> = d
-        .frame
-        .assumptions
-        .iter()
-        .filter_map(|a| match d.graph.get(*a).op {
-            Op::Pin(c) => Some((d.graph.get(*a).args[0], c)),
-            _ => None,
-        })
-        .collect();
     let mut acc = d.graph.leaf(Op::ConstBool(true));
-    for (x, c) in pins {
+    for (x, c) in d.pins() {
         let t = match c {
             Pinned::Num(v, w) if v == w => {
                 let k = d.graph.leaf(Op::Const(v, v));
                 d.graph.fold(if A::EQ_IS_IDENTITY { Op::Eq } else { Op::Same }, vec![x, k])
             }
-            // Inside a literal interval: both ends, on the raw input, by value (a
-            // double's `-0` lies in a range from `-1/2`).
-            Pinned::Num(lo, hi) => {
-                let (klo, khi) = (d.graph.leaf(Op::Const(lo, lo)), d.graph.leaf(Op::Const(hi, hi)));
-                let (xlo, xhi) = (d.graph.fold(Op::Lo, vec![x]), d.graph.fold(Op::Hi, vec![x]));
-                let above = d.graph.fold(Op::Ge, vec![xlo, klo]);
-                let below = d.graph.fold(Op::Le, vec![xhi, khi]);
-                d.graph.fold(Op::And, vec![above, below])
-            }
+            // Inside a literal interval, on the raw input.
+            Pinned::Num(lo, hi) => d.graph.inside(x, lo, hi),
             Pinned::Bool(true) => x,
             Pinned::Bool(false) => d.graph.fold(Op::Not, vec![x]),
         };
@@ -104,9 +88,7 @@ pub fn for_outcomes<A: GraphArith>(d: &mut Symbolic<A>, outcomes: &[Vec<NodeId>]
         }
         let mut u = sets[first as usize].clone();
         for a in args.iter() {
-            for (w, x) in u.iter_mut().zip(&sets[set_of[*a as usize] as usize]) {
-                *w |= x;
-            }
+            or_into(&mut u, &sets[set_of[*a as usize] as usize]);
         }
         if let Some(i) = mine {
             u[i / 64] |= 1 << (i % 64);
@@ -122,9 +104,7 @@ pub fn for_outcomes<A: GraphArith>(d: &mut Symbolic<A>, outcomes: &[Vec<NodeId>]
         .map(|roots| {
             let mut have = vec![0u64; words];
             for r in roots.iter().chain(&assumed) {
-                for (w, x) in have.iter_mut().zip(&sets[set_of[*r as usize] as usize]) {
-                    *w |= x;
-                }
+                or_into(&mut have, &sets[set_of[*r as usize] as usize]);
             }
             // Close over the conditions the sources were evaluated under.
             let mut done = vec![0u64; words];
@@ -133,9 +113,7 @@ pub fn for_outcomes<A: GraphArith>(d: &mut Symbolic<A>, outcomes: &[Vec<NodeId>]
                 done.clone_from(&have);
                 for i in fresh {
                     if let Some(a) = at[i] {
-                        for (w, x) in have.iter_mut().zip(&sets[set_of[a as usize] as usize]) {
-                            *w |= x;
-                        }
+                        or_into(&mut have, &sets[set_of[a as usize] as usize]);
                     }
                 }
             }
@@ -153,6 +131,11 @@ pub fn for_outcomes<A: GraphArith>(d: &mut Symbolic<A>, outcomes: &[Vec<NodeId>]
             error
         })
         .collect()
+}
+
+/// `into |= from`, word by word.
+fn or_into(into: &mut [u64], from: &[u64]) {
+    into.iter_mut().zip(from).for_each(|(w, x)| *w |= x);
 }
 
 fn own_error<A: GraphArith>(d: &mut Symbolic<A>, n: NodeId) -> Option<NodeId> {
@@ -187,7 +170,7 @@ fn own_error<A: GraphArith>(d: &mut Symbolic<A>, n: NodeId) -> Option<NodeId> {
         Op::Restrict(lo, hi) => {
             let x = a?;
             let (klo, khi) = (d.graph.leaf(Op::Const(lo, lo)), d.graph.leaf(Op::Const(hi, hi)));
-            let (vlo, vhi) = (d.graph.fold(Op::Lo, vec![x]), d.graph.fold(Op::Hi, vec![x]));
+            let (vlo, vhi) = d.graph.ends(x);
             let below = d.graph.fold(Op::Lt, vec![vlo, klo]);
             let above = d.graph.fold(Op::Gt, vec![vhi, khi]);
             d.graph.fold(Op::Or, vec![below, above])

@@ -60,15 +60,6 @@ macro_rules! traced {
 }
 traced!(Fixed, Float);
 
-/// The column a field of type `ty` makes (`ColRepr::{Num, Ival, Bool}`).
-fn typed<N: Arithmetic>(ty: Ty) -> ColRepr<N> {
-    match ty {
-        Ty::Num => ColRepr::Num,
-        Ty::Ival => ColRepr::Ival,
-        Ty::Bool | Ty::UBool => ColRepr::Bool,
-    }
-}
-
 /// A KERNEL AS ITS BUILD LEFT IT: what tracing, lowering and assembling
 /// one (shape, region) made, as plain data; `AsmKernel::of` makes the
 /// rest, alike for a fresh build and a cached one (`compiled::cache`).
@@ -129,9 +120,11 @@ impl<N: Arithmetic> Outcome<N> {
     pub fn with(&self, fields: &[OutField<N>], unknown: &[u32]) -> Outcome<N> where N: GraphArith {
         let mut o = self.clone();
         for f in fields {
-            o.cols[f.cell as usize] = match f.uniform {
-                Some(av) => ColRepr::Uniform(av),
-                None => typed(f.ty),
+            o.cols[f.cell as usize] = match (f.uniform, f.ty) {
+                (Some(av), _) => ColRepr::Uniform(av),
+                (None, Ty::Num) => ColRepr::Num,
+                (None, Ty::Ival) => ColRepr::Ival,
+                (None, Ty::Bool | Ty::UBool) => ColRepr::Bool,
             };
         }
         for &cell in unknown {

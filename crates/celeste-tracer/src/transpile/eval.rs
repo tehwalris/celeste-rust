@@ -108,21 +108,15 @@ pub enum Lanes {
 
 /// What is known of each node of one graph it was asked about (and of their
 /// cones) OVER THE LANES, computed once. The graph may grow between questions
-/// (the tracer's arena): a node's knowledge depends on its cone only.
-#[derive(Clone)]
+/// (the tracer's arena): a node's knowledge depends on its cone only. The
+/// default is the tracer's: nothing known of the inputs, no map.
+#[derive(Clone, Default)]
 pub struct Facts<'a, A: GraphArith> {
     /// A number input is any of its type's values (the lowering's fold), not
     /// nothing (the tracer: it has a range only through its restriction).
     ranged: bool,
     room: Option<&'a Room>,
     known: Vec<Option<Known<A>>>,
-}
-
-/// The tracer's: nothing known of the inputs, no map.
-impl<A: GraphArith> Default for Facts<'_, A> {
-    fn default() -> Self {
-        Facts { ranged: false, room: None, known: Vec::new() }
-    }
 }
 
 impl<A: GraphArith> Facts<'_, A> {

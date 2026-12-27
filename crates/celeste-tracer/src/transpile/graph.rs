@@ -173,7 +173,7 @@ impl Cut {
 /// Which undecided boolean an `Op::UnknownBool` is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Unknown {
-    /// A fresh atom of this frame (`Symbolic::unknown_bool_atom`), by the
+    /// A fresh atom of this frame (`Domain::undecided_atom`), by the
     /// order minted.
     Atom(u32),
     /// A countdown's comparison (`Symbolic::countdown_atom`): three-valued,
@@ -372,6 +372,21 @@ impl<A: GraphArith> Graph<A> {
 
     pub fn get(&self, id: NodeId) -> &Node<A> {
         &self.nodes[id as usize]
+    }
+
+    /// `n`'s ends as numbers (`Lo`, `Hi`).
+    pub fn ends(&mut self, n: NodeId) -> (NodeId, NodeId) {
+        (self.fold(Op::Lo, [n]), self.fold(Op::Hi, [n]))
+    }
+
+    /// Does every value of `v` lie in the literal `[lo, hi]`? Both ends, by
+    /// value (a double's `-0` lies in a range from `-1/2`).
+    pub fn inside(&mut self, v: NodeId, lo: A::Lit, hi: A::Lit) -> NodeId {
+        let (klo, khi) = (self.leaf(Op::Const(lo, lo)), self.leaf(Op::Const(hi, hi)));
+        let (vlo, vhi) = self.ends(v);
+        let above = self.fold(Op::Ge, [vlo, klo]);
+        let below = self.fold(Op::Le, [vhi, khi]);
+        self.fold(Op::And, [above, below])
     }
 
     /// The value of node `n` if it is a literal POINT.

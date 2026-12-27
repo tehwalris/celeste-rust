@@ -23,7 +23,7 @@ use anyhow::{bail, Result};
 
 use celeste_core::arith::{Arithmetic, Fixed, Float};
 
-use crate::transpile::garith::GraphArith;
+use crate::transpile::garith::{GraphArith, GRID_MASK, GRID_STEP};
 use crate::transpile::graph::{self, Cut, Graph, NodeId, Op, Ty};
 
 // `AsmCtx`'s offsets (callout.rs), the same in both arithmetics.
@@ -67,7 +67,6 @@ pub struct Compiled {
     /// Each input cell's type (the graph's `cell_kind`).
     pub input_types: Vec<Ty>,
     pub input_bytes: u32,
-    pub n_roots: usize,
     /// Root byte offsets: bools first (4 B: `must` u16, `may` at +2), then
     /// numbers (64 B) and intervals (128 B: `lo`, `hi` at +64), 64-aligned.
     pub root_offsets: Vec<u32>,
@@ -95,7 +94,7 @@ impl Compiled {
     /// that are one function).
     pub fn with_roots(&self, which: impl Iterator<Item = usize>) -> Compiled {
         let (root_offsets, root_kinds): (Vec<u32>, Vec<Ty>) = which.map(|r| (self.root_offsets[r], self.root_kinds[r])).unzip();
-        Compiled { n_roots: root_offsets.len(), root_offsets, root_kinds, decided: Vec::new(), ..self.clone() }
+        Compiled { root_offsets, root_kinds, decided: Vec::new(), ..self.clone() }
     }
 
     /// Its code is `code`.
@@ -398,15 +397,18 @@ impl<A: LlArith> Emit<'_, A> {
     /// arm; where no arm is, its condition).
     fn interval_source(&self, id: NodeId) -> String {
         let why = crate::transpile::why::Explain::of(self.g);
-        let chain = why.chain(id, 64, |n| {
-            let node = self.g.get(n);
+        let mut chain = vec![id];
+        while chain.len() <= 64 {
+            let node = self.g.get(chain[chain.len() - 1]);
             let from = if node.op == Op::Sel { 1 } else { 0 };
-            node.args[from..].iter().copied().find(|&x| self.wide(x))
-        });
+            let Some(x) = node.args[from..].iter().copied().find(|&x| self.wide(x)) else { break };
+            chain.push(x);
+        }
+        let shown = chain.iter().map(|&n| why.node(n)).collect::<Vec<_>>().join(" <- ");
         let last = self.g.get(chain[chain.len() - 1]);
         match last.op {
-            Op::Sel if chain.len() <= 64 => format!("{} <- condition {}", why.show_chain(&chain), why.tree(last.args[0], 5)),
-            _ => why.show_chain(&chain),
+            Op::Sel if chain.len() <= 64 => format!("{shown} <- condition {}", why.tree(last.args[0], 5)),
+            _ => shown,
         }
     }
 
@@ -717,8 +719,6 @@ fn pow2_modulus_mask(g: &Graph<Fixed>, id: NodeId) -> Option<i32> {
     g.point(id).map(Fixed::lit).filter(|&lo| lo > 0 && (lo as u32).is_power_of_two()).map(|lo| lo - 1)
 }
 
-const STEP: i32 = 1 << 16;
-const FLR_MASK: i32 = 0xffff_0000u32 as i32;
 
 impl Emit<'_, Fixed> {
     fn ibin(&mut self, op: &str, a: Num, b: Num) -> Num {
@@ -744,7 +744,7 @@ impl Emit<'_, Fixed> {
     }
 
     fn flr(&mut self, a: Num) -> Num {
-        self.ibin("and", a, Num::I32(FLR_MASK))
+        self.ibin("and", a, Num::I32(GRID_MASK))
     }
 
     /// 16.16 multiply: the 64-bit product's bits 16..48.
@@ -818,8 +818,8 @@ impl Emit<'_, Fixed> {
     /// whether the interval reaches it.
     fn fork_flr(&mut self, a: [Num; 2], c: u8) -> ([Num; 2], Mask) {
         let fl = self.flr(a[0]);
-        let base = if c == 0 { fl } else { self.ibin("add", fl, Num::I32(STEP.wrapping_mul(c as i32))) };
-        let top = self.ibin("add", base, Num::I32(STEP - 1));
+        let base = if c == 0 { fl } else { self.ibin("add", fl, Num::I32(GRID_STEP.wrapping_mul(c as i32))) };
+        let top = self.ibin("add", base, Num::I32(GRID_STEP - 1));
         let hi = self.intrinsic("smin", a[1], top);
         if c == 0 {
             ([a[0], hi], Mask::Const(true))
@@ -836,14 +836,11 @@ impl Emit<'_, Fixed> {
         [self.cmp(pred, must.0, must.1), self.cmp(pred, may.0, may.1)]
     }
 
-    fn lower_node(&mut self, id: NodeId) -> Result<()> {
-        if let Some(v) = self.lower_common(id)? {
-            self.vals[id as usize] = Some(v);
-            return Ok(());
-        }
+    /// Node `id`'s value, of an op `lower_common` leaves to the arithmetic.
+    fn lower_node(&mut self, id: NodeId) -> Result<Value> {
         let node = self.g.get(id);
         let a = node.args.clone();
-        let val = match &node.op {
+        Ok(match &node.op {
             op @ (Op::Add | Op::Sub | Op::Min | Op::Max) => {
                 let f = |e: &mut Self, x: Num, y: Num| match op {
                     Op::Add => e.ibin("add", x, y),
@@ -961,8 +958,7 @@ impl Emit<'_, Fixed> {
                     if self.wide(src) {
                         let iv = self.as_ival(src)?;
                         let (fl, fh) = (self.flr(iv[0]), self.flr(iv[1]));
-                        self.vals[id as usize] = Some(exact(self.cmp("eq", fl, fh)));
-                        return Ok(());
+                        return Ok(exact(self.cmp("eq", fl, fh)));
                     }
                 }
                 match self.g.ty(inner) {
@@ -986,7 +982,7 @@ impl Emit<'_, Fixed> {
             Op::ForkOk(Cut::Floors, ways) => {
                 let iv = self.as_ival(a[0])?;
                 let (fl, fh) = (self.flr(iv[0]), self.flr(iv[1]));
-                let top = self.ibin("add", fl, Num::I32(STEP.wrapping_mul(*ways as i32 - 1)));
+                let top = self.ibin("add", fl, Num::I32(GRID_STEP.wrapping_mul(*ways as i32 - 1)));
                 exact(self.cmp("sle", fh, top))
             }
             Op::NoWrap => {
@@ -1032,9 +1028,7 @@ impl Emit<'_, Fixed> {
                 self.call(Call::Arith1(CTX_SIN), &[x])
             }
             other => bail!("node {}: op {:?} is not supported by the LLVM backend", id, other),
-        };
-        self.vals[id as usize] = Some(val);
-        Ok(())
+        })
     }
 }
 
@@ -1051,12 +1045,12 @@ pub fn compile_fixed(g: &Graph<Fixed>, roots: &[Root], sym: &str, part: usize) -
 
 /// The doubles', its body over two halves of eight lanes.
 pub fn compile_float(g: &Graph<Float>, roots: &[Root], sym: &str, part: usize) -> Result<(Compiled, String)> {
-    compile_with(g, roots, sym, true, part, |e, id| e.lower_node_f64(id))
+    compile_with(g, roots, sym, true, part, |e, id| e.lower_node(id))
 }
 
-/// `compile_kernel` with the arithmetic's lowering (`lower`, one node) and
-/// lane layout (`halves`).
-fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: bool, part: usize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<()>) -> Result<(Compiled, String)> {
+/// `compile_kernel` with the arithmetic's lowering of what `lower_common`
+/// does not lower (`lower`, one node) and lane layout (`halves`).
+fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: bool, part: usize, mut lower: impl FnMut(&mut Emit<'_, A>, NodeId) -> Result<Value>) -> Result<(Compiled, String)> {
     let nodes: Vec<NodeId> = roots.iter().map(|r| r.node).collect();
     let live = g.reachable(&nodes);
     let (cells, input_types, input_offsets, input_bytes) = input_layout(g, &live);
@@ -1070,7 +1064,11 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: boo
         root_at.entry(*n).or_default().push(ri);
     }
     for id in schedule(g, &live, &nodes) {
-        lower(&mut e, id)?;
+        let v = match e.lower_common(id)? {
+            Some(v) => v,
+            None => lower(&mut e, id)?,
+        };
+        e.vals[id as usize] = Some(v);
         // Each root's store goes right after its node.
         for &ri in root_at.get(&id).map(Vec::as_slice).unwrap_or(&[]) {
             let off = root_offsets[ri];
@@ -1104,7 +1102,6 @@ fn compile_with<A: LlArith>(g: &Graph<A>, roots: &[Root], sym: &str, halves: boo
         input_offsets,
         input_types,
         input_bytes,
-        n_roots: roots.len(),
         root_offsets,
         out_bytes,
         root_kinds,

@@ -236,7 +236,7 @@ fn trace<A: GraphArith>(it: &mut Interp<Symbolic<A>>, chunks: &Chunks<A>, base: 
     // guards, transfers, derived errors - may read a pinned input; only the
     // pin's own check does (`error::pins_hold`, in `global`).
     {
-        let pinned: Vec<NodeId> = it.d.frame.assumptions.iter().filter(|a| matches!(it.d.graph.get(**a).op, Op::Pin(_))).map(|a| it.d.graph.get(*a).args[0]).collect();
+        let pinned: Vec<NodeId> = it.d.pins().into_iter().map(|p| p.0).collect();
         if !pinned.is_empty() {
             let mut reads: Vec<NodeId> = derived.clone();
             for o in &outs {
