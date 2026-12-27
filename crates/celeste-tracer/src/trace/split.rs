@@ -55,13 +55,16 @@ impl Waiting {
         (class[o.t], o.fields.clone())
     }
 
-    fn push<A: GraphArith>(&mut self, d: &mut Symbolic<A>, class: &[usize], o: Lite, size: usize) {
+    /// `o` queued by the size of its cone, or merged into the one waiting
+    /// with its row.
+    fn push<A: GraphArith>(&mut self, d: &mut Symbolic<A>, class: &[usize], o: Lite) {
         let key = Self::key(class, &o);
         if let Some(&i) = self.index.get(&key) {
             let p = self.slots[i].as_mut().expect("an indexed outcome is waiting");
             p.merge(d, o.guard, o.error, &o.rests);
             return;
         }
+        let size = d.graph.cone(&o.fields).len();
         let i = self.slots.len();
         self.slots.push(Some(o));
         self.index.insert(key, i);
@@ -215,8 +218,7 @@ pub(super) fn split_undecided_selects<A: GraphArith>(d: &mut Symbolic<A>, outs: 
             fields: o.fields.iter().copied().chain(o.arc.iter().flat_map(|a| a.nodes())).collect(),
             rests: Vec::new(),
         };
-        let size = d.graph.cone(&lite.fields).len();
-        work.push(d, &class, lite, size);
+        work.push(d, &class, lite);
     }
     let mut done: Vec<Lite> = Vec::new();
     while let Some(o) = work.pop(&class) {
@@ -298,16 +300,8 @@ pub(super) fn split_undecided_selects<A: GraphArith>(d: &mut Symbolic<A>, outs: 
         for (si, (side, fresh)) in made.into_iter().enumerate() {
             let made_elsewhere = |k: &RowKey| rows.iter().enumerate().any(|(j, r)| j != si && r == k) || work.index.contains_key(k) || done.iter().any(|p| Waiting::key(&class, p) == *k);
             match absorbed(d, &class, &side, &fresh, made_elsewhere) {
-                Some(halves) => {
-                    for h in halves {
-                        let size = d.graph.cone(&h.fields).len();
-                        work.push(d, &class, h, size);
-                    }
-                }
-                None => {
-                    let size = d.graph.cone(&side.fields).len();
-                    work.push(d, &class, side, size);
-                }
+                Some(halves) => halves.into_iter().for_each(|h| work.push(d, &class, h)),
+                None => work.push(d, &class, side),
             }
         }
     }
