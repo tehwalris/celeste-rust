@@ -120,9 +120,15 @@ fn call(c: &str, font: &[u32]) -> Result<Option<String>> {
             ensure!((num(3)?, num(4)?) == (0, 0), "the room's tiles off their place: {c:?}");
             Some(format!("m{}", a[7]))
         }
-        // The frame around the screen, for the shake.
-        ("r", 6) if num(3)? < 0 || num(4)? < 0 || num(1)? > 127 || num(2)? > 127 => None,
-        ("r" | "l", 6) | ("c", 5) | ("p", 3) => Some(format!("{}{}", a[0], a[1..].join(","))),
+        // A rectangle as PICO-8 fills it, its corners in either order: none
+        // wholly off the screen (the frame around it, for the shake), else
+        // from its least corner (the summit's bars, `rectfill(0,0,diff,128)`
+        // with `diff` < 0, fill column 0).
+        ("r", 6) => {
+            let ((x0, x1), (y0, y1)) = ((num(1)?.min(num(3)?), num(1)?.max(num(3)?)), (num(2)?.min(num(4)?), num(2)?.max(num(4)?)));
+            (x1 >= 0 && y1 >= 0 && x0 <= 127 && y0 <= 127).then(|| format!("r{x0},{y0},{x1},{y1},{}", a[5]))
+        }
+        ("l", 6) | ("c", 5) | ("p", 3) => Some(format!("{}{}", a[0], a[1..].join(","))),
         ("t", 5..) => {
             let (text, at) = a[1..].split_at(a.len() - 4);
             let masks: Vec<String> = text.join(",").bytes().map(|b| b.checked_sub(32).and_then(|i| font.get(usize::from(i))).map(u32::to_string).with_context(|| format!("no glyph for {:?}", b as char))).collect::<Result<_>>()?;
@@ -144,6 +150,9 @@ mod tests {
         let fs = frames(&[font.clone(), line.into(), "draw 661 ebdc.486f".into()]).expect("frames");
         assert_eq!(fs[0], Frame { f: 660, screen: "ebdc486f".into(), calls: "r0,0,128,128,0;m4;<;p8,12;c17,124,2,8;s3,16,120,1;>;s45,74,22;t76,8,7,97,44,98".into() });
         assert_eq!(fs[1].calls, "", "frozen");
+        // The summit's bars near its edges: column 0 filled, the right one off the screen.
+        let bars = frames(&[font.clone(), "draw 7 0;r,0,0,-14,128,0;r,142,0,128,128,0".into()]).expect("frames");
+        assert_eq!(bars[0].calls, "r-14,0,0,128,0");
         assert!(frames(&[font, "draw 1 0;x,1".into()]).is_err(), "an unknown call");
     }
 }

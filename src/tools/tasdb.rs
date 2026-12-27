@@ -31,14 +31,19 @@ pub struct Entry {
 /// The database's `classic` entries of `cat` (none for a category it lacks).
 pub fn entries(cat: &str) -> Result<Vec<Entry>> {
     let path = root().join("database.json");
-    let db: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?).with_context(|| format!("parsing {}", path.display()))?;
+    entries_of(&std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?, cat, &path.display().to_string())
+}
+
+/// The `classic` entries of `cat` in `text` (a `database.json`, `what`).
+fn entries_of(text: &str, cat: &str, what: &str) -> Result<Vec<Entry>> {
+    let db: serde_json::Value = serde_json::from_str(text).with_context(|| format!("parsing {what}"))?;
     let Some(list) = db["classic"].get(cat) else { return Ok(Vec::new()) };
     list.as_array()
-        .with_context(|| format!("{}: classic.{cat} is not a list", path.display()))?
+        .with_context(|| format!("{what}: classic.{cat} is not a list"))?
         .iter()
         .map(|e| {
             Ok(Entry {
-                name: e["name"].as_str().with_context(|| format!("{}: an entry of {cat} without a name", path.display()))?.to_string(),
+                name: e["name"].as_str().with_context(|| format!("{what}: an entry of {cat} without a name"))?.to_string(),
                 file: e.get("file").and_then(|f| f.as_str()).map(str::to_string),
                 frames: e.get("frames").and_then(|f| f.as_u64()),
             })
@@ -112,6 +117,15 @@ pub fn published(cat: Cat, level: i16) -> Result<Option<String>> {
     let file = format!("classic/{cat}/{}", file_of_level(level));
     let there = !git(&["ls-tree", "--name-only", "origin/master", &file])?.is_empty();
     there.then(|| git(&["show", &format!("origin/master:{file}")])).transpose()
+}
+
+/// The count `cat`'s file of `level` is LISTED with, as published
+/// (`database.json` of `origin/master`); `None`: none (the summit's: the
+/// tools time a level by its exit, and it has none), or no such file.
+pub fn listed(cat: Cat, level: i16) -> Result<Option<u64>> {
+    let file = file_of_level(level);
+    let entries = entries_of(&git(&["show", "origin/master:database.json"])?, cat.name(), "origin/master:database.json")?;
+    Ok(entries.into_iter().find(|e| e.file.as_deref() == Some(file.as_str())).and_then(|e| e.frames))
 }
 
 /// A tasdatabase category (`classic`'s), by name: the files a full run of

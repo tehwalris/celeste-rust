@@ -8,6 +8,9 @@
 //!   remainder;
 //! - EXACT: the same with the remainder carried along, per level: `R_f` of
 //!   `search::reach::inside_w` is not empty.
+//!
+//! A won state is the room's where the win is a place in it (`in_room`: the
+//! summit's flag), and left out where it is in the next room.
 
 use anyhow::{Context, Result};
 use celeste_engine::exact::{Code, FieldDict, Key, ShapeKeys};
@@ -39,7 +42,7 @@ const MIDDLE: i32 = 4;
 pub(super) struct Heat {
     /// `super::map`.
     map: String,
-    /// The frame the record run leaves the room on.
+    /// The frame the record run leaves the room on (at the summit: touches the flag).
     pub(super) frames: u32,
     /// The search's wall time, seconds.
     seconds: f64,
@@ -239,10 +242,10 @@ fn blocks<N: Rem>(tree: &Tree<N>, clock: Clock) -> impl Iterator<Item = (usize, 
     files.flat_map(|(f, x)| x.header.regions.iter().enumerate().map(move |(i, r)| (f, i, r))).filter(|(_, _, r)| r.region % SLOTS != NO_CELL_SLOT)
 }
 
-/// The states of `tree` by the frame it first reached them, the won ones (in the
-/// next room) left out; of them those with a dash left; and the speeds no state
+/// The states of `tree` by the frame it first reached them, the won ones left
+/// out but `in_room`; of them those with a dash left; and the speeds no state
 /// of the pixel had before.
-fn reached<N: Rem>(tree: &Tree<N>, keys: &Keys<N>, clock: Clock, frames: usize, threads: usize) -> Result<[Grid; 3]> {
+fn reached<N: Rem>(tree: &Tree<N>, keys: &Keys<N>, clock: Clock, frames: usize, in_room: bool, threads: usize) -> Result<[Grid; 3]> {
     // The regions of one place, whatever their shape, frame by frame.
     let mut places: BTreeMap<u32, (u64, Vec<(usize, usize)>)> = Default::default();
     for (f, i, r) in blocks(tree, clock) {
@@ -258,7 +261,9 @@ fn reached<N: Rem>(tree: &Tree<N>, keys: &Keys<N>, clock: Clock, frames: usize, 
             let file = tree.frames[step].as_ref().expect("a frame with a region block");
             let (mut e, shape) = (file.region(i)?, file.header.regions[i].region / SLOTS);
             file.release_region(i)?;
-            e.wins.iter().for_each(|&(k, won)| e.masks[k as usize] &= !won);
+            if !in_room {
+                e.wins.iter().for_each(|&(k, won)| e.masks[k as usize] &= !won);
+            }
             let fields = &keys.player[shape as usize];
             let mut at = [[0u32; 3]; 64];
             for (&key, &mask) in e.keys.iter().zip(&e.masks) {
@@ -296,13 +301,13 @@ fn winning<N: Rem>(seeds: &Seeds<N>, pairs: &[Pair<N>], steps: u32, threads: usi
 const SEGS: [usize; 2] = [1 << 14, 1 << 8];
 
 /// `each(frame, node, state)` of `w` (`pairs`' winning sets) reached inside it
-/// from the start on a whole frame, the won ones left out.
+/// from the start on a whole frame, the won ones left out but `in_room`.
 #[allow(clippy::too_many_arguments)]
-fn inside<N: Rem>(seeds: &Seeds<N>, pairs: &[Pair<N>], w: &Winning<N::C>, clock: Clock, steps: u32, segs: usize, threads: usize, mut each: impl FnMut(usize, u32, Sk)) -> Result<()> {
+fn inside<N: Rem>(seeds: &Seeds<N>, pairs: &[Pair<N>], w: &Winning<N::C>, clock: Clock, steps: u32, segs: usize, in_room: bool, threads: usize, mut each: impl FnMut(usize, u32, Sk)) -> Result<()> {
     let (wins, ids): (_, Vec<Sk>) = (seeds.win_ids(), w.nodes_from(0, w.len()).map(|n| n.id).collect());
     inside_w(&seeds.store, pairs, w, wins.clone(), w.index(seeds.start), start_point::<N>(), steps, segs, threads, |t, n| {
         let id = ids[n as usize];
-        if clock.boundary(t) && wins.binary_search(&id).is_err() {
+        if clock.boundary(t) && (in_room || wins.binary_search(&id).is_err()) {
             each(clock.frame_of(t) as usize, n, id);
         }
     })?;
@@ -320,14 +325,15 @@ fn short(v: f64) -> f64 {
     format!("{v:.2e}").parse().expect("a number")
 }
 
-/// What the search in `dir` tried, its horizon its optimum.
-pub(super) fn heat(dir: &Path, res: &SearchResult, threads: usize) -> Result<Tried> {
+/// What the search in `dir` tried, its horizon its optimum; `in_room`: its win
+/// is a place in the room (the summit's flag), its won states the room's.
+pub(super) fn heat(dir: &Path, res: &SearchResult, in_room: bool, threads: usize) -> Result<Tried> {
     anyhow::ensure!(res.optimal == Some(res.horizon), "{}: searched to frame {}, its optimum {:?}: what is on pace is the record's only where they are one (search again with --frames OPTIMUM --ceiling)", dir.display(), res.horizon, res.optimal);
     let arith = crate::settings::recorded_arith(&dir.join(&res.levels.first().context("a level")?.dir))?;
-    crate::with_arith!(arith, N => of::<N>(dir, res, threads))
+    crate::with_arith!(arith, N => of::<N>(dir, res, in_room, threads))
 }
 
-fn of<N: Rem>(dir: &Path, res: &SearchResult, threads: usize) -> Result<Tried> {
+fn of<N: Rem>(dir: &Path, res: &SearchResult, in_room: bool, threads: usize) -> Result<Tried> {
     let clock = Clock { per_frame: res.steps_per_frame };
     let (steps, frames) = (clock.steps(res.horizon), res.horizon as usize);
     let mut heat = Heat {
@@ -357,7 +363,7 @@ fn of<N: Rem>(dir: &Path, res: &SearchResult, threads: usize) -> Result<Tried> {
         let seeds = Seeds::<N>::load(&tree_dir, steps)?;
         let w = winning(&seeds, seeds.store.pairs(), steps, threads, &scratch)?;
         if i == 0 {
-            let all = reached(&tree, &keys, clock, frames, threads)?;
+            let all = reached(&tree, &keys, clock, frames, in_room, threads)?;
             told = probe(&all);
             let [new, ..] = all;
             heat.reached = new.totals();
@@ -381,7 +387,7 @@ fn of<N: Rem>(dir: &Path, res: &SearchResult, threads: usize) -> Result<Tried> {
             let until: Vec<Option<u32>> = rough.nodes_from(0, rough.len()).map(|n| exact.next_if(|x| x.id == n.id).map(|x| x.last())).collect();
             anyhow::ensure!(exact.next().is_none(), "a state wins with a remainder, and with none");
             let mut grid = Grid::new(frames);
-            inside(&seeds, &any, &rough, clock, steps, 1, threads, |f, n, id| {
+            inside(&seeds, &any, &rough, clock, steps, 1, in_room, threads, |f, n, id| {
                 *grid.at(f, pixel(id.cell())) += 1;
                 heat.some[f] += u64::from(until[n as usize].is_some_and(|t| clock.steps(f as u32) <= t));
             })?;
@@ -389,7 +395,7 @@ fn of<N: Rem>(dir: &Path, res: &SearchResult, threads: usize) -> Result<Tried> {
             grids.extend([new, grid]);
         }
         let mut grid = Grid::new(frames);
-        inside(&seeds, seeds.store.pairs(), &w, clock, steps, SEGS[usize::from(!last)], threads, |f, n, id| {
+        inside(&seeds, seeds.store.pairs(), &w, clock, steps, SEGS[usize::from(!last)], in_room, threads, |f, n, id| {
             *grid.at(f, pixel(id.cell())) += 1;
             if last {
                 let share = w.at(clock.steps(f as u32), n).map_or(0., share);
@@ -399,7 +405,7 @@ fn of<N: Rem>(dir: &Path, res: &SearchResult, threads: usize) -> Result<Tried> {
                 *e = (e.0 + 1, e.1.max(share));
             }
         })?;
-        let states = blocks(&tree, clock).map(|(_, _, r)| u64::from(r.states - r.wins)).sum();
+        let states = blocks(&tree, clock).map(|(_, _, r)| u64::from(if in_room { r.states } else { r.states - r.wins })).sum();
         heat.levels.push(LevelHeat { spec: level.spec.clone(), states, first: level.first_win.map(|s| clock.frame_of(s)), bound: level.arc_bound, exact: grid.totals() });
         grids.push(grid);
     }
@@ -433,7 +439,7 @@ mod tests {
         let dir = crate::testutil::TestDir::new("site-heat");
         let s = crate::settings::Settings { win_at: Some((9, 9, 101, 101)), ..Default::default() };
         let res = run(&SearchSpec { settings: &s, level: "r0sx", horizon: 33, ceiling: true, dir: &dir, bound_only: false, prefer: None, dual: None }).expect("the search");
-        let t = heat(&dir, &res, 2).expect("what it tried");
+        let t = heat(&dir, &res, true, 2).expect("what it tried");
         let mut raw = Vec::new();
         std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&t.field[..]), &mut raw).expect("gzip");
         let mut pos = 0;
@@ -442,7 +448,8 @@ mod tests {
         assert_eq!(counts.len(), 3 * SIDE * SIDE * 34);
         let (h, path) = (&t.heat, res.witness_path.expect("a witness"));
         let mut sum = 0;
-        for f in 0..33 {
+        // (Through the win's frame: the win is a place in the room, as the summit's flag.)
+        for f in 0..=33 {
             sum += h.reached[f];
             let exact = h.levels[0].exact[f];
             assert!(exact >= 1 && exact <= h.some[f] && h.some[f] <= h.abstractly[f] && h.abstractly[f] <= sum, "frame {f}");

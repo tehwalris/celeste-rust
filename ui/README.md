@@ -45,8 +45,11 @@ it beside the font, and it goes wherever the font does.
 
 **The data** (`src/site/`, its format in `mod.rs`) holds private runs and the
 game's graphics: it stays in `/var/tmp/celeste-ui/staging/data`, never in the
-repository. All its frames are game frames from the room's load. The category
-runner adds every job's to it; by hand:
+repository. All its frames are game frames from the room's load. A run ends
+where it leaves the room; the summit's, which has no exit, on the frame its
+player touches the flag (`goal`), and that is its time, the database's run
+included (the database lists none: `listed`). The category runner adds every
+job's to it; by hand:
 
 ```bash
 # Runs (CAT/TASn.tas, as the tasdatabase takes them) in real play on a real

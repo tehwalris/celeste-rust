@@ -218,9 +218,9 @@ pub(super) fn routes(dir: &Path, out: &Path, cfg: &Settings, jobs: usize) -> Res
         ensure!(inputs[..start].iter().all(|&b| b == 0), "a button before the player's first frame");
         let mut r = pico8::Runner::new(None, None)?;
         r.draws = true;
-        let (s, frames) = super::screens(cat, &chain::single(&r, cat, level, &seeds, &inputs[start..], s.loading_jank, false)?, 1)?;
-        ensure!((s as usize, frames.len()) == (start, start + length), "{} frames after {s}, not {length} after {start}", frames.len() - s as usize);
-        Ok(frames)
+        let p = super::screens(cat, &chain::single(&r, cat, level, &seeds, &inputs[start..], s.loading_jank, false)?, 1)?;
+        ensure!((p.start as usize, p.frames as usize) == (start, length), "{} frames after {}, not {length} after {start}", p.frames, p.start);
+        Ok(p.screens)
     });
     let mut data = Routes { map: super::map(), ways: ways.map(|w| w.to_string()), scenes: Vec::new(), runs: Vec::new() };
     let mut scene_of: FxHashMap<String, i32> = FxHashMap::default();
