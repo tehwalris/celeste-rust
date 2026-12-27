@@ -120,7 +120,7 @@ b { font-variant-numeric: tabular-nums; }
 .panel { display: grid; padding: 10px 12px 12px; background: var(--c, #29292e); color: #141416; font-size: 15px; font-weight: 500; line-height: 1.35; }
 .panel > div { grid-area: 1 / 1; display: grid; align-content: start; gap: 10px; visibility: hidden; }
 .panel > .on { visibility: visible; }
-.panel .small { background: #141416; color: #fff; }
+.panel .small { justify-self: start; background: #141416; color: #fff; }
 .head.all .tab { margin-bottom: 4px; padding-bottom: 7px; }
 .head.all .panel { color: var(--ink); }
 .t0 { --c: var(--layer0); }

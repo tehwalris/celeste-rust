@@ -59,8 +59,6 @@ export class Depth {
   private readonly only = h("button.tag", { click: () => this.setOnly(!this.plan.only) }, text.only);
   private readonly scale = h("div.scale");
   private readonly roll = h("button.small", { click: () => this.another() }, icon("dice"), text.roll);
-  private readonly home = h("button.small", { click: () => this.page.play(this.page.ours) }, text.home);
-  private readonly actions = h("div.actions", {}, this.roll, this.home);
 
   constructor(page: Page) {
     this.page = page;
@@ -68,7 +66,7 @@ export class Depth {
     canvas.role = "img";
     canvas.ariaLabel = text.picture;
     this.head = h("div.head", {}, h("div.tabs", {}, ...this.tabs), this.panel);
-    this.about[RUNS].append(this.actions);
+    this.about[RUNS].append(this.roll);
     const told = text.legend(text.layers);
     const legend = h("ul.legend", {}, ...TOLD.map((i, k) => h("li", { style: `--c:var(--layer${LINES[i]});--w:${WIDE[i]}px` }, told[k])));
     this.foot = h("div.foot", {}, legend, h("div.row.colours", {}, this.scale, h("div.choices", {}, this.only, this.all)));
@@ -83,10 +81,10 @@ export class Depth {
         let sum = 0;
         this.total = heat.reached.map((v) => (sum += v));
         this.field = await loadField(c, level, heat.frames, found?.runs ?? []);
-        const about = [...text.about(text.layers, heat.levels.length > 1), text.aboutAll];
+        const about = [...text.about, text.aboutAll];
         if (!found) about[RUNS] = text.noRuns;
         this.about.forEach((a, i) => (a.firstElementChild!.textContent = about[i]));
-        this.actions.hidden = !found;
+        this.roll.hidden = !found;
       })
       .catch((e) => {
         this.loaded = null;
@@ -140,10 +138,9 @@ export class Depth {
   }
 
   private tell() {
-    const { heat, at, found, page } = this;
+    const { heat, at, found } = this;
     const numbers = [this.total[at], heat.abstractly[at], heat.levels.at(-1)!.exact[at], found?.runs.length ?? 0];
     this.tabs.forEach((t, i) => (t.lastElementChild!.textContent = new Intl.NumberFormat("en", { notation: "compact", maximumSignificantDigits: 3 }).format(numbers[i])));
-    this.home.hidden = page.run() === page.ours;
   }
 
   /** One of the runs plays, another than now. */
