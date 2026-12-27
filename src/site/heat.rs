@@ -13,10 +13,10 @@
 //! summit's flag), and left out where it is in the next room.
 
 use anyhow::{Context, Result};
-use celeste_engine::exact::{Code, FieldDict, Key, ShapeKeys};
+use celeste_engine::exact::{Code, ShapeKeys};
 use celeste_engine::runtime2::AV;
 use celeste_engine::widening::{Kind, Level, Target};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -79,29 +79,13 @@ struct LevelHeat {
     exact: Vec<u64>,
 }
 
-/// A room's `states.json`: the last level's exact states, one by one.
-#[derive(Serialize)]
-pub(super) struct States {
-    map: String,
-    /// Per frame `[pixel, how many, PLAYER..., the largest share of the pixel
-    /// that wins]`, those alike in all these together.
-    frames: Vec<Vec<(usize, u32, [f64; PLAYER.len()], f64)>>,
-}
-
 /// What a search tried, as its files.
 pub(super) struct Tried {
     pub(super) heat: Heat,
     /// The counts (`Grid::packed`, gzipped): of the states reached, the abstract
     /// ones, each level's exact ones.
     pub(super) field: Vec<u8>,
-    /// What those reached are (`probe`, gzipped).
-    pub(super) probe: Vec<u8>,
-    pub(super) states: States,
 }
-
-/// The player's fields a state is told by.
-const PLAYER: [&str; 5] = ["spd.x", "spd.y", "djump", "dash_time", "grace"];
-const DJUMP: usize = 2;
 
 /// The pixel of a cell (`SIDE * SIDE`: off the screen).
 fn pixel(cell: u32) -> usize {
@@ -145,50 +129,16 @@ fn gzip(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(gz.finish()?)
 }
 
-/// About `v`: exactly below 16, its first four binary digits from there on.
-fn about(v: u32) -> u8 {
-    let e = v.max(8).ilog2() - 3;
-    // (Rounded up to the next power of two, it is the next one's first.)
-    ((e << 3) + ((v as u64 + (1 << e >> 1)) >> e) as u32) as u8
-}
-
-/// What the states reached so far are, pixel by pixel and frame by frame, as
-/// the difference from the frame before's: how many sixteenths of them have a
-/// dash left; then, `about` how many speeds they have.
-fn probe([new, dash, speeds]: &[Grid; 3]) -> Vec<u8> {
-    let mut out = [Vec::new(), Vec::new()];
-    for p in 0..SIDE * SIDE {
-        let (mut sum, mut last) = ([0u32; 3], [0u8; 2]);
-        for f in 0..new.0.len() / Grid::FRAME {
-            [new, dash, speeds].iter().zip(&mut sum).for_each(|(g, n)| *n += g.0[f * Grid::FRAME + p]);
-            let now = [((16 * sum[1] as u64 + sum[0] as u64 / 2) / sum[0].max(1) as u64) as u8, about(sum[2])];
-            (0..2).for_each(|k| out[k].push(now[k].wrapping_sub(last[k])));
-            last = now;
-        }
-    }
-    out.concat()
-}
-
-/// A number field's value in a key (0: no number).
-fn number<N: Rem>(f: &FieldDict<N>, k: Key) -> f64 {
-    match f.code(f.index_in(k)).value() {
-        AV::Num(n) => n.to_f64(),
-        _ => 0.,
-    }
-}
-
 /// What a tree's keys say.
-struct Keys<'a, N: Rem> {
-    /// Per shape (by index) where its keys hold the player's `PLAYER`.
-    player: Vec<[Option<&'a FieldDict<N>>; PLAYER.len()]>,
+struct Keys<N: Rem> {
     /// The fields by name (of the objects of a type together), and the values
     /// each takes; the types.
     fields: BTreeMap<String, BTreeSet<Vec<Code<N>>>>,
     types: BTreeSet<String>,
 }
 
-impl<'a, N: Rem> Keys<'a, N> {
-    fn of(tree: &'a Tree<N>, room: (i16, i16)) -> Result<Self> {
+impl<N: Rem> Keys<N> {
+    fn of(tree: &Tree<N>, room: (i16, i16)) -> Result<Self> {
         // Per shape a state in the room, for its cells' names.
         let mut one: FxHashMap<u32, (u32, Sk)> = FxHashMap::default();
         for (f, file) in tree.frames.iter().enumerate().filter_map(|(f, x)| Some((f as u32, x.as_ref()?))) {
@@ -199,9 +149,8 @@ impl<'a, N: Rem> Keys<'a, N> {
                 }
             }
         }
-        let mut keys = Keys { player: Vec::new(), fields: BTreeMap::new(), types: BTreeSet::new() };
+        let mut keys = Keys { fields: BTreeMap::new(), types: BTreeSet::new() };
         for (i, &hash) in tree.shapes.iter().enumerate() {
-            let mut player = [None; PLAYER.len()];
             if let Some(&(f, s)) = one.get(&(i as u32)) {
                 let names = cell_names(&tree.row(f, s, room)?);
                 let plays = names.values().any(|n| n.starts_with("player["));
@@ -210,9 +159,6 @@ impl<'a, N: Rem> Keys<'a, N> {
                     let Some(name) = names.get(&(c as usize)) else { continue };
                     let (ty, field) = name.split_once("].").map_or((None, &name[..]), |(o, f)| (o.split_once('[').map(|o| o.0), f));
                     keys.types.extend(ty.map(str::to_string));
-                    if let Some(k) = PLAYER.iter().position(|p| *p == field).filter(|_| ty.is_none_or(|t| t == "player")) {
-                        player[k] = Some(dict);
-                    }
                     let name = match ty {
                         _ if cells.len() > 1 => "platforms".to_string(),
                         None | Some("player") => field.to_string(),
@@ -225,13 +171,8 @@ impl<'a, N: Rem> Keys<'a, N> {
                     }
                 }
             }
-            keys.player.push(player);
         }
         Ok(keys)
-    }
-
-    fn player(&self, s: Sk) -> [f64; PLAYER.len()] {
-        self.player[s.shape() as usize].map(|f| f.map_or(0., |f| number(f, s.key)))
     }
 }
 
@@ -243,9 +184,8 @@ fn blocks<N: Rem>(tree: &Tree<N>, clock: Clock) -> impl Iterator<Item = (usize, 
 }
 
 /// The states of `tree` by the frame it first reached them, the won ones left
-/// out but `in_room`; of them those with a dash left; and the speeds no state
-/// of the pixel had before.
-fn reached<N: Rem>(tree: &Tree<N>, keys: &Keys<N>, clock: Clock, frames: usize, in_room: bool, threads: usize) -> Result<[Grid; 3]> {
+/// out but `in_room`.
+fn reached<N: Rem>(tree: &Tree<N>, clock: Clock, frames: usize, in_room: bool, threads: usize) -> Result<Grid> {
     // The regions of one place, whatever their shape, frame by frame.
     let mut places: BTreeMap<u32, (u64, Vec<(usize, usize)>)> = Default::default();
     for (f, i, r) in blocks(tree, clock) {
@@ -255,35 +195,27 @@ fn reached<N: Rem>(tree: &Tree<N>, keys: &Keys<N>, clock: Clock, frames: usize, 
     }
     let mut places: Vec<_> = places.into_iter().collect();
     let parts = crate::par::Pool::new(threads).map_mut(&mut places, |p| p.1 .0, |_, (slot, (_, blocks))| {
-        let mut out: Vec<(usize, usize, [u32; 3])> = Vec::new();
-        let mut known: Vec<FxHashSet<(u64, u64)>> = vec![Default::default(); 64];
+        let mut out: Vec<(usize, usize, u32)> = Vec::new();
         for &(step, i) in blocks.iter() {
             let file = tree.frames[step].as_ref().expect("a frame with a region block");
-            let (mut e, shape) = (file.region(i)?, file.header.regions[i].region / SLOTS);
+            let mut e = file.region(i)?;
             file.release_region(i)?;
             if !in_room {
                 e.wins.iter().for_each(|&(k, won)| e.masks[k as usize] &= !won);
             }
-            let fields = &keys.player[shape as usize];
-            let mut at = [[0u32; 3]; 64];
-            for (&key, &mask) in e.keys.iter().zip(&e.masks) {
-                let value = |k: usize| fields[k].map_or(0., |f| number(f, key));
-                let (speed, dash) = ((value(0).to_bits(), value(1).to_bits()), value(DJUMP) > 0.);
-                for l in bits(mask).map(|l| l as usize) {
-                    at[l][0] += 1;
-                    at[l][1] += u32::from(dash);
-                    at[l][2] += u32::from(known[l].insert(speed));
-                }
+            let mut at = [0u32; 64];
+            for &mask in &e.masks {
+                bits(mask).for_each(|l| at[l as usize] += 1);
             }
-            out.extend((0..64).filter(|&l| at[l][0] > 0).map(|l| (clock.frame_of(step as u32) as usize, pixel(cell(*slot, l as u32)), at[l])));
+            out.extend((0..64).filter(|&l| at[l] > 0).map(|l| (clock.frame_of(step as u32) as usize, pixel(cell(*slot, l as u32)), at[l])));
         }
         Ok(out)
     })?;
-    let mut grids = [(); 3].map(|()| Grid::new(frames));
+    let mut grid = Grid::new(frames);
     for (f, p, n) in parts.into_iter().flatten() {
-        grids.iter_mut().zip(n).for_each(|(g, n)| *g.at(f, p) += n);
+        *grid.at(f, p) += n;
     }
-    Ok(grids)
+    Ok(grid)
 }
 
 /// The backward over a tree's edges, each taken as `pairs` say.
@@ -350,22 +282,18 @@ fn of<N: Rem>(dir: &Path, res: &SearchResult, in_room: bool, threads: usize) -> 
         fields: Vec::new(),
         merged: Vec::new(),
     };
-    let mut states: Vec<BTreeMap<(usize, [i64; PLAYER.len()]), (u32, f64)>> = vec![Default::default(); frames + 1];
     let mut grids = Vec::new();
-    let mut told = Vec::new();
     for (i, level) in res.levels.iter().enumerate() {
         let (tree_dir, last) = (dir.join(&level.dir), i + 1 == res.levels.len());
         let scratch = tree_dir.join("heat-scratch");
         // (A tree grown for a later horizon goes on past this search's.)
         let end = last_frame(&tree_dir).with_context(|| format!("{}: no frames", tree_dir.display()))?;
         let tree = Tree::<N>::open(&tree_dir, end.min(steps))?;
-        let keys = Keys::of(&tree, res.room)?;
         let seeds = Seeds::<N>::load(&tree_dir, steps)?;
         let w = winning(&seeds, seeds.store.pairs(), steps, threads, &scratch)?;
         if i == 0 {
-            let all = reached(&tree, &keys, clock, frames, in_room, threads)?;
-            told = probe(&all);
-            let [new, ..] = all;
+            let keys = Keys::of(&tree, res.room)?;
+            let new = reached(&tree, clock, frames, in_room, threads)?;
             heat.reached = new.totals();
             let spec = Level::parse(&level.spec).map_err(anyhow::Error::msg)?;
             let there = |t: Target| match t {
@@ -401,34 +329,20 @@ fn of<N: Rem>(dir: &Path, res: &SearchResult, in_room: bool, threads: usize) -> 
                 let share = w.at(clock.steps(f as u32), n).map_or(0., share);
                 let (lo, hi) = heat.share[f].unwrap_or((1., 0.));
                 heat.share[f] = Some((lo.min(short(share)), hi.max(short(share))));
-                let e = states[f].entry((pixel(id.cell()), keys.player(id).map(|v| (v * 65536.) as i64))).or_default();
-                *e = (e.0 + 1, e.1.max(share));
             }
         })?;
         let states = blocks(&tree, clock).map(|(_, _, r)| u64::from(if in_room { r.states } else { r.states - r.wins })).sum();
         heat.levels.push(LevelHeat { spec: level.spec.clone(), states, first: level.first_win.map(|s| clock.frame_of(s)), bound: level.arc_bound, exact: grid.totals() });
         grids.push(grid);
     }
-    let states = states.into_iter().map(|f| f.into_iter().map(|((p, player), (n, s))| (p, n, player.map(|v| (v as f64 / 6.5536).round() / 1e4), short(s))).collect()).collect();
     let mut counts = Vec::new();
     grids.iter().for_each(|g| g.packed(&mut counts));
-    Ok(Tried { heat, field: gzip(&counts)?, probe: gzip(&told)?, states: States { map: super::map(), frames: states } })
+    Ok(Tried { heat, field: gzip(&counts)? })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `about` is exact below 16 and within a sixteenth above, and the page's
-    /// reading of it (`ui/v2/field.ts`) undoes it.
-    #[test]
-    fn about_is_near() {
-        let read = |c: u8| if c < 16 { u32::from(c) } else { u32::from(c & 7 | 8) << ((c >> 3) - 1) };
-        for v in (0..5000).chain([65_535, 65_536, 509_027, 1 << 30]) {
-            let got = read(about(v));
-            assert!(got.abs_diff(v) * 16 <= v && (v >= 16 || got == v), "{v} read as {got}");
-        }
-    }
 
     /// Room (1,0) at the arc gate's synthetic win, to its optimum: each layer
     /// is inside the one before, and the search's own run inside all.
@@ -456,8 +370,6 @@ mod tests {
             let p = pixel(path[f]);
             // (It starts below the screen.)
             assert!(p == SIDE * SIDE || (0..=f).any(|g| at(0, p, g) > 0) && at(1, p, f) >= at(2, p, f) && at(2, p, f) >= 1, "frame {f}: the run's pixel");
-            let told: u32 = t.states.frames[f].iter().map(|s| s.1).sum();
-            assert_eq!(u64::from(told), exact, "frame {f}: the states one by one");
         }
         assert_eq!(h.reached.iter().sum::<u64>(), h.levels[0].states);
     }
