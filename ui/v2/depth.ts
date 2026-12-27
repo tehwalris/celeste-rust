@@ -1,25 +1,19 @@
 // THE IN-DEPTH VIEW of a room: what the search tried, frame by frame and pixel
 // by pixel, on the room's plan (plan.ts); beside it what its numbers mean.
 
-import { loadHeat, loadStates, type Category, type Heat, type Run, type States } from "./data.ts";
+import { loadHeat, type Category, type Heat, type Run } from "./data.ts";
 import { h, icon } from "./dom.ts";
-import { about, loadField, loadProbe, place, type Counts, type Field } from "./field.ts";
+import { loadField, type Field } from "./field.ts";
 import type { Picture } from "./picture.ts";
-import { Plan, RULED, ramp, ticks, type Point } from "./plan.ts";
+import { Plan, RULED, ramp, ticks } from "./plan.ts";
 import { routesOf, type Route, type Routes } from "./routes.ts";
-import { SIDE } from "./screen.ts";
 import { list, merged, n, percent, depth as text } from "./text.ts";
 
 /** The layers, by their place. */
 const [REACHED, ABSTRACT, EXACT, RUNS] = [0, 1, 2, 3];
 const ALL = [REACHED, ABSTRACT, EXACT, RUNS];
-/** The fields told of those that tell states apart; a pixel's states told one by
- *  one, at most. */
+/** The fields told of those that tell states apart. */
 const FIELDS = 6;
-const TOLD = 2;
-
-/** A tap finds a pixel this near, the nearest first. */
-const NEAR = Array.from({ length: 81 }, (_, i): Point => [(i % 9) - 4, Math.floor(i / 9) - 4]).sort((a, b) => Math.hypot(...a) - Math.hypot(...b));
 
 /** What it wants of the room's page. */
 export interface Page {
@@ -38,7 +32,7 @@ export interface Page {
 
 export class Depth {
   readonly plan = new Plan();
-  /** The layers' tabs and a pixel's numbers; their colours and the words. */
+  /** The layers' tabs; their colours and the words. */
   readonly head: HTMLElement;
   readonly foot: HTMLElement;
   private readonly page: Page;
@@ -47,23 +41,15 @@ export class Depth {
   private total!: number[];
   private field!: Field;
   private found: Routes | null = null;
-  private states!: States;
-  /** What the states reached are (`loadProbe`), once a pixel is asked about. */
-  private probe: Uint8Array[] | null = null;
-  private asked = false;
   private loaded: Promise<void> | null = null;
-  /** The pixel tapped (a pointer over another marks that). */
-  private pinned: Point | null = null;
-  /** The frame shown, from the room's load, and where its player is. */
+  /** The frame shown, from the room's load. */
   private f = 0;
-  private player: Point = [0, 0];
   private readonly tabs = ALL.map((i) => h(`button.tab.t${i}`, { click: () => this.show([i]) }, h("span", {}, text.layers[i]), h("b")));
   private readonly all = h("button.tag", { click: () => this.show(this.plan.layers.length > 1 ? [REACHED] : ALL) }, text.all);
   private readonly only = h("button.tag", { click: () => this.setOnly(!this.plan.only) }, text.only);
   private readonly scale = h("div.scale");
-  private readonly reading = h("div.reading");
   private readonly words = h("div.lines");
-  private readonly roll = h("button.small", { click: () => this.another() });
+  private readonly roll = h("button.small", { click: () => this.another() }, icon("dice"), text.roll);
   private readonly home = h("button.small", { click: () => this.page.play(this.page.ours) }, text.home);
   private readonly actions = h("div.actions", {}, this.roll, this.home);
 
@@ -72,36 +58,16 @@ export class Depth {
     const { canvas } = this.plan;
     canvas.role = "img";
     canvas.ariaLabel = text.picture;
-    this.head = h("div.head", {}, h("div.tabs", {}, ...this.tabs), this.reading);
+    this.head = h("div.head", {}, h("div.tabs", {}, ...this.tabs));
     this.foot = h("div.foot", {}, h("div.row.colours", {}, this.scale, h("div.choices", {}, this.only, this.all)), this.words, this.actions, h("a.more", { href: "#search" }, text.more), h("p.keyboard", {}, text.keys));
-    const point = (at: Point | null) => {
-      this.plan.mark = at;
-      if (at) void this.ask();
-      this.page.redraw();
-    };
-    canvas.addEventListener("pointermove", (e) => e.pointerType === "mouse" && point(this.plan.pick(e) ?? this.pinned));
-    canvas.addEventListener("pointerleave", () => point(this.pinned));
-    canvas.addEventListener("click", (e) => {
-      const at = this.near(this.plan.pick(e as PointerEvent));
-      this.pinned = at && this.pinned && at.every((v, i) => v === this.pinned![i]) ? null : at;
-      point(this.pinned);
-    });
-  }
-
-  /** The pixel nearest to one that was tapped that has anything on it, if any
-   *  near has. */
-  private near(tapped: Point | null): Point | null {
-    const { counts } = this.field.layers[this.plan.layers[0]];
-    const some = ([x, y]: Point) => x >= 0 && y >= 0 && x < SIDE && y < SIDE && counts[(y * SIDE + x) * this.field.frames + this.at] > 0;
-    return tapped && (NEAR.map(([x, y]): Point => [tapped[0] + x, tapped[1] + y]).find(some) ?? tapped);
   }
 
   /** All it shows first; a failed load may be tried again. */
   load(): Promise<void> {
     const { c, level, ours, routes } = this.page;
-    return (this.loaded ??= Promise.all([loadHeat(c, level), loadStates(c, level), routes ? routesOf(c, level, ours.frames) : null])
-      .then(async ([heat, states, found]) => {
-        [this.heat, this.states, this.found] = [heat, states, found];
+    return (this.loaded ??= Promise.all([loadHeat(c, level), routes ? routesOf(c, level, ours.frames) : null])
+      .then(async ([heat, found]) => {
+        [this.heat, this.found] = [heat, found];
         let sum = 0;
         this.total = heat.reached.map((v) => (sum += v));
         this.field = await loadField(c, level, heat.frames, found?.runs ?? []);
@@ -110,19 +76,6 @@ export class Depth {
         this.loaded = null;
         throw e;
       }));
-  }
-
-  /** What the states of a pixel are. */
-  private async ask() {
-    if (this.asked) return;
-    this.asked = true;
-    const { c, level } = this.page;
-    try {
-      this.probe = await loadProbe(c, level, this.field.frames);
-      this.page.redraw();
-    } catch {
-      this.asked = false;
-    }
   }
 
   show(layers: number[]) {
@@ -159,7 +112,6 @@ export class Depth {
   /** Frame `f` of `picture`, from the room's load. */
   draw(picture: Picture, f: number) {
     this.f = Math.min(f, picture.path.length - 1);
-    this.player = place(this.field, picture.path, this.f)!;
     this.plan.draw(picture, f, this.field, text.layers);
     this.tell();
   }
@@ -167,12 +119,6 @@ export class Depth {
   /** The search's frame that is shown. */
   private get at() {
     return Math.min(this.f + 1, this.field.frames - 1);
-  }
-
-  /** A layer's count at the pixel marked, or the player's. */
-  private here(counts: Counts | Uint8Array): number {
-    const [x, y] = this.plan.mark ?? this.player;
-    return counts[(y * SIDE + x) * this.field.frames + this.at];
   }
 
   private tell() {
@@ -185,9 +131,6 @@ export class Depth {
     this.words.replaceChildren(...this.lines(layer, numbers).map((l) => h("p", {}, l)));
     this.actions.hidden = layer !== RUNS || !found;
     this.home.hidden = page.run() === page.ours;
-    const here = this.plan.mark ? this.through().length : 0;
-    this.roll.replaceChildren(icon("dice"), here ? text.rollHere(here) : text.roll);
-    this.read();
   }
 
   private lines(layer: number, [total, here]: number[]): string[] {
@@ -233,35 +176,9 @@ export class Depth {
     ];
   }
 
-  /** The pixel's numbers. */
-  private read() {
-    const [x, y] = this.plan.mark ?? this.player;
-    const [reached, abstract, exact, runs] = this.field.layers.map((l) => this.here(l.counts));
-    const states = this.states.frames[this.at].filter((s) => s[0] === y * SIDE + x);
-    const told = states.slice(0, states.length > TOLD ? TOLD - 1 : TOLD);
-    const cell = (i: number, what: string) => h(`div.t${i}`, {}, text.layers[i], h("span", {}, what));
-    this.reading.replaceChildren(
-      // (The player's x and y are its sprite's corner.)
-      h("p", {}, h("b", {}, text.pixel(x - 4, y - 4)), this.plan.mark ? "" : text.hint),
-      cell(REACHED, text.pixelReached(reached, this.here(this.field.fresh), this.probe && about(this.here(this.probe[1])), this.probe && this.here(this.probe[0]) / 16)),
-      cell(ABSTRACT, n(abstract)),
-      cell(EXACT, text.pixelExact(exact, this.field.first && this.here(this.field.first), this.heat.levels[0].spec)),
-      ...(this.found ? [cell(RUNS, text.pixelRuns(runs, this.through([x, y]).length))] : []),
-      ...told.map(([, many, [x, y, djump, dash, grace], share]) => h("p.state", {}, text.state(many, x, y, djump, dash, grace, share))),
-      ...(states.length > told.length ? [h("p.state", {}, text.moreStates(states.length - told.length))] : []),
-    );
-  }
-
-  /** The runs through a pixel, on any frame (none: all). */
-  private through(mark: Point | null = this.plan.mark): Route[] {
-    const runs = this.found?.runs ?? [];
-    return mark ? runs.filter((r) => r.path.some((p) => p && p[0] === mark[0] && p[1] === mark[1])) : runs;
-  }
-
-  /** One of the runs through the pixel marked plays, another than now. */
+  /** One of the runs plays, another than now. */
   private another() {
-    const some = this.through();
-    const all = some.length ? some : this.found!.runs;
+    const all = this.found!.runs;
     const pool = all.length > 1 ? all.filter((r) => r !== this.page.run()) : all;
     this.page.play(pool[Math.floor(Math.random() * pool.length)]);
   }

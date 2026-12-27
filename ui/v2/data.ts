@@ -36,12 +36,6 @@ export interface Heat {
   merged: string[];
 }
 
-/** The exact states (src/site/heat.rs `States`): per frame the pixel, how many
- *  are alike, the player's speed, dashes and timers, the share that wins. */
-export interface States {
-  frames: [number, number, [number, number, number, number, number], number][][];
-}
-
 /** A run in the index: its frames, the database's, whether what the search
  *  tried is there, how many other runs as fast are, the draw calls of its
  *  first frame. */
@@ -83,7 +77,6 @@ export async function loadSite(): Promise<Site> {
 export const loadReplay = (c: Category, level: number) => load<Replay>(`${c}/${level}.json`);
 export const loadRoutes = (c: Category, level: number) => load<{ ways: string | null; scenes: string[]; runs: { tas: string; player: string; scenes: number[] }[] }>(`${c}/${level}.routes.json`);
 export const loadHeat = (c: Category, level: number) => load<Heat>(`${c}/${level}.heat.json`);
-export const loadStates = (c: Category, level: number) => load<States>(`${c}/${level}.states.json`);
 
 export const LEVELS = Array.from({ length: 31 }, (_, i) => i + 1);
 

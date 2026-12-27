@@ -168,25 +168,8 @@ export const depth = {
   runsPixels: (f: number, pixels: number, of: number) => `On ${s(pixels, "pixel")} at frame ${f}, of the exact layer's ${n(of)}.`,
   noRuns: "No runs are sampled for this room.",
   roll: "Play one",
-  rollHere: (runs: number) => `Play one through here (${n(runs)})`,
   home: "Back to our run",
   playing: (i: number, of: number) => `Run ${n(i)} of ${n(of)} plays.`,
-
-  // A pixel's numbers.
-  /** After the run's own pixel, where no other is picked. */
-  hint: ", the run (pick a pixel for another)",
-  /** The player's x and y. */
-  pixel: (x: number, y: number) => `x ${x}, y ${y}`,
-  /** `speeds`: about how many they have; `dash`: how many of them have a dash
-   *  left, 0 to 1 (null: not loaded). */
-  pixelReached: (total: number, fresh: number, speeds: number | null, dash: number | null) => `${n(total)} (${n(fresh)} new)${speeds === null || dash === null || !total ? "" : `, ${speeds < 16 ? "" : "~"}${s(speeds, "speed")}, ${dash <= 0 ? "no dash left" : dash >= 1 ? "a dash left" : `${Math.round(100 * dash)}% with dash`}`}`,
-  /** `first`: how many at the first level, `spec`, where there are several. */
-  pixelExact: (exact: number, first: number | null, spec: string) => `${n(exact)}${first ? `; ${n(first)} at ${spec}` : ""}`,
-  /** One of them (`many`: alike): its speed, dashes left, timers, and the share
-   *  of the pixel's remainders that wins. */
-  state: (many: number, x: number, y: number, djump: number, dashTime: number, grace: number, share: number) => `${many > 1 ? `${many} × ` : ""}spd ${Number(x.toFixed(2))}, ${Number(y.toFixed(2))}; djump ${djump}${dashTime ? `; dash_time ${dashTime}` : ""}${grace ? `; grace ${grace}` : ""}; wins from ${percent(share)}`,
-  moreStates: (more: number) => `and ${n(more)} more`,
-  pixelRuns: (now: number, ever: number) => `${n(now)} now, ${n(ever)} ever`,
 };
 
 // ---------------------------------------------------------------------------

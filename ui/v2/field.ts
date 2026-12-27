@@ -68,7 +68,7 @@ type Path = ([number, number] | null)[];
 /** The pixel of a run on frame `f` of its replay: `path`'s, but where the
  *  screen is frozen. It then shows where the player was before; the exact layer,
  *  which every run is in, tells. */
-export function place({ frames, layers }: Field, path: Path, f: number): [number, number] | null {
+function place({ frames, layers }: Field, path: Path, f: number): [number, number] | null {
   const [at, was] = [path[f], path[f - 1]];
   if (!at || !was || at[0] !== was[0] || at[1] !== was[1]) return at;
   return path.slice(f, f + 4).find((p) => p && layers[2].counts[(p[1] * SIDE + p[0]) * frames + f + 1]) ?? at;
@@ -89,15 +89,3 @@ export async function loadField(c: Category, level: number, exit: number, routes
   field.layers.push(layer(runs, frames));
   return field;
 }
-
-/** What the states reached so far are: how many sixteenths of them have a dash
- *  left, about how many speeds they have. */
-export async function loadProbe(c: Category, level: number, frames: number): Promise<Uint8Array[]> {
-  const raw = await gunzip(`${c}/${level}.probe.gz`);
-  // (Each the difference from the frame before's.)
-  for (let at = 0; at < raw.length; at++) if (at % frames) raw[at] += raw[at - 1];
-  return [raw.subarray(0, CELLS * frames), raw.subarray(CELLS * frames)];
-}
-
-/** About how many: below 16 exactly, from there on four binary digits. */
-export const about = (code: number) => (code < 16 ? code : ((code & 7) | 8) << ((code >> 3) - 1));

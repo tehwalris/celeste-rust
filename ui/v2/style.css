@@ -95,14 +95,14 @@ b { font-variant-numeric: tabular-nums; }
 /* In depth: the page goes gray, and the plan has its only colour. */
 .where, .step, .head, .foot, .chart, .home.run { display: none; }
 .board { position: relative; }
-.plan { position: absolute; z-index: 2; top: 0; opacity: 0; pointer-events: none; cursor: crosshair; touch-action: pan-y; image-rendering: pixelated; }
+.plan { position: absolute; z-index: 2; top: 0; opacity: 0; pointer-events: none; image-rendering: pixelated; }
 .deep { --layer0: #3b9bff; --layer1: #ffb520; --layer2: #ff5560; --layer3: #35d08f; --ink: #c9c9ce; --card: #232327; --type: #c9c9ce; color: var(--ink); min-height: 100dvh; }
 .deep .where { display: block; font-weight: 600; }
 .deep .home { display: none; }
 .deep .home.run { display: flex; }
 .deep .card { aspect-ratio: auto; height: var(--plan); }
 .deep .card.laid { visibility: hidden; }
-.deep .card.laid ~ .plan { opacity: 1; pointer-events: auto; transition: opacity 0.15s; }
+.deep .card.laid ~ .plan { opacity: 1; transition: opacity 0.15s; }
 .deep .peak, .deep .stage::after { display: none; }
 .deep .head, .deep .foot { display: grid; gap: 8px; }
 .lines { display: grid; gap: 10px; }
@@ -125,11 +125,6 @@ b { font-variant-numeric: tabular-nums; }
 .deep .tag { padding: 7px 9px 6px; font-size: 14px; border-color: #55555c; }
 .deep .tag[aria-pressed="true"] { background: #47474e; color: #fff; }
 .deep .desk { gap: 10px; }
-.reading { display: flex; flex-wrap: wrap; align-content: start; gap: 2px 18px; height: 9.3em; padding: 8px 12px; overflow: hidden; background: #232327; font-size: 15px; line-height: 1.33; font-variant-numeric: tabular-nums; }
-.reading p, .reading .t0 { flex-basis: 100%; }
-.reading div::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 6px; background: var(--c); }
-.reading span { margin-left: 6px; color: #fff; }
-.reading .state { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lines { font-size: 16px; line-height: 1.4; max-width: 62ch; }
 .keyboard { display: none; opacity: 0.7; font-size: 14px; }
 .deep .post { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; }

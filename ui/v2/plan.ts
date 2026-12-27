@@ -7,7 +7,6 @@ import type { Picture } from "./picture.ts";
 import { SIDE } from "./screen.ts";
 
 type Rgb = readonly number[];
-export type Point = [number, number];
 
 const rgb = (hex: string): Rgb => [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
 const mix = (a: Rgb, b: Rgb, k: number): Rgb => a.map((v, i) => v + (b[i] - v) * k);
@@ -77,8 +76,6 @@ export class Plan {
   readonly canvas = h("canvas.plan");
   /** The layers shown, the first its upper left. */
   layers = [0];
-  /** The pixel marked. */
-  mark: Point | null = null;
   /** Nothing but the frame's own. */
   only = false;
   private readonly small = h("canvas", { width: SIDE, height: SIDE });
@@ -96,13 +93,6 @@ export class Plan {
     this.canvas.width = this.canvas.height = size;
     Object.assign(this.canvas.style, { width: `${size / d}px`, left: `${Math.round((wide * d - size) / 2) / d}px` });
     return size / d / wide;
-  }
-
-  /** The room's pixel under the pointer. */
-  pick(e: PointerEvent): Point | null {
-    const r = this.canvas.getBoundingClientRect();
-    const at = [e.clientX - r.left, e.clientY - r.top].map((v) => Math.floor((((v / r.width) * this.canvas.width) % (SIDE * this.k + this.gap)) / this.k)) as Point;
-    return at.every((v) => v >= 0 && v < SIDE) ? at : null;
   }
 
   /** Frame `f` of `picture`, from the room's load, and what of `field`. */
@@ -129,14 +119,6 @@ export class Plan {
       [ctx.lineWidth, ctx.strokeStyle] = [Math.max(1, Math.round(d)), OUTLINE];
       ctx.stroke(around);
       ctx.setTransform(1, 0, 0, 1, 0, 0);
-      if (this.mark) {
-        // Around the pixel, a ring that shows on any colour.
-        const [u, v] = [x + this.mark[0] * this.k, y + this.mark[1] * this.k];
-        for (const [wide, c] of [[3 * d, "#000"], [1.5 * d, "#fff"]] as const) {
-          [ctx.lineWidth, ctx.strokeStyle] = [wide, c];
-          ctx.strokeRect(u - 1.5 * d, v - 1.5 * d, this.k + 3 * d, this.k + 3 * d);
-        }
-      }
       if (this.layers.length > 1) {
         [ctx.font, ctx.fillStyle, ctx.textBaseline] = [`600 ${13 * d}px Jost, sans-serif`, "#fff", "top"];
         [ctx.shadowColor, ctx.shadowBlur] = ["#000", 4 * d];
