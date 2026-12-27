@@ -19,21 +19,14 @@ export interface Replay {
   record: Run | null;
 }
 
-/** What the search tried (src/site/heat.rs `Heat`), per frame from the room's
- *  load: the states first reached, the abstract ones, those of them with a
- *  remainder that wins; per level of the search the exact ones. */
+/** What the search tried (src/site/heat.rs `Heat`, of which the page reads
+ *  this), per frame from the room's load: the states first reached, the
+ *  abstract ones; per level of the search the exact ones. */
 export interface Heat {
   frames: number;
-  seconds: number;
-  level_minus_one: boolean;
-  edges: number;
   reached: number[];
   abstractly: number[];
-  some: number[];
-  levels: { spec: string; states: number; first: number | null; bound: number | null; exact: number[] }[];
-  share: ([number, number] | null)[];
-  fields: [string, number][];
-  merged: string[];
+  levels: { spec: string; exact: number[] }[];
 }
 
 /** A run in the index: its frames, the database's, whether what the search
@@ -75,7 +68,7 @@ export async function loadSite(): Promise<Site> {
 }
 
 export const loadReplay = (c: Category, level: number) => load<Replay>(`${c}/${level}.json`);
-export const loadRoutes = (c: Category, level: number) => load<{ ways: string | null; scenes: string[]; runs: { tas: string; player: string; scenes: number[] }[] }>(`${c}/${level}.routes.json`);
+export const loadRoutes = (c: Category, level: number) => load<{ scenes: string[]; runs: { tas: string; player: string; scenes: number[] }[] }>(`${c}/${level}.routes.json`);
 export const loadHeat = (c: Category, level: number) => load<Heat>(`${c}/${level}.heat.json`);
 
 export const LEVELS = Array.from({ length: 31 }, (_, i) => i + 1);

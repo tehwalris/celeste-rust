@@ -2,13 +2,11 @@
 // number or a name the page fills in. `npm run build:v2` says if one is broken.
 
 /** 1234567 as "1,234,567". */
-export const n = (v: number | bigint) => v.toLocaleString("en");
+const n = (v: number) => v.toLocaleString("en");
 /** 1 as "1 frame", 2 as "2 frames". */
 const s = (v: number, one: string) => `${n(v)} ${one}${v === 1 ? "" : "s"}`;
 /** A list in words: "a, b and c". */
-export const list = (v: string[]) => (v.length > 1 ? `${v.slice(0, -1).join(", ")} and ${v.at(-1)}` : (v[0] ?? ""));
-/** 0.0391 as "3.9%". */
-export const percent = (v: number) => `${v >= 0.0995 ? Math.round(100 * v) : Number((100 * v).toPrecision(2))}%`;
+const list = (v: string[]) => (v.length > 1 ? `${v.slice(0, -1).join(", ")} and ${v.at(-1)}` : (v[0] ?? ""));
 
 // ---------------------------------------------------------------------------
 // Every page
@@ -87,20 +85,6 @@ export const room = {
 // ---------------------------------------------------------------------------
 // The in-depth view ("Advanced view")
 
-/** What a level of the search merges, by the search's own name for it, in the
- *  order it is told. */
-export const merged: Record<string, string> = {
-  "player remainder": "the sub-pixel remainder",
-  "held buttons": "the buttons' memory (what was held, the jump buffer)",
-  "strawberry bob": "the strawberry's bob",
-  "fly fruit": "the winged strawberry's flight",
-  "spring phase": "the springs' state",
-  "balloon phase": "the balloons' bob",
-  "balloon countdown": "the balloons' timers",
-  "near fall floor": "the crumbling blocks' state",
-  "fall floor countdown": "the crumbling blocks' timers",
-};
-
 export const depth = {
   /** The picture, to who cannot see it. */
   picture: "The room, and on each of its pixels how many states the search has there",
@@ -112,64 +96,19 @@ export const depth = {
   only: "This frame only",
   previous: "The frame before",
   following: "The next frame",
-  /** On a keyboard. */
-  keys: "← → a frame, with shift ten · space plays · 1 to 4 a layer · G all four · F this frame only · Esc leaves",
-  more: "The search in detail",
   /** Under the picture, the colours: how many. */
   scale: ["states a pixel, by this frame", "states a pixel", "states a pixel", "sampled runs a pixel"],
   scaleOnly: "states a pixel, new this frame",
   /** On the exact layer, what is not: the level rules it out, or the remainder. */
   byRemainder: "ruled out by the remainder",
   byLevel: (levels: string[]) => `ruled out at level ${list(levels)}`,
+  /** Under the chart, what its lines are: the thick blue, the thin blue, the
+   *  yellow, the red; `layers`: the layers' names. */
+  legend: (layers: readonly string[]) => [layers[0], "Thin: new this frame", layers[1], layers[2]],
 
-  // The lines under each layer. The numbers come written out ("1,234"); frames
-  // are the run's, as its clock counts them.
-
-  // Reached.
-  /** "1 state", "1,234 states": the `states` below. */
-  states: (v: number) => s(v, "state"),
-  /** `fresh` of them new; `times` as many as were new on the frame before. */
-  reached: (f: number, states: string, fresh: string, times: string) => `${states} by frame ${f}; ${fresh} new, ×${times} the frame before's.`,
-  reachedFirst: (f: number, states: string) => `${states} by frame ${f}.`,
-  reachedAll: (states: string, level: string, transitions: string, seconds: string) => `${states} in all at level ${level}, and ${transitions} transitions. The whole search took ${seconds} s.`,
-  /** The fields that tell states apart, and how many values each takes. */
-  apart: (fields: string) => `Told apart by pixel, ${fields}.`,
-  field: (name: string, values: string) => `${name} (${values})`,
-  fieldFirst: (name: string, values: string) => `${name} (${values} values)`,
-  fieldsMore: (more: number) => s(more, "more field"),
-  merged: (what: string) => `Merged: ${what}.`,
-  notFollowed: (optimum: number) => `Not followed: what level −1 proves too far from the exit for frame ${optimum}.`,
-
-  // Abstract.
-  abstract: (f: number, states: string, optimum: number) => `${states} at frame ${f} on some chain of transitions from the start to the exit by frame ${optimum}, each taken with whatever remainder it needs.`,
-  abstractMost: (number: string, f: number) => `At most ${number}, at frame ${f}.`,
-  /** The frame the forward first gets out on; the bounds, one after the other. */
-  bounds: (first: number, bounds: string, optimum: number) => `The forward first gets out at frame ${first}. Lower bound with the remainder exact: ${bounds}. Optimum: ${optimum}.`,
-  bound: (frame: number, level: string, states: string) => `${frame} at level ${level} (${states})`,
-
-  // Exact.
-  exact: (f: number, left: string, number: string) => `${left} of the ${number} left at frame ${f}.`,
-  /** Where the search has several levels: how many states the later ones have. */
-  exactFiner: (left: string) => `With less merged: ${left}.`,
-  exactLevel: (left: string, level: string) => `${left} at level ${level}`,
-  /** Why the others are not. */
-  exactNever: (number: string) => `From ${number} no remainder wins: a transition is taken only by the remainders in some rectangle of the pixel, and along every chain to the exit those rectangles miss each other.`,
-  exactElsewhere: (number: string) => `From ${number} some remainder wins, but none that the start's (0, 0) can have become by then.`,
-  /** `share`: "3.9%", or "1.2% to 40%". */
-  exactShare: (share: string) => `What is left wins from ${share} of its pixel's remainders.`,
-  to: (least: string, most: string) => `${least} to ${most}`,
-
-  // Runs.
-  runsOne: (optimum: number) => `Exactly one run takes ${optimum} frames.`,
-  runsAll: (optimum: number, runs: string) => `Exactly ${runs} runs take ${optimum} frames, told apart by the player's pixel on each. All were replayed on a real PICO-8.`,
-  runsSome: (optimum: number, runs: string, sampled: string) => `Exactly ${runs} runs take ${optimum} frames, told apart by the player's pixel on each. These ${sampled} were picked to cover as many places as they can, and replayed on a real PICO-8.`,
-  runsMany: (optimum: number, sampled: string) => `${sampled} runs of ${optimum} frames, picked to cover as many places as they can, each replayed on a real PICO-8. How many there are in all was not counted.`,
-  /** On how many pixels they are now, of the exact layer's. */
-  runsPixels: (f: number, pixels: number, of: number) => `On ${s(pixels, "pixel")} at frame ${f}, of the exact layer's ${n(of)}.`,
-  noRuns: "No runs are sampled for this room.",
+  // Fully concrete.
   roll: "Play one",
   home: "Back to our run",
-  playing: (i: number, of: number) => `Run ${n(i)} of ${n(of)} plays.`,
 };
 
 // ---------------------------------------------------------------------------

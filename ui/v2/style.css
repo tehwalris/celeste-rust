@@ -105,7 +105,9 @@ b { font-variant-numeric: tabular-nums; }
 .deep .card.laid ~ .plan { opacity: 1; transition: opacity 0.15s; }
 .deep .peak, .deep .stage::after { display: none; }
 .deep .head, .deep .foot { display: grid; gap: 8px; }
-.lines { display: grid; gap: 10px; }
+.legend { list-style: none; padding: 0 0 2px 40px; display: grid; grid-template-columns: repeat(2, max-content); gap: 2px 20px; font-size: 13px; line-height: 1.3; }
+.legend li { display: flex; align-items: center; gap: 7px; }
+.legend li::before { content: ""; flex: none; width: 18px; height: var(--w); background: var(--c); }
 .tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
 .tab { display: grid; padding: 6px 8px; border-top: 4px solid var(--c); background: #232327; text-align: left; font-size: 14px; line-height: 1.3; }
 .tab b { font-weight: 600; font-size: 17px; }
@@ -125,8 +127,6 @@ b { font-variant-numeric: tabular-nums; }
 .deep .tag { padding: 7px 9px 6px; font-size: 14px; border-color: #55555c; }
 .deep .tag[aria-pressed="true"] { background: #47474e; color: #fff; }
 .deep .desk { gap: 10px; }
-.lines { font-size: 16px; line-height: 1.4; max-width: 62ch; }
-.keyboard { display: none; opacity: 0.7; font-size: 14px; }
 .deep .post { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; }
 .deep .meter { display: contents; }
 .deep .row { margin: 0; align-items: center; }
@@ -152,7 +152,6 @@ b { font-variant-numeric: tabular-nums; }
 .action { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1.5px solid currentColor; text-decoration: none; font-weight: 600; font-size: 15px; line-height: 1.15; text-align: left; }
 .action svg { flex: none; width: 20px; height: 20px; }
 .video video { width: 100%; max-height: 70vh; margin-bottom: 10px; background: #000; }
-.more { font-size: 14px; line-height: 1.25; }
 
 /* The search in detail. */
 .detail { max-width: 720px; margin: 12px auto 40px; padding: 28px max(22px, 4vw) 36px; background: var(--grain), var(--card); color: var(--type); box-shadow: 0 10px 18px rgb(0 0 0 / 0.28); }
@@ -173,5 +172,4 @@ b { font-variant-numeric: tabular-nums; }
   .deep .room { max-width: 1400px; grid-template-columns: minmax(0, 1fr) minmax(360px, 440px); }
   .deep .stage { width: 100%; }
   .deep .bar { max-width: 1400px; }
-  .deep .keyboard { display: block; }
 }

@@ -6,14 +6,18 @@ import { h, icon } from "./dom.ts";
 import { loadField, type Field } from "./field.ts";
 import type { Picture } from "./picture.ts";
 import { Plan, RULED, ramp, ticks } from "./plan.ts";
-import { routesOf, type Route, type Routes } from "./routes.ts";
-import { list, merged, n, percent, depth as text } from "./text.ts";
+import { routesOf, type Routes } from "./routes.ts";
+import { depth as text } from "./text.ts";
 
 /** The layers, by their place. */
 const [REACHED, ABSTRACT, EXACT, RUNS] = [0, 1, 2, 3];
 const ALL = [REACHED, ABSTRACT, EXACT, RUNS];
-/** The fields told of those that tell states apart. */
-const FIELDS = 6;
+/** The chart's lines, in the order they are drawn: the states new on each frame,
+ *  reached so far, abstract, exact; in their layers' colours, the first thin. */
+const LINES = [REACHED, REACHED, ABSTRACT, EXACT];
+const WIDE = [1, 2, 2, 2];
+/** Its legend: the lines in the order they are told. */
+const TOLD = [1, 0, 2, 3];
 
 /** What it wants of the room's page. */
 export interface Page {
@@ -32,7 +36,7 @@ export interface Page {
 
 export class Depth {
   readonly plan = new Plan();
-  /** The layers' tabs; their colours and the words. */
+  /** The layers' tabs; the chart's legend and the colours. */
   readonly head: HTMLElement;
   readonly foot: HTMLElement;
   private readonly page: Page;
@@ -48,7 +52,6 @@ export class Depth {
   private readonly all = h("button.tag", { click: () => this.show(this.plan.layers.length > 1 ? [REACHED] : ALL) }, text.all);
   private readonly only = h("button.tag", { click: () => this.setOnly(!this.plan.only) }, text.only);
   private readonly scale = h("div.scale");
-  private readonly words = h("div.lines");
   private readonly roll = h("button.small", { click: () => this.another() }, icon("dice"), text.roll);
   private readonly home = h("button.small", { click: () => this.page.play(this.page.ours) }, text.home);
   private readonly actions = h("div.actions", {}, this.roll, this.home);
@@ -59,7 +62,9 @@ export class Depth {
     canvas.role = "img";
     canvas.ariaLabel = text.picture;
     this.head = h("div.head", {}, h("div.tabs", {}, ...this.tabs));
-    this.foot = h("div.foot", {}, h("div.row.colours", {}, this.scale, h("div.choices", {}, this.only, this.all)), this.words, this.actions, h("a.more", { href: "#search" }, text.more), h("p.keyboard", {}, text.keys));
+    const told = text.legend(text.layers);
+    const legend = h("ul.legend", {}, ...TOLD.map((i, k) => h("li", { style: `--c:var(--layer${LINES[i]});--w:${WIDE[i]}px` }, told[k])));
+    this.foot = h("div.foot", {}, legend, h("div.row.colours", {}, this.scale, h("div.choices", {}, this.only, this.all)), this.actions);
   }
 
   /** All it shows first; a failed load may be tried again. */
@@ -123,57 +128,10 @@ export class Depth {
 
   private tell() {
     const { heat, at, found, page } = this;
-    const last = heat.levels.at(-1)!;
-    const numbers = [this.total[at], heat.abstractly[at], last.exact[at], found?.runs.length ?? 0];
+    const numbers = [this.total[at], heat.abstractly[at], heat.levels.at(-1)!.exact[at], found?.runs.length ?? 0];
     this.tabs.forEach((t, i) => (t.lastElementChild!.textContent = new Intl.NumberFormat("en", { notation: "compact", maximumSignificantDigits: 3 }).format(numbers[i])));
-    // The words, of the first layer shown.
-    const layer = this.plan.layers[0];
-    this.words.replaceChildren(...this.lines(layer, numbers).map((l) => h("p", {}, l)));
-    this.actions.hidden = layer !== RUNS || !found;
+    this.actions.hidden = this.plan.layers[0] !== RUNS || !found;
     this.home.hidden = page.run() === page.ours;
-  }
-
-  private lines(layer: number, [total, here]: number[]): string[] {
-    const { heat, at, found, page } = this;
-    const [first, ...finer] = heat.levels;
-    /** The search's frames as the clock counts them. */
-    const clock = (f: number | null) => Math.max(0, Math.min(page.ours.frames, (f ?? 0) - 1 - page.start));
-    const [f, optimum] = [clock(at), page.ours.frames];
-    if (layer === REACHED) {
-      const [fresh, before] = [heat.reached[at], heat.reached[at - 1]];
-      const told = heat.fields.slice(0, FIELDS).map(([name, v], i) => (i ? text.field : text.fieldFirst)(name, n(v)));
-      const more = heat.fields.length - told.length;
-      return [
-        before > 1 ? text.reached(f, text.states(total), n(fresh), (fresh / before).toFixed(2)) : text.reachedFirst(f, text.states(total)),
-        text.reachedAll(text.states(this.total.at(-1)!), first.spec, n(heat.edges), heat.seconds < 10 ? heat.seconds.toFixed(1) : heat.seconds.toFixed(0)),
-        text.apart(list(more > 0 ? [...told, text.fieldsMore(more)] : told)),
-        text.merged(list(Object.keys(merged).filter((m) => heat.merged.includes(m)).map((m) => merged[m]))),
-        ...(heat.level_minus_one ? [text.notFollowed(optimum)] : []),
-      ];
-    }
-    if (layer === ABSTRACT) {
-      const most = Math.max(...heat.abstractly);
-      return [text.abstract(f, text.states(here), optimum), text.abstractMost(n(most), clock(heat.abstractly.indexOf(most))), text.bounds(clock(first.first), list(heat.levels.map((l) => text.bound(clock(l.bound), l.spec, text.states(l.states)))), optimum)];
-    }
-    if (layer === EXACT) {
-      const [some, left, share] = [heat.some[at], first.exact[at], heat.share[at]?.map(percent)];
-      return [
-        text.exact(f, n(left), n(here)),
-        ...(finer.length ? [text.exactFiner(list(finer.map((l) => text.exactLevel(n(l.exact[at]), l.spec))))] : []),
-        ...(here > some ? [text.exactNever(n(here - some))] : []),
-        ...(some > left ? [text.exactElsewhere(n(some - left))] : []),
-        ...(share ? [text.exactShare(share[0] === share[1] ? share[0] : text.to(share[0], share[1]))] : []),
-      ];
-    }
-    if (!found) return [text.noRuns];
-    const { runs, ways } = found;
-    const pixels = (i: number) => this.field.layers[i].ever.reduce((a, _, p) => a + Number(this.field.layers[i].counts[p * this.field.frames + at] > 0), 0);
-    const i = runs.indexOf(page.run() as Route);
-    return [
-      ways === null ? text.runsMany(optimum, n(runs.length)) : ways === "1" ? text.runsOne(optimum) : Number(ways) <= runs.length ? text.runsAll(optimum, n(runs.length)) : text.runsSome(optimum, n(BigInt(ways)), n(runs.length)),
-      text.runsPixels(f, pixels(RUNS), pixels(EXACT)),
-      ...(i < 0 ? [] : [text.playing(i + 1, runs.length)]),
-    ];
   }
 
   /** One of the runs plays, another than now. */
@@ -198,10 +156,8 @@ export class Depth {
       ctx.fillText(ticks(10 ** top).find((t) => Math.abs(t.at * top - i) < 0.01)?.name ?? String(10 ** i), 2, y(10 ** i) - 2);
     }
     ctx.globalAlpha = 1;
-    const lines = [heat.reached, this.total, heat.abstractly, heat.levels.at(-1)!.exact];
-    lines.forEach((counts, i) => {
-      // (The new ones alone, thin.)
-      [ctx.lineWidth, ctx.strokeStyle] = [i ? 2 : 1, look.getPropertyValue(`--layer${Math.max(0, i - 1)}`)];
+    [heat.reached, this.total, heat.abstractly, heat.levels.at(-1)!.exact].forEach((counts, i) => {
+      [ctx.lineWidth, ctx.strokeStyle] = [WIDE[i], look.getPropertyValue(`--layer${LINES[i]}`)];
       ctx.beginPath();
       // (The search's frame 1 is the replay's first.)
       counts.forEach((v, f) => v && x(f - 1) >= 0 && ctx.lineTo(x(f - 1), y(v)));
