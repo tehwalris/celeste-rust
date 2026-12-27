@@ -10,6 +10,9 @@
 //!   default jank), the file loaded (Shift+W), clean-saved (U); Celia's
 //!   frame count.
 //!
+//! The summit has no exit: both drivers end its playback, and the clean save,
+//! on the frame its player touches the flag (the cart's own `flag.show`).
+//!
 //! A playback that DIES before the exit is a failure, whatever the tool
 //! saved afterwards (the drivers, `tools/{uct,celia}/driver.lua`). Each run
 //! copies the tool into a scratch game directory with its own LOVE save
@@ -98,8 +101,8 @@ pub struct Opts {
 pub struct Outcome {
     /// Played to the level's end, no death.
     pub finished: bool,
-    /// `finished, clean save` (UCT), `finished` (Celia), or `DID NOT FINISH
-    /// (why)`; no comma inside the why.
+    /// `finished, clean save` (UCT; `finished, at the flag` at the summit),
+    /// `finished` (Celia), or `DID NOT FINISH (why)`; no comma inside the why.
     pub status: String,
     /// UCT: the saved file's inputs; Celia: its frame count (0 unfinished).
     pub count: u32,
@@ -257,6 +260,9 @@ fn one(tool: Tool, o: &Opts, run: &Path, love: &Path, save: &Path, tas_dir: &Pat
                 format!("DID NOT FINISH ({})", died.replace(',', " ").replacen("DIED", "died", 1))
             } else if log.contains("Saved compressed") {
                 "finished, clean save".to_string()
+            } else if log.contains("[driver] FLAG at ") {
+                // (The summit: the driver saved where its player touched the flag.)
+                "finished, at the flag".to_string()
             } else {
                 "DID NOT FINISH (raw save only)".to_string()
             };

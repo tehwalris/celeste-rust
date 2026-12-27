@@ -35,19 +35,35 @@ struct Replay {
     map: String,
     /// The frames before the player's first: the clock is 0 at `start`.
     start: u32,
+    /// How the room ends (`Goal`).
+    goal: Goal,
     ours: Run,
     /// The community database's run.
     record: Option<Run>,
+    /// The count the database lists for its run (`tasdb::listed`; none at
+    /// the summit, which its tools cannot time), whatever `record` counts.
+    listed: Option<u64>,
     /// `ours`' screens, hashed (`draws::Frame`): the page's renderer is
     /// checked against them (`npm run check`).
     screens: Vec<String>,
+}
+
+/// How a room ends: its player leaves it (`exit`), or at the summit, which
+/// has no exit, touches the flag (`flag`). A run's last frame is the one
+/// before its exit (which draws the next room), or the flag's own.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Goal {
+    Exit,
+    Flag,
 }
 
 #[derive(Serialize)]
 struct Run {
     /// The TAS file, as the database takes it.
     tas: String,
-    /// Its length as the community counts it.
+    /// Its length as the community counts it: from its player's first frame
+    /// to the one it leaves the room during (at the summit: touches the flag).
     frames: u32,
     /// Per frame from the room's load its draw calls (`draws`); the record's
     /// are its player's alone, and none where it is `ours` or does not run.
@@ -73,7 +89,7 @@ struct Site {
 const LEVELS: i16 = 31;
 
 /// The file in real play (the category's boot chain): `screens`.
-fn play(cat: Cat, level: i16, tas: &str) -> Result<(u32, Vec<draws::Frame>)> {
+fn play(cat: Cat, level: i16, tas: &str) -> Result<Played> {
     let (seeds, inputs) = crate::concrete::parse_tas(tas)?;
     let mut r = pico8::Runner::new(None, None)?;
     r.draws = true;
@@ -81,17 +97,30 @@ fn play(cat: Cat, level: i16, tas: &str) -> Result<(u32, Vec<draws::Frame>)> {
     screens(cat, &lines, level as usize)
 }
 
-/// The last of a chain's `rooms` rooms: its frames before the player's first,
-/// its screens from the room's load to the exit (with the berry, in 100%).
-fn screens(cat: Cat, lines: &[String], rooms: usize) -> Result<(u32, Vec<draws::Frame>)> {
+/// A run's room as a chain played it.
+struct Played {
+    /// The frames before its player's first.
+    start: u32,
+    /// Its length as the community counts it (`Run::frames`).
+    frames: u32,
+    goal: Goal,
+    /// From the room's load to its last frame (`Goal`).
+    screens: Vec<draws::Frame>,
+}
+
+/// The last of a chain's `rooms` rooms, to its exit or its flag (with the
+/// berry, in 100%).
+fn screens(cat: Cat, lines: &[String], rooms: usize) -> Result<Played> {
     let (summary, exit) = chain::summary("boot", lines, rooms);
     let exit = exit.with_context(|| summary.clone())?;
     let num = |k: &str| -> Result<u32> { exit.get(k).and_then(|v| v.parse().ok()).with_context(|| format!("{summary}: no {k}")) };
     let (start, count) = (num("start")?, num("count")?);
     anyhow::ensure!(!cat.search()?.hundred() || exit.get("berry").is_some_and(|b| b == "true"), "{summary}: without the berry");
-    let frames: Vec<draws::Frame> = draws::frames(lines)?.into_iter().filter(|f| f.f < start + count).collect();
-    let first = frames.first().context("no frame drawn")?.f;
-    Ok((start - first, frames))
+    let goal = if chain::at_flag(&exit) { Goal::Flag } else { Goal::Exit };
+    let last = start + count - u32::from(goal == Goal::Exit);
+    let screens: Vec<draws::Frame> = draws::frames(lines)?.into_iter().filter(|f| f.f <= last).collect();
+    let first = screens.first().context("no frame drawn")?.f;
+    Ok(Played { start: start - first, frames: count, goal, screens })
 }
 
 /// The player's part of a frame's draw calls.
@@ -118,20 +147,21 @@ fn inputs(tas: &str) -> Result<Vec<u8>> {
 fn replay(file: &Path, out: &Path) -> Result<()> {
     let (cat, level) = (uploads::cat_of(file, None)?, tasdb::level_of_file(file)?);
     let tas = std::fs::read_to_string(file)?.trim().to_string();
-    let (start, frames) = play(cat, level, &tas)?;
-    let length = frames.len() as u32 - start;
+    let p = play(cat, level, &tas)?;
+    // (At the summit both runs are timed to the flag, whatever the database lists.)
     let record = match tasdb::published(cat, level)? {
         None => None,
-        Some(theirs) if inputs(&theirs)? == inputs(&tas)? => Some(Run { tas: theirs.trim().to_string(), frames: length, draws: Vec::new() }),
+        Some(theirs) if inputs(&theirs)? == inputs(&tas)? => Some(Run { tas: theirs.trim().to_string(), frames: p.frames, draws: Vec::new() }),
         Some(theirs) => {
-            let (s, frames) = play(cat, level, &theirs).context("the database's run")?;
-            anyhow::ensure!(s == start, "the runs enter the room differently: {start} and {s} frames before the player's first");
-            Some(Run { tas: theirs.trim().to_string(), frames: frames.len() as u32 - s, draws: frames.iter().map(|f| player(&f.calls)).collect() })
+            let q = play(cat, level, &theirs).context("the database's run")?;
+            anyhow::ensure!((q.start, q.goal) == (p.start, p.goal), "the runs enter the room differently or end it differently: {} and {} frames before the player's first, {:?} and {:?}", p.start, q.start, p.goal, q.goal);
+            Some(Run { tas: theirs.trim().to_string(), frames: q.frames, draws: q.screens.iter().map(|f| player(&f.calls)).collect() })
         }
     };
-    eprintln!("[site] {cat} {level}: {length} frames, the database's {:?}", record.as_ref().map(|r| r.frames));
-    let ours = Run { tas, frames: length, draws: frames.iter().map(|f| f.calls.clone()).collect() };
-    write(&path(out, cat.name(), level, "json"), &Replay { map: map(), start, ours, record, screens: frames.into_iter().map(|f| f.screen).collect() })
+    let listed = tasdb::listed(cat, level)?;
+    eprintln!("[site] {cat} {level}: {} frames to its {:?}, the database's {:?} (listed {listed:?})", p.frames, p.goal, record.as_ref().map(|r| r.frames));
+    let ours = Run { tas, frames: p.frames, draws: p.screens.iter().map(|f| f.calls.clone()).collect() };
+    write(&path(out, cat.name(), level, "json"), &Replay { map: map(), start: p.start, goal: p.goal, ours, record, listed, screens: p.screens.into_iter().map(|f| f.screen).collect() })
 }
 
 /// THE REPLAYS of `files` (`CAT/TASn.tas`, in the database's format), `jobs`
@@ -148,8 +178,10 @@ pub fn replays(files: &[PathBuf], out: &Path, jobs: usize) -> Result<()> {
 pub fn heat(dir: &Path, out: &Path, cfg: &Settings) -> Result<()> {
     let res = SearchResult::read(dir)?;
     let tree = dir.join(&res.levels.first().context("a search without a level")?.dir);
-    let cat = Cat::try_from(crate::search::tree::TreeDir::open(&tree, cfg)?.run.settings.category)?;
-    let t = heat::heat(dir, &res, cfg.threads())?;
+    let run = crate::search::tree::TreeDir::open(&tree, cfg)?.run;
+    let cat = Cat::try_from(run.settings.category)?;
+    // (A win that is a place in the room, the summit's flag, is in the room.)
+    let t = heat::heat(dir, &res, crate::frame::win_rect(&run.settings).is_some(), cfg.threads())?;
     let to = |ext: &str| path(out, cat.name(), tasdb::level_of(res.room), ext);
     save(&to("field.gz"), &t.field)?;
     save(&to("probe.gz"), &t.probe)?;
@@ -199,8 +231,9 @@ fn index(out: &Path, sprites: Vec<String>) -> Result<()> {
             let Some(r) = read(&path(out, cat, level, "json"))? else { continue };
             let heat = read(&path(out, cat, level, "heat.json"))?;
             if let Some(h) = &heat {
-                let exit = r["screens"].as_array().map_or(0, |s| s.len() as u64 + 1);
-                anyhow::ensure!(h["frames"] == exit, "{cat} {level}: the run leaves on frame {exit}, the search's record on {}", h["frames"]);
+                // The frame it ends during: an exit's is not drawn (`Goal`).
+                let end = r["screens"].as_array().map_or(0, |s| s.len() as u64) + u64::from(r["goal"] != "flag");
+                anyhow::ensure!(h["frames"] == end, "{cat} {level}: the run ends on frame {end}, the search's record on {}", h["frames"]);
             }
             let (ours, start) = (&r["ours"], r["start"].as_u64().unwrap_or(0) as usize);
             // (A run that dashes at once freezes its first frames.)

@@ -60,7 +60,7 @@ is the first level whose first win equals H. (3,3) is the first arc result.
 | (3,3) | 2800 m | 172 | TAS28 -> 172 | the ROTATION GRAPH: `r0sxhn` level 0 with arc records, level -1 (171,5), `arc-search --marked-only`: no win by 171 (74 s); win at 172 | `room_3_3_arc_witness_frame_172.txt` (seeds 0, 0.1534) | 10-04 | `c0de454`, `4ef6321` | six rem ladders failed (marks 2-2.6x per rung, OOM): rem drift; exact remainders refute in 74 s |
 | (4,3) | 2900 m | 85 | TAS29, offset 29 | `r0sxhn..r4sxhn, r4sxh..r15sxh, rxsx`, level -1 (85,5); h84 refuted at level 4 | `room_4_3_exit_frame_85.txt` (seeds 0, 0.5) | 10-02 | `cf4ca3e` | |
 | (5,3) | 3000 m | 79 | TAS30, offset 31, its seeds | `r0sxhn..r4sxhn, r4sxh..r15sxh, rxsx`, level -1 (79,5); h78 refuted at level 5 | `room_5_3_exit_frame_79.txt` (TAS30's seeds, zeros; not 0.5) | 10-02 | `5d42e3e` | refuted at the first exact-objects level |
-| (6,3) | summit | 55 | TAS31, 23 + 34 = 55 (touches the flag) | default ladder, `--ceiling 55`; h54 refuted at level 6 | `room_6_3_exit_frame_55.txt` | 10-02 | `0e67dfe` | no exit: the win is the flag's rect, x 55..67, y 41..52 (`c195f8c`, the original cart's `flag.draw`) |
+| (6,3) | summit | 55 | TAS31, 23 + 32 = 55 (touches the flag on its 32nd input; the file plays 2 more) | default ladder, `--ceiling 55`; h54 refuted at level 6 | `room_6_3_exit_frame_55.txt` | 10-02 | `0e67dfe` | no exit: the win is the flag's rect, x 55..67, y 41..52 (`c195f8c`, the original cart's `flag.draw`) |
 | (7,3) | title | - | - | not a level (`level_index() == 31` is the title screen) | | | | |
 
 ### The arc pipeline reproduces them (2026-10-05)

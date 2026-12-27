@@ -31,14 +31,19 @@ pub struct Entry {
 /// The database's `classic` entries of `cat` (none for a category it lacks).
 pub fn entries(cat: &str) -> Result<Vec<Entry>> {
     let path = root().join("database.json");
-    let db: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?).with_context(|| format!("parsing {}", path.display()))?;
+    entries_of(&std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?, cat, &path.display().to_string())
+}
+
+/// The `classic` entries of `cat` in `text` (a `database.json`, `what`).
+fn entries_of(text: &str, cat: &str, what: &str) -> Result<Vec<Entry>> {
+    let db: serde_json::Value = serde_json::from_str(text).with_context(|| format!("parsing {what}"))?;
     let Some(list) = db["classic"].get(cat) else { return Ok(Vec::new()) };
     list.as_array()
-        .with_context(|| format!("{}: classic.{cat} is not a list", path.display()))?
+        .with_context(|| format!("{what}: classic.{cat} is not a list"))?
         .iter()
         .map(|e| {
             Ok(Entry {
-                name: e["name"].as_str().with_context(|| format!("{}: an entry of {cat} without a name", path.display()))?.to_string(),
+                name: e["name"].as_str().with_context(|| format!("{what}: an entry of {cat} without a name"))?.to_string(),
                 file: e.get("file").and_then(|f| f.as_str()).map(str::to_string),
                 frames: e.get("frames").and_then(|f| f.as_u64()),
             })
@@ -54,12 +59,6 @@ pub fn entry(cat: &str, name: &str) -> Result<Option<Entry>> {
 /// An entry's file.
 pub fn path(cat: &str, e: &Entry) -> Result<PathBuf> {
     Ok(root().join("classic").join(cat).join(e.file.as_deref().with_context(|| format!("the {cat} entry {} has no file", e.name))?))
-}
-
-/// `2900m` -> 29 (`None`: a name that is no level).
-pub fn level_of_name(name: &str) -> Option<i16> {
-    let n = name.strip_suffix("00m")?;
-    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
 }
 
 /// `.../TAS29.tas` -> 29 (`ours-TAS29.tas` too: the name ends so).
@@ -118,6 +117,15 @@ pub fn published(cat: Cat, level: i16) -> Result<Option<String>> {
     let file = format!("classic/{cat}/{}", file_of_level(level));
     let there = !git(&["ls-tree", "--name-only", "origin/master", &file])?.is_empty();
     there.then(|| git(&["show", &format!("origin/master:{file}")])).transpose()
+}
+
+/// The count `cat`'s file of `level` is LISTED with, as published
+/// (`database.json` of `origin/master`); `None`: none (the summit's: the
+/// tools time a level by its exit, and it has none), or no such file.
+pub fn listed(cat: Cat, level: i16) -> Result<Option<u64>> {
+    let file = file_of_level(level);
+    let entries = entries_of(&git(&["show", "origin/master:database.json"])?, cat.name(), "origin/master:database.json")?;
+    Ok(entries.into_iter().find(|e| e.file.as_deref() == Some(file.as_str())).and_then(|e| e.frames))
 }
 
 /// A tasdatabase category (`classic`'s), by name: the files a full run of
@@ -242,7 +250,6 @@ mod tests {
     #[test]
     fn levels_and_files() {
         use super::*;
-        assert_eq!((level_of_name("2900m"), level_of_name("100m"), level_of_name("summit"), level_of_name("00m")), (Some(29), Some(1), None, None));
         assert_eq!(level_of_file(Path::new("a/TAS29.tas")).expect("a level"), 29);
         assert_eq!(level_of_file(Path::new("a/ours-TAS4.tas")).expect("a level"), 4);
         assert!(level_of_file(Path::new("a/TASx.tas")).is_err());
