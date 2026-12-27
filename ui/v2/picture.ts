@@ -30,7 +30,8 @@ function part(calls: Call[]): { player: Call[]; rest: Call[] } {
 }
 
 export class Picture {
-  /** The frame the run is out of the room, and the other is too. */
+  /** The frame the run is out of the room (`stays`: its last, on the summit's
+   *  flag), and the other is too. */
   readonly end: number;
   readonly far: Sheet;
   readonly ground: Sheet;
@@ -40,8 +41,8 @@ export class Picture {
   private readonly ghost: Call[][];
   private readonly screen: Screen;
 
-  /** `run`, and `other` as its ghost. */
-  constructor(site: Site, level: number, papers: Papers, run: Run, other: Run | null) {
+  /** `run`, and `other` as its ghost; `stays`: they end in the room. */
+  constructor(site: Site, level: number, papers: Papers, run: Run, other: Run | null, stays: boolean) {
     this.screen = new Screen(site.art, site.rooms[level - 1]);
     this.run = held(run.draws).map(part);
     for (const { player } of this.run) {
@@ -50,7 +51,7 @@ export class Picture {
     }
     // (The database's run is told by its player's calls alone.)
     this.ghost = held(other?.draws ?? []).map((calls) => (calls[0]?.[0] === "r" ? part(calls).player : calls));
-    this.end = Math.max(this.run.length, this.ghost.length);
+    this.end = Math.max(this.run.length, this.ghost.length) - Number(stays);
     const colours = swatch(papers, COLOURS);
     this.far = this.cut([["m", 4]], colours);
     this.ground = this.cut([["m", 2], ["m", 8]], colours);

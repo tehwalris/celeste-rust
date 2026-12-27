@@ -15,8 +15,13 @@ export interface Run {
 export interface Replay {
   /** Frames before the player's first: the clock is 0 there. */
   start: number;
+  /** How the room ends: its player leaves it, or at the summit touches the
+   *  flag, on the run's last frame (src/site/mod.rs `Goal`; none: `exit`). */
+  goal?: "exit" | "flag";
   ours: Run;
   record: Run | null;
+  /** The frames the database lists for its run (null: none, as at the summit). */
+  listed?: number | null;
 }
 
 /** What the search tried (src/site/heat.rs `Heat`, of which the page reads

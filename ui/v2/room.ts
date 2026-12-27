@@ -45,7 +45,7 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
     root.replaceChildren(header, title, h("p.empty", {}, text.none));
     return { depth() {}, end: async () => {} };
   }
-  const { start, ours, record } = found;
+  const { start, ours, record, goal } = found;
   const first = Math.max(0, start - LEAD);
 
   const canvas = h("canvas.card", { role: "img", "aria-label": text.replay(name, cat.label) });
@@ -65,7 +65,7 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
   let lines: Timeline | null = null;
   function put(next: Run, ghost: Run | null) {
     [run, other] = [next, ghost?.draws.length ? ghost : null];
-    picture = new Picture(site, level, papers, run, other);
+    picture = new Picture(site, level, papers, run, other, goal === "flag");
     stage.sheet("far", picture.far);
     stage.sheet("ground", picture.ground);
     const t = timeline(run, other, start, first, picture.end, (f) => (setPlaying(false), seek(f)), depth ? (...a) => depth.chart(...a) : undefined);
