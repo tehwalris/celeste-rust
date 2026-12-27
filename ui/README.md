@@ -35,7 +35,8 @@ it beside the font, and it goes wherever the font does.
 | `stage.ts` | the card on the table: it unfolds, leans, is laid flat under the in-depth view; always flat without WebGL2, still where less motion is asked for |
 | `diorama.ts` | the card in 3D (WebGL2): parallel layers of cut card, their shadows, the run's thread |
 | `picture.ts` | a frame as the card's layers: the rock, the ground, the things, the player, the ghost |
-| `field.ts` | what the search tried, as counts per pixel and frame |
+| `field.ts` | what the search tried, as the colour of each pixel and frame |
+| `layers.ts` | its file (`LEVEL.layers`) read: src/site/layers.rs's format, step for step |
 | `routes.ts` | the other runs, as the replay plays them |
 | `timeline.ts` | the one time axis: the buttons pressed per frame, under a slider |
 | `screen.ts` | a PICO-8 screen drawn from the game's own draw calls |
@@ -74,10 +75,10 @@ withheld whole (with what its search tried and the other runs as fast), nothing
 overrides it, and data of another map is refused.
 
 A room costs 13-60 kB for its replay (a fifth of that gzipped). The in-depth view
-fetches what it shows when it is opened: the counts per pixel and frame (44 kB to
-1 MB, 330 kB the median room), the counts per frame (1-3 kB gzipped) and the
-other runs (0.4-30 kB gzipped). The page is 24 kB of script, gzipped, and a
-27 kB font.
+fetches what it shows when it is opened: the colour of each layer per pixel and
+frame (`LEVEL.layers`, 14-440 kB, 133 kB the median room; it decodes in 30-250 ms
+in node), the counts per frame (1-3 kB gzipped) and the other runs (0.4-30 kB
+gzipped). The page is 24 kB of script, gzipped, and a 27 kB font.
 
 # Search UI (the old one)
 

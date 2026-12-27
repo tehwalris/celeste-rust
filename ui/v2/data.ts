@@ -58,11 +58,8 @@ async function get(file: string): Promise<Response> {
 }
 const load = async <T>(file: string): Promise<T> => (await get(file)).json();
 
-/** A gzipped file's bytes. */
-export async function gunzip(file: string): Promise<Uint8Array> {
-  const r = await get(file);
-  return new Uint8Array(await new Response(r.body!.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
-}
+/** A file's bytes. */
+export const binary = async (file: string): Promise<Uint8Array> => new Uint8Array(await (await get(file)).arrayBuffer());
 
 export async function loadSite(): Promise<Site> {
   type Row = [number, number | null, boolean, number, string];

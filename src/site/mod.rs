@@ -3,12 +3,13 @@
 //! search tried. Every frame is a game frame, counted from the room's load.
 //!
 //! `OUT/CAT/LEVEL.json` (`Replay`); where a search's tree was there to read,
-//! what it tried, `LEVEL.heat.json` and `.field.gz` (`heat`), and
+//! what it tried, `LEVEL.heat.json` and `.layers` (`heat`, `layers`), and
 //! `LEVEL.routes.json` (`routes`); and `OUT/site.json` (`Site`), made from
 //! them. OUT holds private runs and the game's graphics: never the
 //! repository. What of it the public may see: `publish`.
 
 mod heat;
+mod layers;
 pub(crate) mod marks;
 mod publish;
 mod routes;
@@ -183,7 +184,7 @@ pub fn heat(dir: &Path, out: &Path, cfg: &Settings) -> Result<()> {
     // (A win that is a place in the room, the summit's flag, is in the room.)
     let t = heat::heat(dir, &res, crate::frame::win_rect(&run.settings).is_some(), cfg.threads())?;
     let to = |ext: &str| path(out, cat.name(), tasdb::level_of(res.room), ext);
-    save(&to("field.gz"), &t.field)?;
+    save(&to("layers"), &t.layers)?;
     write(&to("heat.json"), &t.heat)?;
     index(out, draws::graphics()?)
 }
@@ -238,7 +239,7 @@ fn index(out: &Path, sprites: Vec<String>) -> Result<()> {
             let poster = ours["draws"].as_array().and_then(|d| d.iter().skip(start).filter_map(|d| d.as_str()).find(|d| !d.is_empty()));
             let (Some(frames), Some(poster)) = (ours["frames"].as_u64(), poster) else { anyhow::bail!("{cat} {level}: no replay") };
             let routes = read(&path(out, cat, level, "routes.json"))?.map_or(0, |r| r["runs"].as_array().map_or(0, Vec::len));
-            let tried = heat.is_some() && path(out, cat, level, "field.gz").exists();
+            let tried = heat.is_some() && path(out, cat, level, "layers").exists();
             runs.entry(*cat).or_default().insert(level, (frames, r["record"]["frames"].as_u64(), tried, routes, poster.to_string()));
         }
     }

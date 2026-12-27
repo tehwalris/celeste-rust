@@ -2,7 +2,7 @@
 // search tried: the only colour there.
 
 import { h } from "./dom.ts";
-import { CELLS, type Field } from "./field.ts";
+import { CELLS, up, type Field } from "./field.ts";
 import type { Picture } from "./picture.ts";
 import { SIDE } from "./screen.ts";
 
@@ -22,9 +22,6 @@ const OUTLINE = "#d8d8dd";
 
 /** The layers' colours, from one a pixel to the most. */
 const RAMPS: Rgb[][] = [["73dbfa", "218cf5", "4033bf", "c72e9e", "ff6b59", "ffd459"], ["ffcc33", "ff610d"], ["ff3347", "ffb3a6"], ["17a56f", "8affcf"]].map((r) => r.map(rgb));
-
-/** How far up its colours a count is, 0 to 1. */
-const up = (count: number, most: number) => (most > 1 ? Math.log(count) / Math.log(most) : 1);
 
 /** 256 colours from the first of `stops` to the last, `k` of each over air. */
 const shades = (stops: Rgb[], k = 1) =>
@@ -125,11 +122,11 @@ export class Plan {
 
   /** A layer onto `px`, at the search's frame `f`. */
   private ink(px: Uint8ClampedArray, layer: number, f: number, field: Field) {
-    const { counts, most, ever } = field.layers[layer];
-    const here = layer === 0 && this.only ? field.fresh : counts;
-    for (let p = 0, at = f; p < CELLS; p++, at += field.frames) {
-      const n = here[at];
-      const c = n ? INKS[layer][Math.round(255 * up(n, most))] : layer && !this.only && ever[p] ? FAINT[layer] : null;
+    const { idx, ever } = field.layers[layer];
+    const here = layer === 0 && this.only ? field.fresh : idx;
+    for (let p = 0, at = f * CELLS; p < CELLS; p++, at++) {
+      const v = here[at];
+      const c = v ? INKS[layer][v - 1] : layer && !this.only && ever[p] ? FAINT[layer] : null;
       if (c) for (let j = 0; j < 3; j++) px[4 * p + j] = c[j];
     }
   }
