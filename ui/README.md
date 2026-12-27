@@ -38,13 +38,16 @@ it beside the font, and it goes wherever the font does.
 | `field.ts` | what the search tried, as the colour of each pixel and frame |
 | `layers.ts` | its file (`LEVEL.layers`) read: src/site/layers.rs's format, step for step |
 | `routes.ts` | the other runs, as the replay plays them |
+| `code.ts` | the runs' draw calls and the other runs, decoded: src/site/code.rs's format, step for step |
+| `coder.ts` | the range decoder `layers.ts` and `code.ts` share (src/site/coder.rs) |
 | `timeline.ts` | the one time axis: the buttons pressed per frame, under a slider |
 | `screen.ts` | a PICO-8 screen drawn from the game's own draw calls |
 | `paper.ts`, `font.ts` | the colours of each room; the display face |
 | `video.ts` | the replay as an MP4 (loaded when asked for) |
 | `data.ts`, `dom.ts` | the data's types and fetches; element helpers |
 
-**The data** (`src/site/`, its format in `mod.rs`) holds private runs and the
+**The data** (`src/site/`, its format in `mod.rs`; the draw calls and the other
+runs coded small, `code.rs`) holds private runs and the
 game's graphics: it stays in `/var/tmp/celeste-ui/staging/data`, never in the
 repository. All its frames are game frames from the room's load. A run ends
 where it leaves the room; the summit's, which has no exit, on the frame its
@@ -64,7 +67,7 @@ fast, and proven optimal); by hand:
 # each played on a real PICO-8 (the replay above must be there). Their luck (the
 # balloons, where a chest's berry comes out) is that replay's, its file's seeds.
 ./safe-run.sh -- ./target/quick/rewrite site routes --search-dir DIR --out DATA
-cd ui && npm run check:v2 DATA     # every frame against the real PICO-8's screen, every run inside the search's exact layer
+cd ui && npm run check:v2 DATA     # every frame against the real PICO-8's screen (LEVEL.screens.json), every run inside the search's exact layer
 npm run build:v2                   # -> v2/dist/, static; DATA goes beside it as data/
 ```
 
@@ -72,13 +75,16 @@ npm run build:v2                   # -> v2/dist/, static; DATA goes beside it as
 DATA --out PUBLIC`: the built page, and of the data only the runs that are the
 community database's own files as fetched that moment. Every other run is
 withheld whole (with what its search tried and the other runs as fast), nothing
-overrides it, and data of another map is refused.
+overrides it, and data of another map is refused. The screens the check compares
+with (`LEVEL.screens.json`) are not copied: the page draws without them.
 
-A room costs 13-60 kB for its replay (a fifth of that gzipped). The in-depth view
+A room costs 0.8-3.2 kB for its replay (1.3 kB the median room; it decodes in about
+a millisecond in node). The in-depth view
 fetches what it shows when it is opened: the colour of each layer per pixel and
 frame (`LEVEL.layers`, 14-440 kB, 133 kB the median room; it decodes in 30-250 ms
-in node), the counts per frame (1-3 kB gzipped) and the other runs (0.4-30 kB
-gzipped). The page is 24 kB of script, gzipped, and a 27 kB font.
+in node), the counts per frame (1-3 kB gzipped) and the other runs (0.2-8 kB, 2 kB
+the median room; 1-9 ms to decode). The page is 28 kB of script, gzipped, and a
+27 kB font.
 
 # Search UI (the old one)
 

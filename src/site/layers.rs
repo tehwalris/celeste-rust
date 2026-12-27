@@ -13,8 +13,8 @@
 //! The format: varints (`put_varint`), `VERSION`, the frames, C's, A's and E's
 //! `most`, the predictors' weights (zigzag: `WIDE`'s for F and A, `NARROW`'s
 //! for E, each with a constant), the layers' FNV-1a (`checksum`), then one
-//! range coder's bytes (`Encoder`, LZMA's) to the end. Every decision is a bit
-//! coded with an adaptive probability (`Prob`). The layers in turn:
+//! range coder's bytes (`coder`, LZMA's) to the end. Every decision is a bit
+//! coded with an adaptive probability (`coder::Prob`). The layers in turn:
 //!
 //! - F, A and E (`Coder::layer`): per frame and pixel, where it may be lit
 //!   (A: where C is, E: where A is), whether it is, from which neighbours are
@@ -37,6 +37,7 @@
 
 use anyhow::{ensure, Result};
 
+use super::coder::{Bits, Decoder, Encoder, Prob};
 use crate::storage::codec::{get_varint, put_varint};
 
 /// A frame's pixels.
@@ -135,132 +136,9 @@ impl Scale {
     }
 }
 
-/// An adaptive probability: of a 1, in 1/65536ths; its rate falls as it
-/// learns, to `1/(limit + 1.5)`.
-#[derive(Clone, Copy)]
-struct Prob {
-    p: u16,
-    n: u16,
-}
-
-impl Prob {
-    const NEW: Prob = Prob { p: 32768, n: 0 };
-
-    fn update(&mut self, bit: bool, limit: u16) {
-        // 32768 / (n + 1.5), in integers.
-        let rate = 65536 / (2 * u32::from(self.n) + 3);
-        let p = u32::from(self.p);
-        let p = if bit { p + (((65536 - p) * rate) >> 15) } else { p - ((p * rate) >> 15) };
-        self.p = p.clamp(32, 65504) as u16;
-        self.n += u16::from(self.n < limit);
-    }
-}
-
 /// How fast the probabilities settle: whether a pixel is lit, and the rest.
 const MASK_LIMIT: u16 = 60;
 const LIMIT: u16 = 255;
-
-/// The range coder's side: codes `bit` (encoding) or answers it (decoding).
-trait Bits {
-    fn bit(&mut self, p: &mut Prob, limit: u16, bit: bool) -> bool;
-}
-
-/// LZMA's range encoder, the probability that of a 1.
-struct Encoder {
-    out: Vec<u8>,
-    low: u64,
-    range: u32,
-    cache: u8,
-    pending: u64,
-}
-
-impl Encoder {
-    fn new(out: Vec<u8>) -> Self {
-        Encoder { out, low: 0, range: u32::MAX, cache: 0, pending: 1 }
-    }
-
-    fn shift(&mut self) {
-        if self.low < 0xff00_0000 || self.low > 0xffff_ffff {
-            let carry = (self.low >> 32) as u8;
-            for _ in 0..self.pending {
-                self.out.push(self.cache.wrapping_add(carry));
-                self.cache = 0xff;
-            }
-            self.pending = 0;
-            self.cache = (self.low >> 24) as u8;
-        }
-        self.pending += 1;
-        self.low = (self.low & 0x00ff_ffff) << 8;
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        for _ in 0..5 {
-            self.shift();
-        }
-        self.out
-    }
-}
-
-impl Bits for Encoder {
-    fn bit(&mut self, p: &mut Prob, limit: u16, bit: bool) -> bool {
-        let bound = (self.range >> 16) * u32::from(p.p);
-        if bit {
-            self.range = bound;
-        } else {
-            self.low += u64::from(bound);
-            self.range -= bound;
-        }
-        while self.range < 1 << 24 {
-            self.range <<= 8;
-            self.shift();
-        }
-        p.update(bit, limit);
-        bit
-    }
-}
-
-struct Decoder<'a> {
-    b: &'a [u8],
-    pos: usize,
-    code: u32,
-    range: u32,
-}
-
-impl<'a> Decoder<'a> {
-    fn new(b: &'a [u8]) -> Self {
-        let mut d = Decoder { b, pos: 0, code: 0, range: u32::MAX };
-        // (The encoder's first byte is its cache's 0.)
-        for _ in 0..5 {
-            d.code = (d.code << 8) | u32::from(d.next());
-        }
-        d
-    }
-
-    /// Past the end: zeros, as the encoder's flush implies.
-    fn next(&mut self) -> u8 {
-        self.pos += 1;
-        self.b.get(self.pos - 1).copied().unwrap_or(0)
-    }
-}
-
-impl Bits for Decoder<'_> {
-    fn bit(&mut self, p: &mut Prob, limit: u16, _: bool) -> bool {
-        let bound = (self.range >> 16) * u32::from(p.p);
-        let bit = self.code < bound;
-        if bit {
-            self.range = bound;
-        } else {
-            self.code -= bound;
-            self.range -= bound;
-        }
-        while self.range < 1 << 24 {
-            self.range <<= 8;
-            self.code = (self.code << 8) | u32::from(self.next());
-        }
-        p.update(bit, limit);
-        bit
-    }
-}
 
 /// A neighbour: `(dt, dy, dx)` frames before, rows above, columns left.
 type At = (usize, isize, isize);

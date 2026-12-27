@@ -2,12 +2,16 @@
 //! community's best replayed on a real PICO-8 as draw calls, and what the
 //! search tried. Every frame is a game frame, counted from the room's load.
 //!
-//! `OUT/CAT/LEVEL.json` (`Replay`); where a search's tree was there to read,
-//! what it tried, `LEVEL.heat.json` and `.layers` (`heat`, `layers`), and
+//! `OUT/CAT/LEVEL.json` (`Replay`) and the screens it checks against,
+//! `LEVEL.screens.json`; where a search's tree was there to read, what it
+//! tried, `LEVEL.heat.json` and `.layers` (`heat`, `layers`), and
 //! `LEVEL.routes.json` (`routes`); and `OUT/site.json` (`Site`), made from
-//! them. OUT holds private runs and the game's graphics: never the
-//! repository. What of it the public may see: `publish`.
+//! them. The draw calls and the routes are small (`code`). OUT holds private
+//! runs and the game's graphics: never the repository. What of it the public
+//! may see: `publish`.
 
+mod code;
+mod coder;
 mod heat;
 mod layers;
 pub(crate) mod marks;
@@ -44,9 +48,6 @@ struct Replay {
     /// The count the database lists for its run (`tasdb::listed`; none at
     /// the summit, which its tools cannot time), whatever `record` counts.
     listed: Option<u64>,
-    /// `ours`' screens, hashed (`draws::Frame`): the page's renderer is
-    /// checked against them (`npm run check`).
-    screens: Vec<String>,
 }
 
 /// How a room ends: its player leaves it (`exit`), or at the summit, which
@@ -66,9 +67,21 @@ struct Run {
     /// Its length as the community counts it: from its player's first frame
     /// to the one it leaves the room during (at the summit: touches the flag).
     frames: u32,
-    /// Per frame from the room's load its draw calls (`draws`); the record's
-    /// are its player's alone, and none where it is `ours` or does not run.
-    draws: Vec<String>,
+    /// Per frame from the room's load its draw calls (`draws`), as their code
+    /// (`code::frames`, base64); the record's are its player's alone, and
+    /// none where it is `ours` or does not run.
+    draws: String,
+}
+
+impl Run {
+    fn new(tas: String, frames: u32, draws: &[String]) -> Result<Run> {
+        Ok(Run { tas, frames, draws: code::base64(&code::frames(draws)?) })
+    }
+}
+
+/// A run's draw calls (`Run::draws`) as JSON holds them.
+fn draws(run: &serde_json::Value) -> Result<Vec<String>> {
+    code::unframes(&code::unbase64(run["draws"].as_str().context("a run without its draws")?)?)
 }
 
 /// `site.json`: what the pages share, and which runs there are.
@@ -152,17 +165,21 @@ fn replay(file: &Path, out: &Path) -> Result<()> {
     // (At the summit both runs are timed to the flag, whatever the database lists.)
     let record = match tasdb::published(cat, level)? {
         None => None,
-        Some(theirs) if inputs(&theirs)? == inputs(&tas)? => Some(Run { tas: theirs.trim().to_string(), frames: p.frames, draws: Vec::new() }),
+        Some(theirs) if inputs(&theirs)? == inputs(&tas)? => Some(Run::new(theirs.trim().to_string(), p.frames, &[])?),
         Some(theirs) => {
             let q = play(cat, level, &theirs).context("the database's run")?;
             anyhow::ensure!((q.start, q.goal) == (p.start, p.goal), "the runs enter the room differently or end it differently: {} and {} frames before the player's first, {:?} and {:?}", p.start, q.start, p.goal, q.goal);
-            Some(Run { tas: theirs.trim().to_string(), frames: q.frames, draws: q.screens.iter().map(|f| player(&f.calls)).collect() })
+            Some(Run::new(theirs.trim().to_string(), q.frames, &q.screens.iter().map(|f| player(&f.calls)).collect::<Vec<_>>())?)
         }
     };
     let listed = tasdb::listed(cat, level)?;
     eprintln!("[site] {cat} {level}: {} frames to its {:?}, the database's {:?} (listed {listed:?})", p.frames, p.goal, record.as_ref().map(|r| r.frames));
-    let ours = Run { tas, frames: p.frames, draws: p.screens.iter().map(|f| f.calls.clone()).collect() };
-    write(&path(out, cat.name(), level, "json"), &Replay { map: map(), start: p.start, goal: p.goal, ours, record, listed, screens: p.screens.into_iter().map(|f| f.screen).collect() })
+    let ours = Run::new(tas, p.frames, &p.screens.iter().map(|f| f.calls.clone()).collect::<Vec<_>>())?;
+    // Our run's screens, hashed (`draws::Frame`): the page's renderer is
+    // checked against them (`npm run check:v2`); the page needs none.
+    let screens: Vec<String> = p.screens.into_iter().map(|f| f.screen).collect();
+    write(&path(out, cat.name(), level, "screens.json"), &screens)?;
+    write(&path(out, cat.name(), level, "json"), &Replay { map: map(), start: p.start, goal: p.goal, ours, record, listed })
 }
 
 /// THE REPLAYS of `files` (`CAT/TASn.tas`, in the database's format), `jobs`
@@ -228,19 +245,20 @@ fn index(out: &Path, sprites: Vec<String>) -> Result<()> {
     for cat in CATEGORIES {
         for level in 1..=LEVELS {
             let Some(r) = read(&path(out, cat, level, "json"))? else { continue };
+            let ours = draws(&r["ours"]).with_context(|| format!("{cat} {level}"))?;
             let heat = read(&path(out, cat, level, "heat.json"))?;
             if let Some(h) = &heat {
                 // The frame it ends during: an exit's is not drawn (`Goal`).
-                let end = r["screens"].as_array().map_or(0, |s| s.len() as u64) + u64::from(r["goal"] != "flag");
+                let end = ours.len() as u64 + u64::from(r["goal"] != "flag");
                 anyhow::ensure!(h["frames"] == end, "{cat} {level}: the run ends on frame {end}, the search's record on {}", h["frames"]);
             }
-            let (ours, start) = (&r["ours"], r["start"].as_u64().unwrap_or(0) as usize);
+            let start = r["start"].as_u64().unwrap_or(0) as usize;
             // (A run that dashes at once freezes its first frames.)
-            let poster = ours["draws"].as_array().and_then(|d| d.iter().skip(start).filter_map(|d| d.as_str()).find(|d| !d.is_empty()));
-            let (Some(frames), Some(poster)) = (ours["frames"].as_u64(), poster) else { anyhow::bail!("{cat} {level}: no replay") };
-            let routes = read(&path(out, cat, level, "routes.json"))?.map_or(0, |r| r["runs"].as_array().map_or(0, Vec::len));
+            let poster = ours.into_iter().skip(start).find(|d| !d.is_empty());
+            let (Some(frames), Some(poster)) = (r["ours"]["frames"].as_u64(), poster) else { anyhow::bail!("{cat} {level}: no replay") };
+            let routes = read(&path(out, cat, level, "routes.json"))?.map_or(0, |r| r["runs"].as_u64().unwrap_or(0) as usize);
             let tried = heat.is_some() && path(out, cat, level, "layers").exists();
-            runs.entry(*cat).or_default().insert(level, (frames, r["record"]["frames"].as_u64(), tried, routes, poster.to_string()));
+            runs.entry(*cat).or_default().insert(level, (frames, r["record"]["frames"].as_u64(), tried, routes, poster));
         }
     }
     write(&out.join("site.json"), &Site { sprites, flags: cart.flag_bytes()[..128].to_vec(), rooms: (1..=LEVELS).map(tiles).collect(), runs })
