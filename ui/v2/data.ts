@@ -52,7 +52,26 @@ export interface Site {
   runs: Partial<Record<Category, Record<number, Entry>>>;
 }
 
+/** The files inside the page, if it is one file (`v2/one.mjs`): a gzipped
+ *  archive in base64, each file its name's length (2 bytes), its name, its
+ *  length (4 bytes), itself; what it lacks is fetched beside it. */
+const inside: Promise<Map<string, Uint8Array<ArrayBuffer>>> | null = (() => {
+  const text = document.getElementById("data")?.textContent;
+  if (!text) return null;
+  const zipped = Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+  return new Response(new Blob([zipped]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer().then((buffer) => {
+    const [all, view, files] = [new Uint8Array(buffer), new DataView(buffer), new Map<string, Uint8Array<ArrayBuffer>>()];
+    for (let at = 0; at < all.length; ) {
+      const name = new TextDecoder().decode(all.subarray(at + 2, (at += 2 + view.getUint16(at))));
+      files.set(name, all.subarray(at + 4, (at += 4 + view.getUint32(at))));
+    }
+    return files;
+  });
+})();
+
 async function get(file: string): Promise<Response> {
+  const own = (await inside)?.get(file);
+  if (own) return new Response(own);
   const r = await fetch(`data/${file}`);
   if (!r.ok) throw new Error(`${file}: ${r.status}`);
   return r;
