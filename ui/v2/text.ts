@@ -88,6 +88,18 @@ export const depth = {
   picture: "The room, and on each of its pixels how many states the search has there",
   /** The four layers, as the tabs name them. */
   layers: ["Reachable, no rem", "Can win, no rem", "Can win, with rem", "Fully concrete"],
+  /** Under the tabs, what the layer shown is; `layers`: their names; `finer`:
+   *  the search had finer levels after its first (the third layer is its last
+   *  level's, the second its first's). */
+  about: (layers: readonly string[], finer: boolean) => [
+    "All states reachable by this frame, ignoring rem. The colour scale below says how many each pixel holds.",
+    "Must be in one of these states at this frame to win in time, ignoring rem.",
+    `Must be in one of these states at this frame to win in time, considering rem. What's lit in ${layers[1]} but dark here is ruled out by rem${finer ? ", or by a finer level that merges less" : " alone"}.`,
+    // (PICO-8: a word joiner after the hyphen, so it is not broken there.)
+    "Real optimal runs, each one replayed on a real PICO-\u20608.",
+  ],
+  aboutAll: "The four layers side by side, at this frame.",
+  noRuns: "No runs are sampled for this room.",
   all: "All four",
   /** Out of the in-depth view. */
   back: "The run",

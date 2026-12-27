@@ -36,7 +36,8 @@ export interface Page {
 
 export class Depth {
   readonly plan = new Plan();
-  /** The layers' tabs; the chart's legend and the colours. */
+  /** The layers' tabs and, under them, what the one shown is; the chart's
+   *  legend and the colours. */
   readonly head: HTMLElement;
   readonly foot: HTMLElement;
   private readonly page: Page;
@@ -48,7 +49,12 @@ export class Depth {
   private loaded: Promise<void> | null = null;
   /** The frame shown, from the room's load. */
   private f = 0;
-  private readonly tabs = ALL.map((i) => h(`button.tab.t${i}`, { click: () => this.show([i]) }, h("span", {}, text.layers[i]), h("b")));
+  // (A name wraps after its commas only: "Can win, / no rem".)
+  private readonly tabs = ALL.map((i) => h(`button.tab.t${i}`, { click: () => this.show([i]) }, h("span", {}, ...text.layers[i].split(/(?<=,) /).flatMap((w, k) => [k ? " " : "", h("span.nb", {}, w)])), h("b")));
+  /** What each layer is, and all four; on top of each other, so that the panel
+   *  is as tall as the longest at any width, whichever is shown. */
+  private readonly about = [...ALL, ALL.length].map(() => h("div", {}, h("p")));
+  private readonly panel = h("div.panel", {}, ...this.about);
   private readonly all = h("button.tag", { click: () => this.show(this.plan.layers.length > 1 ? [REACHED] : ALL) }, text.all);
   private readonly only = h("button.tag", { click: () => this.setOnly(!this.plan.only) }, text.only);
   private readonly scale = h("div.scale");
@@ -61,10 +67,11 @@ export class Depth {
     const { canvas } = this.plan;
     canvas.role = "img";
     canvas.ariaLabel = text.picture;
-    this.head = h("div.head", {}, h("div.tabs", {}, ...this.tabs));
+    this.head = h("div.head", {}, h("div.tabs", {}, ...this.tabs), this.panel);
+    this.about[RUNS].append(this.actions);
     const told = text.legend(text.layers);
     const legend = h("ul.legend", {}, ...TOLD.map((i, k) => h("li", { style: `--c:var(--layer${LINES[i]});--w:${WIDE[i]}px` }, told[k])));
-    this.foot = h("div.foot", {}, legend, h("div.row.colours", {}, this.scale, h("div.choices", {}, this.only, this.all)), this.actions);
+    this.foot = h("div.foot", {}, legend, h("div.row.colours", {}, this.scale, h("div.choices", {}, this.only, this.all)));
   }
 
   /** All it shows first; a failed load may be tried again. */
@@ -76,6 +83,10 @@ export class Depth {
         let sum = 0;
         this.total = heat.reached.map((v) => (sum += v));
         this.field = await loadField(c, level, heat.frames, found?.runs ?? []);
+        const about = [...text.about(text.layers, heat.levels.length > 1), text.aboutAll];
+        if (!found) about[RUNS] = text.noRuns;
+        this.about.forEach((a, i) => (a.firstElementChild!.textContent = about[i]));
+        this.actions.hidden = !found;
       })
       .catch((e) => {
         this.loaded = null;
@@ -85,8 +96,12 @@ export class Depth {
 
   show(layers: number[]) {
     this.plan.layers = layers;
+    const all = layers.length > 1;
     this.tabs.forEach((t, i) => t.setAttribute("aria-pressed", String(layers.includes(i))));
-    this.all.setAttribute("aria-pressed", String(layers.length > 1));
+    this.about.forEach((a, i) => a.classList.toggle("on", i === (all ? ALL.length : layers[0])));
+    this.head.classList.toggle("all", all);
+    this.panel.style.setProperty("--c", all ? null : `var(--layer${layers[0]})`);
+    this.all.setAttribute("aria-pressed", String(all));
     this.setOnly(this.plan.only);
     dispatchEvent(new Event("resize"));
   }
@@ -128,7 +143,6 @@ export class Depth {
     const { heat, at, found, page } = this;
     const numbers = [this.total[at], heat.abstractly[at], heat.levels.at(-1)!.exact[at], found?.runs.length ?? 0];
     this.tabs.forEach((t, i) => (t.lastElementChild!.textContent = new Intl.NumberFormat("en", { notation: "compact", maximumSignificantDigits: 3 }).format(numbers[i])));
-    this.actions.hidden = this.plan.layers[0] !== RUNS || !found;
     this.home.hidden = page.run() === page.ours;
   }
 
