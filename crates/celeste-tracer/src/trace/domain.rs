@@ -884,7 +884,10 @@ impl<A: GraphArith> Domain for Symbolic<A> {
             return Some(self.unknown_num(countdown));
         }
         match (&self.graph.get(*t).op, &self.graph.get(*f).op) {
-            (&Op::Const(a0, a1), &Op::Const(b0, b1)) => Some(self.graph.leaf(Op::Const(lit_min::<A>(a0, b0), lit_max::<A>(a1, b1)))),
+            (&Op::Const(a0, a1), &Op::Const(b0, b1)) => {
+                let (lo, hi) = (A::min(A::from_lit(b0), A::from_lit(a0)), A::max(A::from_lit(b1), A::from_lit(a1)));
+                Some(self.graph.leaf(Op::Const(A::lit(lo), A::lit(hi))))
+            }
             _ => None,
         }
     }
@@ -988,14 +991,6 @@ fn cone_any<A: GraphArith>(g: &Graph<A>, memo: &mut rustc_hash::FxHashMap<NodeId
         }
     }
     memo[&n]
-}
-
-/// The lesser and the greater of two literals, by value.
-fn lit_min<A: Arithmetic>(a: A::Lit, b: A::Lit) -> A::Lit {
-    if A::lt(A::from_lit(b), A::from_lit(a)) { b } else { a }
-}
-fn lit_max<A: Arithmetic>(a: A::Lit, b: A::Lit) -> A::Lit {
-    if A::lt(A::from_lit(a), A::from_lit(b)) { b } else { a }
 }
 
 /// A refusal instead of a guess: where the heap would have become symbolic.
