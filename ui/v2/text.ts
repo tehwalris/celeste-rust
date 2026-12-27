@@ -5,8 +5,6 @@
 const n = (v: number) => v.toLocaleString("en");
 /** 1 as "1 frame", 2 as "2 frames". */
 const s = (v: number, one: string) => `${n(v)} ${one}${v === 1 ? "" : "s"}`;
-/** A list in words: "a, b and c". */
-const list = (v: string[]) => (v.length > 1 ? `${v.slice(0, -1).join(", ")} and ${v.at(-1)}` : (v[0] ?? ""));
 
 // ---------------------------------------------------------------------------
 // Every page
@@ -99,9 +97,6 @@ export const depth = {
   /** Under the picture, the colours: how many. */
   scale: ["states a pixel, by this frame", "states a pixel", "states a pixel", "sampled runs a pixel"],
   scaleOnly: "states a pixel, new this frame",
-  /** On the exact layer, what is not: the level rules it out, or the remainder. */
-  byRemainder: "ruled out by the remainder",
-  byLevel: (levels: string[]) => `ruled out at level ${list(levels)}`,
   /** Under the chart, what its lines are: the thick blue, the thin blue, the
    *  yellow, the red; `layers`: the layers' names. */
   legend: (layers: readonly string[]) => [layers[0], "Thin: new this frame", layers[1], layers[2]],
@@ -142,7 +137,7 @@ export const search = {
 <ul>
   <li><b class="ink0">Reachable, no rem.</b> The states of the first level's forward, by the frame shown. The colour is their number at the pixel, on a log scale. A pixel is the middle of the player's sprite.</li>
   <li><b class="ink1">Can win, no rem.</b> The states that are, at exactly this frame, on a chain of transitions from the start to the exit by frame H, if any remainder could take any transition.</li>
-  <li><b class="ink2">Can win, with rem.</b> The same with the remainder carried through, from the start's (0, 0), at the last level. Yellow is what the remainder rules out: fast enough, if only the player stood a fraction of a pixel elsewhere. Purple is what the finer levels rule out, in rooms that have them.</li>
+  <li><b class="ink2">Can win, with rem.</b> The same with the remainder carried through, from the start's (0, 0), at the last level.</li>
   <li><b class="ink3">Fully concrete.</b> Runs of H frames from the concrete search, each replayed on a PICO-8. Two are the same if the player is on the same pixel on every frame. Where there are too many, 300 are sampled to pass through as many places as they can.</li>
 </ul>
 <p>“Can win, with rem” is exact in the remainder only. The buttons' memory is still merged there, so a state in it may be one no real run visits.</p>

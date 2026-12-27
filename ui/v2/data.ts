@@ -26,7 +26,7 @@ export interface Heat {
   frames: number;
   reached: number[];
   abstractly: number[];
-  levels: { spec: string; exact: number[] }[];
+  levels: { exact: number[] }[];
 }
 
 /** A run in the index: its frames, the database's, whether what the search

@@ -24,8 +24,6 @@ export interface Field {
   layers: Layer[];
   /** The states reached first on each frame. */
   fresh: Counts;
-  /** The states exact at the search's first level, where the last is another. */
-  first: Counts | null;
 }
 
 /** A file's counts, one kind after the other: seven bits a byte, the low ones
@@ -80,7 +78,7 @@ export async function loadField(c: Category, level: number, exit: number, routes
   const [fresh, abstract, ...exact] = await counts(`${c}/${level}.field.gz`, frames);
   const runs = new Uint32Array(CELLS * frames);
   // (A replay's first frame is the first after the load.)
-  const field = { frames, fresh, first: exact.length > 1 ? exact[0] : null, layers: [soFar(fresh, frames), abstract, exact.at(-1)!].map((l) => layer(l, frames)) };
+  const field = { frames, fresh, layers: [soFar(fresh, frames), abstract, exact.at(-1)!].map((l) => layer(l, frames)) };
   for (const { path } of routes)
     for (let f = 0; f < Math.min(path.length, exit); f++) {
       const [x, y] = place(field, path, f) ?? [-1, -1];

@@ -34,13 +34,8 @@ const shades = (stops: Rgb[], k = 1) =>
     return mix(AIR, mix(stops[j], stops[j + 1], at - j), k);
   });
 const INKS = RAMPS.map((r) => shades(r));
-/** What is not exact but abstract; what is but at the first level. */
-const ALMOST = shades(RAMPS[1], 0.5);
-const FIRST = mix(AIR, rgb("b06bff"), 0.55);
 /** The frames around the one that is shown. */
 const FAINT = [0, 0.15, 0.3, 0.3].map((k, i) => shades(RAMPS[i], k)[0]);
-/** What is ruled out only by the remainder, what only by the last level. */
-export const RULED = [css(ALMOST[0]), css(FIRST)];
 
 /** A layer's colours from left to right. */
 export const ramp = (layer: number) => `linear-gradient(90deg in srgb, ${RAMPS[layer].map(css).join(",")})`;
@@ -131,10 +126,10 @@ export class Plan {
   /** A layer onto `px`, at the search's frame `f`. */
   private ink(px: Uint8ClampedArray, layer: number, f: number, field: Field) {
     const { counts, most, ever } = field.layers[layer];
-    const [here, rough] = [layer === 0 && this.only ? field.fresh : counts, field.layers[1]];
+    const here = layer === 0 && this.only ? field.fresh : counts;
     for (let p = 0, at = f; p < CELLS; p++, at += field.frames) {
-      const [n, m] = [here[at], layer === 2 ? rough.counts[at] : 0];
-      const c = n ? INKS[layer][Math.round(255 * up(n, most))] : m ? (field.first?.[at] ? FIRST : ALMOST[Math.round(255 * up(m, rough.most))]) : layer && !this.only && ever[p] ? FAINT[layer] : null;
+      const n = here[at];
+      const c = n ? INKS[layer][Math.round(255 * up(n, most))] : layer && !this.only && ever[p] ? FAINT[layer] : null;
       if (c) for (let j = 0; j < 3; j++) px[4 * p + j] = c[j];
     }
   }

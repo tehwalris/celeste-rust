@@ -5,7 +5,7 @@ import { loadHeat, type Category, type Heat, type Run } from "./data.ts";
 import { h, icon } from "./dom.ts";
 import { loadField, type Field } from "./field.ts";
 import type { Picture } from "./picture.ts";
-import { Plan, RULED, ramp, ticks } from "./plan.ts";
+import { Plan, ramp, ticks } from "./plan.ts";
 import { routesOf, type Routes } from "./routes.ts";
 import { depth as text } from "./text.ts";
 
@@ -99,8 +99,6 @@ export class Depth {
     this.scale.replaceChildren(
       h("div.ramp", { style: `background:${ramp(layer)}` }, ...ticks(most).map(({ at, name }) => h("span", { style: `left:${100 * at}%` }, name))),
       h("span", {}, on && layer === REACHED ? text.scaleOnly : text.scale[layer]),
-      ...(layer === EXACT ? [h("span.almost", { style: `--c:${RULED[0]}` }, text.byRemainder)] : []),
-      ...(layer === EXACT && this.field.first ? [h("span.almost", { style: `--c:${RULED[1]}` }, text.byLevel(this.heat.levels.slice(1).map((l) => l.spec)))] : []),
     );
     this.page.redraw();
   }

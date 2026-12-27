@@ -121,8 +121,6 @@ b { font-variant-numeric: tabular-nums; }
 .ramp { position: relative; height: 10px; margin-bottom: 19px; }
 .ramp span { position: absolute; top: 12px; transform: translateX(-50%); font-variant-numeric: tabular-nums; }
 .ramp span:first-child { transform: none; }
-.almost { display: block; }
-.almost::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 6px; background: var(--c); }
 .choices { display: flex; gap: 6px; }
 .deep .tag { padding: 7px 9px 6px; font-size: 14px; border-color: #55555c; }
 .deep .tag[aria-pressed="true"] { background: #47474e; color: #fff; }
