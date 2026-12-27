@@ -319,13 +319,18 @@ impl EdgeFiles {
         Ok(files)
     }
 
-    /// Frame `frame`'s file (the next), if it exists.
+    /// Frame `frame`'s file (the next): none only past a dead frontier. A
+    /// frame stepped (its frame file in the tree beside, `dir`'s parent)
+    /// wrote its file, edges or none, so one missing is lost, never "no
+    /// edges": the backward would lose the frame's arcs without a word.
     pub(crate) fn add_frame(&mut self, dir: &Path, frame: u32) -> Result<()> {
         if self.frames.is_empty() {
             self.frames.push(None);
         }
         ensure!(self.frames.len() as u32 == frame, "the edge file of frame {frame} added after {} frames", self.frames.len());
         let p = file_path(dir, frame);
+        let stepped = dir.parent().is_some_and(|tree| super::layer::frame_exists(tree, frame));
+        ensure!(p.exists() || !stepped, "{}: missing, and frame {frame} was stepped (a lost file, or a tree recorded without edges)", p.display());
         self.frames.push(if p.exists() { Some(EdgeFile::open(&p, frame)?) } else { None });
         Ok(())
     }
@@ -567,6 +572,25 @@ mod tests {
             assert_eq!(t.pairs[x as usize], *p);
             assert_eq!(t.find(p), Some(x));
         }
+    }
+
+    /// A stepped frame's edge file missing refuses the tree; past a dead
+    /// frontier (no frame file either) it is an empty frame.
+    #[test]
+    fn a_stepped_frames_lost_edge_file_refuses_the_tree() {
+        let dir = crate::testutil::TestDir::new("edge-lost");
+        let edges = dir.join("edges");
+        std::fs::create_dir_all(&edges).expect("tmp");
+        write_file(&file_path(&edges, 1), 1, Vec::new(), Vec::new(), None).expect("f1");
+        std::fs::create_dir_all(dir.join("frames")).expect("tmp");
+        for f in [1, 2] {
+            std::fs::write(super::super::layer::frame_path(&dir, f), b"").expect("frame file");
+        }
+        let err = EdgeFiles::open(&edges, 2).err().expect("frame 2's edge file is lost");
+        assert!(err.to_string().contains("frame 2 was stepped"), "{err}");
+        std::fs::remove_file(super::super::layer::frame_path(&dir, 2)).expect("rm");
+        let files = EdgeFiles::open(&edges, 2).expect("frame 2 past a dead frontier");
+        assert!(files.file(1).is_some() && files.file(2).is_none());
     }
 
     /// Edge file names past frame 999 (split frame: step 1000 is frame 500).

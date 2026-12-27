@@ -942,10 +942,6 @@ impl<N: Rem> Seeds<N> {
             }
         }
         let store = EdgeStore::<N>::open(&dir, horizon)?;
-        for f in 1..=horizon {
-            let rows = tree.states(f);
-            anyhow::ensure!(rows == 0 || store.has_frame(f), "{}: no edges for f{f}, which kept {rows} states", dir.display());
-        }
         Ok(Seeds { start, wins, pairs: store.xfers.clone(), store, shapes: tree.shapes, space: tree.space })
     }
 

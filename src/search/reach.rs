@@ -351,7 +351,7 @@ mod tests {
         })
         .expect("reach");
         assert!(reached[0].len() == 1 && last[&reached[0][0].0] == 0, "the start, at frame 0 only");
-        assert!((last.len() as u64) < (0..=35).map(|f| tree.states(f)).sum::<u64>(), "fewer states than the tree's");
+        assert!((last.len() as u64) < (0..=35).map(|f| tree.file(f).map_or(0, |x| x.header.states())).sum::<u64>(), "fewer states than the tree's");
         let known = crate::concrete::read_inputs(concat!(env!("CARGO_MANIFEST_DIR"), "/gates/known_room10_win9-101.txt")).expect("known route");
         for (t, &b) in (1..).zip(&known[..33]) {
             row = eng.step_one(&row, b).expect("one successor");

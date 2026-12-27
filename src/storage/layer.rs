@@ -455,10 +455,6 @@ impl<N: Arithmetic> Tree<N> {
         self.frames.get(f as usize).and_then(|x| x.as_ref())
     }
 
-    pub(crate) fn states(&self, f: u32) -> u64 {
-        self.file(f).map_or(0, |x| x.header.states())
-    }
-
     /// The first frame with a win (`None`: none through `last`).
     pub(crate) fn first_win(&self) -> Option<u32> {
         self.frames.iter().position(|x| x.as_ref().is_some_and(|x| x.header.wins() > 0)).map(|f| f as u32)
