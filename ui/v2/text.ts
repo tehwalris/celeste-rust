@@ -14,10 +14,10 @@ export const percent = (v: number) => `${v >= 0.0995 ? Math.round(100 * v) : Num
 // Every page
 
 export const site = {
-  title: "Optimal TASes for Celeste Classic",
+  title: "Optimal TAS for Celeste Classic",
   /** What a search engine shows. */
   description: "The fastest possible TAS runs for Celeste Classic, found by doing shortest path search over the graph of game states.",
-  /** A browser tab's, before the title: "700 m, Optimal TASes..." */
+  /** A browser tab's, before the title: "700 m, Optimal TAS..." */
   tab: (page: string) => `${page}, `,
   back: "All rooms",
   failed: (why: string) => `This page did not load (${why}).`,
