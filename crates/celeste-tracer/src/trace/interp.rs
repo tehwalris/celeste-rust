@@ -29,12 +29,47 @@ impl<D: Domain> Flow<D> {
     }
 }
 
-/// Can these two values be joined? Only numbers and booleans may differ.
-fn joinable<D: Domain>(a: &Value<D>, b: &Value<D>) -> bool {
-    matches!(
-        (a, b),
-        (Value::Num(_), Value::Num(_)) | (Value::Bool(_), Value::Bool(_))
-    ) || a == b
+/// What an outcome carries beside its state, which a merge joins too: a
+/// statement's flow, an expression's value.
+trait Carried<D: Domain>: Sized {
+    /// Can two be joined? Builds no nodes, so rejections are free.
+    fn joinable(&self, o: &Self) -> bool;
+    /// The value in it, which joins on the merge's condition.
+    fn value(&self) -> Option<&Value<D>>;
+    fn join(&self, o: &Self, d: &mut D, cond: &D::Bool) -> Self;
+}
+
+impl<D: Domain> Carried<D> for Value<D> {
+    /// Only numbers and booleans may differ.
+    fn joinable(&self, o: &Self) -> bool {
+        matches!((self, o), (Value::Num(_), Value::Num(_)) | (Value::Bool(_), Value::Bool(_))) || self == o
+    }
+    fn value(&self) -> Option<&Value<D>> {
+        Some(self)
+    }
+    fn join(&self, o: &Self, d: &mut D, cond: &D::Bool) -> Self {
+        super::state::join(d, cond, self, o).expect("`joinable` values join")
+    }
+}
+
+impl<D: Domain> Carried<D> for Flow<D> {
+    fn joinable(&self, o: &Self) -> bool {
+        match (self, o) {
+            (Flow::Return(x), Flow::Return(y)) => x.joinable(y),
+            (Flow::Break, Flow::Break) | (Flow::Normal, Flow::Normal) => true,
+            _ => false,
+        }
+    }
+    fn value(&self) -> Option<&Value<D>> {
+        if let Flow::Return(v) = self { Some(v) } else { None }
+    }
+    fn join(&self, o: &Self, d: &mut D, cond: &D::Bool) -> Self {
+        match (self, o) {
+            (Flow::Return(x), Flow::Return(y)) => Flow::Return(x.join(y, d, cond)),
+            (Flow::Break, _) => Flow::Break,
+            _ => Flow::Normal,
+        }
+    }
 }
 
 /// A number of the domain's arithmetic, outside the domain.
@@ -171,7 +206,7 @@ impl<D: Domain> Interp<D> {
         let mut out = Vec::new();
         for (s, v) in self.eval(cond, st)? {
             let c = self.truthy(&v);
-            out.extend(self.branch(s, &c, |it, s| it.exec_block(block, s), |it, s, _| it.exec_arms(rest, els, s), Self::collapse)?);
+            out.extend(self.branch(s, &c, |it, s| it.exec_block(block, s), |it, s, _| it.exec_arms(rest, els, s))?);
         }
         Ok(out)
     }
@@ -179,13 +214,12 @@ impl<D: Domain> Interp<D> {
     /// Run `then` where `cond` holds and `els` where it does not: a decided
     /// condition runs its side, an undecided one SPLITS the state (`els` is
     /// told) and merges what the two come to.
-    fn branch<T>(
+    fn branch<T: Carried<D>>(
         &mut self,
         st: State<D>,
         cond: &D::Bool,
         then: impl FnOnce(&mut Self, State<D>) -> Result<Multi<D, T>>,
         els: impl FnOnce(&mut Self, State<D>, bool) -> Result<Multi<D, T>>,
-        collapse: fn(&mut Self, Multi<D, T>) -> Result<Multi<D, T>>,
     ) -> Result<Multi<D, T>> {
         match self.d.decide(cond) {
             Some(true) => return then(self, st),
@@ -197,32 +231,15 @@ impl<D: Domain> Interp<D> {
         let f = fs.map_or(Ok(Vec::new()), |s| els(self, s, true))?;
         let one_sided = t.is_empty() || f.is_empty();
         t.extend(f);
-        if one_sided { Ok(t) } else { collapse(self, t) }
+        if one_sided { Ok(t) } else { self.collapse(t) }
     }
 
     /// Merge every mergeable pair of outcomes to a fixpoint, not only siblings
-    /// (an `elseif` ladder in a loop leaves one `return` per rung). Run after
-    /// every statement.
-    pub fn collapse(&mut self, outs: Outcome<D>) -> Result<Outcome<D>> {
-        let value = |f: &Flow<D>| if let Flow::Return(v) = f { Some(v.clone()) } else { None };
-        self.collapse_by(outs, Self::can_join, value, Self::join_flow)
-    }
-
-    /// The same fixpoint for a fanned-out EXPRESSION's value outcomes.
-    pub fn collapse_values(&mut self, outs: Multi<D, Value<D>>) -> Result<Multi<D, Value<D>>> {
-        self.collapse_by(outs, |_, a, b| joinable(a, b), |v| Some(v.clone()), Self::join_value)
-    }
-
-    /// `collapse` of outcomes carrying a `T` (a flow, a value): pairs whose
-    /// `T`s are `joinable` merge, siblings first, where their values (`value`)
-    /// may join on the merge's condition; `join` joins them.
-    fn collapse_by<T>(
-        &mut self,
-        mut outs: Multi<D, T>,
-        joinable: fn(&Self, &T, &T) -> bool,
-        value: fn(&T) -> Option<Value<D>>,
-        join: fn(&mut Self, &D::Bool, &T, &T) -> T,
-    ) -> Result<Multi<D, T>> {
+    /// (an `elseif` ladder in a loop leaves one `return` per rung), siblings
+    /// first: pairs whose flows or values are `joinable`, where their values
+    /// may join on the merge's condition. Run after every statement, and on a
+    /// fanned-out expression's values.
+    fn collapse<T: Carried<D>>(&mut self, mut outs: Multi<D, T>) -> Result<Multi<D, T>> {
         self.drop_raised(&mut outs);
         if outs.len() < 2 {
             return Ok(outs);
@@ -230,10 +247,10 @@ impl<D: Domain> Interp<D> {
         let mut pairing = Pairing::of(&outs);
         'again: loop {
             let states: Vec<&State<D>> = outs.iter().map(|o| &o.0).collect();
-            let pairs = super::state::merge_order(&states, |i, j| pairing.may_merge(i, j) && joinable(self, &outs[i].1, &outs[j].1));
+            let pairs = super::state::merge_order(&states, |i, j| pairing.may_merge(i, j) && outs[i].1.joinable(&outs[j].1));
             for (i, j) in pairs {
                 // Joinable values that refer to an object are one id.
-                let values = value(&outs[i].1).zip(value(&outs[j].1));
+                let values = outs[i].1.value().cloned().zip(outs[j].1.value().cloned());
                 let mut held = self.held.clone();
                 held.extend(values.iter().filter_map(|(v, _)| refers(v)));
                 let Some(m) = merge(&mut self.d, &outs[i].0, &outs[j].0, pairing.sides(i, j), None, &held)? else {
@@ -244,7 +261,7 @@ impl<D: Domain> Interp<D> {
                     pairing.refuse(i, j);
                     continue;
                 }
-                let t = join(self, &m.cond, &outs[i].1, &outs[j].1);
+                let t = outs[i].1.join(&outs[j].1, &mut self.d, &m.cond);
                 outs.remove(j);
                 outs.remove(i);
                 pairing.replace(i, j);
@@ -260,15 +277,6 @@ impl<D: Domain> Interp<D> {
     /// would add selects no lane can take.
     fn drop_raised<T>(&mut self, outs: &mut Vec<(State<D>, T)>) {
         outs.retain(|(s, _)| self.d.decide(&s.guard) != Some(false));
-    }
-
-    /// Can these two flows be joined? Builds no nodes, so rejections are free.
-    fn can_join(&self, a: &Flow<D>, b: &Flow<D>) -> bool {
-        match (a, b) {
-            (Flow::Return(x), Flow::Return(y)) => joinable(x, y),
-            (Flow::Break, Flow::Break) | (Flow::Normal, Flow::Normal) => true,
-            _ => false,
-        }
     }
 
     /// Can two values be joined on `cond` without a select some lane cannot
@@ -288,18 +296,6 @@ impl<D: Domain> Interp<D> {
             (Value::Num(x), Value::Num(y)) => self.d.join_num_independent(cond, x, y).is_some(),
             _ => true,
         }
-    }
-
-    fn join_flow(&mut self, cond: &D::Bool, a: &Flow<D>, b: &Flow<D>) -> Flow<D> {
-        match (a, b) {
-            (Flow::Return(x), Flow::Return(y)) => Flow::Return(self.join_value(cond, x, y)),
-            (Flow::Break, _) => Flow::Break,
-            _ => Flow::Normal,
-        }
-    }
-
-    fn join_value(&mut self, cond: &D::Bool, a: &Value<D>, b: &Value<D>) -> Value<D> {
-        super::state::join(&mut self.d, cond, a, b).expect("`joinable` values join")
     }
 
     /// Numeric `for`; a symbolic bound is unrolled (`run_for_symbolic`).
@@ -458,7 +454,7 @@ impl<D: Domain> Interp<D> {
                     let v = if split && matches!(a, Value::Bool(_)) { Value::Bool(it.d.boolean(!is_and)) } else { a };
                     Ok(vec![(st, v)])
                 };
-                out.extend(self.branch(st, &goes_on, |it, st| it.eval(&e.args[1], st), keep, Self::collapse_values)?);
+                out.extend(self.branch(st, &goes_on, |it, st| it.eval(&e.args[1], st), keep)?);
             }
             return Ok(out);
         }
