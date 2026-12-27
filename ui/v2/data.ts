@@ -19,27 +19,14 @@ export interface Replay {
   record: Run | null;
 }
 
-/** What the search tried (src/site/heat.rs `Heat`), per frame from the room's
- *  load: the states first reached, the abstract ones, those of them with a
- *  remainder that wins; per level of the search the exact ones. */
+/** What the search tried (src/site/heat.rs `Heat`, of which the page reads
+ *  this), per frame from the room's load: the states first reached, the
+ *  abstract ones; per level of the search the exact ones. */
 export interface Heat {
   frames: number;
-  seconds: number;
-  level_minus_one: boolean;
-  edges: number;
   reached: number[];
   abstractly: number[];
-  some: number[];
-  levels: { spec: string; states: number; first: number | null; bound: number | null; exact: number[] }[];
-  share: ([number, number] | null)[];
-  fields: [string, number][];
-  merged: string[];
-}
-
-/** The exact states (src/site/heat.rs `States`): per frame the pixel, how many
- *  are alike, the player's speed, dashes and timers, the share that wins. */
-export interface States {
-  frames: [number, number, [number, number, number, number, number], number][][];
+  levels: { exact: number[] }[];
 }
 
 /** A run in the index: its frames, the database's, whether what the search
@@ -81,28 +68,13 @@ export async function loadSite(): Promise<Site> {
 }
 
 export const loadReplay = (c: Category, level: number) => load<Replay>(`${c}/${level}.json`);
-export const loadRoutes = (c: Category, level: number) => load<{ ways: string | null; scenes: string[]; runs: { tas: string; player: string; scenes: number[] }[] }>(`${c}/${level}.routes.json`);
+export const loadRoutes = (c: Category, level: number) => load<{ scenes: string[]; runs: { tas: string; player: string; scenes: number[] }[] }>(`${c}/${level}.routes.json`);
 export const loadHeat = (c: Category, level: number) => load<Heat>(`${c}/${level}.heat.json`);
-export const loadStates = (c: Category, level: number) => load<States>(`${c}/${level}.states.json`);
 
 export const LEVELS = Array.from({ length: 31 }, (_, i) => i + 1);
 
 /** The game runs at 30 frames a second. */
 export const FPS = 30;
-
-/** A TAS file's luck: a number for each balloon and chest of its room, in the
- *  order the game makes them (none: 0). */
-const seedsOf = (tas: string) => (/^\[(.*?)\]/.exec(tas)?.[1] ?? "").split(",").map(Number);
-
-const [BALLOON, CHEST] = [22, 20];
-
-/** Where the strawberry comes out of the room's chest in `tas`: how many pixels
- *  to the right (no chest: null). */
-export function chestLuck(tiles: Uint8Array, tas: string): number | null {
-  // (The game makes a room's objects column by column.)
-  const lucky = Array.from(tiles, (_, i) => tiles[16 * (i % 16) + (i >> 4)]).filter((t) => t === BALLOON || t === CHEST);
-  return lucky.includes(CHEST) ? (seedsOf(tas)[lucky.indexOf(CHEST)] ?? 0) : null;
-}
 
 /** A TAS file's inputs, a byte a frame. */
 export const inputsOf = (tas: string) => tas.slice(tas.indexOf("]") + 1).split(",").map(Number);

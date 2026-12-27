@@ -2,30 +2,27 @@
 // number or a name the page fills in. `npm run build:v2` says if one is broken.
 
 /** 1234567 as "1,234,567". */
-export const n = (v: number | bigint) => v.toLocaleString("en");
+const n = (v: number) => v.toLocaleString("en");
 /** 1 as "1 frame", 2 as "2 frames". */
 const s = (v: number, one: string) => `${n(v)} ${one}${v === 1 ? "" : "s"}`;
-/** A list in words: "a, b and c". */
-export const list = (v: string[]) => (v.length > 1 ? `${v.slice(0, -1).join(", ")} and ${v.at(-1)}` : (v[0] ?? ""));
-/** 0.0391 as "3.9%". */
-export const percent = (v: number) => `${v >= 0.0995 ? Math.round(100 * v) : Number((100 * v).toPrecision(2))}%`;
 
 // ---------------------------------------------------------------------------
 // Every page
 
 export const site = {
-  title: "Optimal TASes for Celeste Classic",
+  title: "Optimal TAS for Celeste Classic",
   /** What a search engine shows. */
   description: "The fastest possible TAS runs for Celeste Classic, found by doing shortest path search over the graph of game states.",
-  /** A browser tab's, before the title: "700 m, Optimal TASes..." */
+  /** A browser tab's, before the title: "700 m, Optimal TAS..." */
   tab: (page: string) => `${page}, `,
   back: "All rooms",
   failed: (why: string) => `This page did not load (${why}).`,
-  seconds: (v: number) => `${v.toFixed(2)} s`,
 };
 
 export const rooms = {
   name: (level: number) => (level === 31 ? "Summit" : `${level * 100} m`),
+  /** In the in-depth view's header, with its category: "700m any%". */
+  where: (level: number, category: string) => `${level === 31 ? "Summit" : `${level * 100}m`} ${category}`,
 };
 
 export const categories = [
@@ -38,7 +35,7 @@ export const categories = [
 
 export const map = {
   lead: "These are the fastest possible TAS runs for Celeste Classic, found by doing shortest path search over the graph of game states. ",
-  how: "More details",
+  more: "More details",
   category: "Category",
   none: "no run yet",
   time: (frames: number) => `${frames} frames`,
@@ -64,16 +61,6 @@ export const room = {
   frameIs: (f: number) => `frame ${f}`,
   buttons: ["left", "right", "up", "down", "jump", "dash"],
   save: "Download TAS",
-  more: "How it works, and what it can't show",
-
-  // The card's back.
-  /** How long the run is, against the database's: `gain` frames faster (null:
-   *  it has none); `same`: it is the database's own. */
-  run: (name: string, berry: boolean, frames: number, gain: number | null, same: boolean) => `This run leaves ${name}${berry ? " with the strawberry" : ""} after ${s(frames, "frame")} (${site.seconds(frames / 30)})` + (gain === null ? "." : gain ? `: ${s(gain, "frame")} faster than the best run in the community's database, the gray ghost.` : same ? ", and is the best run in the community's database." : ", as fast as the best run in the community's database (the gray ghost, where they part)."),
-  searched: (watch: boolean) => `A program searched every way to play the room, in a model of the game, and found nothing faster.${watch ? " You can watch it do so." : ""}`,
-  real: "The replay is a recording of the real game, running on a real PICO-8.",
-  /** Where the chest's strawberry comes out, pixels to the right. */
-  chest: (luck: number) => `Where the strawberry comes out of its chest is luck, within three pixels. In every run here it is ${!luck ? "right above the chest" : `${Math.abs(luck) === 1 ? "a pixel" : Math.abs(luck) === 0.5 ? "half a pixel" : `${Math.abs(luck)} pixels`} to the ${luck < 0 ? "left" : "right"}`}, as the TAS file says.`,
 
   // The video.
   share: "Share as video",
@@ -86,132 +73,48 @@ export const room = {
   videoRun: (frames: number) => `This run: ${s(frames, "frame")}`,
   videoRecord: (frames: number) => `The best before: ${s(frames, "frame")}`,
 
-  // Into the in-depth view and out of it.
-  open: "Show every possibility",
+  // Into the in-depth view and out of it (the strip under the run, and in
+  // depth the header's way back too).
+  open: "Advanced view",
   opening: "One moment",
   again: "That did not load. Again!",
-  close: "Show just the run",
+  close: "Basic view",
 };
 
 // ---------------------------------------------------------------------------
-// The in-depth view ("Show every possibility")
-
-/** What a level of the search merges, by the search's own name for it, in the
- *  order it is told. */
-export const merged: Record<string, string> = {
-  "player remainder": "the sub-pixel remainder",
-  "held buttons": "the buttons' memory (what was held, the jump buffer)",
-  "strawberry bob": "the strawberry's bob",
-  "fly fruit": "the winged strawberry's flight",
-  "spring phase": "the springs' state",
-  "balloon phase": "the balloons' bob",
-  "balloon countdown": "the balloons' timers",
-  "near fall floor": "the crumbling blocks' state",
-  "fall floor countdown": "the crumbling blocks' timers",
-};
+// The in-depth view ("Advanced view")
 
 export const depth = {
   /** The picture, to who cannot see it. */
   picture: "The room, and on each of its pixels how many states the search has there",
   /** The four layers, as the tabs name them. */
-  layers: ["Reached", "Abstract", "Exact", "Runs"],
+  layers: ["Reachable, no rem", "Can win, no rem", "Can win, with rem", "Fully concrete"],
+  /** Under the tabs, what the layer shown is; `layers`: their names; `finer`:
+   *  the search had finer levels after its first (the third layer is its last
+   *  level's, the second its first's). */
+  about: (layers: readonly string[], finer: boolean) => [
+    "All states reachable by this frame, ignoring rem. The colour scale below says how many each pixel holds.",
+    "Must be in one of these states at this frame to win in time, ignoring rem.",
+    `Must be in one of these states at this frame to win in time, considering rem. What's lit in ${layers[1]} but dark here is ruled out by rem${finer ? ", or by a finer level that merges less" : " alone"}.`,
+    // (PICO-8: a word joiner after the hyphen, so it is not broken there.)
+    "Real optimal runs, each one replayed on a real PICO-\u20608.",
+  ],
+  aboutAll: "The four layers side by side, at this frame.",
+  noRuns: "No runs are sampled for this room.",
   all: "All four",
-  /** Out of the in-depth view. */
-  back: "The run",
   only: "This frame only",
   previous: "The frame before",
   following: "The next frame",
-  /** On a keyboard. */
-  keys: "← → a frame, with shift ten · space plays · 1 to 4 a layer · G all four · F this frame only · Esc leaves",
-  more: "The search in detail",
   /** Under the picture, the colours: how many. */
   scale: ["states a pixel, by this frame", "states a pixel", "states a pixel", "sampled runs a pixel"],
   scaleOnly: "states a pixel, new this frame",
-  /** On the exact layer, what is not: the level rules it out, or the remainder. */
-  byRemainder: "ruled out by the remainder",
-  byLevel: (levels: string[]) => `ruled out at level ${list(levels)}`,
+  /** Under the chart, what its lines are: the thick blue, the thin blue, the
+   *  yellow, the red; `layers`: the layers' names. */
+  legend: (layers: readonly string[]) => [layers[0], "Thin: new this frame", layers[1], layers[2]],
 
-  // The lines under each layer. The numbers come written out ("1,234"); frames
-  // are the run's, as its clock counts them.
-
-  // Reached.
-  /** "1 state", "1,234 states": the `states` below. */
-  states: (v: number) => s(v, "state"),
-  /** `fresh` of them new; `times` as many as were new on the frame before. */
-  reached: (f: number, states: string, fresh: string, times: string) => `${states} by frame ${f}; ${fresh} new, ×${times} the frame before's.`,
-  reachedFirst: (f: number, states: string) => `${states} by frame ${f}.`,
-  reachedAll: (states: string, level: string, transitions: string, seconds: string) => `${states} in all at level ${level}, and ${transitions} transitions. The whole search took ${seconds} s.`,
-  /** The fields that tell states apart, and how many values each takes. */
-  apart: (fields: string) => `Told apart by pixel, ${fields}.`,
-  field: (name: string, values: string) => `${name} (${values})`,
-  fieldFirst: (name: string, values: string) => `${name} (${values} values)`,
-  fieldsMore: (more: number) => s(more, "more field"),
-  merged: (what: string) => `Merged: ${what}.`,
-  notFollowed: (optimum: number) => `Not followed: what level −1 proves too far from the exit for frame ${optimum}.`,
-
-  // Abstract.
-  abstract: (f: number, states: string, optimum: number) => `${states} at frame ${f} on some chain of transitions from the start to the exit by frame ${optimum}, each taken with whatever remainder it needs.`,
-  abstractMost: (number: string, f: number) => `At most ${number}, at frame ${f}.`,
-  /** The frame the forward first gets out on; the bounds, one after the other. */
-  bounds: (first: number, bounds: string, optimum: number) => `The forward first gets out at frame ${first}. Lower bound with the remainder exact: ${bounds}. Optimum: ${optimum}.`,
-  bound: (frame: number, level: string, states: string) => `${frame} at level ${level} (${states})`,
-
-  // Exact.
-  exact: (f: number, left: string, number: string) => `${left} of the ${number} left at frame ${f}.`,
-  /** Where the search has several levels: how many states the later ones have. */
-  exactFiner: (left: string) => `With less merged: ${left}.`,
-  exactLevel: (left: string, level: string) => `${left} at level ${level}`,
-  /** Why the others are not. */
-  exactNever: (number: string) => `From ${number} no remainder wins: a transition is taken only by the remainders in some rectangle of the pixel, and along every chain to the exit those rectangles miss each other.`,
-  exactElsewhere: (number: string) => `From ${number} some remainder wins, but none that the start's (0, 0) can have become by then.`,
-  /** `share`: "3.9%", or "1.2% to 40%". */
-  exactShare: (share: string) => `What is left wins from ${share} of its pixel's remainders.`,
-  to: (least: string, most: string) => `${least} to ${most}`,
-
-  // Runs.
-  runsOne: (optimum: number) => `Exactly one run takes ${optimum} frames.`,
-  runsAll: (optimum: number, runs: string) => `Exactly ${runs} runs take ${optimum} frames, told apart by the player's pixel on each. All were replayed on a real PICO-8.`,
-  runsSome: (optimum: number, runs: string, sampled: string) => `Exactly ${runs} runs take ${optimum} frames, told apart by the player's pixel on each. These ${sampled} were picked to cover as many places as they can, and replayed on a real PICO-8.`,
-  runsMany: (optimum: number, sampled: string) => `${sampled} runs of ${optimum} frames, picked to cover as many places as they can, each replayed on a real PICO-8. How many there are in all was not counted.`,
-  /** On how many pixels they are now, of the exact layer's. */
-  runsPixels: (f: number, pixels: number, of: number) => `On ${s(pixels, "pixel")} at frame ${f}, of the exact layer's ${n(of)}.`,
-  noRuns: "No runs are sampled for this room.",
+  // Fully concrete.
   roll: "Play one",
-  rollHere: (runs: number) => `Play one through here (${n(runs)})`,
   home: "Back to our run",
-  playing: (i: number, of: number) => `Run ${n(i)} of ${n(of)} plays.`,
-
-  // A pixel's numbers.
-  /** After the run's own pixel, where no other is picked. */
-  hint: ", the run (pick a pixel for another)",
-  /** The player's x and y. */
-  pixel: (x: number, y: number) => `x ${x}, y ${y}`,
-  /** `speeds`: about how many they have; `dash`: how many of them have a dash
-   *  left, 0 to 1 (null: not loaded). */
-  pixelReached: (total: number, fresh: number, speeds: number | null, dash: number | null) => `${n(total)} (${n(fresh)} new)${speeds === null || dash === null || !total ? "" : `, ${speeds < 16 ? "" : "~"}${s(speeds, "speed")}, ${dash <= 0 ? "no dash left" : dash >= 1 ? "a dash left" : `${Math.round(100 * dash)}% with dash`}`}`,
-  /** `first`: how many at the first level, `spec`, where there are several. */
-  pixelExact: (exact: number, first: number | null, spec: string) => `${n(exact)}${first ? `; ${n(first)} at ${spec}` : ""}`,
-  /** One of them (`many`: alike): its speed, dashes left, timers, and the share
-   *  of the pixel's remainders that wins. */
-  state: (many: number, x: number, y: number, djump: number, dashTime: number, grace: number, share: number) => `${many > 1 ? `${many} × ` : ""}spd ${Number(x.toFixed(2))}, ${Number(y.toFixed(2))}; djump ${djump}${dashTime ? `; dash_time ${dashTime}` : ""}${grace ? `; grace ${grace}` : ""}; wins from ${percent(share)}`,
-  moreStates: (more: number) => `and ${n(more)} more`,
-  pixelRuns: (now: number, ever: number) => `${n(now)} now, ${n(ever)} ever`,
-};
-
-// ---------------------------------------------------------------------------
-// How it works, in short (#how)
-
-export const how = {
-  title: "How it works",
-  html: `
-<p>On each frame of Celeste Classic, 30 a second, you hold some of six buttons. A run is a list of those buttons. How short can a room's list be?</p>
-<p>A program tries every combination from the room's start, frame after frame, in its own model of the game. Situations that are nearly the same are grouped, always generously: a group can do whatever any of its members can. If no group gets out by some frame, no way of playing does. What is left is played exactly, until one run gets out.</p>
-<p>Every run here was then played on a real PICO-8, and left its room on the frame the program said. That is good evidence, not a mathematical proof: the model or the program can be wrong.</p>
-<p><a href="#search">The search in detail, and its limits</a></p>
-
-<h2>Thanks</h2>
-<p>Celeste Classic is by Maddy Thorson and Noel Berry, and PICO-8 is by Lexaloffle Games. The runs to beat are in the <a href="https://github.com/CelesteClassic/tasdatabase">Celeste Classic TAS database</a>, made by the people who have been hunting these frames for years.</p>
-`,
 };
 
 // ---------------------------------------------------------------------------
@@ -243,12 +146,12 @@ export const search = {
 
 <h2>The layers</h2>
 <ul>
-  <li><b class="ink0">Reached.</b> The states of the first level's forward, by the frame shown. The colour is their number at the pixel, on a log scale. A pixel is the middle of the player's sprite.</li>
-  <li><b class="ink1">Abstract.</b> The states that are, at exactly this frame, on a chain of transitions from the start to the exit by frame H, if any remainder could take any transition.</li>
-  <li><b class="ink2">Exact.</b> The same with the remainder carried through, from the start's (0, 0), at the last level. Yellow is what the remainder rules out: fast enough, if only the player stood a fraction of a pixel elsewhere. Purple is what the finer levels rule out, in rooms that have them.</li>
-  <li><b class="ink3">Runs.</b> Runs of H frames from the concrete search, each replayed on a PICO-8. Two are the same if the player is on the same pixel on every frame. Where there are too many, 300 are sampled to pass through as many places as they can.</li>
+  <li><b class="ink0">Reachable, no rem.</b> The states of the first level's forward, by the frame shown. The colour is their number at the pixel, on a log scale. A pixel is the middle of the player's sprite.</li>
+  <li><b class="ink1">Can win, no rem.</b> The states that are, at exactly this frame, on a chain of transitions from the start to the exit by frame H, if any remainder could take any transition.</li>
+  <li><b class="ink2">Can win, with rem.</b> The same with the remainder carried through, from the start's (0, 0), at the last level.</li>
+  <li><b class="ink3">Fully concrete.</b> Runs of H frames from the concrete search, each replayed on a PICO-8. Two are the same if the player is on the same pixel on every frame. Where there are too many, 300 are sampled to pass through as many places as they can.</li>
 </ul>
-<p>“Exact” is exact in the remainder only. The buttons' memory is still merged there, so a state in it may be one no real run visits.</p>
+<p>“Can win, with rem” is exact in the remainder only. The buttons' memory is still merged there, so a state in it may be one no real run visits.</p>
 
 <h2>What this shows, and what it doesn't</h2>
 <ul>
@@ -262,5 +165,8 @@ export const search = {
 
 <h2>The replays</h2>
 <p>Each is what a real PICO-8 drew, call by call, drawn again here. Only the clouds and the snow are the page's own, because the game scatters them at random. The gray ghost is the run in the community's database.</p>
+
+<h2>Thanks</h2>
+<p>Celeste Classic is by Maddy Thorson and Noel Berry, and PICO-8 is by Lexaloffle Games. The runs to beat are in the <a href="https://github.com/CelesteClassic/tasdatabase">Celeste Classic TAS database</a>, made by the people who have been hunting these frames for years.</p>
 `,
 };

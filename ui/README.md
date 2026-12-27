@@ -2,7 +2,7 @@
 
 The new UI, for the public later: every room of Celeste Classic as a postcard
 that pops up into a paper diorama, its fastest run replaying at once; and in
-depth ("Show every possibility"), the room flat and gray with what its search
+depth ("Advanced view"), the room flat and gray with what its search
 tried as the only colour. It replaces the search
 UI below once the owner has seen it; until then both are served, the new one
 at <https://taxw-ux.porgy-vimba.ts.net/celeste/v2/> (tailnet only).
@@ -27,10 +27,10 @@ it beside the font, and it goes wherever the font does.
 | file | |
 |---|---|
 | `text.ts` | every word the site says |
-| `main.ts` | the pages' addresses: `#any`, `#100` the map, `#any/7` a room, `#any/7/depth` it in depth, `#how` and `#search` how it works |
+| `main.ts` | the pages' addresses: `#any`, `#100` the map, `#any/7` a room, `#any/7/depth` it in depth, `#search` the search in detail |
 | `map.ts` | the map: every room's card in the game's order |
-| `room.ts` | a room: the replay, its controls, the way into the in-depth view, the sentences, the downloads |
-| `depth.ts` | the in-depth view: its four layers, a pixel's numbers, the words, the chart of states per frame |
+| `room.ts` | a room: the replay, its controls, the way into the in-depth view, the downloads |
+| `depth.ts` | the in-depth view: its four layers as tabs, what each is in the panel under them, the chart of states per frame and its legend |
 | `plan.ts` | its picture: the room in grays, a layer's counts pixel by pixel in colour |
 | `stage.ts` | the card on the table: it unfolds, leans, is laid flat under the in-depth view; always flat without WebGL2, still where less motion is asked for |
 | `diorama.ts` | the card in 3D (WebGL2): parallel layers of cut card, their shadows, the run's thread |
@@ -71,9 +71,10 @@ overrides it, and data of another map is refused.
 
 A room costs 13-60 kB for its replay (a fifth of that gzipped). The in-depth view
 fetches what it shows when it is opened: the counts per pixel and frame (44 kB to
-1 MB, 330 kB the median room), the exact states and the other runs (3-40 kB each,
-gzipped); and when a pixel is picked, what the states reached there are (36-260
-kB). The page is 26 kB of script, gzipped, and a 27 kB font.
+1 MB, 330 kB the median room), the counts per frame (1-3 kB gzipped) and the
+other runs (0.4-30 kB gzipped). The page reads nothing of `.states.json` and
+`.probe.gz` any more (they were a picked pixel's numbers); `rewrite site` still
+writes them. The page is 24 kB of script, gzipped, and a 27 kB font.
 
 # Search UI (the old one)
 

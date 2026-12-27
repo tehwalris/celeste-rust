@@ -10,8 +10,6 @@ export interface Route extends Run {
 }
 
 export interface Routes {
-  /** How many there are in all, where that is known. */
-  ways: string | null;
   runs: Route[];
 }
 
@@ -32,9 +30,8 @@ function draw(look: string, hair: [number, number][]): string {
 }
 
 export async function routesOf(c: Category, level: number, frames: number): Promise<Routes> {
-  const { ways, scenes, runs } = await loadRoutes(c, level);
+  const { scenes, runs } = await loadRoutes(c, level);
   return {
-    ways,
     runs: runs.map((r) => {
       const looks = r.player.match(/.{7}/g) ?? [];
       const there = (look: string) => look !== "0000000";
