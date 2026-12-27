@@ -1,11 +1,11 @@
 // A room's page: a postcard that pops up. The run plays at once, the
 // database's as its ghost; and in depth (depth.ts) what the search tried.
 
-import { FPS, LEVELS, chestLuck, type Category, type Entry, type Replay, type Run, type Site } from "./data.ts";
+import { FPS, LEVELS, type Category, type Replay, type Run, type Site } from "./data.ts";
 import { Depth } from "./depth.ts";
 import { h, icon, postmark } from "./dom.ts";
 import { GRAY, lay, papersOf } from "./paper.ts";
-import { Picture, flat } from "./picture.ts";
+import { Picture } from "./picture.ts";
 import { SIDE } from "./screen.ts";
 import { Stage } from "./stage.ts";
 import { categories, depth as deepWords, room as text, rooms, site as words } from "./text.ts";
@@ -19,16 +19,6 @@ const SLOW = 4;
 /** A wide screen, and how much of its height is not the in-depth view's plan,
  *  CSS pixels. */
 const [WIDE, UNDER] = [900, 84];
-
-/** The page's sentences. */
-function story(c: Category, level: number, { ours, record }: Replay, entry: Entry, luck: number | null): string[] {
-  return [
-    text.run(rooms.name(level), c === "100", ours.frames, record && record.frames - ours.frames, !record?.draws.length),
-    text.searched(entry.tried),
-    text.real,
-    ...(luck === null ? [] : [text.chest(luck)]),
-  ];
-}
 
 export interface RoomPage {
   /** In depth, or not. */
@@ -214,9 +204,6 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
     share.disabled = false;
   }
 
-  const art = h("canvas", { width: SIDE, height: SIDE, "aria-hidden": true });
-  art.getContext("2d")!.putImageData(flat(site, level, entry.poster, papers), 0, 0);
-  const stamp = h("div.stamp", {}, art, h("b", {}, String(ours.frames)), h("span", {}, cat.label));
   root.replaceChildren(
     header,
     h("main.room", {},
@@ -226,7 +213,7 @@ export function roomPage(root: HTMLElement, site: Site, c: Category, level: numb
         h("div.post", {}, playing, meter),
         depth?.foot,
         depth && every,
-        h("article.back", {}, h("div.words", {}, ...story(c, level, found, entry, c === "100" ? chestLuck(site.rooms[level - 1], ours.tas) : null).map((s) => h("p", {}, s))), h("div.side", {}, stamp, share, save)),
+        h("div.files", {}, share, save),
         video,
       ),
     ),

@@ -2,7 +2,7 @@
 
 The new UI, for the public later: every room of Celeste Classic as a postcard
 that pops up into a paper diorama, its fastest run replaying at once; and in
-depth ("Show every possibility"), the room flat and gray with what its search
+depth ("Advanced view"), the room flat and gray with what its search
 tried as the only colour. It replaces the search
 UI below once the owner has seen it; until then both are served, the new one
 at <https://taxw-ux.porgy-vimba.ts.net/celeste/v2/> (tailnet only).
@@ -29,7 +29,7 @@ it beside the font, and it goes wherever the font does.
 | `text.ts` | every word the site says |
 | `main.ts` | the pages' addresses: `#any`, `#100` the map, `#any/7` a room, `#any/7/depth` it in depth, `#search` the search in detail |
 | `map.ts` | the map: every room's card in the game's order |
-| `room.ts` | a room: the replay, its controls, the way into the in-depth view, the sentences, the downloads |
+| `room.ts` | a room: the replay, its controls, the way into the in-depth view, the downloads |
 | `depth.ts` | the in-depth view: its four layers, a pixel's numbers, the words, the chart of states per frame |
 | `plan.ts` | its picture: the room in grays, a layer's counts pixel by pixel in colour |
 | `stage.ts` | the card on the table: it unfolds, leans, is laid flat under the in-depth view; always flat without WebGL2, still where less motion is asked for |

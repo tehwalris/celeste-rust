@@ -147,21 +147,12 @@ b { font-variant-numeric: tabular-nums; }
 .deep .lanes input::-webkit-slider-thumb { background: #fff; width: 2px; }
 .deep .lanes input::-moz-range-thumb { background: #fff; width: 2px; }
 .deep .pull { background: #47474e; color: #fff; }
-.deep .back { display: block; padding: 0; background: none; color: inherit; box-shadow: none; transform: none; }
-.deep .words, .deep .stamp { display: none; }
-.deep .side { display: flex; gap: 24px; }
 .small { display: flex; align-items: center; gap: 8px; padding: 10px 14px 9px; font: 17px/1 Cut; background: var(--shade); color: #fff; }
 .deep .small { font: 600 15px/1.2 Jost; }
 .small svg { width: 20px; height: 20px; }
 
-/* The card's other side. */
-.back { background: var(--grain), var(--card); color: var(--type); padding: 20px 18px; display: grid; grid-template-columns: 1fr 132px; gap: 16px; transform: rotate(-0.7deg); box-shadow: 0 10px 18px rgb(0 0 0 / 0.28); }
-.words { display: grid; gap: 12px; align-content: start; padding-right: 16px; border-right: 1.5px solid rgb(29 16 48 / 0.35); }
-.side { display: grid; gap: 12px; align-content: start; }
-.stamp { justify-self: end; width: 110px; padding: 13px; color: var(--type); display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 4px 6px; transform: rotate(3deg); background: radial-gradient(circle, #0000 3px, #fff 3.5px) -5px -5px / 10px 10px, linear-gradient(#fff 0 0) center / calc(100% - 10px) calc(100% - 10px) no-repeat; filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.35)); }
-.stamp canvas { grid-column: 1 / 3; width: 100%; image-rendering: pixelated; }
-.stamp b { font: 400 26px/0.9 Cut; }
-.stamp span { font-size: 12px; }
+/* Under the run: the files. */
+.files { display: flex; gap: 24px; flex-wrap: wrap; }
 .actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .action { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1.5px solid currentColor; text-decoration: none; font-weight: 600; font-size: 15px; line-height: 1.15; text-align: left; }
 .action svg { flex: none; width: 20px; height: 20px; }

@@ -21,7 +21,6 @@ export const site = {
   tab: (page: string) => `${page}, `,
   back: "All rooms",
   failed: (why: string) => `This page did not load (${why}).`,
-  seconds: (v: number) => `${v.toFixed(2)} s`,
 };
 
 export const rooms = {
@@ -65,15 +64,6 @@ export const room = {
   buttons: ["left", "right", "up", "down", "jump", "dash"],
   save: "Download TAS",
 
-  // The card's back.
-  /** How long the run is, against the database's: `gain` frames faster (null:
-   *  it has none); `same`: it is the database's own. */
-  run: (name: string, berry: boolean, frames: number, gain: number | null, same: boolean) => `This run leaves ${name}${berry ? " with the strawberry" : ""} after ${s(frames, "frame")} (${site.seconds(frames / 30)})` + (gain === null ? "." : gain ? `: ${s(gain, "frame")} faster than the best run in the community's database, the gray ghost.` : same ? ", and is the best run in the community's database." : ", as fast as the best run in the community's database (the gray ghost, where they part)."),
-  searched: (watch: boolean) => `A program searched every way to play the room, in a model of the game, and found nothing faster.${watch ? " You can watch it do so." : ""}`,
-  real: "The replay is a recording of the real game, running on a real PICO-8.",
-  /** Where the chest's strawberry comes out, pixels to the right. */
-  chest: (luck: number) => `Where the strawberry comes out of its chest is luck, within three pixels. In every run here it is ${!luck ? "right above the chest" : `${Math.abs(luck) === 1 ? "a pixel" : Math.abs(luck) === 0.5 ? "half a pixel" : `${Math.abs(luck)} pixels`} to the ${luck < 0 ? "left" : "right"}`}, as the TAS file says.`,
-
   // The video.
   share: "Share as video",
   making: (done: number) => `Making the video: ${Math.round(100 * done)}%`,
@@ -86,14 +76,14 @@ export const room = {
   videoRecord: (frames: number) => `The best before: ${s(frames, "frame")}`,
 
   // Into the in-depth view and out of it.
-  open: "Show every possibility",
+  open: "Advanced view",
   opening: "One moment",
   again: "That did not load. Again!",
-  close: "Show just the run",
+  close: "Basic view",
 };
 
 // ---------------------------------------------------------------------------
-// The in-depth view ("Show every possibility")
+// The in-depth view ("Advanced view")
 
 /** What a level of the search merges, by the search's own name for it, in the
  *  order it is told. */
