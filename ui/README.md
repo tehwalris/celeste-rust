@@ -78,6 +78,13 @@ withheld whole (with what its search tried and the other runs as fast), nothing
 overrides it, and data of another map is refused. The screens the check compares
 with (`LEVEL.screens.json`) are not copied: the page draws without them.
 
+**One file** from a public folder: `npm run build:one` (the page with its script,
+the video's, its style and font inside: `v2/dist-one`), then `node v2/one.mjs
+PUBLIC OUT [--layers beside]` puts the data in, a gzipped archive that `data.ts`
+reads before it fetches anything. All of it: 9.6 MB (7.2 MB gzipped); with
+`--layers beside`, 0.56 MB (0.3 MB gzipped) and the layers as files beside it,
+fetched when a room's in-depth view opens.
+
 A room costs 0.8-3.2 kB for its replay (1.3 kB the median room; it decodes in about
 a millisecond in node). The in-depth view
 fetches what it shows when it is opened: the colour of each layer per pixel and
