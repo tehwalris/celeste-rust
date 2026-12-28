@@ -1,6 +1,7 @@
 // ONE FILE: the page built with `--mode one` (v2/dist-one) and the data of a
 // PUBLIC folder (`rewrite site publish`: all it holds is public already) as
-// OUT/index.html, the data in an archive inside it (`data.ts` `inside`).
+// OUT/index.html, the data in an archive inside it (`data.ts` `inside`), and the
+// font's licence beside it.
 // `--layers beside`: the in-depth layers (most of the bytes) stay files,
 // OUT/data/CAT/LEVEL.layers, fetched when a room's in-depth view opens.
 //
@@ -31,5 +32,7 @@ if (!page.includes("</body>")) throw new Error("dist-one/index.html: no body (vi
 const archive = gzipSync(Buffer.concat(parts), { level: 9 }).toString("base64");
 mkdirSync(out, { recursive: true });
 writeFileSync(`${out}/index.html`, page.replace("</body>", () => `<script id="data" type="text/plain">${archive}</script></body>`));
+// (The font goes with its licence.)
+cpSync(new URL("jost-OFL.txt", import.meta.url), `${out}/jost-OFL.txt`);
 if (how === "beside") for (const name of names.filter((n) => n.endsWith(".layers"))) cpSync(`${data}/${name}`, `${out}/data/${name}`);
 console.log(`${out}/index.html: ${readFileSync(`${out}/index.html`).length} bytes${how === "beside" ? ", the layers beside it" : ""}`);
