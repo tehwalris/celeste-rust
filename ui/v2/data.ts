@@ -49,6 +49,8 @@ export interface Entry {
 export interface Site {
   art: Art;
   rooms: Uint8Array[];
+  /** The levels with a strawberry: 100% plays the others as any% does. */
+  berries: Set<number>;
   runs: Partial<Record<Category, Record<number, Entry>>>;
 }
 
@@ -83,10 +85,10 @@ export const binary = async (file: string): Promise<Uint8Array> => new Uint8Arra
 
 export async function loadSite(): Promise<Site> {
   type Row = [number, number | null, boolean, number, string];
-  const s = await load<{ sprites: string[]; flags: number[]; rooms: string[]; runs: Record<Category, Record<string, Row>> }>("site.json");
+  const s = await load<{ sprites: string[]; flags: number[]; rooms: string[]; berries: number[]; runs: Record<Category, Record<string, Row>> }>("site.json");
   const entry = ([frames, record, tried, routes, poster]: Row): Entry => ({ frames, record, tried, routes, poster });
   const runs = Object.entries(s.runs).map(([c, of]) => [c, Object.fromEntries(Object.entries(of).map(([l, r]) => [l, entry(r)]))]);
-  return { art: { sheet: Uint8Array.from(s.sprites.join(""), (c) => parseInt(c, 16)), flags: s.flags }, rooms: s.rooms.map(bytes), runs: Object.fromEntries(runs) };
+  return { art: { sheet: Uint8Array.from(s.sprites.join(""), (c) => parseInt(c, 16)), flags: s.flags }, rooms: s.rooms.map(bytes), berries: new Set(s.berries), runs: Object.fromEntries(runs) };
 }
 
 /** A run as its file holds it: its draws as their code (`decodeFrames`). */

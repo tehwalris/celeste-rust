@@ -93,6 +93,9 @@ struct Site {
     flags: Vec<u8>,
     /// Per level its 16x16 tiles, two hex digits each.
     rooms: Vec<String>,
+    /// The levels with a strawberry (`berries`): 100% plays the others as any%
+    /// does. The game's, whatever runs are public.
+    berries: Vec<i16>,
     /// Per category and level the run's frames, the record's, whether what
     /// the search tried is there, how many other runs as fast are, and the
     /// draw calls of the first frame with its player.
@@ -234,6 +237,13 @@ fn read(p: &Path) -> Result<Option<serde_json::Value>> {
     p.exists().then(|| serde_json::from_str(&std::fs::read_to_string(p)?).with_context(|| format!("parsing {}", p.display()))).transpose()
 }
 
+/// The levels with a strawberry: an object that is or gives one (a fruit, a
+/// flying one, a fake wall's, a chest's).
+fn berries() -> Vec<i16> {
+    const BERRY: [&str; 4] = ["fruit", "fly_fruit", "fake_wall", "chest"];
+    (1..=LEVELS).filter(|&l| crate::trace::cart::room_objects(tasdb::room_of(l)).iter().any(|o| BERRY.contains(&o.kind))).collect()
+}
+
 /// `OUT/site.json` from the files there.
 fn index(out: &Path, sprites: Vec<String>) -> Result<()> {
     let cart = &celeste_core::cart_data::CART;
@@ -261,12 +271,20 @@ fn index(out: &Path, sprites: Vec<String>) -> Result<()> {
             runs.entry(*cat).or_default().insert(level, (frames, r["record"]["frames"].as_u64(), tried, routes, poster));
         }
     }
-    write(&out.join("site.json"), &Site { sprites, flags: cart.flag_bytes()[..128].to_vec(), rooms: (1..=LEVELS).map(tiles).collect(), runs })
+    write(&out.join("site.json"), &Site { sprites, flags: cart.flag_bytes()[..128].to_vec(), rooms: (1..=LEVELS).map(tiles).collect(), berries: berries(), runs })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The game's 18 strawberries are in these rooms, whatever runs are
+    /// public: 100% shows a withheld one's room as without a run, not as
+    /// without a berry.
+    #[test]
+    fn eighteen_rooms_have_a_strawberry() {
+        assert_eq!(berries(), [1, 3, 4, 5, 7, 9, 12, 13, 14, 15, 17, 19, 23, 25, 26, 28, 29, 30]);
+    }
 
     #[test]
     fn a_frame_gives_its_player_and_a_file_its_run() {
