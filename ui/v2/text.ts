@@ -165,5 +165,6 @@ export const search = {
 
 <h2>Thanks</h2>
 <p>Celeste Classic is by Maddy Thorson and Noel Berry, and PICO-8 is by Lexaloffle Games. The runs to beat are in the <a href="https://github.com/CelesteClassic/tasdatabase">Celeste Classic TAS database</a>, made by the people who have been hunting these frames for years.</p>
+<p>Our part, the runs, the data and the code, is <a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>: do anything you like with it.</p>
 `,
 };
