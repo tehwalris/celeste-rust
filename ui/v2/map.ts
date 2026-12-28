@@ -13,8 +13,8 @@ const RIDGE = 6;
 
 function card(site: Site, c: Category, level: number): HTMLElement {
   const own = site.runs[c]?.[level];
-  // A room without a strawberry is played as in any%.
-  const entry = own ?? site.runs.any?.[level];
+  // A room without a strawberry is played as in any%; one with it, only its own.
+  const entry = own ?? (c !== "any" && site.berries.has(level) ? undefined : site.runs.any?.[level]);
   const art = h("canvas", { width: SIDE, height: SIDE, "aria-hidden": true });
   art.getContext("2d")!.putImageData(flat(site, level, entry?.poster, papersOf(level)), 0, 0);
   const name = h("span.name", {}, rooms.name(level));

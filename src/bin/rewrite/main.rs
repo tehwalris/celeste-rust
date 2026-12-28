@@ -330,9 +330,9 @@ pub struct ExportUiArgs {
 #[derive(Subcommand)]
 pub enum SiteCommand {
     /// Runs (`CAT/TASn.tas`, as the tasdatabase takes them) in real play on
-    /// PICO-8, each against the database's published one.
+    /// PICO-8, each against the database's published one; then the index
+    /// (with none: only the index, from the data there).
     Replay {
-        #[arg(required = true)]
         files: Vec<std::path::PathBuf>,
         /// The site's data (private: never in the repository).
         #[arg(long)]
